@@ -3621,21 +3621,24 @@ final class PhoneSyncTests: XCTestCase {
                 try write(try png(), to: LocalImageGenerator.meetingCoverURL(meetingDirectory: moment))
             }
         }
-        for index in 0..<35 {
+        let meetingCap = PhoneSyncVibesLimits.meetings
+        for index in 0..<(meetingCap + 5) {
             let meeting = try writeVibeSession(
-                id: String(format: "mtg-%02d", index), title: "Meeting \(index)", startedSecondsAgo: 86400 + Double(index) * 3600,
+                id: String(format: "mtg-%03d", index), title: "Meeting \(index)", startedSecondsAgo: 86400 + Double(index) * 3600,
                 turns: [(true, "Let's begin", "neutral")], in: root)
-            if index == 29 || index == 30 {
+            if index == meetingCap - 1 || index == meetingCap {
                 try write(try png(), to: LocalImageGenerator.meetingCoverURL(meetingDirectory: meeting))
             }
         }
         let store = PhoneSyncVibesStore()
         let manifest = await store.manifest(environment: environment, macName: "Mac", now: t0)
-        XCTAssertEqual(manifest.meetings.filter(\.isAmbient).map(\.id), (0..<30).map { String(format: "amb-%02d", $0) })
-        XCTAssertEqual(manifest.meetings.filter { !$0.isAmbient }.map(\.id), (0..<30).map { String(format: "mtg-%02d", $0) })
+        XCTAssertEqual(manifest.meetings.filter(\.isAmbient).map(\.id), (0..<PhoneSyncVibesLimits.moments).map { String(format: "amb-%02d", $0) })
+        XCTAssertEqual(manifest.meetings.filter { !$0.isAmbient }.map(\.id), (0..<meetingCap).map { String(format: "mtg-%03d", $0) })
         XCTAssertEqual(manifest.meetings.map(\.createdAt), manifest.meetings.map(\.createdAt).sorted(by: >), "one list, newest first")
         // A cover is served for what is listed and for nothing further back.
-        for (id, status) in [("mtg-29", 200), ("mtg-30", 404), ("amb-00", 200), ("amb-35", 404)] {
+        let lastListed = String(format: "mtg-%03d", meetingCap - 1)
+        let firstDropped = String(format: "mtg-%03d", meetingCap)
+        for (id, status) in [(lastListed, 200), (firstDropped, 404), ("amb-00", 200), ("amb-35", 404)] {
             let response = await store.artwork(
                 id: PhoneSyncArtwork.id(kind: "meeting", key: id), ifNoneMatch: nil, environment: environment, now: t0)
             XCTAssertEqual(response.status, status, id)
@@ -3653,8 +3656,8 @@ final class PhoneSyncTests: XCTestCase {
             XCTAssertNil(item.palette, item.id)
             XCTAssertNil(item.caption, item.id)
         }
-        XCTAssertEqual(locked.meetings.filter(\.isLocked).count, 30)
-        XCTAssertNotNil(locked.meetings.first { $0.id == "mtg-29" }?.artworkId)
+        XCTAssertEqual(locked.meetings.filter(\.isLocked).count, PhoneSyncVibesLimits.moments)
+        XCTAssertNotNil(locked.meetings.first { $0.id == lastListed }?.artworkId)
         let refused = await store.artwork(
             id: PhoneSyncArtwork.id(kind: "meeting", key: "amb-00"), ifNoneMatch: nil, environment: vault, now: t0)
         XCTAssertEqual(refused.status, 404)

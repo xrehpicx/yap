@@ -170,6 +170,9 @@ private struct MeetingsLibraryView: View {
             }
         }
         .yapFloatingBarClearance()
+        .refreshable {
+            await Task { await model.sync.refreshVibes() }.value
+        }
         .coordinateSpace(.named(Self.page))
         .task { await model.nameRecentMeetings() }
         .onChange(of: query) { _, words in semantics.search(.meetings, for: words) }

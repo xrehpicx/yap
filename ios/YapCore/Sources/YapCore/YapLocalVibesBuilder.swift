@@ -24,7 +24,7 @@ public enum YapLocalVibesBuilder {
     public static let dayLimit = 30
     /// The newest meetings and the newest Ambient moments are kept each on their own: a day
     /// of Ambient Listening leaves dozens of moments, and must not push the meetings out.
-    public static let meetingLimit = 30
+    public static let meetingLimit = 200
     public static let momentLimit = 30
     /// The most samples in one meeting's mood timeline.
     public static let timelineSamples = 24

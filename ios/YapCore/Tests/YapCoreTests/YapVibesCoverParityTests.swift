@@ -458,12 +458,14 @@ final class YapVibesCoverParityTests: XCTestCase {
     // MARK: - Lists
 
     func testABusyAmbientDayDoesNotPushTheMeetingsOut() {
-        let moments = (0..<50).map { meeting("amb-\($0)", minutesAgo: Double($0), isAmbient: true, isLocked: $0 % 7 == 0) }
-        let meetings = (0..<35).map { meeting("mtg-\($0)", minutesAgo: 1_000 + Double($0) * 60) }
+        let meetingCap = YapLocalVibesBuilder.meetingLimit
+        let momentCap = YapLocalVibesBuilder.momentLimit
+        let moments = (0..<(momentCap + 20)).map { meeting("amb-\($0)", minutesAgo: Double($0), isAmbient: true, isLocked: $0 % 7 == 0) }
+        let meetings = (0..<(meetingCap + 5)).map { meeting("mtg-\($0)", minutesAgo: 1_000 + Double($0) * 60) }
         let vibes = snapshot(mac(moments + meetings))
-        XCTAssertEqual(vibes.meetings.filter(\.isAmbient).map(\.id), (0..<30).map { "amb-\($0)" })
-        XCTAssertEqual(vibes.meetings.filter { !$0.isAmbient }.map(\.id), (0..<30).map { "mtg-\($0)" })
-        XCTAssertEqual(vibes.meetings.count, YapLocalVibesBuilder.meetingLimit + YapLocalVibesBuilder.momentLimit)
+        XCTAssertEqual(vibes.meetings.filter(\.isAmbient).map(\.id), (0..<momentCap).map { "amb-\($0)" })
+        XCTAssertEqual(vibes.meetings.filter { !$0.isAmbient }.map(\.id), (0..<meetingCap).map { "mtg-\($0)" })
+        XCTAssertEqual(vibes.meetings.count, meetingCap + momentCap)
         // One list, newest first, however they are mixed.
         let mixed = snapshot(mac([
             meeting("b", minutesAgo: 20, isAmbient: true), meeting("c", minutesAgo: 30), meeting("a", minutesAgo: 10),

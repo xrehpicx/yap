@@ -9,7 +9,7 @@ enum PhoneSyncVibesLimits {
     static let days = 30
     /// The newest meetings and the newest Ambient moments are listed each on their own count, so
     /// a day of Ambient Listening never pushes the meetings off the list.
-    static let meetings = 30
+    static let meetings = 200
     static let moments = 30
     /// The most samples in one meeting's mood timeline.
     static let timelineSamples = 24
