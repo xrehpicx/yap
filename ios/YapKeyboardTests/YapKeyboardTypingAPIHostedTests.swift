@@ -1407,7 +1407,7 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
         pump(0.1)
         XCTAssertEqual(grid.shelf.emoji.count, 12)
         XCTAssertEqual(try place(picker, 1, 16), shown)
-        XCTAssertEqual(grid.contentOffset.y, smileys + 60 + 44)
+        XCTAssertEqual(grid.contentOffset.y, smileys + 60 + grid.metrics.side)
         XCTAssertEqual(picker.bar.category, .smileys)
         // To the very end.
         grid.contentOffset.y = grid.contentSize.height - grid.bounds.height
@@ -1418,7 +1418,7 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
         let host = showKeyboard(), picker = try openEmoji(host), grid = picker.grid, bar = picker.bar
         pump(0.1)
         XCTAssertEqual(bar.category, .smileys, "there is nothing of the user's yet")
-        XCTAssertGreaterThanOrEqual(bar.bounds.width / 10, 36, "room for ten")
+        XCTAssertGreaterThanOrEqual(bar.bounds.width / 10, 30, "room for ten between ABC and Delete")
         func finger(on section: Int) -> Finger {
             let finger = Finger()
             finger.point = CGPoint(x: bar.bounds.width * (CGFloat(section) + 0.5) / 10, y: 15)
@@ -1460,12 +1460,75 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
         // Every tab says what it is.
         let labels = bar.subviews.filter(\.isAccessibilityElement).compactMap(\.accessibilityLabel)
         XCTAssertEqual(labels, YapEmojiCategory.allCases.map(\.title))
-        // From the pill to the letters.
-        XCTAssertEqual(picker.pill.accessibilityIdentifier, "yap_keyboard_emoji_search_begin")
-        XCTAssertFalse(picker.pill.isHidden)
-        picker.pill.sendActions(for: .touchUpInside)
+        // From the pill on the bar to the letters.
+        host.session.beginEmojiSearch()
         XCTAssertTrue(host.session.isSearchingEmoji)
         XCTAssertNil(host.session.drawers.open)
+    }
+
+    /// Four whole rows of emoji over the letters, the first of them under its name and not under
+    /// anything else. Nothing stands over the grid but the one bar the keyboard always has.
+    func testTheEmojiHaveFourWholeRowsUnderOneBar() throws {
+        for text in YapEmojiFavourites.starters + ["🍕", "🐙", "🎈"] { try YapEmojiRecentsStore(store: store).record(text) }
+        for (width, rows) in [(CGFloat(402), 4), (390, 4), (375, 4), (440, 4)] {
+            let host = showKeyboard()
+            host.layOut(width: width)
+            let height = host.container.bounds.height
+            let picker = try openEmoji(host), grid = picker.grid
+            host.layOut(width: width)
+            pump(0.1)
+            wait("they are read") { grid.shelf.isOwn && !grid.shelf.emoji.isEmpty }
+            grid.layoutIfNeeded()
+            let frame = grid.convert(grid.bounds, to: host.container)
+            XCTAssertEqual(host.container.bounds.height, height, "no taller than the keys")
+            XCTAssertGreaterThanOrEqual(frame.height, 170, "\(width)")
+            XCTAssertLessThanOrEqual(frame.minY, 40, "\(width): one bar over it")
+            XCTAssertLessThanOrEqual(height - frame.maxY, 36, "\(width): one bar under it")
+            XCTAssertEqual(grid.contentOffset.y, 0)
+            XCTAssertEqual(grid.metrics.header(of: 0).minY, 0)
+            let whole = (0..<rows).allSatisfy { row in
+                grid.bounds.contains(grid.metrics.frame(of: row * grid.metrics.columns, in: 1).offsetBy(dx: 0, dy: -grid.metrics.header(of: 1).minY))
+            }
+            XCTAssertTrue(whole, "\(width): \(rows) rows in \(frame.height)")
+            for cell in grid.visibleCells {
+                XCTAssertGreaterThanOrEqual(cell.frame.minY, YapEmojiGrid.headerHeight, "never under the top")
+                XCTAssertEqual(cell.frame, cell.frame.integral, "on whole points, or it is not sharp")
+            }
+            if width == 402 { try save(picture: host, "emoji-rows") }
+            host.session.drawers.close()
+            pump(0.3)
+        }
+    }
+
+    /// From iOS 26 on the system blurs what is near the edges of a scroll view. On a strip as low
+    /// as the search's that is every emoji in it.
+    func testNothingThatScrollsInTheKeyboardIsBlurredAtItsEdges() throws {
+        guard #available(iOS 26.0, *) else { throw XCTSkip("There is no such blur before iOS 26") }
+        let host = showKeyboard()
+        func assertSharp(_ what: String) {
+            pump(0.1)
+            host.layOut()
+            pump(0.1)
+            let scrolls = views(UIScrollView.self, in: host.container)
+            XCTAssertFalse(scrolls.isEmpty, what)
+            for scroll in scrolls {
+                for effect in [scroll.topEdgeEffect, scroll.bottomEdgeEffect, scroll.leftEdgeEffect, scroll.rightEdgeEffect] {
+                    XCTAssertTrue(effect.isHidden, "\(what): \(type(of: scroll)) \(scroll.frame)")
+                }
+            }
+        }
+        host.session.drawers.hasStorage = true
+        for drawer in [YapKeyboardDrawer.emoji, .kaomoji] {
+            host.session.drawers.show(drawer)
+            assertSharp(drawer.rawValue)
+        }
+        host.session.drawers.show(.emoji)
+        host.session.beginEmojiSearch()
+        assertSharp("search")
+        // And the letters it is typed on are there, every one of them.
+        let deck = host.surface.deck
+        XCTAssertFalse(deck.isHidden)
+        for letter in "qwertyuiopasdfghjklzxcvbnm" { XCTAssertNotNil(deck.snapshot.key(typing: String(letter)), "\(letter)") }
     }
 
     func testALongPressOffersTonesAndAPinAndTheFingerMaySlideToThem() throws {
@@ -1527,7 +1590,7 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
         try hold(wave)
         XCTAssertNotNil(button("Unpin"))
         picker.holdEnded(at: wave)
-        picker.landed(at: CGPoint(x: 4, y: picker.bounds.maxY - 4))
+        picker.landed(at: CGPoint(x: 4, y: grid.frame.maxY - 4))
         XCTAssertNil(picker.popover)
         XCTAssertFalse(grid.collectionView(grid, shouldHighlightItemAt: IndexPath(item: 3, section: 2)))
         picker.landed(at: other)
@@ -1563,6 +1626,11 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
             picker.holdBegan(at: point)
             let popover = try XCTUnwrap(picker.popover)
             XCTAssertTrue(picker.bounds.contains(popover.frame), "\(path): \(popover.frame)")
+            // ABC and Delete are in front of the drawer.
+            for x in [0, picker.bar.frame.maxX] {
+                let key = CGRect(x: x, y: picker.bar.frame.minY, width: picker.bar.frame.minX, height: picker.bar.frame.height)
+                XCTAssertFalse(popover.frame.intersects(key), "\(path): \(popover.frame)")
+            }
             picker.dismiss(isAnimated: false)
         }
     }
@@ -1574,32 +1642,30 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
         window.isHidden = false
         window.addSubview(picker)
         let look = YapEmojiPickerLook(
-            label: .black, secondaryLabel: .darkGray, pill: .lightGray, pillLabel: .black, plate: .white, plateLabel: .black,
+            label: .black, secondaryLabel: .darkGray, plate: .white, plateLabel: .black,
             panel: .white, accent: .systemOrange
         )
         let model = YapKeyboardDrawerModel(store: nil)
         model.show(.emoji)
         let shelf = model.emojiShelf
-        for (canSearch, isCompact, size) in [
-            (true, true, CGSize(width: 750, height: 128)), (true, true, CGSize(width: 480, height: 110)),
-            (false, true, CGSize(width: 750, height: 128)), (true, false, CGSize(width: 320, height: 170)),
-            (false, false, CGSize(width: 402, height: 180))
+        // Over the letters, and over the voice-only keyboard's own keys.
+        for (coversLetters, isCompact, size) in [
+            (true, true, CGSize(width: 750, height: 165)), (true, true, CGSize(width: 480, height: 165)),
+            (false, true, CGSize(width: 750, height: 128)), (true, false, CGSize(width: 320, height: 211)),
+            (true, false, CGSize(width: 375, height: 211)), (false, false, CGSize(width: 402, height: 180))
         ] {
             picker.frame = CGRect(origin: .zero, size: size)
             picker.show(YapEmojiPickerView.Content(
                 shelf: shelf, tones: YapEmojiSkinTones(), pinned: [], canPin: true, isPrivacyLocked: false, category: .people,
-                jump: Int(size.width + size.height), isJumpAnimated: false, canSearch: canSearch, isCompact: isCompact, look: look
+                jump: Int(size.width + size.height), isJumpAnimated: false, isCompact: isCompact, barEnds: coversLetters ? 49 : nil, look: look
             ))
             picker.layoutIfNeeded()
             picker.grid.layoutIfNeeded()
-            let label = "\(canSearch) \(isCompact) \(size)"
-            let parts = [picker.bar.frame, picker.grid.frame] + (canSearch ? [picker.pill.frame] : [])
-            for part in parts { XCTAssertTrue(picker.bounds.contains(part), "\(label): \(part)") }
+            let label = "\(coversLetters) \(isCompact) \(size)"
+            for part in [picker.bar.frame, picker.grid.frame] { XCTAssertTrue(picker.bounds.contains(part), "\(label): \(part)") }
             XCTAssertFalse(picker.bar.frame.intersects(picker.grid.frame), label)
-            if canSearch { XCTAssertFalse(picker.pill.frame.intersects(picker.bar.frame), label) }
-            XCTAssertEqual(picker.pill.isHidden, !canSearch, label)
-            XCTAssertGreaterThanOrEqual(picker.grid.frame.height, isCompact ? 76 : 88, "\(label): two rows")
-            XCTAssertGreaterThanOrEqual(picker.bar.bounds.width / 10, 30, label)
+            XCTAssertGreaterThanOrEqual(picker.grid.frame.height, coversLetters ? (isCompact ? 132 : 175) : 96, label)
+            XCTAssertGreaterThanOrEqual(picker.bar.bounds.width / 10, size.width < 375 ? 22 : 27, label)
             XCTAssertEqual(picker.grid.contentOffset.y, picker.grid.metrics.header(of: 2).minY, accuracy: 0.5, label)
             let point = try place(picker, 2, 0)
             picker.landed(at: point)
@@ -1613,13 +1679,13 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
                     picker.layer.render(in: context.cgContext)
                 }
                 try image.pngData()?.write(
-                    to: URL(fileURLWithPath: folder).appendingPathComponent("emoji-fit-\(canSearch)-\(Int(size.width)).png")
+                    to: URL(fileURLWithPath: folder).appendingPathComponent("emoji-fit-\(coversLetters)-\(Int(size.width)).png")
                 )
             }
             picker.dismiss(isAnimated: false)
         }
         // It is turned, and turned back: the same section is at the top.
-        for size in [CGSize(width: 750, height: 128), CGSize(width: 402, height: 180)] {
+        for size in [CGSize(width: 750, height: 165), CGSize(width: 402, height: 211)] {
             picker.frame = CGRect(origin: .zero, size: size)
             picker.layoutIfNeeded()
             picker.grid.layoutIfNeeded()

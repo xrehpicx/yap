@@ -25,8 +25,6 @@ struct YapKeyboardDrawerPanel: View {
     /// keyboard's row of keys stays under it.
     let coversLetters: Bool
     let onInsert: (String) -> Void
-    /// Looks for an emoji on the letter keys. Without it there are none to look with.
-    var onSearch: (() -> Void)?
     let onDelete: () -> Void
     let onDeleteWord: () -> Void
     /// Opens Silent Lip-Reading in Yap: a keyboard may not use the camera. Without it there
@@ -40,6 +38,12 @@ struct YapKeyboardDrawerPanel: View {
     var liveText = ""
 
     private var stripHeight: CGFloat { isCompact ? 34 : 42 }
+    /// The emoji have the room of the strip too: their tabs are between `ABC` and Delete, and the
+    /// other drawers are on the bar, `YapEmojiTopBar`.
+    private var isEmojiOverLetters: Bool { coversLetters && model.open == .emoji }
+
+    private static let endWidth: CGFloat = 46
+    private static let margin: CGFloat = 3
 
     var body: some View {
         VStack(spacing: 0) {
@@ -47,9 +51,10 @@ struct YapKeyboardDrawerPanel: View {
                 switch model.open {
                 case .emoji:
                     YapEmojiDrawer(
-                        model: model, palette: palette, feedback: feedback, isCompact: isCompact, onInsert: onInsert,
-                        onSearch: onSearch
+                        model: model, palette: palette, feedback: feedback, isCompact: isCompact,
+                        barEnds: coversLetters ? Self.endWidth + Self.margin : nil, onInsert: onInsert
                     )
+                    .overlay(alignment: .bottom) { if coversLetters { emojiEnds } }
                 case .kaomoji:
                     YapKaomojiDrawer(model: model, palette: palette, feedback: feedback, onInsert: onInsert)
                 case .clipboard:
@@ -68,67 +73,165 @@ struct YapKeyboardDrawerPanel: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            strip
+            if !isEmojiOverLetters { strip }
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("yap_keyboard_drawer")
     }
 
+    /// On either side of the emoji's tabs.
+    private var emojiEnds: some View {
+        let height = YapEmojiPickerView.barHeight(isCompact: isCompact)
+        return HStack(spacing: 0) {
+            lettersKey(width: Self.endWidth, height: height)
+            Spacer(minLength: 0)
+            deleteKey(width: Self.endWidth)
+        }
+        .frame(height: height)
+        .padding(.horizontal, Self.margin)
+    }
+
     /// The drawers there are, and over the letters `ABC` and Delete.
     private var strip: some View {
         HStack(spacing: 0) {
-            if coversLetters {
-                Button {
-                    feedback.keyDown(.modifier)
-                    model.close()
-                } label: {
-                    Text("ABC")
-                        .font(.system(size: 16))
-                        .foregroundStyle(palette.label)
-                        .frame(width: 54, height: stripHeight)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Letters")
-                .accessibilityIdentifier("yap_keyboard_drawer_abc")
-            }
-            ForEach(tabs) { drawer in
-                YapDrawerTab(
-                    symbolName: drawer.symbolName, title: drawer.title, isOn: model.open == drawer,
-                    height: stripHeight, palette: palette
-                ) {
-                    feedback.tap()
-                    model.show(drawer)
-                }
-                .accessibilityIdentifier("yap_keyboard_drawer_\(drawer.rawValue)")
-            }
-            if let onLipRead {
-                YapDrawerTab(
-                    symbolName: "mouth", title: "Silent Lip-Read", isOn: false, height: stripHeight, palette: palette
-                ) {
-                    feedback.tap()
-                    model.close()
-                    onLipRead()
-                }
-                .accessibilityHint("Opens Yap to read your lips")
-                .accessibilityIdentifier("yap_keyboard_drawer_lip_read")
-            }
-            if coversLetters {
-                YapRepeatingKey(
-                    palette: palette, tone: palette.deleteTone,
-                    insets: EdgeInsets(top: 4, leading: 3, bottom: 4, trailing: 3),
-                    action: onDelete, acceleratedAction: onDeleteWord,
-                    haptic: { feedback.keyDown(.delete) }
-                ) {
-                    Image(systemName: "delete.left").font(.system(size: 19))
-                }
-                .frame(width: 54)
-                .accessibilityLabel("Delete")
-                .accessibilityIdentifier("yap_keyboard_drawer_delete")
-            }
+            if coversLetters { lettersKey(width: 54, height: stripHeight) }
+            YapDrawerTabs(
+                model: model, tabs: tabs, height: stripHeight, palette: palette, feedback: feedback, onLipRead: onLipRead
+            )
+            if coversLetters { deleteKey(width: 54) }
         }
         .frame(height: stripHeight)
-        .padding(.horizontal, 3)
+        .padding(.horizontal, Self.margin)
+    }
+
+    private func lettersKey(width: CGFloat, height: CGFloat) -> some View {
+        Button {
+            feedback.keyDown(.modifier)
+            model.close()
+        } label: {
+            Text("ABC")
+                .font(.system(size: 16))
+                .foregroundStyle(palette.label)
+                .frame(width: width, height: height)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Letters")
+        .accessibilityIdentifier("yap_keyboard_drawer_abc")
+    }
+
+    private func deleteKey(width: CGFloat) -> some View {
+        YapRepeatingKey(
+            palette: palette, tone: palette.deleteTone,
+            insets: EdgeInsets(top: 4, leading: 3, bottom: 4, trailing: 3),
+            action: onDelete, acceleratedAction: onDeleteWord,
+            haptic: { feedback.keyDown(.delete) }
+        ) {
+            Image(systemName: "delete.left").font(.system(size: 19))
+        }
+        .frame(width: width)
+        .accessibilityLabel("Delete")
+        .accessibilityIdentifier("yap_keyboard_drawer_delete")
+    }
+}
+
+/// A tab for each drawer, and the tile for Silent Lip-Reading after them.
+private struct YapDrawerTabs: View {
+    @ObservedObject var model: YapKeyboardDrawerModel
+    let tabs: [YapKeyboardDrawer]
+    let height: CGFloat
+    let palette: YapKeyboardPalette
+    let feedback: YapKeyboardFeedbackController
+    let onLipRead: (() -> Void)?
+
+    var body: some View {
+        ForEach(tabs) { drawer in
+            YapDrawerTab(
+                symbolName: drawer.symbolName, title: drawer.title, isOn: model.open == drawer,
+                height: height, palette: palette
+            ) {
+                feedback.tap()
+                model.show(drawer)
+            }
+            .accessibilityIdentifier("yap_keyboard_drawer_\(drawer.rawValue)")
+        }
+        if let onLipRead {
+            YapDrawerTab(
+                symbolName: "mouth", title: "Silent Lip-Read", isOn: false, height: height, palette: palette
+            ) {
+                feedback.tap()
+                model.close()
+                onLipRead()
+            }
+            .accessibilityHint("Opens Yap to read your lips")
+            .accessibilityIdentifier("yap_keyboard_drawer_lip_read")
+        }
+    }
+}
+
+/// The keyboard's bar over the emoji, where the suggestions are over the letters: the way to look
+/// for one, and the other drawers.
+struct YapEmojiTopBar: View {
+    @ObservedObject var model: YapKeyboardDrawerModel
+    /// The drawers to offer, in the user's order.
+    let tabs: [YapKeyboardDrawer]
+    let palette: YapKeyboardPalette
+    let feedback: YapKeyboardFeedbackController
+    let height: CGFloat
+    /// Looks for an emoji on the letter keys. Without it there are none to look with.
+    let onSearch: (() -> Void)?
+    let onLipRead: (() -> Void)?
+
+    private static let tabWidth: CGFloat = 34
+
+    var body: some View {
+        let others = tabs.filter { $0 != .emoji }
+        HStack(spacing: 0) {
+            if let onSearch {
+                pill(onSearch)
+                    .padding(.leading, 8)
+                    .padding(.trailing, 4)
+                    .frame(minWidth: 112, maxWidth: .infinity)
+                    // The tabs have their width first, but for what it needs to say what it is.
+                    .layoutPriority(-1)
+            }
+            HStack(spacing: 0) {
+                YapDrawerTabs(
+                    model: model, tabs: others, height: height, palette: palette, feedback: feedback, onLipRead: onLipRead
+                )
+            }
+            .frame(maxWidth: onSearch == nil ? .infinity : Self.tabWidth * CGFloat(others.count + (onLipRead == nil ? 0 : 1)))
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: height)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("yap_keyboard_emoji_bar")
+    }
+
+    private func pill(_ search: @escaping () -> Void) -> some View {
+        Button {
+            feedback.tap()
+            search()
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass").font(.system(size: 14, weight: .medium))
+                ViewThatFits(in: .horizontal) {
+                    Text("Search Emoji").fixedSize()
+                    Text("Search").fixedSize()
+                }
+                .font(.system(size: 15))
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(palette.functionKeyLabel.opacity(0.6))
+            .padding(.horizontal, 10)
+            .frame(height: min(34, max(height - 10, 22)))
+            .background(Capsule().fill(palette.functionKey))
+            .frame(height: height)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Search Emoji")
+        .accessibilityIdentifier("yap_keyboard_emoji_search_begin")
     }
 }
 
@@ -183,13 +286,12 @@ private struct YapEmojiDrawer: UIViewRepresentable {
     let palette: YapKeyboardPalette
     let feedback: YapKeyboardFeedbackController
     let isCompact: Bool
+    let barEnds: CGFloat?
     let onInsert: (String) -> Void
-    let onSearch: (() -> Void)?
 
     func makeUIView(context: Context) -> YapEmojiPickerView { YapEmojiPickerView() }
 
     func updateUIView(_ view: YapEmojiPickerView, context: Context) {
-        view.onSearch = onSearch
         view.onPick = { [model, onInsert] emoji, tone in
             let text = tone.map(emoji.applying) ?? model.text(for: emoji)
             onInsert(text)
@@ -209,10 +311,9 @@ private struct YapEmojiDrawer: UIViewRepresentable {
         view.show(YapEmojiPickerView.Content(
             shelf: model.emojiShelf, tones: model.skinTones, pinned: Set(model.favourites.pinned),
             canPin: model.canPinEmoji, isPrivacyLocked: model.isPrivacyLocked, category: model.emojiCategory,
-            jump: model.emojiJump, isJumpAnimated: model.hasChosenCategory, canSearch: onSearch != nil, isCompact: isCompact,
+            jump: model.emojiJump, isJumpAnimated: model.hasChosenCategory, isCompact: isCompact, barEnds: barEnds,
             look: YapEmojiPickerLook(
                 label: UIColor(palette.label), secondaryLabel: UIColor(palette.secondaryLabel),
-                pill: UIColor(palette.functionKey), pillLabel: UIColor(palette.functionKeyLabel),
                 plate: UIColor(palette.activeCandidateFill), plateLabel: UIColor(palette.activeCandidateLabel),
                 panel: UIColor(palette.backdrop), accent: UIColor(YapTheme.accent)
             )
@@ -308,6 +409,7 @@ private struct YapKaomojiDrawer: View {
                 .padding(.horizontal, 8)
                 .padding(.bottom, 4)
             }
+            .yapWithoutScrollEdgeEffect()
             .id(model.glyphGroup)
         }
     }
@@ -379,6 +481,7 @@ private struct YapClipboardDrawer: View {
                         .padding(.horizontal, 8)
                         .padding(.bottom, 4)
                     }
+                    .yapWithoutScrollEdgeEffect()
                 }
             }
         } else {
@@ -473,6 +576,7 @@ private struct YapStickerDrawer: View {
                         .padding(.horizontal, 8)
                         .padding(.bottom, 4)
                     }
+                    .yapWithoutScrollEdgeEffect()
                 }
             }
         } else {

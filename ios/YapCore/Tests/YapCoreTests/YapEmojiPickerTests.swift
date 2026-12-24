@@ -435,6 +435,23 @@ final class YapEmojiPickerTests: XCTestCase {
 
     private let page = YapEmojiGridMetrics(counts: [5, 40, 0, 200, 9], width: 402, side: 44, headerHeight: 22)
 
+    /// Wherever a finger lets go, what is at the top is whole.
+    func testAScrollComesToRestOnAWholeRow() {
+        let viewport: CGFloat = 178, end = page.contentHeight - viewport
+        XCTAssertEqual(page.rest(near: -30, viewport: viewport), 0)
+        XCTAssertEqual(page.rest(near: 30, viewport: viewport), 0, "Recent, under its name")
+        XCTAssertEqual(page.rest(near: 50, viewport: viewport), page.header(of: 1).minY, "or not at all")
+        XCTAssertEqual(page.rest(near: end + 40, viewport: viewport), end)
+        for offset in stride(from: CGFloat(0), through: end - 44, by: 7) {
+            let rest = page.rest(near: offset, viewport: viewport)
+            XCTAssertLessThanOrEqual(abs(rest - offset), 44)
+            let section = page.section(at: rest)
+            let row = (rest - page.header(of: section).maxY) / 44
+            XCTAssertTrue(rest == page.header(of: section).minY || row == row.rounded(), "\(offset) \(rest)")
+        }
+        XCTAssertEqual(page.rest(near: 20, viewport: 5_000), 0, "there is nothing to scroll")
+    }
+
     func testEveryEmojiHasAPlaceAndIsFoundThere() {
         XCTAssertEqual(page.columns, 8)
         XCTAssertEqual(page.contentHeight, 5 * 22 + CGFloat(1 + 5 + 0 + 25 + 2) * 44)

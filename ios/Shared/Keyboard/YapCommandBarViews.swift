@@ -621,9 +621,21 @@ extension YapSelectionPill {
     }
 }
 
+extension UIScrollView {
+    /// The same for UIKit: from iOS 26 on the system blurs what is near the edges of a scroll view,
+    /// and on a strip as low as the bar that is all of it.
+    func yapHideScrollEdgeEffects() {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            for effect in [topEdgeEffect, bottomEdgeEffect, leftEdgeEffect, rightEdgeEffect] { effect.isHidden = true }
+        }
+        #endif
+    }
+}
+
 extension View {
-    /// Prevents iOS 26+ Liquid Glass scroll-edge blur from covering compact horizontal strips
-    /// inside the keyboard accessory bar (44 pt tall).
+    /// Prevents iOS 26+ Liquid Glass scroll-edge blur from covering what scrolls in the keyboard:
+    /// the strips on the bar (44 pt tall) and the lists in the drawers.
     @ViewBuilder
     func yapWithoutScrollEdgeEffect() -> some View {
         #if compiler(>=6.2)

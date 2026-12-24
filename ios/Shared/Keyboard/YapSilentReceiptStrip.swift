@@ -42,6 +42,7 @@ struct YapSilentReceiptStrip: View {
             }
         }
         .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+        .yapWithoutScrollEdgeEffect()
     }
 
     private var sentence: some View {

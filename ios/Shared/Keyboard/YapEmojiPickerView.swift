@@ -1,9 +1,10 @@
 import UIKit
 import YapCore
 
-// The emoji drawer: a way to look for one, a tab for each category, and under them every emoji
-// there is on one long page. `YapKeyboardDrawerModel` knows what the user's own are and what
-// Privacy Lock takes away; `YapEmojiGridMetrics` knows where everything is.
+// The emoji drawer: every emoji there is on one long page, and a tab for each category. The way to
+// look for one is on the keyboard's bar, over it: `YapEmojiTopBar`. `YapKeyboardDrawerModel` knows
+// what the user's own are and what Privacy Lock takes away; `YapEmojiGridMetrics` knows where
+// everything is.
 //
 // It is all UIKit. The cells are used again as the page scrolls, and nothing is held for an emoji
 // that is not on screen.
@@ -11,8 +12,6 @@ import YapCore
 struct YapEmojiPickerLook: Equatable {
     var label: UIColor
     var secondaryLabel: UIColor
-    var pill: UIColor
-    var pillLabel: UIColor
     /// Behind the tab that is on, and under a touched emoji.
     var plate: UIColor
     var plateLabel: UIColor
@@ -98,6 +97,11 @@ final class YapEmojiHeaderView: UICollectionReusableView {
 final class YapEmojiGrid: UICollectionView, UICollectionViewDataSource, UICollectionViewDelegate {
     static let categories = YapEmojiCategory.allCases
 
+    /// How high a row is, and about how wide a column. Four whole rows and a section's name over
+    /// the letters in portrait, and three on an iPhone on its side.
+    static func side(isCompact: Bool) -> CGFloat { isCompact ? 38 : 40 }
+    static let headerHeight: CGFloat = 18
+
     var onPick: ((YapEmoji) -> Void)?
     /// Whether the finger that is down is there to pick one.
     var mayPick: (() -> Bool)?
@@ -107,13 +111,12 @@ final class YapEmojiGrid: UICollectionView, UICollectionViewDataSource, UICollec
     /// VoiceOver asked for what a long press offers.
     var onHold: ((IndexPath) -> Bool)?
 
-    private(set) var metrics = YapEmojiGridMetrics(counts: [], width: 0, side: 44, headerHeight: 0)
+    private(set) var metrics = YapEmojiGridMetrics(counts: [], width: 0, side: YapEmojiGrid.side(isCompact: false), headerHeight: 0)
     private(set) var shelf = YapEmojiShelf()
     private var tones = YapEmojiSkinTones()
     private var pinned: Set<String> = []
     private var look: YapEmojiPickerLook?
-    private var side: CGFloat = 44
-    private var headerHeight: CGFloat = 22
+    private var side = YapEmojiGrid.side(isCompact: false)
     /// A section to go to once there is a page to go there on.
     private var awaited: YapEmojiCategory?
     /// The page moves because it was told to, and says nothing of the sections it passes.
@@ -124,6 +127,7 @@ final class YapEmojiGrid: UICollectionView, UICollectionViewDataSource, UICollec
     init() {
         super.init(frame: .zero, collectionViewLayout: YapEmojiGridLayout())
         backgroundColor = .clear
+        yapHideScrollEdgeEffects()
         showsVerticalScrollIndicator = false
         isPrefetchingEnabled = false
         scrollsToTop = false
@@ -143,7 +147,7 @@ final class YapEmojiGrid: UICollectionView, UICollectionViewDataSource, UICollec
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    private var pointSize: CGFloat { side * 0.68 }
+    private var pointSize: CGFloat { (side * 0.74).rounded() }
 
     func emoji(at path: IndexPath) -> YapEmoji? {
         guard Self.categories.indices.contains(path.section) else { return nil }
@@ -157,7 +161,7 @@ final class YapEmojiGrid: UICollectionView, UICollectionViewDataSource, UICollec
 
     private func measured() -> YapEmojiGridMetrics {
         YapEmojiGridMetrics(
-            counts: Self.categories.indices.map(count), width: bounds.width, side: side, headerHeight: headerHeight
+            counts: Self.categories.indices.map(count), width: bounds.width, side: side, headerHeight: Self.headerHeight
         )
     }
 
@@ -166,10 +170,9 @@ final class YapEmojiGrid: UICollectionView, UICollectionViewDataSource, UICollec
     func show(tones: YapEmojiSkinTones, pinned: Set<String>, look: YapEmojiPickerLook, isCompact: Bool) {
         let isAnother = tones != self.tones || pinned != self.pinned || look != self.look
         (self.tones, self.pinned, self.look) = (tones, pinned, look)
-        let side: CGFloat = isCompact ? 38 : 44
+        let side = Self.side(isCompact: isCompact)
         if side != self.side {
             self.side = side
-            headerHeight = isCompact ? 18 : 22
             measureAgain()
             setNeedsLayout()
         }
@@ -338,6 +341,12 @@ final class YapEmojiGrid: UICollectionView, UICollectionViewDataSource, UICollec
         onDrag?()
     }
 
+    func scrollViewWillEndDragging(
+        _ scroll: UIScrollView, withVelocity velocity: CGPoint, targetContentOffset target: UnsafeMutablePointer<CGPoint>
+    ) {
+        target.pointee.y = metrics.rest(near: target.pointee.y, viewport: bounds.height)
+    }
+
     func scrollViewDidScroll(_ scroll: UIScrollView) {
         guard !isJumping, !metrics.counts.isEmpty, bounds.height > 0 else { return }
         onSection?(Self.categories[metrics.section(scrolledTo: contentOffset.y, viewport: bounds.height)])
@@ -368,6 +377,10 @@ final class YapEmojiCategoryBar: UIControl {
     private var look: YapEmojiPickerLook?
     /// The one the finger is on.
     private var place: Int?
+    /// Smaller on the narrowest keyboards, where the symbols would touch.
+    private var symbolSize: CGFloat = 15 {
+        didSet { if symbolSize != oldValue { setSymbols() } }
+    }
 
     /// The section that is looked at.
     var category = YapEmojiCategory.smileys {
@@ -388,10 +401,10 @@ final class YapEmojiCategoryBar: UIControl {
         plate.layer.cornerCurve = .continuous
         addSubview(plate)
         for (icon, category) in zip(icons, YapEmojiGrid.categories) {
-            icon.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: 15, weight: .regular)
             icon.onActivate = { [weak self] in self?.onTap?(category) }
             addSubview(icon)
         }
+        setSymbols()
         accessibilityIdentifier = "yap_keyboard_emoji_categories"
     }
 
@@ -403,6 +416,11 @@ final class YapEmojiCategoryBar: UIControl {
         self.look = look
         plate.backgroundColor = look.plate
         mark(isAnimated: false)
+    }
+
+    private func setSymbols() {
+        let size = UIImage.SymbolConfiguration(pointSize: symbolSize, weight: .regular)
+        for icon in icons { icon.preferredSymbolConfiguration = size }
     }
 
     private func mark(isAnimated: Bool) {
@@ -432,11 +450,12 @@ final class YapEmojiCategoryBar: UIControl {
     override func layoutSubviews() {
         super.layoutSubviews()
         let step = bounds.width / CGFloat(icons.count)
+        symbolSize = step < 26 ? 12 : 15
         for (place, icon) in icons.enumerated() {
             icon.frame = CGRect(x: step * CGFloat(place), y: 0, width: step, height: bounds.height)
         }
         plate.frame = plateFrame
-        plate.layer.cornerRadius = plate.frame.height / 2
+        plate.layer.cornerRadius = min(plate.frame.width, plate.frame.height) / 2
     }
 
     // The icons are only looked at: the finger is this view's.
@@ -471,51 +490,6 @@ final class YapEmojiCategoryBar: UIControl {
 
     override func endTracking(_ touch: UITouch?, with event: UIEvent?) { place = nil }
     override func cancelTracking(with event: UIEvent?) { place = nil }
-}
-
-// MARK: - The Search Pill
-
-/// The way to the letters, which look for an emoji.
-final class YapEmojiSearchPill: UIControl {
-    private let icon = UIImageView(image: UIImage(systemName: "magnifyingglass"))
-    private let label = UILabel()
-
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        icon.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: 13, weight: .medium)
-        icon.contentMode = .center
-        label.text = "Search Emoji"
-        label.font = .systemFont(ofSize: 14)
-        label.adjustsFontSizeToFitWidth = true
-        label.minimumScaleFactor = 0.8
-        layer.cornerCurve = .continuous
-        addSubview(icon)
-        addSubview(label)
-        isAccessibilityElement = true
-        accessibilityLabel = "Search Emoji"
-        accessibilityTraits = .button
-        accessibilityIdentifier = "yap_keyboard_emoji_search_begin"
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-
-    func show(_ look: YapEmojiPickerLook) {
-        backgroundColor = look.pill
-        icon.tintColor = look.pillLabel.withAlphaComponent(0.6)
-        label.textColor = look.pillLabel.withAlphaComponent(0.6)
-    }
-
-    override var isHighlighted: Bool {
-        didSet { alpha = isHighlighted ? 0.55 : 1 }
-    }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        layer.cornerRadius = bounds.height / 2
-        icon.frame = CGRect(x: 8, y: 0, width: 20, height: bounds.height)
-        label.frame = CGRect(x: 32, y: 0, width: max(bounds.width - 42, 0), height: bounds.height)
-    }
 }
 
 // MARK: - What a Long Press Offers
@@ -693,8 +667,10 @@ final class YapEmojiPickerView: UIView {
         var jump: Int
         /// The user asked for it, and may see it move.
         var isJumpAnimated: Bool
-        var canSearch: Bool
         var isCompact: Bool
+        /// Over the letters the tabs are at the bottom, with a key this wide on either side of them.
+        /// `nil`: they are over the grid, from one end to the other.
+        var barEnds: CGFloat?
         var look: YapEmojiPickerLook
     }
 
@@ -708,7 +684,6 @@ final class YapEmojiPickerView: UIView {
         case pin(Bool)
     }
 
-    var onSearch: (() -> Void)?
     /// An emoji to type, and the tone where one was picked for it.
     var onPick: ((YapEmoji, YapEmojiSkinTone?) -> Void)?
     /// The grid is at another section.
@@ -717,7 +692,6 @@ final class YapEmojiPickerView: UIView {
     var onPin: ((YapEmoji, Bool) -> Bool)?
     var onFeel: ((Feel) -> Void)?
 
-    let pill = YapEmojiSearchPill()
     let bar = YapEmojiCategoryBar()
     let grid = YapEmojiGrid()
     private(set) var popover: YapEmojiPopoverView?
@@ -729,6 +703,8 @@ final class YapEmojiPickerView: UIView {
     /// The finger that is down put away what a long press offered, and does nothing else.
     private(set) var isTouchSpent = false
 
+    /// How high the tabs are over the letters, and the keys beside them.
+    static func barHeight(isCompact: Bool) -> CGFloat { isCompact ? 32 : 36 }
     /// How long an emoji is held for what it offers.
     static let holdDelay: TimeInterval = 0.32
     /// A finger that moved no further than this has not gone anywhere.
@@ -737,13 +713,7 @@ final class YapEmojiPickerView: UIView {
     init() {
         super.init(frame: .zero)
         clipsToBounds = true
-        for view in [grid, bar, pill] { addSubview(view) }
-        pill.addAction(UIAction { [weak self] _ in
-            guard let self else { return }
-            self.dismiss(isAnimated: false)
-            self.onFeel?(.tap)
-            self.onSearch?()
-        }, for: .touchUpInside)
+        for view in [grid, bar] { addSubview(view) }
         bar.onTap = { [weak self] in self?.go(to: $0, isAnimated: true, feel: .tap) }
         bar.onScrub = { [weak self] in self?.go(to: $0, isAnimated: false, feel: .tick) }
         grid.onPick = { [weak self] emoji in
@@ -778,16 +748,12 @@ final class YapEmojiPickerView: UIView {
         self.content = content
         // Before anything else: what it offers may be the user's own.
         if content.isPrivacyLocked, old?.isPrivacyLocked != true { dismiss(isAnimated: false) }
-        if old?.look != content.look {
-            pill.show(content.look)
-            bar.show(content.look)
-        }
-        pill.isHidden = !content.canSearch
+        if old?.look != content.look { bar.show(content.look) }
         grid.show(tones: content.tones, pinned: content.pinned, look: content.look, isCompact: content.isCompact)
         // One order of the user's own after another can wait until the old one is out of sight.
         // What is not theirs, or not any more, cannot.
         grid.show(content.shelf, isLater: grid.isLeavingRecents && content.shelf.isOwn && grid.shelf.isOwn)
-        if old == nil || old?.canSearch != content.canSearch || old?.isCompact != content.isCompact { setNeedsLayout() }
+        if old == nil || old?.barEnds != content.barEnds || old?.isCompact != content.isCompact { setNeedsLayout() }
         if old == nil || old?.jump != content.jump {
             // Where it goes depends on the size it has.
             layoutIfNeeded()
@@ -799,24 +765,15 @@ final class YapEmojiPickerView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         guard let content else { return }
-        var top: CGFloat = 0
-        let side: CGFloat = 8
-        if content.isCompact {
-            // Side by side: there is more width than height.
-            let width = content.canSearch ? min(max(bounds.width * 0.24, 110), 190) : 0
-            pill.frame = CGRect(x: side, y: 2, width: width, height: 28)
-            let left = content.canSearch ? pill.frame.maxX + 6 : 4
-            bar.frame = CGRect(x: left, y: 0, width: max(bounds.width - left - 4, 0), height: 32)
-            top = 32
+        let height = min(content.barEnds == nil ? 30 : Self.barHeight(isCompact: content.isCompact), bounds.height)
+        var rest = bounds
+        rest.size.height -= height
+        if let ends = content.barEnds {
+            bar.frame = CGRect(x: ends, y: rest.maxY, width: max(bounds.width - 2 * ends, 0), height: height)
         } else {
-            if content.canSearch {
-                pill.frame = CGRect(x: side, y: 2, width: max(bounds.width - 2 * side, 0), height: 30)
-                top = 34
-            }
-            bar.frame = CGRect(x: 4, y: top, width: max(bounds.width - 8, 0), height: 30)
-            top += 30
+            bar.frame = CGRect(x: 4, y: 0, width: max(bounds.width - 8, 0), height: height)
+            rest.origin.y = height
         }
-        let rest = CGRect(x: 0, y: top, width: bounds.width, height: max(bounds.height - top, 0))
         if grid.frame != rest {
             dismiss(isAnimated: false)
             grid.place(at: rest)
@@ -877,6 +834,15 @@ final class YapEmojiPickerView: UIView {
         if let target = popover.target { choose(target) } else { dismiss() }
     }
 
+    /// Where what a held emoji offers goes. It may be over the tabs, but not over the keys beside
+    /// them: those are not this view's, and would be in front of it.
+    private func place(for size: CGSize, over cell: CGRect) -> CGRect {
+        let frame = YapEmojiPopoverLayout.frame(size: size, over: cell, in: bounds)
+        guard content?.barEnds != nil, frame.maxY > bar.frame.minY else { return frame }
+        let between = CGRect(x: bar.frame.minX, y: 0, width: bar.frame.width, height: bounds.height)
+        return YapEmojiPopoverLayout.frame(size: size, over: cell, in: between)
+    }
+
     @discardableResult
     private func offer(at path: IndexPath) -> Bool {
         guard let content, let emoji = grid.emoji(at: path), let cell = grid.cellForItem(at: path) as? YapEmojiCell else {
@@ -888,7 +854,7 @@ final class YapEmojiPickerView: UIView {
             isPinned: content.canPin ? content.pinned.contains(emoji.character) : nil, look: content.look
         )
         made.onChoose = { [weak self] in self?.choose($0) }
-        made.frame = YapEmojiPopoverLayout.frame(size: made.wantedSize, over: grid.convert(cell.frame, to: self), in: bounds)
+        made.frame = place(for: made.wantedSize, over: grid.convert(cell.frame, to: self))
         addSubview(made)
         made.layoutIfNeeded()
         popover = made

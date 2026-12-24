@@ -221,6 +221,7 @@ final class YapEmojiSearchBarView: UIView, UICollectionViewDataSource, UICollect
         nothing.isHidden = true
 
         found.backgroundColor = .clear
+        found.yapHideScrollEdgeEffects()
         found.showsHorizontalScrollIndicator = false
         found.isPrefetchingEnabled = false
         found.delaysContentTouches = false
