@@ -336,6 +336,14 @@
 		517EA2000000000000000012 /* YapBackbeatCalibrationView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 517EA1000000000000000012 /* YapBackbeatCalibrationView.swift */; };
 		517EA2000000000000000013 /* YapDictateToPocketIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = 517EA1000000000000000013 /* YapDictateToPocketIntent.swift */; };
 		517EA2000000000000000014 /* YapSilentTypingSpineTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 517EA1000000000000000014 /* YapSilentTypingSpineTests.swift */; };
+		517EA2000000000000000015 /* YapSilentShorthandTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 517EA1000000000000000015 /* YapSilentShorthandTests.swift */; };
+		517EA2000000000000000016 /* YapSilentShorthandStubTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 517EA1000000000000000016 /* YapSilentShorthandStubTests.swift */; };
+		517EA2000000000000000017 /* YapSilentShorthandListTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 517EA1000000000000000017 /* YapSilentShorthandListTests.swift */; };
+		517EA2000000000000000018 /* YapSilentShorthandGistTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 517EA1000000000000000018 /* YapSilentShorthandGistTests.swift */; };
+		517EA2000000000000000019 /* SilentEyesFreeBurstTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 517EA1000000000000000019 /* SilentEyesFreeBurstTests.swift */; };
+		517EA200000000000000001A /* SilentEyesFreePocketTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 517EA100000000000000001A /* SilentEyesFreePocketTests.swift */; };
+		517EA200000000000000001B /* SilentEyesFreeStanceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 517EA100000000000000001B /* SilentEyesFreeStanceTests.swift */; };
+		517EA200000000000000001C /* YapSilentSensorsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 517EA100000000000000001C /* YapSilentSensorsTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -689,6 +697,14 @@
 		517EA1000000000000000012 /* YapBackbeatCalibrationView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapBackbeatCalibrationView.swift"; path = "Yap/Views/YapBackbeatCalibrationView.swift"; sourceTree = "<group>"; };
 		517EA1000000000000000013 /* YapDictateToPocketIntent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapDictateToPocketIntent.swift"; path = "Yap/Intents/YapDictateToPocketIntent.swift"; sourceTree = "<group>"; };
 		517EA1000000000000000014 /* YapSilentTypingSpineTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapSilentTypingSpineTests.swift"; path = "YapCore/Tests/YapCoreTests/YapSilentTypingSpineTests.swift"; sourceTree = "<group>"; };
+		517EA1000000000000000015 /* YapSilentShorthandTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapSilentShorthandTests.swift"; path = "YapCore/Tests/YapCoreTests/SilentShorthandTests/YapSilentShorthandTests.swift"; sourceTree = "<group>"; };
+		517EA1000000000000000016 /* YapSilentShorthandStubTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapSilentShorthandStubTests.swift"; path = "YapCore/Tests/YapCoreTests/SilentShorthandTests/YapSilentShorthandStubTests.swift"; sourceTree = "<group>"; };
+		517EA1000000000000000017 /* YapSilentShorthandListTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapSilentShorthandListTests.swift"; path = "YapCore/Tests/YapCoreTests/SilentShorthandTests/YapSilentShorthandListTests.swift"; sourceTree = "<group>"; };
+		517EA1000000000000000018 /* YapSilentShorthandGistTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapSilentShorthandGistTests.swift"; path = "YapCore/Tests/YapCoreTests/SilentShorthandTests/YapSilentShorthandGistTests.swift"; sourceTree = "<group>"; };
+		517EA1000000000000000019 /* SilentEyesFreeBurstTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SilentEyesFreeBurstTests.swift"; path = "YapCore/Tests/YapCoreTests/SilentEyesFreeTests/SilentEyesFreeBurstTests.swift"; sourceTree = "<group>"; };
+		517EA100000000000000001A /* SilentEyesFreePocketTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SilentEyesFreePocketTests.swift"; path = "YapCore/Tests/YapCoreTests/SilentEyesFreeTests/SilentEyesFreePocketTests.swift"; sourceTree = "<group>"; };
+		517EA100000000000000001B /* SilentEyesFreeStanceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SilentEyesFreeStanceTests.swift"; path = "YapCore/Tests/YapCoreTests/SilentEyesFreeTests/SilentEyesFreeStanceTests.swift"; sourceTree = "<group>"; };
+		517EA100000000000000001C /* YapSilentSensorsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapSilentSensorsTests.swift"; path = "YapCore/Tests/YapCoreTests/SilentSensorsTests/YapSilentSensorsTests.swift"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -1080,6 +1096,14 @@
 				DB18A0100000000000000014 /* YapEmojiPickerTests.swift */,
 				DB18A0100000000000000015 /* YapNoteCardTests.swift */,
 				517EA1000000000000000014 /* YapSilentTypingSpineTests.swift */,
+				517EA1000000000000000015 /* YapSilentShorthandTests.swift */,
+				517EA1000000000000000016 /* YapSilentShorthandStubTests.swift */,
+				517EA1000000000000000017 /* YapSilentShorthandListTests.swift */,
+				517EA1000000000000000018 /* YapSilentShorthandGistTests.swift */,
+				517EA1000000000000000019 /* SilentEyesFreeBurstTests.swift */,
+				517EA100000000000000001A /* SilentEyesFreePocketTests.swift */,
+				517EA100000000000000001B /* SilentEyesFreeStanceTests.swift */,
+				517EA100000000000000001C /* YapSilentSensorsTests.swift */,
 				DAA100000000000000000001 /* YapBuild10KeyboardLayoutTests.swift */,
 				DAFE00000000000000000001 /* YapKeyboardPerformanceTests.swift */,
 				DB11A1000000000000000001 /* YapGlideDecoderTests.swift */,
@@ -1654,6 +1678,14 @@
 				DB18A0200000000000000014 /* YapEmojiPickerTests.swift in Sources */,
 				DB18A0200000000000000015 /* YapNoteCardTests.swift in Sources */,
 				517EA2000000000000000014 /* YapSilentTypingSpineTests.swift in Sources */,
+				517EA2000000000000000015 /* YapSilentShorthandTests.swift in Sources */,
+				517EA2000000000000000016 /* YapSilentShorthandStubTests.swift in Sources */,
+				517EA2000000000000000017 /* YapSilentShorthandListTests.swift in Sources */,
+				517EA2000000000000000018 /* YapSilentShorthandGistTests.swift in Sources */,
+				517EA2000000000000000019 /* SilentEyesFreeBurstTests.swift in Sources */,
+				517EA200000000000000001A /* SilentEyesFreePocketTests.swift in Sources */,
+				517EA200000000000000001B /* SilentEyesFreeStanceTests.swift in Sources */,
+				517EA200000000000000001C /* YapSilentSensorsTests.swift in Sources */,
 				DAA100000000000000000011 /* YapBuild10KeyboardLayoutTests.swift in Sources */,
 				DAFE00000000000000000011 /* YapKeyboardPerformanceTests.swift in Sources */,
 				DB11A2000000000000000001 /* YapGlideDecoderTests.swift in Sources */,
