@@ -196,7 +196,10 @@ struct YapYapperRestoreView: View {
             guard case .success(let url) = result else { return }
             let isScoped = url.startAccessingSecurityScopedResource()
             defer { if isScoped { url.stopAccessingSecurityScopedResource() } }
-            let data = (try? FileHandle(forReadingFrom: url)).flatMap { try? $0.read(upToCount: 16_384) } ?? Data()
+            let data = (try? FileHandle(forReadingFrom: url)).flatMap { file -> Data? in
+                defer { try? file.close() }
+                return try? file.read(upToCount: 16_384)
+            } ?? Data()
             isNotAKit = !take(String(decoding: data, as: UTF8.self))
         }
         .onDisappear {
@@ -308,6 +311,7 @@ struct YapYapperHandoffView: View {
     }
 
     private func restart() {
+        task?.cancel()
         yapper.problem = nil
         step = .choosing
         if macs.count == 1 { look(at: macs[0]) }
@@ -351,6 +355,7 @@ struct YapYapperHandoffView: View {
         self.mac = mac
         step = .asking
         let client = client
+        task?.cancel()
         task = Task {
             // Two optionals: it could not be asked, or it has none.
             let found: YapperCard?? = await yapper.attemptSlowly { _ in try await client.status(of: mac) }
@@ -363,6 +368,7 @@ struct YapYapperHandoffView: View {
         guard let mac else { return }
         step = .asking
         let client = client
+        task?.cancel()
         task = Task {
             let done: Void? = await yapper.attemptSlowly { _ in try await work(client, mac) }
             guard !Task.isCancelled else { return }
@@ -380,6 +386,7 @@ struct YapYapperHandoffView: View {
         guard let mac, let exchange = try? client.begin(with: mac) else { return }
         step = .waiting(code: exchange.matchCode)
         let client = client
+        task?.cancel()
         task = Task {
             let received = await yapper.attemptSlowly { _ in try await client.fetch(exchange) }
             guard !Task.isCancelled else { return }
@@ -453,9 +460,9 @@ struct YapYapperContactView: View {
                     Text(code).font(.title3.monospaced()).frame(maxWidth: .infinity).textSelection(.enabled)
                         .accessibilityIdentifier("yapper_safety_code")
                     if contact.trust == .verifiedInPerson {
-                        Button("It Doesn’t Match Any More", role: .destructive) { verify(false) }
+                        Button("It Doesn’t Match Any More", role: .destructive) { verify(contact, false) }
                     } else {
-                        Button("It’s the Same on Their Screen") { verify(true) }.accessibilityIdentifier("yapper_verify")
+                        Button("It’s the Same on Their Screen") { verify(contact, true) }.accessibilityIdentifier("yapper_verify")
                     }
                 } header: {
                     Text("Safety Code")
@@ -493,15 +500,16 @@ struct YapYapperContactView: View {
         .navigationTitle(contact.name)
     }
 
-    private func verify(_ isSame: Bool) {
-        yapper.attempt { try $0.changeBook { try $0.setVerified(isSame, contactID) } }
+    /// `contact` as it was drawn: the page may have been opened with an ID they no longer have.
+    private func verify(_ contact: YapperContact, _ isSame: Bool) {
+        yapper.attempt { try $0.changeBook { try $0.setVerified(isSame, contact.id) } }
     }
 
     private func link(_ contact: YapperContact, to id: String?) {
         if let id, let person = people.contents.people.first(where: { $0.id == id }) {
-            people.link(person, toYapperID: contact.id)
+            people.link(person, toYapperID: contact.id, known: contact.allIDs)
         } else if let person = people.contents.people.first(where: { $0.linkedYapperID.map(contact.allIDs.contains) == true }) {
-            people.link(person, toYapperID: nil)
+            people.link(person, toYapperID: nil, known: contact.allIDs)
         }
     }
 }

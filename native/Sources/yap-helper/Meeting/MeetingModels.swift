@@ -3821,16 +3821,21 @@ enum SpeakerVoiceprintStore {
     }
 
     /// Says which contact a person is, or with nil that they are none. One contact is one person. Neither
-    /// the voice nor its date changes, so nothing is synced because of it.
-    static func linkYapperID(_ yapperID: String?, toProfile id: String, root: URL = MeetingStore.rootDirectory) throws {
+    /// the voice nor its date changes, so nothing is synced because of it. `known` is every ID the contact
+    /// has or had (`YapperContact.allIDs`): whoever is linked to any of them no longer is.
+    static func linkYapperID(
+        _ yapperID: String?, toProfile id: String, known: [String] = [], root: URL = MeetingStore.rootDirectory
+    ) throws {
         MeetingStore.reviewLock.lock()
         defer { MeetingStore.reviewLock.unlock() }
         var entries = try loadThrowing(root: root)
-        guard let index = entries.firstIndex(where: { $0.id == id }), entries[index].linkedYapperID != yapperID else { return }
-        if let yapperID {
-            for other in entries.indices where entries[other].linkedYapperID == yapperID { entries[other].linkedYapperID = nil }
+        guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
+        let before = entries.map(\.linkedYapperID), theirs = Set(known + [yapperID].compactMap { $0 })
+        for other in entries.indices where entries[other].linkedYapperID.map(theirs.contains) == true {
+            entries[other].linkedYapperID = nil
         }
         entries[index].linkedYapperID = yapperID
+        guard entries.map(\.linkedYapperID) != before else { return }
         try saveThrowing(entries, root: root)
     }
 

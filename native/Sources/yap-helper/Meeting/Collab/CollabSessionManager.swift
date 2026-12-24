@@ -671,6 +671,14 @@ final class CollabSessionManager: @unchecked Sendable {
         return known || ledger.isCounterpart(deviceId: id, staticPublicKey: staticPublicKey)
     }
 
+    /// The same by the key alone, for when no device id has been given yet.
+    func knowsRoomMember(staticPublicKey: Data) -> Bool {
+        queue.sync { [self] in
+            (roster?.participants.contains { $0.staticPublicKey == staticPublicKey } ?? false)
+                || everMembers.values.contains { $0.staticPublicKey == staticPublicKey }
+        } || ledger.counterpartKeys.values.contains(staticPublicKey)
+    }
+
     var currentRole: Role { queue.sync { role } }
     /// M1/M5: True once this peer received the host's accumulated live-transcript catch-up snapshot.
     var hasReceivedHostLiveCatchUp: Bool { queue.sync { receivedHostLiveCatchUp } }

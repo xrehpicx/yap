@@ -129,6 +129,8 @@ struct YapYapperIDView: View {
             ShareLink(item: share.webLink) { Label("Send as a Link", systemImage: "link") }
                 .accessibilityIdentifier("yapper_share_link")
             Button {
+                // Asked again: the page may not have heard of the lock yet.
+                guard !model.yapperLock.isLocked else { return model.setYapperLocked(true) }
                 UIPasteboard.general.string = share.link.absoluteString
                 yapper.notice = "Copied. It opens in Yap."
             } label: { Label("Copy Yap Link", systemImage: "doc.on.doc") }

@@ -44,13 +44,21 @@ final class YapperDesk: ObservableObject {
 
     private func apply(isShut shut: Bool) {
         isShut.set(shut)
-        if shut { approvals.answer(false) }
+        if shut {
+            approvals.answer(false)
+            // Now, and not when the main thread gets round to it: it says whose ID is asked about.
+            handoff = nil
+        }
         model.setLocked(shut)
     }
 
     /// Reads who this Mac is, when it is anybody: the beacon has to know. Opens no Keychain otherwise.
     func start() {
         guard model.vault.isInUse else { return }
+        refresh()
+    }
+
+    private func refresh() {
         model.reload()
         presenceChanged()
     }
@@ -61,7 +69,8 @@ final class YapperDesk: ObservableObject {
     var host: YapperHandoffHost {
         YapperHandoffHost(
             vault: model.vault, approve: { [approvals] in await approvals.ask($0) },
-            isBusy: { [weak self] in await MainActor.run { [weak self] in self?.isBusy() ?? true } })
+            isBusy: { [weak self] in await MainActor.run { [weak self] in self?.isBusy() ?? true } },
+            onCompleted: { [weak self] in DispatchQueue.main.async { self?.refresh() } })
     }
 
     func answer(_ approved: Bool) {
@@ -70,16 +79,14 @@ final class YapperDesk: ObservableObject {
     }
 
     private func questionChanged() {
+        // One that came while this Mac was being locked is not shown either.
+        guard !isShut.isOn else {
+            handoff = nil
+            return approvals.answer(false)
+        }
         let old = handoff
         handoff = approvals.current
         if handoff != nil, old == nil { onQuestion() }
-        // Whatever was agreed is on this Mac by the time the iPhone hears of it.
-        if handoff == nil, old != nil {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
-                self?.model.reload()
-                self?.presenceChanged()
-            }
-        }
     }
 
     // MARK: Links and files
@@ -97,9 +104,17 @@ final class YapperDesk: ObservableObject {
         return model.open(url)
     }
 
+    /// Only what is a file itself. A pipe with that name would hold up the main thread until somebody
+    /// writes to it, and a link may lead anywhere.
     static func read(_ url: URL, upTo limit: Int) -> Data {
-        guard let file = try? FileHandle(forReadingFrom: url) else { return Data() }
+        let descriptor = url.withUnsafeFileSystemRepresentation { path in
+            path.map { Darwin.open($0, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC) } ?? -1
+        }
+        guard descriptor >= 0 else { return Data() }
+        let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
         defer { try? file.close() }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return Data() }
         return (try? file.read(upToCount: limit + 1)) ?? Data()
     }
 

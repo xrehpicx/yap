@@ -516,6 +516,7 @@ final class YapperIDTests: XCTestCase {
         var fails = false
         var reads = 0
         var onRead: () -> Void = {}
+        var onWritten: () -> Void = {}
         func read() throws -> Data? {
             reads += 1
             onRead()
@@ -525,6 +526,7 @@ final class YapperIDTests: XCTestCase {
         func write(_ data: Data) throws {
             if fails { throw YapperVault.Failure.notSaved }
             self.data = data
+            onWritten()
         }
         func remove() throws { data = nil }
     }
@@ -610,6 +612,45 @@ final class YapperIDTests: XCTestCase {
         rig.locked.isOn = false
         rig.vault.releaseMemory()
         XCTAssertThrowsError(try rig.vault.snapshot()) { XCTAssertEqual($0 as? YapperVault.Failure, .locked) }
+    }
+
+    /// A Keychain during whose reading the lock comes on.
+    private struct SlowSecrets: YapperSecretStoring {
+        let inner: YapperMemorySecrets
+        let onRead: @Sendable () -> Void
+        func secret(_ account: String) throws -> Data? { defer { onRead() }; return try inner.secret(account) }
+        func save(_ secret: Data, _ account: String) throws { try inner.save(secret, account) }
+        func remove(_ account: String) throws { try inner.remove(account) }
+        func accounts() throws -> [String] { defer { onRead() }; return try inner.accounts() }
+    }
+
+    func testALockThatComesOnHalfwayKeepsNoKeyAndRemovesNone() throws {
+        let kept = YapperMemorySecrets(), file = MemoryFile(), locked = Flag()
+        let slow = YapperVault(
+            secrets: SlowSecrets(inner: kept) { locked.isOn = true }, file: file, kind: .iPhone, isLocked: { locked.isOn })
+        XCTAssertThrowsError(try slow.create(name: "Raj")) { XCTAssertEqual($0 as? YapperVault.Failure, .locked) }
+        XCTAssertEqual(try kept.accounts(), [])
+        locked.isOn = false
+        // Here the first key that is looked for is that of the file.
+        XCTAssertThrowsError(try slow.setVisibility(.ghost)) { XCTAssertEqual($0 as? YapperVault.Failure, .locked) }
+        XCTAssertEqual(try kept.accounts(), [])
+        XCTAssertNil(file.data)
+
+        let old = Rig(), rig = Rig()
+        try old.vault.create(name: "Raj")
+        let kit = try old.vault.recoveryKit(passphrase: "a long passphrase")
+        try rig.vault.create(name: "New phone")
+        rig.file.onWritten = { rig.locked.isOn = true }
+        XCTAssertThrowsError(try rig.vault.restore(kit: kit, passphrase: "a long passphrase")) {
+            XCTAssertEqual($0 as? YapperVault.Failure, .locked)
+        }
+        func roots() throws -> Int { try rig.secrets.accounts().filter { $0.hasPrefix("root.") }.count }
+        XCTAssertEqual(try roots(), 2, "nothing is removed with the lock on")
+        rig.file.onWritten = {}
+        rig.locked.isOn = false
+        try rig.vault.restore(kit: kit, passphrase: "a long passphrase")
+        XCTAssertEqual(try roots(), 1)
+        XCTAssertEqual(try rig.vault.snapshot().card?.name, "Raj")
     }
 
     func testAFileOrKeychainThatCannotBeReadIsNeverStartedOver() throws {
@@ -722,6 +763,71 @@ final class YapperIDTests: XCTestCase {
         model.answer(true)
         rig.locked.isOn = false
         XCTAssertEqual(try rig.vault.snapshot().book.contacts.count, 1)
+    }
+
+    func testACardThatIsHeldEmptiesThePage() throws {
+        let rig = Rig(), model = YapperModel(vault: rig.vault)
+        model.setLocked(false)
+        XCTAssertNotNil(model.attempt { try $0.create(name: "Raj") })
+        model.notice = "Something"
+        XCTAssertNotNil(model.snapshot.card)
+        var changes = 0
+        model.onChanged = { changes += 1 }
+        // The lock is on, and the page has not been told.
+        rig.locked.isOn = true
+        XCTAssertTrue(model.open(YapperShare(card: try person("Maya").card).link))
+        XCTAssertTrue(model.isHolding)
+        XCTAssertTrue(model.isLocked)
+        XCTAssertEqual(model.snapshot, YapperSnapshot())
+        XCTAssertNil(model.question)
+        XCTAssertNil(model.notice)
+        XCTAssertEqual(changes, 1, "whoever shows this person has to know")
+        rig.locked.isOn = false
+        model.setLocked(false)
+        XCTAssertEqual(model.question?.card.name, "Maya")
+        XCTAssertEqual(model.snapshot.card?.name, "Raj")
+
+        // The same when the answer comes after the lock.
+        rig.locked.isOn = true
+        model.answer(true)
+        XCTAssertTrue(model.isLocked)
+        XCTAssertTrue(model.isHolding)
+        XCTAssertNil(model.snapshot.card)
+    }
+
+    @MainActor
+    func testWhatTakesAMomentEndsWithWhoeverWaitsForIt() async throws {
+        let rig = Rig(), model = YapperModel(vault: rig.vault)
+        model.setLocked(false)
+        let started = expectation(description: "started"), ended = expectation(description: "ended")
+        let task = Task { @MainActor in
+            await model.attemptSlowly { _ in
+                started.fulfill()
+                defer { ended.fulfill() }
+                try await Task.sleep(for: .seconds(60))
+            }
+        }
+        await fulfillment(of: [started], timeout: 10)
+        task.cancel()
+        await fulfillment(of: [ended], timeout: 10)
+        let done: Void? = await task.value
+        XCTAssertNil(done)
+        XCTAssertNil(model.problem)
+    }
+
+    /// The safety code that was compared is that of the key on the screen.
+    func testOnlyTheKeyThatWasComparedIsVerified() throws {
+        let old = try person("Maya"), new = try person("Maya", revision: 2)
+        var book = YapperBook()
+        _ = try book.take(YapperShare(card: old.card), trust: .addedViaLink, you: nil)
+        let moved = YapperShare(card: new.card, moves: [try YapperMovedToCert(from: old.root, to: new.root, now: clock)])
+        guard case .moved = try book.take(moved, trust: .addedViaLink, you: nil) else { return XCTFail() }
+        XCTAssertThrowsError(try book.setVerified(true, old.card.yapperID)) { XCTAssertEqual($0 as? YapperBook.Failure, .unknown) }
+        // A page that was opened with the old one finds them, and has the one to verify.
+        let contact = try XCTUnwrap(book.contact(old.card.yapperID))
+        XCTAssertEqual(contact.trust, .addedViaLink)
+        try book.setVerified(true, contact.id)
+        XCTAssertEqual(book.contacts.map(\.trust), [.verifiedInPerson])
     }
 
     func testAnAnswerAndAScan() throws {
@@ -897,6 +1003,11 @@ final class YapperIDTests: XCTestCase {
         XCTAssertNil(store.profiles(privacyLockEnabled: true).compactMap(\.linkedYapperID).first)
         // One contact is one person.
         try store.link(id: ben.id, toYapperID: "abc")
+        XCTAssertEqual(store.profiles(privacyLockEnabled: false).map(\.linkedYapperID), ["abc", nil])
+        // Also when the other one is linked to an ID they had before.
+        try store.link(id: maya.id, toYapperID: "new", known: ["new", "abc"])
+        XCTAssertEqual(store.profiles(privacyLockEnabled: false).compactMap(\.linkedYapperID), ["new"])
+        try store.link(id: ben.id, toYapperID: "abc", known: ["new", "abc"])
         XCTAssertEqual(store.profiles(privacyLockEnabled: false).map(\.linkedYapperID), ["abc", nil])
         // Nobody else says who is who here.
         var theirs = try XCTUnwrap(YapVoiceprintProfile(displayName: "Cleo", centroid: voice(2)))

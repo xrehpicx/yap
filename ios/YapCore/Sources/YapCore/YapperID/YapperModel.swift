@@ -48,6 +48,14 @@ public final class YapperModel: ObservableObject, @unchecked Sendable {
         onChanged()
     }
 
+    /// Somebody else switched the lock on, and this has not been told yet.
+    private func lockedMeanwhile() {
+        letGo()
+        guard !isLocked else { return }
+        isLocked = true
+        onChanged()
+    }
+
     private func letGo() {
         vault.releaseMemory()
         snapshot = YapperSnapshot()
@@ -75,16 +83,19 @@ public final class YapperModel: ObservableObject, @unchecked Sendable {
         return value
     }
 
-    /// The same for what takes a moment, which is done off the main thread.
+    /// The same for what takes a moment, which is done off the main thread. It ends with the task that
+    /// waits for it, and then there is nothing to say.
     @MainActor
     @discardableResult
     public func attemptSlowly<T: Sendable>(_ body: @escaping @Sendable (YapperVault) async throws -> T) async -> T? {
         guard !isLocked else { return nil }
         problem = nil
         let vault = vault
-        let result = await Task.detached(priority: .userInitiated) { () -> Result<T, Error> in
+        let work = Task.detached(priority: .userInitiated) { () -> Result<T, Error> in
             do { return .success(try await body(vault)) } catch { return .failure(error) }
-        }.value
+        }
+        let result = await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
+        if Task.isCancelled, case .failure(let error) = result, error as? YapperVault.Failure != .locked { return nil }
         guard !isLocked, let value = run({ try result.get() }) else { return nil }
         reload()
         onChanged()
@@ -93,9 +104,7 @@ public final class YapperModel: ObservableObject, @unchecked Sendable {
 
     private func run<T>(_ body: () throws -> T) -> T? {
         do { return try body() } catch YapperVault.Failure.locked {
-            // Somebody else switched it on, and this has not been told yet.
-            letGo()
-            isLocked = true
+            lockedMeanwhile()
             return nil
         } catch is CancellationError { return nil } catch {
             problem = Self.text(for: error)
@@ -143,7 +152,8 @@ public final class YapperModel: ObservableObject, @unchecked Sendable {
     private func show(_ result: YapperInbox.Result?) {
         isHolding = result == .held
         switch result {
-        case nil, .held: break
+        case nil: break
+        case .held: lockedMeanwhile()
         case .asks(let card, let trust, let namesakes): question = Question(card: card, trust: trust, namesakes: namesakes)
         case .done(let outcome):
             notice = Self.text(for: outcome)

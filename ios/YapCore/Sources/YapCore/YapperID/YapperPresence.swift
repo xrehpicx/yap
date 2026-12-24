@@ -47,7 +47,7 @@ public struct YapperVisibility: Codable, Equatable, Sendable {
 
 public enum YapperBroadcast: Equatable, Sendable {
     case nothing
-    /// `amb=1` and a token that changes. No name, no key and no tag.
+    /// `amb=1` and a token that changes. No name, and no key or tag that is this person's or this device's.
     case listeningOnly
     /// A token and the tags contacts know.
     case contacts

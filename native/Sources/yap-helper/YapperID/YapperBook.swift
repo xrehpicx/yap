@@ -166,6 +166,8 @@ public struct YapperBook: Codable, Equatable, Sendable, YapperSecret {
     private static func members(_ ids: [String]) -> [String] { Set(ids).sorted() }
 
     /// The two compared their safety codes and they were the same, or it turned out that they were not.
+    /// `id` is the one they have now, and not one from before: what was compared was the code of that key,
+    /// and says nothing of another that came while the two were looking.
     public mutating func setVerified(_ isVerified: Bool, _ id: String, now: Date = Date()) throws {
         guard let index = contacts.firstIndex(where: { $0.id == id }) else { throw Failure.unknown }
         contacts[index].trust = isVerified ? .verifiedInPerson : min(contacts[index].trust, .addedViaLink)

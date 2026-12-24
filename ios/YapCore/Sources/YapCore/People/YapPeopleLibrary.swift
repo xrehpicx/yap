@@ -640,10 +640,10 @@ public final class YapPeopleLibrary {
 
     /// Says which contact a person is, or that they are none. Only somebody whose voice is known can be:
     /// a name in a transcript is not a person yet.
-    public func link(_ person: YapPersonSummary, toYapperID yapperID: String?) throws {
+    public func link(_ person: YapPersonSummary, toYapperID yapperID: String?, known: [String] = []) throws {
         guard !isLocked() else { throw YapPeopleError.locked }
         guard let id = person.profileID else { throw YapPeopleError.changed }
-        try voiceprints.link(id: id, toYapperID: yapperID)
+        try voiceprints.link(id: id, toYapperID: yapperID, known: known)
     }
 
     /// Turns remembering voices on, or off: then every voice is deleted.

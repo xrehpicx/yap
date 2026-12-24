@@ -311,8 +311,8 @@ final class YapPeopleModel: ObservableObject {
         changed()
     }
 
-    func link(_ person: YapPersonSummary, toYapperID yapperID: String?) {
-        _ = attempt { try library.link(person, toYapperID: yapperID) }
+    func link(_ person: YapPersonSummary, toYapperID yapperID: String?, known: [String]) {
+        _ = attempt { try library.link(person, toYapperID: yapperID, known: known) }
         reload()
     }
 

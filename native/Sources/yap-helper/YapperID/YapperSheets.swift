@@ -289,7 +289,7 @@ struct YapperContactPage: View {
     private func link(_ profile: String?) {
         guard let target = profile ?? linked?.id else { return }
         do {
-            try SpeakerVoiceprintStore.linkYapperID(profile == nil ? nil : contact.id, toProfile: target)
+            try SpeakerVoiceprintStore.linkYapperID(profile == nil ? nil : contact.id, toProfile: target, known: contact.allIDs)
             store.peopleVoices.reload()
         } catch { yapper.problem = "That couldn’t be saved. Try again." }
     }

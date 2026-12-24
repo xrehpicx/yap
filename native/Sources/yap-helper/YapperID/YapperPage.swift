@@ -134,6 +134,7 @@ struct YapperPage: View {
     }
 
     private func copy(_ url: URL) {
+        guard !yapper.isLocked else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(url.absoluteString, forType: .string)
         yapper.notice = "Copied."

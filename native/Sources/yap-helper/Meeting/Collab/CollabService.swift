@@ -130,6 +130,40 @@ enum VoiceprintSyncPhase: Equatable {
     case failed(String)
 }
 
+/// What other Macs may learn of this one, and ask of it, over a connection. It goes by what the user
+/// chose for their Yapper ID, as the beacon does (`CollabDiscovery.Settings.limited`).
+struct CollabExposure: Equatable, Sendable {
+    /// Nil without a Yapper ID: nothing was chosen, and everything is as it was before there was one.
+    var allowed: YapperBroadcast?
+    /// Joined on purpose. Its members dial this Mac, and know who it is.
+    var isInLiveRoom = false
+
+    /// A ghost, or locked.
+    private var hides: Bool { allowed == .listeningOnly || allowed == .nothing }
+    /// Whoever connects meets passing keys (`CollabService.passingIdentity`). Those of this Mac would say
+    /// who it is before the other side has said what it wants.
+    var isAnonymous: Bool { hides && !isInLiveRoom }
+    /// Whether this Mac connects to others without having been told to.
+    var dialsInBackground: Bool { !isAnonymous }
+
+    func serves(_ intent: CollabIntent) -> Bool {
+        switch intent {
+        // Whoever is listened to can always say that they do not want to be.
+        case .ambientPrivacy: return true
+        case .joinRoom, .catchUp: return !isAnonymous
+        case .voiceprintSync: return !hides
+        }
+    }
+
+    /// The name for a hello. Empty, which is shown as "Nearby Mac", for whoever may not have it.
+    func name(_ name: String, toKnown isKnown: Bool) -> String {
+        switch allowed {
+        case nil, .everyone?: return name
+        default: return isKnown && !isAnonymous ? name : ""
+        }
+    }
+}
+
 // MARK: - Service
 
 /// Owns everything "Nearby" for the app: identity, Trusted Macs, Bonjour discovery, the host-side
@@ -158,8 +192,8 @@ final class CollabService: @unchecked Sendable {
     private let voiceHintEmbedder = MeetingWeSpeakerEmbeddingProvider()
     private let approvalPanel = CollabApprovalPanel()
     private let stateLock = NSLock()
-    private var identity: CollabIdentity?
-    private var trustedPeers: TrustedPeerStore?
+    var identity: CollabIdentity?
+    private(set) var trustedPeers: TrustedPeerStore?
     private var alwaysMuteStore: AmbientAlwaysMuteStore?
     private var loading = false
 
@@ -173,6 +207,12 @@ final class CollabService: @unchecked Sendable {
     private let ambientPrivacyRateLimiter = AmbientPrivacyRateLimiter()
     private var ambientListening = false
     private var ambientSessionToken: String? = nil
+    /// Those this listening stretch had before the one it has now. Mutes are kept by them.
+    private var earlierAmbientSessionTokens: [String] = []
+    /// Who this Mac is while it hides: made anew each time it does, and never saved. With one for each
+    /// connection, somebody who muted themselves could not tell that it is still the same Mac.
+    private(set) var passingIdentity = CollabIdentity.generate()
+    private var wasAnonymous = false
     /// Listener-side inbound `.ambientPrivacy` callbacks (wired by `AppDelegate` to `AmbientRecordingController`).
     var onInboundAmbientMuteRequest: ((_ request: AmbientMuteRequest, _ sessionToken: String?) async -> AmbientMuteAck)?
     var onInboundAmbientVadSpan: ((_ span: AmbientVadSpan, _ clockOffsetSeconds: Double) -> Void)?
@@ -286,7 +326,7 @@ final class CollabService: @unchecked Sendable {
     private var roomSnapshot = CollabRoomSnapshot.idle
     private var roomJoinTask: Task<Void, Never>?
     private var roomJoinChannelClose: (() -> Void)?
-    private var backgroundDialedAt: [String: Date] = [:]
+    private(set) var backgroundDialedAt: [String: Date] = [:]
     private var memberDialing: Set<String> = []
     static let catchUpRedialInterval: TimeInterval = 10 * 60
     static let probeRedialInterval: TimeInterval = 5 * 60
@@ -351,7 +391,7 @@ final class CollabService: @unchecked Sendable {
         let before = peerToPeerDemands
         if active { peerToPeerDemands.insert(reason) } else { peerToPeerDemands.remove(reason) }
         guard before != peerToPeerDemands, discoveryRunning else { return }
-        discovery.update(discoverySettings)
+        updateDiscovery()
     }
 
     static func makeDiscoverySettings(
@@ -386,17 +426,19 @@ final class CollabService: @unchecked Sendable {
         ambientListening = listening
         if listening {
             ambientSessionToken = CollabDiscovery.makeAmbientSessionToken()
+            passingIdentity = .generate()
         } else {
-            let previous = ambientSessionToken
+            let ended = earlierAmbientSessionTokens + [ambientSessionToken].compactMap { $0 }
             ambientSessionToken = nil
-            onAmbientListeningSessionEnded?(previous)
+            earlierAmbientSessionTokens = []
+            for token in ended { onAmbientListeningSessionEnded?(token) }
         }
         reconcileStatus()
     }
 
     var currentAmbientSessionToken: String? { ambientSessionToken }
 
-    private var discoverySettings: CollabDiscovery.Settings {
+    var discoverySettings: CollabDiscovery.Settings {
         let status: NearbyStatus
         if syncTask != nil {
             status = .sync
@@ -407,10 +449,8 @@ final class CollabService: @unchecked Sendable {
         } else {
             status = .idle
         }
-        let advertiseAmbient = ambientListening && config.broadcastAmbientPresence
-        // Main thread, as everything here. What the user chose for their Yapper ID, if they have one.
-        let allowed = store?.yapper.broadcast(isAmbientRecording: advertiseAmbient)
-        return Self.makeDiscoverySettings(
+        let exposure = exposure
+        var settings = Self.makeDiscoverySettings(
             visible: config.collabVisible,
             hasPeerToPeerBrowseDemand: !peerToPeerDemands.isEmpty,
             status: status,
@@ -419,12 +459,43 @@ final class CollabService: @unchecked Sendable {
             freezeToken: roomSnapshot.isInLiveRoom,
             ambientListening: advertiseAmbient,
             ambientSessionToken: advertiseAmbient ? ambientSessionToken : nil,
-            appVersion: appVersion).limited(to: allowed)
+            appVersion: appVersion).limited(to: exposure.allowed)
+        // Without a tag nobody can mute themselves: Yap sends a voice only to the Mac it has heard of.
+        // This one is of a key that nobody knows.
+        if exposure.isAnonymous, settings.ambientListening { settings.staticPublicKey = passingIdentity.staticPublicKey }
+        return settings
+    }
+
+    private var advertiseAmbient: Bool { ambientListening && config.broadcastAmbientPresence }
+
+    /// Main thread, as everything here. What the user chose for their Yapper ID, if they have one.
+    var exposure: CollabExposure {
+        CollabExposure(
+            allowed: store?.yapper.broadcast(isAmbientRecording: advertiseAmbient), isInLiveRoom: roomSnapshot.isInLiveRoom)
     }
 
     /// The Yapper ID's visibility changed, or People was locked or unlocked.
     func presenceChanged() {
-        if discoveryRunning { discovery.update(discoverySettings) }
+        reconcileStatus()
+        // What was held back while this Mac was hidden.
+        if discoveryRunning { evaluateNearby(rawNearbySnapshot) }
+    }
+
+    private func updateDiscovery() {
+        renewForExposure()
+        discovery.update(discoverySettings)
+    }
+
+    /// A stretch that goes on while this Mac goes into hiding, or comes out of it, is not to be known by
+    /// the token it had before. Whoever muted themselves in it stays muted, until the whole of it ends.
+    private func renewForExposure() {
+        let isAnonymous = exposure.isAnonymous
+        guard isAnonymous != wasAnonymous else { return }
+        wasAnonymous = isAnonymous
+        passingIdentity = .generate()
+        guard let token = ambientSessionToken else { return }
+        earlierAmbientSessionTokens.append(token)
+        ambientSessionToken = CollabDiscovery.makeAmbientSessionToken()
     }
 
     private func reconcileDiscovery() {
@@ -433,9 +504,10 @@ final class CollabService: @unchecked Sendable {
             ensureLoaded { [weak self] in
                 guard let self, self.config.collabEnabled, self.discoveryAllowed else { return }
                 if self.discoveryRunning {
-                    self.discovery.update(self.discoverySettings)
+                    self.updateDiscovery()
                 } else {
                     self.discoveryRunning = true
+                    self.renewForExposure()
                     self.discovery.start(self.discoverySettings)
                     self.makeRoomManagerIfNeeded()
                     Log.info("collab: nearby discovery on")
@@ -489,7 +561,7 @@ final class CollabService: @unchecked Sendable {
 
     // MARK: Live rooms
 
-    private func makeRoomManagerIfNeeded() {
+    func makeRoomManagerIfNeeded() {
         guard roomManager == nil, let identity else { return }
         var cfg = CollabSessionManager.Configuration(
             identity: identity, displayName: config.resolvedCollabDisplayName, storageDirectory: directory)
@@ -575,6 +647,8 @@ final class CollabService: @unchecked Sendable {
                 && trusted.contains { $0.deviceId == deviceId } && ownToken < peer.id
                 && now.timeIntervalSince(last) >= Self.probeRedialInterval
             guard wantsCatchUp || wantsProbe else { continue }
+            // A ghost does not go to others and say who it is.
+            guard exposure.dialsInBackground else { return }
             backgroundDialedAt[deviceId] = now
             dialBackground(peerId: peer.id, expectDeviceId: deviceId)
         }
@@ -593,6 +667,8 @@ final class CollabService: @unchecked Sendable {
         Task {
             do {
                 try await transport.start()
+                // Getting there may have taken a while.
+                guard await MainActor.run(body: { self.exposure.dialsInBackground }) else { return transport.close() }
                 let channel = try await CollabSecureChannel.establish(role: .initiator, transport: transport, staticKey: identity.staticKey)
                 let peer = try await channel.exchangeHello(identity: identity, displayName: displayName, intent: .catchUp, appVersion: appVersion)
                 guard peer.deviceId == expectDeviceId else {
@@ -684,6 +760,7 @@ final class CollabService: @unchecked Sendable {
                     await MainActor.run { self.setRoomJoinPhase(.failed("Couldn’t start recording on this Mac.")) }
                     return
                 }
+                await MainActor.run { if self.exposure.isAnonymous { self.discovery.renewTokenForRoom() } }
                 manager.update(serviceToken: .some(self.discovery.currentToken))
                 manager.attach(CollabChannelRoomLink(channel: channel, remote: peer))
                 manager.requestJoin(hostDeviceId: peer.deviceId)
@@ -1238,22 +1315,50 @@ final class CollabService: @unchecked Sendable {
             connection.cancel()
             return
         }
+        let transport = NWCollabConnection(connection: connection)
+        serveInbound(transport, identity: identity, trustedPeers: trustedPeers) { try await transport.start() }
+    }
+
+    /// Main thread.
+    @discardableResult
+    func serveInbound(
+        _ transport: CollabTransport, identity own: CollabIdentity, trustedPeers: TrustedPeerStore,
+        start: @escaping @Sendable () async throws -> Void = {}
+    ) -> Task<Void, Never> {
         inboundCount += 1
         let requestId = UUID().uuidString
-        let transport = NWCollabConnection(connection: connection)
         let displayName = config.resolvedCollabDisplayName
         let autoAccept = config.collabAutoAcceptTrusted
         let requireSameRoom = config.collabRequireSameRoom
-        let appVersion = appVersion
-        Task { [self] in
+        let isAnonymous = exposure.isAnonymous
+        let identity = isAnonymous ? passingIdentity : own
+        let appVersion = isAnonymous ? "" : appVersion
+        return Task { [self] in
             defer { DispatchQueue.main.async { self.inboundFinished(requestId) } }
             do {
-                try await transport.start()
+                try await start()
+                // The handshake already shows them this Mac's key.
+                guard await MainActor.run(body: { isAnonymous || !self.exposure.isAnonymous }) else { throw CollabError.cancelled }
                 let channel = try await CollabSecureChannel.establish(
                     role: .responder, transport: transport, staticKey: identity.staticKey)
-                await MainActor.run { self.hostChannels[requestId] = channel }
+                let theirKey = channel.remoteStaticPublicKey
+                // Nil when this Mac went into hiding since: the hello would say who it is.
+                let name = await MainActor.run { () -> String? in
+                    self.hostChannels[requestId] = channel
+                    guard isAnonymous || !self.exposure.isAnonymous else { return nil }
+                    return self.exposure.name(displayName, toKnown: self.knows(theirKey, among: trustedPeers))
+                }
+                guard let name else { throw CollabError.cancelled }
                 let peer = try await channel.exchangeHello(
-                    identity: identity, displayName: displayName, intent: .voiceprintSync, appVersion: appVersion)
+                    identity: identity, displayName: name, intent: .voiceprintSync, appVersion: appVersion)
+                // Passing keys are good for nothing else, whatever was chosen since.
+                guard await MainActor.run(body: { self.exposure.serves(peer.intent) }),
+                      !isAnonymous || peer.intent == .ambientPrivacy
+                else {
+                    try? await channel.send(.bye(reason: "That Mac isn’t available right now."))
+                    await channel.close()
+                    throw CollabError.denied("Not visible to others.")
+                }
                 if peer.intent == .ambientPrivacy {
                     let tokenSnapshot = await MainActor.run { self.ambientSessionToken ?? "" }
                     await AmbientPrivacyEngine.serve(
@@ -1321,6 +1426,12 @@ final class CollabService: @unchecked Sendable {
                 transport.close()
             }
         }
+    }
+
+    /// A Trusted Mac, or one this Mac is or was in a room with, by the key it has just proven.
+    private func knows(_ staticPublicKey: Data, among trustedPeers: TrustedPeerStore) -> Bool {
+        trustedPeers.all.contains { $0.staticPublicKey == staticPublicKey }
+            || roomManager?.knowsRoomMember(staticPublicKey: staticPublicKey) == true
     }
 
     /// Lets a Mac that asks for voices go on, unless People & Voices is locked. In one step with
@@ -1586,7 +1697,8 @@ final class CollabService: @unchecked Sendable {
     }
 
     private func reconcileStatus() {
-        if discoveryRunning { discovery.update(discoverySettings) }
+        renewForExposure()
+        if discoveryRunning { updateDiscovery() }
         // Members dial the standby by this name, so the engine always advertises the current one.
         if let roomManager, discoveryRunning { roomManager.update(serviceToken: .some(discovery.currentToken)) }
     }

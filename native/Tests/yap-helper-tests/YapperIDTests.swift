@@ -278,6 +278,226 @@ final class YapperIDTests: XCTestCase {
         XCTAssertNil(room.limited(to: .nothing).displayName)
     }
 
+    func testAnotherTokenWheneverMoreOrLessIsSaid() {
+        let discovery = CollabDiscovery()
+        func settings(_ allowed: YapperBroadcast?, inRoom: Bool = false, name: String = "Raj") -> CollabDiscovery.Settings {
+            CollabService.makeDiscoverySettings(
+                visible: true, hasPeerToPeerBrowseDemand: false, status: .idle, staticPublicKey: Data(count: 32), displayName: name,
+                freezeToken: inRoom, ambientListening: true, ambientSessionToken: "abc").limited(to: allowed)
+        }
+        var seen = [discovery.currentToken]
+        func update(_ next: CollabDiscovery.Settings, isNew: Bool, _ what: String) {
+            discovery.update(next)
+            let token = discovery.currentToken
+            if isNew { XCTAssertFalse(seen.contains(token), what) } else { XCTAssertEqual(token, seen.last, what) }
+            seen.append(token)
+        }
+        update(settings(.everyone), isNew: true, "a name and a tag")
+        update(settings(.everyone, name: "Raj S"), isNew: false, "only another name")
+        update(settings(.contacts), isNew: true, "Public has ended")
+        update(settings(.listeningOnly), isNew: true, "a ghost, or locked")
+        update(settings(.nothing), isNew: false, "both say nothing of who it is")
+        update(settings(.contacts), isNew: true, "seen again")
+        // The members of a room dial it by its token, so there it waits until the room is over.
+        update(settings(.contacts, inRoom: true), isNew: false, "a room")
+        update(settings(.everyone, inRoom: true), isNew: false, "in the room")
+        update(settings(.contacts, inRoom: true), isNew: false, "in the room")
+        update(settings(.contacts), isNew: true, "the room is over")
+    }
+
+    // MARK: - Connections
+
+    private struct Nearby {
+        let desk: YapperDesk, store: AppStore, service: CollabService, own = CollabIdentity.generate(), trusted: TrustedPeerStore
+    }
+
+    /// Nothing here reaches the network: discovery is never started.
+    @MainActor
+    private func nearby(_ mode: YapperVisibility.Mode?, _ gate: PeoplePrivacyGate? = nil) throws -> Nearby {
+        let home = folder.appendingPathComponent("collab", isDirectory: true)
+        let desk = desk(gate ?? PeoplePrivacyGate(isScreenLocked: false, observing: false))
+        if let mode {
+            XCTAssertNotNil(desk.model.attempt { try $0.create(name: "Raj") })
+            XCTAssertNotNil(desk.model.attempt { try $0.setVisibility(mode) })
+        }
+        var config = Config()
+        config.collabDisplayName = "Raj’s Mac"
+        config.collabEnabled = false
+        let store = AppStore(config: config, state: DaemonState())
+        store.yapper = desk
+        let service = CollabService(directory: home)
+        service.attach(store: store)
+        service.apply(config: config, discoveryAllowed: false)
+        let nearby = Nearby(desk: desk, store: store, service: service, trusted: TrustedPeerStore(directory: home))
+        service.identity = nearby.own
+        desk.onPresenceChanged = { [weak service] in service?.presenceChanged() }
+        return nearby
+    }
+
+    /// What somebody who connects gets to see.
+    @MainActor
+    private func connect(_ nearby: Nearby, _ intent: CollabIntent, as guest: CollabIdentity = .generate())
+        async throws -> (host: CollabPeerInfo, channel: CollabSecureChannel, serving: Task<Void, Never>)
+    {
+        let (theirs, mine) = InMemoryCollabTransport.makePair()
+        let serving = nearby.service.serveInbound(theirs, identity: nearby.own, trustedPeers: nearby.trusted)
+        let channel = try await CollabSecureChannel.establish(role: .initiator, transport: mine, staticKey: guest.staticKey)
+        let host = try await channel.exchangeHello(identity: guest, displayName: "Guest", intent: intent, appVersion: "test")
+        return (host, channel, serving)
+    }
+
+    @MainActor
+    func testWhoeverConnectsToAGhostLearnsNothingAndCanStillMuteThemselves() async throws {
+        let nearby = try nearby(.ghost), service = nearby.service
+        service.setAmbientListening(true)
+        service.onInboundAmbientMuteRequest = { _, token in AmbientMuteAck(listenerPeerId: "", sessionToken: token ?? "", active: true) }
+        let beacon = service.discoverySettings
+        XCTAssertTrue(beacon.ambientListening)
+        XCTAssertNil(beacon.displayName)
+        XCTAssertNil(beacon.appVersion)
+        XCTAssertNotEqual(beacon.staticPublicKey, nearby.own.staticPublicKey)
+
+        let (host, channel, serving) = try await connect(nearby, .ambientPrivacy)
+        XCTAssertNotEqual(host.deviceId, nearby.own.deviceId)
+        XCTAssertNotEqual(host.staticPublicKey, nearby.own.staticPublicKey)
+        XCTAssertNotEqual(host.signingPublicKey, nearby.own.signingPublicKey)
+        XCTAssertEqual(host.displayName, "Nearby Mac")
+        XCTAssertEqual(host.appVersion, "")
+        // As the other Mac checks it before it sends a voice.
+        var state = CollabService.PeerAmbientMuteState()
+        state.advertisedTag = CollabDiscovery.tag(staticPublicKey: try XCTUnwrap(beacon.staticPublicKey), token: "yap-1")
+        XCTAssertTrue(state.accepts(host, peerId: "yap-1"))
+        let ack = try await AmbientPrivacyEngine.sendMuteRequest(
+            AmbientMuteRequest(peerId: "x", displayName: "Guest", active: true, scope: .session), channel: channel)
+        XCTAssertTrue(ack.active)
+        XCTAssertEqual(ack.listenerPeerId, host.deviceId)
+        XCTAssertEqual(ack.sessionToken, beacon.ambientSessionToken)
+        await serving.value
+
+        // For anything else there is nobody, whoever asks.
+        let friend = CollabIdentity.generate()
+        nearby.trusted.trust(
+            deviceId: friend.deviceId, displayName: "Friend", staticPublicKey: friend.staticPublicKey,
+            signingPublicKey: friend.signingPublicKey)
+        for intent in [CollabIntent.voiceprintSync, .joinRoom, .catchUp] {
+            let (host, channel, serving) = try await connect(nearby, intent, as: friend)
+            XCTAssertNotEqual(host.staticPublicKey, nearby.own.staticPublicKey, intent.rawValue)
+            XCTAssertEqual(host.displayName, "Nearby Mac")
+            guard case .bye = try await channel.receiveMessage(timeout: 10) else { return XCTFail(intent.rawValue) }
+            await serving.value
+        }
+        XCTAssertTrue(nearby.store.pendingPairingRequests.isEmpty)
+    }
+
+    @MainActor
+    func testTheNameIsForThoseWhoKnowThisMac() async throws {
+        let friend = CollabIdentity.generate()
+        for (mode, stranger) in [(YapperVisibility.Mode?.some(.contactsOnly), "Nearby Mac"), (.everyone, "Raj’s Mac"), (nil, "Raj’s Mac")] {
+            try? FileManager.default.removeItem(at: folder.appendingPathComponent("id"))
+            let nearby = try nearby(mode)
+            nearby.trusted.trust(
+                deviceId: friend.deviceId, displayName: "Friend", staticPublicKey: friend.staticPublicKey,
+                signingPublicKey: friend.signingPublicKey)
+            for (guest, name) in [(CollabIdentity.generate(), stranger), (friend, "Raj’s Mac")] {
+                let (host, channel, serving) = try await connect(nearby, .ambientPrivacy, as: guest)
+                XCTAssertEqual(host.displayName, name)
+                XCTAssertEqual(host.staticPublicKey, nearby.own.staticPublicKey)
+                await channel.close()
+                await serving.value
+            }
+        }
+    }
+
+    @MainActor
+    func testALockThatComesOnBeforeTheHandshakeSaysNothing() async throws {
+        let gate = PeoplePrivacyGate(isScreenLocked: false, observing: false), nearby = try nearby(.contactsOnly, gate)
+        let (theirs, mine) = InMemoryCollabTransport.makePair()
+        let serving = nearby.service.serveInbound(theirs, identity: nearby.own, trustedPeers: nearby.trusted) {
+            await MainActor.run { gate.setScreenLocked(true) }
+        }
+        do {
+            _ = try await CollabSecureChannel.establish(role: .initiator, transport: mine, staticKey: CollabIdentity.generate().staticKey)
+            XCTFail("no key is shown any more")
+        } catch {}
+        await serving.value
+    }
+
+    func testARoomThatWasJoinedOnPurposeGoesOn() {
+        for allowed in [YapperBroadcast.nothing, .listeningOnly] {
+            let alone = CollabExposure(allowed: allowed), room = CollabExposure(allowed: allowed, isInLiveRoom: true)
+            XCTAssertTrue(alone.isAnonymous)
+            XCTAssertFalse(alone.dialsInBackground)
+            XCTAssertFalse(room.isAnonymous)
+            XCTAssertTrue(room.dialsInBackground)
+            XCTAssertTrue(room.serves(.joinRoom))
+            XCTAssertFalse(room.serves(.voiceprintSync), "no room needs that")
+            XCTAssertEqual(room.name("Raj", toKnown: false), "")
+            XCTAssertEqual(room.name("Raj", toKnown: true), "Raj")
+        }
+    }
+
+    @MainActor
+    func testAGhostDialsNobodyByItself() throws {
+        let gate = PeoplePrivacyGate(isScreenLocked: false, observing: false), nearby = try nearby(.ghost, gate)
+        let service = nearby.service, host = CollabIdentity.generate()
+        service.makeRoomManagerIfNeeded()
+        let manager = try XCTUnwrap(service.roomManager)
+        defer { service.shutdown() }
+        // A finished room whose package this Mac still waits for.
+        manager.ledger.upsert(CollabCatchUpEntry(
+            roomId: "room", kind: .awaitingPackage, sessionId: "s", counterparts: [host.deviceId: host.staticPublicKey.hexString], createdAt: Date()))
+        let snapshot = NearbySnapshot(
+            peers: [NearbyPeer(
+                id: "yap-host", status: .idle, protocolVersion: CollabProtocolConstants.version,
+                tag: CollabDiscovery.tag(staticPublicKey: host.staticPublicKey, token: "yap-host"))], isBrowsing: true)
+        service.receiveNearbySnapshot(snapshot)
+        XCTAssertEqual(service.backgroundDialedAt, [:])
+        XCTAssertNotNil(nearby.desk.model.attempt { try $0.setVisibility(.contactsOnly) })
+        gate.setScreenLocked(true)
+        service.receiveNearbySnapshot(snapshot)
+        XCTAssertEqual(service.backgroundDialedAt, [:], "locked")
+        gate.setScreenLocked(false)
+        service.receiveNearbySnapshot(snapshot)
+        XCTAssertEqual(Array(service.backgroundDialedAt.keys), [host.deviceId])
+    }
+
+    @MainActor
+    func testAStretchThatGoesOnAsAGhostHasAnotherTokenAndKeepsItsMutes() throws {
+        let nearby = try nearby(.contactsOnly), service = nearby.service
+        var ended: [String?] = []
+        service.onAmbientListeningSessionEnded = { ended.append($0) }
+        service.setAmbientListening(true)
+        let first = try XCTUnwrap(service.currentAmbientSessionToken)
+        XCTAssertNotNil(nearby.desk.model.attempt { try $0.setVisibility(.ghost) })
+        let second = try XCTUnwrap(service.currentAmbientSessionToken), passing = service.passingIdentity.deviceId
+        XCTAssertNotEqual(first, second)
+        XCTAssertEqual(ended, [], "whoever muted themselves stays muted")
+        service.presenceChanged()
+        XCTAssertEqual(service.currentAmbientSessionToken, second)
+        XCTAssertEqual(service.passingIdentity.deviceId, passing)
+        XCTAssertNotNil(nearby.desk.model.attempt { try $0.setVisibility(.contactsOnly) })
+        let third = try XCTUnwrap(service.currentAmbientSessionToken)
+        XCTAssertFalse([first, second].contains(third))
+        service.setAmbientListening(false)
+        XCTAssertEqual(ended, [first, second, third])
+    }
+
+    // MARK: - Files
+
+    func testOnlyAFileItselfIsRead() throws {
+        let file = folder.appendingPathComponent("a.yapper"), link = folder.appendingPathComponent("b.yapper")
+        let pipe = folder.appendingPathComponent("c.yapper")
+        try Data("0123456789".utf8).write(to: file)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file)
+        XCTAssertEqual(mkfifo(pipe.path, 0o600), 0)
+        XCTAssertEqual(YapperDesk.read(file, upTo: 20), Data("0123456789".utf8))
+        XCTAssertEqual(YapperDesk.read(file, upTo: 4), Data("01234".utf8), "one more, so that it is seen to be too much")
+        // Would wait for somebody to write to it.
+        for other in [link, pipe, folder, folder.appendingPathComponent("none.yapper")] {
+            XCTAssertEqual(YapperDesk.read(other, upTo: 20), Data(), other.lastPathComponent)
+        }
+    }
+
     // MARK: - People
 
     func testAPersonIsLinkedToAContactOnThisMacOnly() throws {
@@ -297,6 +517,13 @@ final class YapperIDTests: XCTestCase {
         XCTAssertEqual(
             Dictionary(uniqueKeysWithValues: SpeakerVoiceprintStore.load(root: folder).map { ($0.id, $0.linkedYapperID) }),
             ["Maya": nil, "Ben": "abc"])
+        // Also when the other one is linked to an ID they had before, and when this one is right already.
+        try SpeakerVoiceprintStore.linkYapperID("new", toProfile: "Maya", root: folder)
+        try SpeakerVoiceprintStore.linkYapperID("new", toProfile: "Maya", known: ["new", "abc"], root: folder)
+        XCTAssertEqual(
+            Dictionary(uniqueKeysWithValues: SpeakerVoiceprintStore.load(root: folder).map { ($0.id, $0.linkedYapperID) }),
+            ["Maya": "new", "Ben": nil])
+        try SpeakerVoiceprintStore.linkYapperID("abc", toProfile: "Ben", known: ["new", "abc"], root: folder)
         SpeakerVoiceprintStore.updateProfile(
             oldName: "Ben", newName: "Maya", role: nil, notes: nil, propagateToMeetings: false, root: folder)
         XCTAssertEqual(SpeakerVoiceprintStore.load(root: folder).map(\.linkedYapperID), ["abc"])
@@ -325,7 +552,7 @@ final class YapperIDTests: XCTestCase {
         let vault: YapperVault, engine: PhoneSyncEngine, token: String
 
         /// `lasting`: paired over v2, which is how each has the other's key.
-        init(_ folder: URL, lasting: Bool = true, offers: Bool = true) throws {
+        init(_ folder: URL, lasting: Bool = true, offers: Bool = true, by theirs: ((YapperVault) -> YapperHandoffHost)? = nil) throws {
             let locked = locked, asked = asked
             vault = YapperVault(
                 secrets: YapperMemorySecrets(), file: YapperFile(directory: folder.appendingPathComponent("id")), kind: .mac,
@@ -333,7 +560,7 @@ final class YapperIDTests: XCTestCase {
             var host = PhoneSyncEngine.Host(readConfig: { Config() }, applyConfig: { _ in })
             host.historyURL = folder.appendingPathComponent("history.jsonl")
             host.now = { Date(timeIntervalSince1970: 1_800_000_000) }
-            if offers { host.yapperID = YapperHandoffHost(vault: vault, approve: { asked.ask($0) }, isBusy: { asked.busy }) }
+            if let theirs { host.yapperID = theirs(vault) } else if offers { host.yapperID = YapperHandoffHost(vault: vault, approve: { asked.ask($0) }, isBusy: { asked.busy }) }
             engine = PhoneSyncEngine(
                 host: host, devices: PhoneSyncDeviceStore(url: folder.appendingPathComponent("devices.json")),
                 stateURL: folder.appendingPathComponent("state.json"),
@@ -445,6 +672,41 @@ final class YapperIDTests: XCTestCase {
         XCTAssertEqual(busy.status, 503)
     }
 
+    func testAYesIsToTheIDThatWasShown() async throws {
+        let rig = try Rig(folder), other = try bundle("Somebody else")
+        try rig.vault.create(name: "Raj")
+        rig.asked.onAsk = { try? rig.vault.adopt(other) }
+        let given = try await rig.ask(.fetch)
+        XCTAssertEqual(given.status, 403)
+        XCTAssertNil(given.answer?.envelope)
+        XCTAssertEqual(try rig.vault.snapshot().card?.name, "Somebody else")
+    }
+
+    @MainActor
+    func testThePageShowsWhatAHandoffChanged() async throws {
+        let theirs = try bundle("Raj", contacts: ["Maya"]), gate = PeoplePrivacyGate(isScreenLocked: false, observing: false)
+        var made: YapperDesk?
+        let rig = try Rig(folder) { vault in
+            let desk = YapperDesk(gate: gate) { _ in vault }
+            made = desk
+            return desk.host
+        }
+        let desk = try XCTUnwrap(made)
+        desk.onQuestion = { desk.answer(true) }
+        let done = try await rig.ask(.send, theirs)
+        XCTAssertEqual(done.status, 200)
+        for _ in 0..<500 where desk.model.snapshot.card == nil { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(desk.model.snapshot.card?.name, "Raj")
+        // Nobody is asked about this one, and it is shown all the same.
+        var more = theirs
+        _ = try more.book.take(
+            YapperShare(card: YapperCard(root: YapperRoot(), name: "Ben", revision: 1)), trust: .scannedInPerson, you: nil, now: clock)
+        let merged = try await rig.ask(.merge, more)
+        XCTAssertEqual(merged.status, 200)
+        for _ in 0..<500 where desk.model.snapshot.book.contacts.count < 2 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(desk.model.snapshot.book.sorted.map(\.name), ["Ben", "Maya"])
+    }
+
     func testNothingButAPinnedSealedPairingGetsAnywhere() async throws {
         let body = try JSONEncoder().encode(YapperHandoff.Request(operation: .fetch, nonce: Data(count: 16)))
         XCTAssertTrue(PhoneSyncEngine.needsPairedDevice(YapperHandoff.path))
@@ -515,6 +777,7 @@ final class YapperIDTests: XCTestCase {
         await MainActor.run {
             XCTAssertEqual(desk.handoff?.matchCode, "0694")
             gate.setScreenLocked(true)
+            XCTAssertNil(desk.handoff, "in the same turn")
         }
         let approved = await answer
         XCTAssertFalse(approved)

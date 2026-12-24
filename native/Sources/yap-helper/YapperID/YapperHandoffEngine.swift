@@ -25,6 +25,8 @@ struct YapperHandoffHost: Sendable {
     var approve: @Sendable (YapperHandoffQuestion) async -> Bool
     /// Something is being dictated or recorded: no question gets in the way of that.
     var isBusy: @Sendable () async -> Bool = { false }
+    /// What was asked for is done, and kept: whatever shows this Mac's ID reads it again. Any thread.
+    var onCompleted: @Sendable () -> Void = {}
 }
 
 extension PhoneSyncEngine {
@@ -73,6 +75,7 @@ extension PhoneSyncEngine {
                 return Self.refusal(503, "This Mac is busy", "busy")
             }
             let declined = Self.refusal(403, "Declined on this Mac", "not_allowed")
+            var expected: Data?
             switch asked.operation {
             case .status: break
             case .send:
@@ -87,11 +90,15 @@ extension PhoneSyncEngine {
             case .fetch:
                 guard let mine else { return Self.refusal(503, "No Yapper ID on this Mac", "unavailable") }
                 guard await isApproved(.give(mine)) else { return declined }
+                expected = mine.identityKey
             case .merge:
                 try handoff.vault.merge(given())
             }
-            let envelope = try YapperHandoff.seal(
-                handoff.vault.bundle(), .toPhone, from: macKey, to: phoneKey, nonce: asked.nonce)
+            handoff.onCompleted()
+            let bundle = try handoff.vault.bundle()
+            // The yes was to that ID. This Mac may have become somebody else while it was asked for.
+            guard expected == nil || expected == bundle.card.identityKey else { throw YapperID.Failure.notAuthentic }
+            let envelope = try YapperHandoff.seal(bundle, .toPhone, from: macKey, to: phoneKey, nonce: asked.nonce)
             Log.info("yapper id: \(asked.operation.rawValue) done with a paired iPhone")
             return .json(200, YapperHandoff.Answer(envelope: envelope))
         } catch YapperVault.Failure.locked {

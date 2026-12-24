@@ -127,6 +127,7 @@ public final class YapperVault: @unchecked Sendable {
             var key = try secrets.secret(Self.fileKeyAccount)
             if key?.count != 32 {
                 let new = YapperID.randomBytes(32)
+                try requireUnlocked()
                 try secrets.save(new, Self.fileKeyAccount)
                 key = new
             }
@@ -139,12 +140,14 @@ public final class YapperVault: @unchecked Sendable {
         loaded = state
     }
 
-    private func change<T>(_ body: (inout State) throws -> T) throws -> T {
+    /// - Parameter then: what may only be done once it is written, still in the same turn.
+    private func change<T>(_ body: (inout State) throws -> T, then: () throws -> Void = {}) throws -> T {
         try lock.withLock {
             let before = try state()
             var after = before
             let value = try body(&after)
             if after != before { try write(after) } else { try requireUnlocked() }
+            try then()
             return value
         }
     }
@@ -192,6 +195,7 @@ public final class YapperVault: @unchecked Sendable {
     }
 
     private func keep(_ root: YapperRoot) throws {
+        try requireUnlocked()
         do {
             try secrets.save(root.seedBytes, Self.rootPrefix + YapperID.id(of: root.identityPublicKey()))
         } catch { throw Failure.notSaved }
@@ -202,9 +206,10 @@ public final class YapperVault: @unchecked Sendable {
         do {
             if let kept = try secrets.secret(Self.deviceAccount) { return try YapperDeviceKeys(data: kept) }
             let new = YapperDeviceKeys()
+            try requireUnlocked()
             try secrets.save(new.data, Self.deviceAccount)
             return new
-        } catch { throw Failure.unreadable }
+        } catch Failure.locked { throw Failure.locked } catch { throw Failure.unreadable }
     }
 
     /// Has the root sign for this device when it has not, or not for long enough. Whether it did.
@@ -255,7 +260,8 @@ public final class YapperVault: @unchecked Sendable {
     /// Becomes who `root` is. When this device was somebody else, that one signs that it has moved, and
     /// contacts who hear of it follow.
     private func become(_ root: YapperRoot, _ share: YapperShare, book: YapperBook?) throws {
-        try change { state in
+        let current = Self.rootPrefix + share.card.yapperID
+        try change({ state in
             let old = state.card
             // First: until the file says who this device is now, both seeds are needed.
             try keep(root)
@@ -271,10 +277,14 @@ public final class YapperVault: @unchecked Sendable {
             if let book { state.book.merge(book, you: share.card.identityKey) }
             state.book.remove(share.card.yapperID, now: now())
             _ = try renew(&state, with: root)
-        }
-        // The old seed has signed, and there is no other use for it.
-        let current = Self.rootPrefix + share.card.yapperID
-        for account in (try? roots()) ?? [] where account != current { try? secrets.remove(account) }
+        }, then: {
+            // The old seed has signed, and there is no other use for it. When the lock comes on before it is
+            // gone that is said, and doing the same again removes it.
+            for account in (try? roots()) ?? [] where account != current {
+                try requireUnlocked()
+                try? secrets.remove(account)
+            }
+        })
     }
 
     /// Deletes the identity, its keys, the contacts and the teams from this device.

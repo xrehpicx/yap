@@ -743,13 +743,14 @@ public final class YapVoiceprintStore: @unchecked Sendable {
     }
 
     /// Says which contact a person is, or with nil that they are none. One contact is one person.
-    public func link(id: String, toYapperID yapperID: String?) throws {
+    /// - Parameter known: every ID the contact has or had (`YapperContact.allIDs`): whoever is linked to
+    ///   any of them no longer is.
+    public func link(id: String, toYapperID yapperID: String?, known: [String] = []) throws {
         try change { state in
             guard let index = state.profiles.firstIndex(where: { $0.id == id }) else { throw YapVoiceprintError.unknownSpeaker }
-            if let yapperID {
-                for other in state.profiles.indices where state.profiles[other].linkedYapperID == yapperID {
-                    state.profiles[other].linkedYapperID = nil
-                }
+            let theirs = Set(known + [yapperID].compactMap { $0 })
+            for other in state.profiles.indices where state.profiles[other].linkedYapperID.map(theirs.contains) == true {
+                state.profiles[other].linkedYapperID = nil
             }
             state.profiles[index].linkedYapperID = yapperID
         }

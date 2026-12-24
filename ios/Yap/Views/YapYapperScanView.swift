@@ -54,6 +54,8 @@ final class YapYapperCamera: NSObject, ObservableObject, AVCaptureMetadataOutput
     private var lastCode: String?
 
     func start(isLocked: @escaping () -> Bool, onCode: @escaping (String) -> Bool) {
+        // Before anything is asked of the camera, and before iOS asks whether Yap may use it.
+        guard !isLocked() else { return }
         self.isLocked = isLocked
         self.onCode = onCode
         isWanted = true
