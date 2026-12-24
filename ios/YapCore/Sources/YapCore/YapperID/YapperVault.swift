@@ -6,10 +6,20 @@ import Foundation
 //   Keychain   root.<id>   the seed
 //              device      this device's own keys
 //              book        the key of the file
+//              erased      the ID was deleted here, on purpose. Says nothing of whose it was
 //   file       who the user is to others, their contacts, teams and visibility, sealed with that key
 //
 // With Privacy Lock on nothing is read and nothing is changed. The lock is asked before anything is
 // read, and again right before anything is written or handed out.
+//
+// A device that is nobody is one of three, and only the first takes over by itself who its owner's
+// other device is (`adoptIfNobody`):
+//
+//   never had one   no file, no root, no mark
+//   forgot it       Yap was deleted and installed again: a root and no file. Only the ID of that very
+//                   root comes back by itself. Another would put an end to the root
+//   deleted it      the mark. Nothing comes back by itself, until its owner makes an ID here, restores
+//                   one, says yes to one that is handed over, or takes the deletion back
 
 /// The one file. Each platform has its own way of keeping a private one (`YapperFile`).
 public protocol YapperFileStoring: Sendable {
@@ -30,6 +40,10 @@ public struct YapperSnapshot: Equatable, Sendable, YapperSecret {
     public var certificate: YapperDeviceCert?
     /// There is a seed from an earlier install, and nothing else.
     public var hasForgottenIdentity = false
+    /// Whose seed that is.
+    public var forgottenID: String?
+    /// Its owner deleted the ID that was here, and there has been none since.
+    public var wasErased = false
 
     public init() {}
 }
@@ -57,6 +71,8 @@ public final class YapperVault: @unchecked Sendable {
         case locked
         case noIdentity
         case alreadyThere
+        /// The ID was deleted here on purpose, so none comes back without somebody saying so.
+        case erased
         /// The file or a key is there and cannot be used. It is left as it is.
         case unreadable
         case notSaved
@@ -73,6 +89,7 @@ public final class YapperVault: @unchecked Sendable {
 
     private static let fileKeyAccount = "book"
     private static let deviceAccount = "device"
+    private static let erasedAccount = "erased"
     private static let rootPrefix = "root."
     private static let fileMark = Data("YAPBOOK1".utf8)
 
@@ -170,7 +187,11 @@ public final class YapperVault: @unchecked Sendable {
             snapshot.visibility = state.visibility
             snapshot.book = state.book
             snapshot.certificate = state.certificate.flatMap { try? YapperDeviceCert(data: $0) }
-            if state.card == nil { snapshot.hasForgottenIdentity = try !roots().isEmpty }
+            if state.card == nil {
+                snapshot.wasErased = try wasErased()
+                snapshot.forgottenID = snapshot.wasErased ? nil : try forgottenID()
+                snapshot.hasForgottenIdentity = snapshot.forgottenID != nil
+            }
             try requireUnlocked()
             return snapshot
         }
@@ -180,6 +201,19 @@ public final class YapperVault: @unchecked Sendable {
 
     private func roots() throws -> [String] {
         do { return try secrets.accounts().filter { $0.hasPrefix(Self.rootPrefix) } } catch { throw Failure.unreadable }
+    }
+
+    private func forgottenID() throws -> String? { try roots().first.map { String($0.dropFirst(Self.rootPrefix.count)) } }
+
+    private func wasErased() throws -> Bool {
+        do { return try secrets.accounts().contains(Self.erasedAccount) } catch { throw Failure.unreadable }
+    }
+
+    /// There is an ID again. One that stays behind, as when the lock came on just now, counts for nothing
+    /// while there is.
+    private func forgetErasure() {
+        guard !isLocked() else { return }
+        try? secrets.remove(Self.erasedAccount)
     }
 
     private func root(of card: YapperCard?) throws -> YapperRoot {
@@ -233,7 +267,7 @@ public final class YapperVault: @unchecked Sendable {
     /// Makes an identity, or takes up the one an earlier install left in the Keychain.
     public func create(name: String, tagline: String = "", color: Int = 0, monogram: String = "") throws {
         guard !YapperName.name(name).isEmpty else { throw Failure.emptyName }
-        try change { state in
+        try change({ state in
             guard state.card == nil else { throw Failure.alreadyThere }
             let root = try roots().first.map { try self.root(account: $0) } ?? YapperRoot()
             let card = try YapperCard(
@@ -242,7 +276,7 @@ public final class YapperVault: @unchecked Sendable {
             try keep(root)
             state.card = card
             _ = try renew(&state, with: root)
-        }
+        }, then: { forgetErasure() })
     }
 
     public func edit(name: String, tagline: String, color: Int, monogram: String) throws {
@@ -259,14 +293,22 @@ public final class YapperVault: @unchecked Sendable {
 
     /// Becomes who `root` is. When this device was somebody else, that one signs that it has moved, and
     /// contacts who hear of it follow.
-    private func become(_ root: YapperRoot, _ share: YapperShare, book: YapperBook?) throws {
+    ///
+    /// - Parameter onlyIfNobody: throws instead of replacing anybody, or bringing back who was deleted.
+    ///   Looked at in the turn in which it is written, so that nobody gets in between.
+    private func become(_ root: YapperRoot, _ share: YapperShare, book: YapperBook?, onlyIfNobody: Bool = false) throws {
         let current = Self.rootPrefix + share.card.yapperID
         try change({ state in
             let old = state.card
+            if onlyIfNobody, old?.identityKey != share.card.identityKey {
+                guard old == nil else { throw Failure.alreadyThere }
+                guard try !wasErased() else { throw Failure.erased }
+                guard try roots().allSatisfy({ $0 == current }) else { throw Failure.alreadyThere }
+            }
             // First: until the file says who this device is now, both seeds are needed.
             try keep(root)
             if let old, old.identityKey == share.card.identityKey {
-                if share.card.revision > old.revision { state.card = share.card }
+                state.card = YapperCard.later(old, share.card)
             } else {
                 if let old {
                     state.moves.append(try YapperMovedToCert(from: self.root(of: old), to: root, now: now()))
@@ -284,19 +326,31 @@ public final class YapperVault: @unchecked Sendable {
                 try requireUnlocked()
                 try? secrets.remove(account)
             }
+            forgetErasure()
         })
     }
 
-    /// Deletes the identity, its keys, the contacts and the teams from this device.
+    /// Deletes the identity, its keys, the contacts and the teams from this device. What stays is the mark
+    /// that this was done, or the owner's other device would bring all of it back with the next sync.
     public func erase() throws {
         try lock.withLock {
             try requireUnlocked()
             do {
-                // The file goes first: without it nobody is anybody here, whatever happens next.
+                // Before anything goes: whatever happens next, it does not come back by itself.
+                try secrets.save(Data([1]), Self.erasedAccount)
+                // Then the file: without it nobody is anybody here.
                 try file.remove()
                 loaded = nil
-                for account in try secrets.accounts() { try secrets.remove(account) }
+                for account in try secrets.accounts() where account != Self.erasedAccount { try secrets.remove(account) }
             } catch { throw Failure.notSaved }
+        }
+    }
+
+    /// Its owner wants the ID of their other device here after all: it may come by itself again.
+    public func takeBackErasure() throws {
+        try lock.withLock {
+            try requireUnlocked()
+            do { try secrets.remove(Self.erasedAccount) } catch { throw Failure.notSaved }
         }
     }
 
@@ -385,6 +439,41 @@ public final class YapperVault: @unchecked Sendable {
         try become(bundle.root(), bundle.share, book: bundle.book)
     }
 
+    /// The same with nobody asked, so only when there is nothing to ask: this device is nobody and never
+    /// was, or it is that person already. Throws `.alreadyThere` when it is somebody else, or still has the
+    /// seed of somebody else, and `.erased` when its owner deleted their ID here.
+    func adoptIfNobody(_ bundle: YapperBundle) throws {
+        try become(bundle.root(), bundle.share, book: bundle.book, onlyIfNobody: true)
+    }
+
+    /// Who this device is, for keeping it in step with another.
+    struct Standing: Sendable {
+        var card: YapperCard?
+        /// Of the card, the past, the contacts and the teams. Two devices of one person with the same one
+        /// have nothing to tell each other. Nil when this device is nobody.
+        var digest: Data?
+        var wasErased = false
+        /// The ID whose seed an earlier install left here, when there is nothing else.
+        var forgottenID: String?
+    }
+
+    func standing() throws -> Standing {
+        try lock.withLock {
+            let state = try self.state()
+            var standing = Standing(card: state.card)
+            if let card = state.card {
+                let moves = state.moves.map(\.data).sorted { $0.lexicographicallyPrecedes($1) }
+                standing.digest = try YapperID.hash(
+                    "handoff-digest", card.data, moves.reduce(Data(), +), state.book.canonical())
+            } else {
+                standing.wasErased = try wasErased()
+                standing.forgottenID = try forgottenID()
+            }
+            try requireUnlocked()
+            return standing
+        }
+    }
+
     /// Takes over the contacts and the past of another device that is the same person by now. Its seed is
     /// the proof of that: with another one nothing is taken.
     func merge(_ bundle: YapperBundle) throws {
@@ -392,7 +481,7 @@ public final class YapperVault: @unchecked Sendable {
         try change { state in
             guard let card = state.card else { throw Failure.noIdentity }
             guard bundle.card.identityKey == card.identityKey else { throw YapperID.Failure.notAuthentic }
-            if bundle.card.revision > card.revision { state.card = bundle.card }
+            state.card = YapperCard.later(card, bundle.card)
             state.moves = Self.joined(state.moves, bundle.moves, card)
             state.book.merge(bundle.book, you: card.identityKey)
         }

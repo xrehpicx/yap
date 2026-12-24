@@ -134,7 +134,7 @@ final class YapperIDTests: XCTestCase {
         let own: Set = ["YapperFile.swift", "YapperHandoffEngine.swift", "YapperMac.swift", "YapperPage.swift", "YapperSheets.swift"]
         func names(_ folder: URL) throws -> Set<String> { Set(try FileManager.default.contentsOfDirectory(atPath: folder.path)) }
         let shared = try names(mine).subtracting(own)
-        XCTAssertEqual(shared, try names(theirs).subtracting(["YapperFile.swift", "YapperHandoffClient.swift"]))
+        XCTAssertEqual(shared, try names(theirs).subtracting(["YapperFile.swift", "YapperHandoffClient.swift", "YapperAutoSync.swift"]))
         XCTAssertEqual(shared.count, 11)
         for name in shared {
             XCTAssertTrue(
@@ -591,13 +591,15 @@ final class YapperIDTests: XCTestCase {
             return (opened.frame.status, opened.frame.body)
         }
 
-        func ask(_ operation: YapperHandoff.Operation, _ bundle: YapperBundle? = nil, from key: YapperHandoff.PrivateKey? = nil)
-            async throws -> (status: Int, answer: YapperHandoff.Answer?, received: YapperBundle?, nonce: Data)
+        func ask(
+            _ operation: YapperHandoff.Operation, _ bundle: YapperBundle? = nil, from key: YapperHandoff.PrivateKey? = nil,
+            phone: YapperHandoff.Phone? = nil
+        ) async throws -> (status: Int, answer: YapperHandoff.Answer?, received: YapperBundle?, nonce: Data)
         {
             let nonce = YapperID.randomBytes(16), mac = try engine.identity.key().publicKey.rawRepresentation
             let envelope = try bundle.map { try YapperHandoff.seal($0, .toMac, from: key ?? phoneKey, to: mac, nonce: nonce) }
             let (status, body) = try await sealed(
-                JSONEncoder().encode(YapperHandoff.Request(operation: operation, nonce: nonce, envelope: envelope)))
+                JSONEncoder().encode(YapperHandoff.Request(operation: operation, nonce: nonce, envelope: envelope, phone: phone)))
             let answer = try? JSONDecoder().decode(YapperHandoff.Answer.self, from: body)
             let received = try answer?.envelope.map { try YapperHandoff.open($0, .toPhone, with: phoneKey, from: mac, nonce: nonce) }
             return (status, answer, received, nonce)
@@ -765,6 +767,238 @@ final class YapperIDTests: XCTestCase {
         let gone = try await rig.ask(.send, bundle("Raj"))
         XCTAssertEqual(gone.status, 403)
         XCTAssertNil(try rig.vault.snapshot().card)
+    }
+
+    // MARK: With nobody asked
+
+    func testAMacThatIsNobodyBecomesWhoTheIPhoneIsWithNoQuestion() async throws {
+        let rig = try Rig(folder), theirs = try bundle("Raj", contacts: ["Maya"])
+        let status = try await rig.ask(.status, phone: .init(card: theirs.card))
+        XCTAssertEqual(status.status, 200)
+        XCTAssertNil(status.answer?.card)
+        XCTAssertEqual(status.answer?.standing, .init(digest: nil, wasErased: false))
+        let manual = try await rig.ask(.status)
+        XCTAssertNil(manual.answer?.standing, "one from before this gets what it knows")
+
+        let done = try await rig.ask(.automatic, theirs)
+        XCTAssertEqual(done.status, 200)
+        XCTAssertEqual(rig.asked.questions, [])
+        let now = try rig.vault.snapshot()
+        XCTAssertEqual(now.card, theirs.card)
+        XCTAssertEqual(now.book.contacts.map(\.name), ["Maya"])
+        XCTAssertEqual(now.certificate?.kind, .mac, "keys of its own")
+        XCTAssertNoThrow(try now.certificate?.verify(identityKey: theirs.card.identityKey, now: clock))
+        XCTAssertEqual(done.received?.card, theirs.card)
+
+        // The same person from then on: what either has goes to the other.
+        var more = theirs
+        _ = try more.book.take(
+            YapperShare(card: YapperCard(root: YapperRoot(), name: "Ben", revision: 1)), trust: .scannedInPerson, you: nil, now: clock)
+        _ = try rig.vault.changeBook { try $0.saveTeam(name: "Band", members: $0.contacts.map(\.id), now: self.clock) }
+        more.card = try YapperCard(root: theirs.root(), name: "Raj S", revision: 2)
+        let merged = try await rig.ask(.automatic, more)
+        XCTAssertEqual(merged.received?.book.sorted.map(\.name), ["Ben", "Maya"])
+        XCTAssertEqual(merged.received?.book.teams.map(\.name), ["Band"])
+        XCTAssertEqual(try rig.vault.snapshot().card?.name, "Raj S")
+        XCTAssertEqual(rig.asked.questions, [])
+        let after = try await rig.ask(.status, phone: .init(card: more.card))
+        XCTAssertEqual(after.answer?.standing?.digest, try rig.vault.standing().digest)
+        XCTAssertNotNil(after.answer?.standing?.digest)
+    }
+
+    func testAnIPhoneThatIsNobodyGetsTheMacsWithNoQuestion() async throws {
+        let rig = try Rig(folder)
+        let none = try await rig.ask(.automatic)
+        XCTAssertEqual(none.status, 503)
+        try rig.vault.create(name: "Raj")
+        let given = try await rig.ask(.automatic)
+        XCTAssertEqual(given.received?.card, try rig.vault.snapshot().card)
+        XCTAssertNoThrow(try given.received?.root())
+        XCTAssertEqual(rig.asked.questions, [])
+        // By hand it is still asked about.
+        _ = try await rig.ask(.fetch)
+        XCTAssertEqual(rig.asked.questions.count, 1)
+    }
+
+    func testADifferentOrADeletedIDIsNeverReplacedByItself() async throws {
+        let rig = try Rig(folder), theirs = try bundle("Raj")
+        try rig.vault.create(name: "Raj’s Mac")
+        let mine = try XCTUnwrap(rig.vault.snapshot().card)
+        let other = try await rig.ask(.automatic, theirs)
+        XCTAssertEqual(other.status, 409)
+        XCTAssertNil(other.answer?.envelope)
+        XCTAssertEqual(try rig.vault.snapshot().card, mine)
+        // By hand, with a yes, it goes on as before.
+        let byHand = try await rig.ask(.send, theirs)
+        XCTAssertEqual(byHand.status, 200)
+        XCTAssertEqual(rig.asked.questions.map(\.kind), [.adopt(theirs.card)])
+        XCTAssertEqual(rig.asked.questions.first?.matchCode.count, 4)
+
+        try rig.vault.erase()
+        let status = try await rig.ask(.status, phone: .init(card: theirs.card))
+        XCTAssertEqual(status.answer?.standing?.wasErased, true)
+        let gone = try await rig.ask(.automatic, theirs)
+        XCTAssertEqual(gone.status, 410)
+        XCTAssertNil(try rig.vault.snapshot().card)
+        try rig.vault.takeBackErasure()
+        let back = try await rig.ask(.automatic, theirs)
+        XCTAssertEqual(back.status, 200)
+        XCTAssertEqual(try rig.vault.snapshot().card, theirs.card)
+    }
+
+    func testNothingGoesByItselfWhileLockedOrBusyOrToSomebodyElse() async throws {
+        let theirs = try bundle("Raj"), saved = PhoneSyncLiveFlag(false), busy = PhoneSyncLiveFlag(false)
+        let rig = try Rig(folder) { vault in
+            YapperHandoffHost(vault: vault, approve: { _ in XCTFail("asked"); return true }, isBusy: { busy.isOn }, isLockedOnDisk: { saved.isOn })
+        }
+        func assertClosed(_ status: Int, line: UInt = #line) async throws {
+            for (operation, bundle, phone) in [
+                (YapperHandoff.Operation.status, nil, YapperHandoff.Phone(card: theirs.card)), (.automatic, theirs, nil), (.automatic, nil, nil),
+            ] as [(YapperHandoff.Operation, YapperBundle?, YapperHandoff.Phone?)] {
+                let answer = try await rig.ask(operation, bundle, phone: phone)
+                XCTAssertEqual(answer.status, status, operation.rawValue, line: line)
+                XCTAssertNil(answer.answer?.card, line: line)
+                XCTAssertNil(answer.answer?.envelope, line: line)
+            }
+        }
+        for hasOne in [false, true] {
+            if hasOne { try rig.vault.create(name: "Mine") }
+            let mine = try rig.vault.snapshot().card
+            rig.locked.set(true)
+            try await assertClosed(403)
+            rig.locked.set(false)
+            saved.set(true)
+            try await assertClosed(403)
+            saved.set(false)
+            busy.set(true)
+            try await assertClosed(503)
+            busy.set(false)
+            XCTAssertEqual(try rig.vault.snapshot().card, mine)
+        }
+        try rig.vault.erase()
+        try rig.vault.takeBackErasure()
+        let forged = try await rig.ask(.automatic, theirs, from: YapperHandoff.PrivateKey())
+        XCTAssertEqual(forged.status, 403)
+        XCTAssertNil(try rig.vault.snapshot().card)
+    }
+
+    func testAnOldOrOpenPairingGetsNothingByItself() async throws {
+        let rig = try Rig(folder, lasting: false)
+        try rig.vault.create(name: "Raj")
+        for request in [
+            YapperHandoff.Request(operation: .automatic, nonce: Data(count: 16)),
+            YapperHandoff.Request(operation: .status, nonce: Data(count: 16), phone: .init()),
+        ] {
+            let body = try JSONEncoder().encode(request)
+            let unproven = try await rig.sealed(body)
+            XCTAssertEqual(unproven.status, 403)
+            XCTAssertNil((try? JSONDecoder().decode(YapperHandoff.Answer.self, from: unproven.body))?.card)
+            let plain = await rig.engine.respond(
+                to: PhoneSyncHTTPRequest(
+                    method: "POST", path: YapperHandoff.path, headers: ["authorization": "Bearer \(rig.token)"], body: body),
+                connection: rig.connection)
+            XCTAssertTrue([401, 403].contains(plain.status), "\(plain.status)")
+        }
+        let device = try XCTUnwrap(rig.engine.devices.devices.first)
+        XCTAssertFalse(device.canCarryYapperID, "also once it has sealed something")
+    }
+
+    @MainActor
+    func testTheOpenPageFillsAndSaysWhoIsDifferent() async throws {
+        let theirs = try bundle("Raj"), gate = PeoplePrivacyGate(isScreenLocked: false, observing: false)
+        var made: YapperDesk?
+        let rig = try Rig(folder) { vault in
+            let desk = YapperDesk(gate: gate) { _ in vault }
+            made = desk
+            return desk.host
+        }
+        let desk = try XCTUnwrap(made), devices = rig.engine.devices.devices
+        desk.onQuestion = { XCTFail("nobody is asked") }
+        desk.model.reload()
+        func note() -> YapperPhoneNote? { .of(devices, isRunning: true, phones: desk.phones, snapshot: desk.model.snapshot) }
+        func eventually(_ what: String, _ isSo: () -> Bool) async throws {
+            for _ in 0..<500 where !isSo() { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertTrue(isSo(), what)
+        }
+        let busy = try await rig.ask(.automatic, theirs)
+        XCTAssertEqual(busy.status, 200)
+        try await eventually("the page") { desk.model.snapshot.card?.name == "Raj" }
+        XCTAssertNil(desk.other(among: devices))
+
+        let somebody = try bundle("Somebody else")
+        _ = try await rig.ask(.status, phone: .init(card: somebody.card))
+        try await eventually("who it is") { desk.other(among: devices)?.card == somebody.card }
+        XCTAssertNil(desk.other(among: []), "not paired any more")
+
+        // Deleted here: it says so, and only the button has it come back.
+        let stamp = try XCTUnwrap(desk.host.stamp())
+        XCTAssertNotNil(desk.model.attempt { try $0.erase() })
+        XCTAssertEqual(note(), .deleted("Raj’s iPhone"))
+        desk.useThePhones()
+        XCTAssertGreaterThan(try XCTUnwrap(desk.host.stamp()), stamp)
+        XCTAssertEqual(note(), .coming("Raj’s iPhone"))
+
+        gate.setScreenLocked(true)
+        XCTAssertEqual(desk.phones, [:], "in the same turn")
+    }
+
+    func testWhatThePageSaysOfThePairedIPhone() throws {
+        func device(_ id: String, version: Int?, key: Data?) -> PhoneSyncDevice {
+            PhoneSyncDevice(deviceId: id, deviceName: id, tokenHash: id, pairedAt: 0, lastSyncedAt: nil, e2eeVersion: version, publicKey: key)
+        }
+        let old = device("Old", version: nil, key: nil), sealing = device("Sealing", version: 2, key: nil)
+        let new = device("New", version: 2, key: Data(count: 32)), card = try bundle("Raj").card
+        func note(_ devices: [PhoneSyncDevice], _ phones: [String: YapperPhone] = [:], isRunning: Bool = true, _ change: (inout YapperSnapshot) -> Void = { _ in }) -> YapperPhoneNote? {
+            var snapshot = YapperSnapshot()
+            change(&snapshot)
+            return .of(devices, isRunning: isRunning, phones: phones, snapshot: snapshot)
+        }
+        let has = ["New": YapperPhone(deviceID: "New", name: "New", card: card)]
+        XCTAssertNil(note([]))
+        XCTAssertNil(note([new], isRunning: false))
+        XCTAssertEqual(note([old]), .pairAgain("Old"))
+        XCTAssertEqual(note([sealing]), .pairAgain("Sealing"), "it seals, and neither has the other's proven key")
+        XCTAssertEqual(note([old, new]), .waiting("New"))
+        XCTAssertEqual(note([new], has), .coming("New"))
+        XCTAssertEqual(note([new], ["New": YapperPhone(deviceID: "New", name: "New")]), .nobodyEither("New"))
+        XCTAssertEqual(note([new], has) { $0.wasErased = true }, .deleted("New"))
+        XCTAssertEqual(note([new], has) { $0.forgottenID = "x" }, .another("New"))
+        XCTAssertEqual(note([new], has) { $0.forgottenID = card.yapperID }, .coming("New"))
+    }
+
+    func testTheSavedVaultCountsAndDamageIsALock() throws {
+        let file = folder.appendingPathComponent("config.json")
+        XCTAssertEqual(YapperDesk.isVaultOn(savedIn: file), false, "never saved, so never switched on")
+        for (text, expected) in [
+            (#"{"history":true}"#, false), (#"{"ambientEncryptWithSecureEnclave":true}"#, true),
+            (#"{"ambientEncryptWithSecureEnclave":"yes"}"#, nil), ("{", nil),
+        ] as [(String, Bool?)] {
+            try Data(text.utf8).write(to: file)
+            XCTAssertEqual(YapperDesk.isVaultOn(savedIn: file), expected, text)
+        }
+        let gate = PeoplePrivacyGate(isScreenLocked: false, observing: false)
+        gate.authenticate = { $0(true) }
+        func isLocked(_ saved: Bool?) -> Bool { YapperDesk(gate: gate, savedVault: { saved }).host.isLockedOnDisk() }
+        XCTAssertFalse(isLocked(false))
+        XCTAssertTrue(isLocked(nil))
+        XCTAssertTrue(isLocked(true), "switched on outside the app, which has not heard of it")
+        gate.setVaultOn(true)
+        gate.unlock()
+        XCTAssertFalse(gate.isShut)
+        XCTAssertFalse(isLocked(true), "its owner has just opened it")
+    }
+
+    @MainActor
+    func testAnIPhoneThatCameWhileBusyIsToldWhenItIsOver() async throws {
+        let gate = PeoplePrivacyGate(isScreenLocked: false, observing: false), desk = desk(gate)
+        var busy = true
+        desk.isBusy = { busy }
+        let before = try XCTUnwrap(desk.host.stamp())
+        let isBusy = await desk.host.isBusy()
+        XCTAssertTrue(isBusy)
+        busy = false
+        for _ in 0..<1_500 where desk.host.stamp() == before { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertGreaterThan(try XCTUnwrap(desk.host.stamp()), before)
     }
 
     func testAQuestionGoesAwayWhenTheMacLocks() async throws {

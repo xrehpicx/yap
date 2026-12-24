@@ -225,6 +225,20 @@ public struct YapperBook: Codable, Equatable, Sendable, YapperSecret {
 
     // MARK: Another device of the same person
 
+    /// The same bytes for two books that say the same, in whatever order they came to it.
+    func canonical() throws -> Data {
+        var copy = self
+        copy.contacts = contacts.map { contact in
+            var contact = contact
+            contact.formerKeys.sort { $0.lexicographicallyPrecedes($1) }
+            return contact
+        }.sorted { $0.id < $1.id }
+        copy.teams.sort { $0.id.uuidString < $1.id.uuidString }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        return try encoder.encode(copy)
+    }
+
     /// Puts the two books together. Of what both have, the later is kept, and who was taken out of one
     /// since they were last changed is taken out of both.
     mutating func merge(_ other: YapperBook, you: Data?) {
@@ -236,7 +250,7 @@ public struct YapperBook: Codable, Equatable, Sendable, YapperSecret {
             guard known.card.discoveryKey == contact.card.discoveryKey else { continue }
             let later = contact.changedAt > known.changedAt ? contact : known
             var next = known
-            next.card = contact.card.revision > known.card.revision ? contact.card : known.card
+            next.card = YapperCard.later(known.card, contact.card)
             // Also down: somebody whose code turned out not to match is not verified by the other device.
             next.trust = later.trust
             next.addedAt = min(known.addedAt, contact.addedAt)

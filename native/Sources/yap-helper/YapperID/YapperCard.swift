@@ -110,6 +110,13 @@ public struct YapperCard: Equatable, Sendable {
         else { throw YapperID.Failure.notAuthentic }
     }
 
+    /// The one of two cards of one person that they mean. Edited on two devices at about the same time both
+    /// may have the same revision: any rule will do then, as long as both devices follow the same one.
+    static func later(_ a: YapperCard, _ b: YapperCard) -> YapperCard {
+        guard a.revision == b.revision else { return a.revision > b.revision ? a : b }
+        return a.data.lexicographicallyPrecedes(b.data) ? b : a
+    }
+
     /// Whether this is the card of the person who holds `root`.
     func isOf(_ root: YapperRoot) -> Bool {
         (try? root.identityPublicKey()) == identityKey && (try? root.discoveryPublicKey()) == discoveryKey

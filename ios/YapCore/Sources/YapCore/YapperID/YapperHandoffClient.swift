@@ -33,6 +33,8 @@ public struct YapperHandoffClient: Sendable {
 
     /// How long somebody has to get to the Mac.
     static let timeout: TimeInterval = 75
+    /// And the Mac by itself, when nobody is asked.
+    static let automaticTimeout: TimeInterval = 15
 
     private let client: YapMacParityClient
     private let vault: YapperVault
@@ -78,12 +80,14 @@ public struct YapperHandoffClient: Sendable {
             nonce: nonce, phoneKey: phoneKey, macKey: macKey, mac: mac)
     }
 
-    private func ask(_ operation: YapperHandoff.Operation, _ exchange: Exchange, envelope: YapperHandoff.Envelope? = nil)
-        async throws -> YapperHandoff.Answer
-    {
+    private func ask(
+        _ operation: YapperHandoff.Operation, _ exchange: Exchange, envelope: YapperHandoff.Envelope? = nil,
+        phone: YapperHandoff.Phone? = nil, timeout: TimeInterval? = nil
+    ) async throws -> YapperHandoff.Answer {
         do {
             return try await client.post(
-                .yapperID, YapperHandoff.Request(operation: operation, nonce: exchange.nonce, envelope: envelope), to: exchange.mac)
+                .yapperID, YapperHandoff.Request(operation: operation, nonce: exchange.nonce, envelope: envelope, phone: phone),
+                to: exchange.mac, timeout: timeout)
         } catch let failure as YapMacParityExtraFailure {
             switch failure {
             case .privacyLocked: throw YapperVault.Failure.locked
@@ -140,4 +144,79 @@ public struct YapperHandoffClient: Sendable {
 
     /// The person with the iPhone said yes too.
     public func accept(_ received: Received) throws { try vault.adopt(received.bundle) }
+
+    // MARK: With nobody asked
+
+    /// What came of `keepInStep`.
+    public enum Step: Equatable, Sendable {
+        /// Neither of the two is anybody.
+        case nobody
+        /// There was nothing to bring over.
+        case inStep
+        /// The same person on both, and what one of them did not know yet went over.
+        case merged
+        /// The Mac was nobody, and is who this iPhone is.
+        case macJoined
+        /// This iPhone was nobody, and is who the Mac is.
+        case phoneJoined
+        /// Two different people. Nothing was changed: somebody has to choose, by hand.
+        case differs(YapperCard)
+        /// The ID was deleted on one of the two, or that one still has the seed of another. Nothing was
+        /// changed: it comes back only when somebody says so.
+        case declined
+    }
+
+    /// Makes this iPhone and the Mac the same person when one of them is nobody, and brings them in step when
+    /// they already are. It never replaces anybody and never brings back an ID that was deleted.
+    ///
+    /// Nothing is asked of a person. That they own both was settled when they paired them, which is why it
+    /// goes over no other pairing than one that `begin` takes.
+    ///
+    /// - Parameter mayGo: asked before each step, besides the lock: whether this is still that Mac, and
+    ///   nothing is being recorded.
+    public func keepInStep(with mac: YapPairedMac, mayGo: @escaping @Sendable () async -> Bool = { true }) async throws -> Step {
+        func check() async throws { if await !mayGo() { throw CancellationError() } }
+        func exchange(_ operation: YapperHandoff.Operation, _ envelope: Bool) async throws -> YapperBundle {
+            let next = try begin(with: mac)
+            let sealed = envelope ? try YapperHandoff.seal(
+                vault.bundle(), .toMac, from: next.phoneKey, to: next.macKey, nonce: next.nonce) : nil
+            try await check()
+            let answer = try await ask(operation, next, envelope: sealed, timeout: Self.automaticTimeout)
+            guard let back = answer.envelope else { throw Failure.notAuthentic }
+            let bundle = try open(back, next)
+            try await check()
+            return bundle
+        }
+
+        let first = try begin(with: mac)
+        try await check()
+        let mine = try vault.standing()
+        let answer = try await ask(.status, first, phone: .init(card: mine.card), timeout: Self.automaticTimeout)
+        try await check()
+
+        switch (mine.card, answer.card) {
+        case (nil, nil):
+            return .nobody
+        case (let mine?, let theirs?) where mine.identityKey != theirs.identityKey:
+            return .differs(theirs)
+        case (_?, _?):
+            if let digest = mine.digest, digest == answer.standing?.digest { return .inStep }
+            // A Mac from before this knows `merge`, and asks nobody about it either.
+            try vault.merge(await exchange(answer.standing == nil ? .merge : .automatic, true))
+            return .merged
+        case (let mine?, nil):
+            guard let standing = answer.standing else { throw Failure.macTooOld }
+            guard !standing.wasErased, standing.forgottenID == nil || standing.forgottenID == mine.yapperID else { return .declined }
+            try vault.merge(await exchange(.automatic, true))
+            return .macJoined
+        case (nil, let theirs?):
+            guard answer.standing != nil else { throw Failure.macTooOld }
+            // Asked before the seed is sent for, and once more by the vault when it is here.
+            guard !mine.wasErased, mine.forgottenID == nil || mine.forgottenID == theirs.yapperID else { return .declined }
+            let bundle = try await exchange(.automatic, false)
+            guard bundle.card.identityKey == theirs.identityKey else { throw Failure.notAuthentic }
+            try vault.adoptIfNobody(bundle)
+            return .phoneJoined
+        }
+    }
 }

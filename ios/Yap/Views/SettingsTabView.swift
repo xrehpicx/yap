@@ -137,7 +137,7 @@ struct SettingsTabView: View {
         case .camera:
             YapCameraThemeSettingsView()
         case .yapperID:
-            YapYapperIDView(yapper: model.yapper)
+            YapYapperIDView(yapper: model.yapper, autoSync: model.yapperSync)
         }
     }
 

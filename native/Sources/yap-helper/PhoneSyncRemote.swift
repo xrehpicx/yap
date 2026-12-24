@@ -50,6 +50,9 @@ struct PhoneSyncRemoteStatus: Codable, Equatable, Sendable {
     /// `catchUpBullets` and passes over this.
     var catchUp: YapCatchUpDigest?
     var updatedAt: Double
+    /// Another number than last time: the iPhone is to look at the Yapper ID here
+    /// (`YapperHandoffHost.stamp`). It says nothing else. Left out when there is nothing to say.
+    var yapperStamp: Int?
 
     /// Writes `startedAt` and `recentLine` as `null` rather than leaving them out.
     func encode(to encoder: Encoder) throws {
@@ -66,6 +69,7 @@ struct PhoneSyncRemoteStatus: Codable, Equatable, Sendable {
         try c.encode(catchUpBullets, forKey: .catchUpBullets)
         try c.encodeIfPresent(vaultLocked ? nil : catchUp, forKey: .catchUp)
         try c.encode(updatedAt, forKey: .updatedAt)
+        try c.encodeIfPresent(yapperStamp, forKey: .yapperStamp)
     }
 }
 
@@ -502,7 +506,9 @@ extension PhoneSyncEngine {
         guard let includeCatchUp = PhoneSyncRemote.flag(query["includeCatchUp"]) else {
             return .error(400, "includeCatchUp must be true or false")
         }
-        return .json(200, await readRemote(window: window, depth: includeCatchUp ? .full : .live).status)
+        var status = await readRemote(window: window, depth: includeCatchUp ? .full : .live).status
+        if authenticate(request)?.canCarryYapperID == true { status.yapperStamp = host.yapperID?.stamp() }
+        return .json(200, status)
     }
 
     /// `POST /v1/remote/action` from a paired iPhone.

@@ -685,7 +685,7 @@ final class YapperIDTests: XCTestCase {
         try new.create(name: "Raj again")
         XCTAssertEqual(try new.snapshot().card?.yapperID, id)
         try new.erase()
-        XCTAssertEqual(try rig.secrets.accounts(), [])
+        XCTAssertEqual(try rig.secrets.accounts(), ["erased"], "that it was done on purpose, and nothing else")
         XCTAssertNil(rig.file.data)
         XCTAssertFalse(try rig.again().snapshot().hasForgottenIdentity)
     }
@@ -969,6 +969,462 @@ final class YapperIDTests: XCTestCase {
         let vault = Rig().vault
         try vault.create(name: "Me")
         XCTAssertThrowsError(try vault.merge(YapperBundle(seed: stranger.root.seedBytes, card: stranger.card, moves: [], book: YapperBook())))
+    }
+
+    // MARK: - In step, with nobody asked
+
+    private final class Heard: @unchecked Sendable {
+        private let lock = NSLock()
+        private var kept: [YapperHandoff.Request] = []
+        var onRequest: @Sendable (YapperHandoff.Operation) -> Void = { _ in }
+        var requests: [YapperHandoff.Request] { lock.withLock { kept } }
+        var operations: [YapperHandoff.Operation] { requests.map(\.operation) }
+        /// Whether a seed left the iPhone or was asked for.
+        var movedAnything: Bool { requests.contains { $0.operation != .status || $0.envelope != nil } }
+        func note(_ request: YapperHandoff.Request) {
+            lock.withLock { kept.append(request) }
+            onRequest(request.operation)
+        }
+    }
+
+    /// The Mac as `YapperHandoffEngine` answers, which is tested where it is.
+    /// - Parameter isOld: one from before this. It cannot read `auto`, and says nothing of how it stands.
+    private func automatic(_ pair: Pair, _ heard: Heard, isOld: Bool = false) -> YapperHandoffClient {
+        let phoneKey = YapSyncIdentity.key(in: pair.tokens).publicKey.rawRepresentation, macKey = pair.macKey, mac = pair.mac
+        let locked = pair.phone.locked
+        @Sendable func refusal(_ status: Int, _ code: String) -> YapHTTPResponse {
+            YapHTTPResponse(status: status, body: Data(#"{"error":"","code":"\#(code)"}"#.utf8))
+        }
+        return YapperHandoffClient(
+            transport: Wire { request in
+                let asked = try JSONDecoder().decode(YapperHandoff.Request.self, from: request.body)
+                heard.note(asked)
+                do {
+                    if asked.operation == .status {
+                        let standing = try mac.vault.standing()
+                        return YapHTTPResponse(status: 200, body: try JSONEncoder().encode(YapperHandoff.Answer(
+                            card: standing.card, standing: isOld ? nil : .init(
+                                digest: standing.digest, wasErased: standing.wasErased, forgottenID: standing.forgottenID))))
+                    }
+                    if isOld, asked.operation == .automatic { return refusal(400, "invalid") }
+                    if let envelope = asked.envelope {
+                        let bundle = try YapperHandoff.open(envelope, .toMac, with: macKey, from: phoneKey, nonce: asked.nonce)
+                        if asked.operation == .merge { try mac.vault.merge(bundle) } else { try mac.vault.adoptIfNobody(bundle) }
+                    }
+                    let envelope = try YapperHandoff.seal(mac.vault.bundle(), .toPhone, from: macKey, to: phoneKey, nonce: asked.nonce)
+                    return YapHTTPResponse(status: 200, body: try JSONEncoder().encode(YapperHandoff.Answer(envelope: envelope)))
+                } catch YapperVault.Failure.locked { return refusal(403, "privacy_locked") } catch YapperVault.Failure.erased {
+                    return refusal(410, "not_allowed")
+                } catch YapperVault.Failure.alreadyThere { return refusal(409, "not_allowed") }
+            },
+            versions: YapMacVersionCheck(gate: .lenient), vault: pair.phone.vault, tokens: pair.tokens, isPrivacyLocked: { locked.isOn })
+    }
+
+    private func assertOnePerson(_ pair: Pair, line: UInt = #line) throws {
+        let phone = try pair.phone.vault.standing(), mac = try pair.mac.vault.standing()
+        XCTAssertNotNil(phone.card, line: line)
+        XCTAssertEqual(phone.card, mac.card, line: line)
+        XCTAssertEqual(phone.digest, mac.digest, line: line)
+    }
+
+    func testAMacThatIsNobodyBecomesWhoTheIPhoneIs() async throws {
+        let pair = Pair(), heard = Heard(), client = automatic(pair, heard)
+        let nobody = try await client.keepInStep(with: pair.paired)
+        XCTAssertEqual(nobody, .nobody)
+        XCTAssertFalse(heard.movedAnything)
+
+        try pair.phone.vault.create(name: "Raj")
+        try pair.phone.vault.take(YapperShare(card: person("Maya").card), trust: .scannedInPerson)
+        let step = try await client.keepInStep(with: pair.paired)
+        XCTAssertEqual(step, .macJoined)
+        try assertOnePerson(pair)
+        let phone = try pair.phone.vault.snapshot(), mac = try pair.mac.vault.snapshot()
+        XCTAssertEqual(mac.book.contacts.map(\.name), ["Maya"])
+        // Each device has keys of its own.
+        XCTAssertEqual([phone.certificate?.kind, mac.certificate?.kind], [.iPhone, .mac])
+        XCTAssertNotEqual(phone.certificate?.signPublicKey, mac.certificate?.signPublicKey)
+        XCTAssertEqual(mac.share?.formerKeys, [], "it was nobody before")
+
+        // And then there is nothing to say, so no seed goes anywhere.
+        let sent = heard.requests.count
+        let again = try await client.keepInStep(with: pair.paired)
+        XCTAssertEqual(again, .inStep)
+        XCTAssertEqual(heard.requests.count, sent + 1)
+        XCTAssertEqual(heard.operations.last, .status)
+    }
+
+    func testAnIPhoneThatIsNobodyBecomesWhoTheMacIs() async throws {
+        let pair = Pair(), heard = Heard(), client = automatic(pair, heard)
+        try pair.mac.vault.create(name: "Raj")
+        try pair.mac.vault.take(YapperShare(card: person("Ben").card), trust: .addedViaLink)
+        // Somebody may have contacts before they have an ID.
+        try pair.phone.vault.take(YapperShare(card: person("Maya").card), trust: .scannedInPerson)
+        let step = try await client.keepInStep(with: pair.paired)
+        XCTAssertEqual(step, .phoneJoined)
+        XCTAssertEqual(try pair.phone.vault.snapshot().book.sorted.map(\.name), ["Ben", "Maya"])
+        let back = try await client.keepInStep(with: pair.paired)
+        XCTAssertEqual(back, .merged)
+        try assertOnePerson(pair)
+        XCTAssertEqual(try pair.mac.vault.snapshot().book.contacts.count, 2)
+        XCTAssertNotEqual(
+            try pair.phone.vault.snapshot().certificate?.signPublicKey, try pair.mac.vault.snapshot().certificate?.signPublicKey)
+    }
+
+    func testEditsContactsAndTeamsGoBothWays() async throws {
+        let pair = Pair(), client = automatic(pair, Heard())
+        try pair.phone.vault.create(name: "Raj")
+        _ = try await client.keepInStep(with: pair.paired)
+
+        try pair.phone.vault.edit(name: "Raj S", tagline: "Hi", color: 4, monogram: "R")
+        let maya = try pair.phone.vault.take(YapperShare(card: person("Maya").card), trust: .scannedInPerson).contact
+        _ = try pair.mac.vault.take(YapperShare(card: person("Ben").card), trust: .addedViaLink)
+        let first = try await client.keepInStep(with: pair.paired)
+        XCTAssertEqual(first, .merged)
+        try assertOnePerson(pair)
+        XCTAssertEqual(try pair.mac.vault.snapshot().card?.tagline, "Hi")
+        XCTAssertEqual(try pair.mac.vault.snapshot().book.sorted.map(\.name), ["Ben", "Maya"])
+
+        let later = Date(timeIntervalSince1970: 1_800_000_100)
+        _ = try pair.mac.vault.changeBook { try $0.saveTeam(name: "Band", members: [maya.id], now: later) }
+        try pair.mac.vault.edit(name: "Raj from the Mac", tagline: "", color: 1, monogram: "R")
+        let second = try await client.keepInStep(with: pair.paired)
+        XCTAssertEqual(second, .merged)
+        try assertOnePerson(pair)
+        XCTAssertEqual(try pair.phone.vault.snapshot().card?.name, "Raj from the Mac")
+        XCTAssertEqual(try pair.phone.vault.snapshot().book.teams.map(\.name), ["Band"])
+
+        // Somebody who was taken out does not come back.
+        try pair.phone.vault.changeBook { $0.remove(maya.id, now: later.addingTimeInterval(1)) }
+        _ = try await client.keepInStep(with: pair.paired)
+        try assertOnePerson(pair)
+        XCTAssertEqual(try pair.mac.vault.snapshot().book.contacts.map(\.name), ["Ben"])
+        let last = try await client.keepInStep(with: pair.paired)
+        XCTAssertEqual(last, .inStep)
+    }
+
+    /// The clock of a card has minutes: two edits in one of them have the same revision.
+    func testTwoEditsInTheSameMinuteEndAsOneCard() async throws {
+        let pair = Pair(), client = automatic(pair, Heard())
+        try pair.phone.vault.create(name: "Raj")
+        _ = try await client.keepInStep(with: pair.paired)
+        try pair.phone.vault.edit(name: "On the iPhone", tagline: "", color: 0, monogram: "R")
+        try pair.mac.vault.edit(name: "On the Mac", tagline: "", color: 0, monogram: "R")
+        XCTAssertEqual(try pair.phone.vault.snapshot().card?.revision, try pair.mac.vault.snapshot().card?.revision)
+        _ = try await client.keepInStep(with: pair.paired)
+        try assertOnePerson(pair)
+        let after = try await client.keepInStep(with: pair.paired)
+        XCTAssertEqual(after, .inStep)
+    }
+
+    func testTwoDifferentPeopleAreLeftAsTheyAre() async throws {
+        let pair = Pair(), heard = Heard(), client = automatic(pair, heard)
+        try pair.phone.vault.create(name: "Raj")
+        try pair.mac.vault.create(name: "Raj on Mac")
+        let before = (pair.phone.file.data, pair.mac.file.data), theirs = try XCTUnwrap(pair.mac.vault.snapshot().card)
+        let step = try await client.keepInStep(with: pair.paired)
+        XCTAssertEqual(step, .differs(theirs))
+        XCTAssertFalse(heard.movedAnything, "no seed goes to somebody else")
+        XCTAssertEqual(pair.phone.file.data, before.0)
+        XCTAssertEqual(pair.mac.file.data, before.1)
+        // The vault says no by itself as well, whoever asks it.
+        XCTAssertThrowsError(try pair.mac.vault.adoptIfNobody(pair.phone.vault.bundle())) {
+            XCTAssertEqual($0 as? YapperVault.Failure, .alreadyThere)
+        }
+    }
+
+    /// An ID that is made here while the Mac's is on its way is the one that stays.
+    func testAnIDMadeMeanwhileIsNotReplaced() async throws {
+        let pair = Pair(), heard = Heard(), client = automatic(pair, heard)
+        try pair.mac.vault.create(name: "Raj on Mac")
+        let vault = pair.phone.vault
+        heard.onRequest = { if $0 == .automatic { try? vault.create(name: "Made just now") } }
+        do {
+            _ = try await client.keepInStep(with: pair.paired)
+            XCTFail("replaced")
+        } catch { XCTAssertEqual(error as? YapperVault.Failure, .alreadyThere) }
+        XCTAssertEqual(try vault.snapshot().card?.name, "Made just now")
+    }
+
+    func testAnIDThatWasDeletedDoesNotComeBackByItself() async throws {
+        for erasedOnPhone in [true, false] {
+            let pair = Pair(), heard = Heard(), client = automatic(pair, heard)
+            try pair.phone.vault.create(name: "Raj")
+            _ = try await client.keepInStep(with: pair.paired)
+            let erased = erasedOnPhone ? pair.phone : pair.mac, seen = heard.requests.count
+            try erased.vault.erase()
+            XCTAssertEqual(try erased.secrets.accounts(), ["erased"], "the mark, and nothing of the ID")
+            XCTAssertTrue(try erased.vault.snapshot().wasErased)
+            XCTAssertFalse(try erased.vault.snapshot().hasForgottenIdentity)
+            XCTAssertFalse(erased.vault.isInUse)
+            let step = try await client.keepInStep(with: pair.paired)
+            XCTAssertEqual(step, .declined)
+            XCTAssertTrue(heard.requests.dropFirst(seen).allSatisfy { $0.operation == .status && $0.envelope == nil })
+            XCTAssertNil(try erased.vault.snapshot().card)
+            // Nor for a sender that does not look first, nor after Yap was started again.
+            let kept = erasedOnPhone ? pair.mac : pair.phone
+            XCTAssertThrowsError(try erased.again().adoptIfNobody(kept.vault.bundle())) {
+                XCTAssertEqual($0 as? YapperVault.Failure, .erased)
+            }
+            // Until its owner wants it back.
+            try erased.vault.takeBackErasure()
+            let back = try await client.keepInStep(with: pair.paired)
+            XCTAssertEqual(back, erasedOnPhone ? .phoneJoined : .macJoined)
+            try assertOnePerson(pair)
+        }
+    }
+
+    func testAnIDByHandEndsTheDeletion() throws {
+        let source = Rig(), made = Rig(), handed = Rig(), restored = Rig()
+        try source.vault.create(name: "Raj")
+        for rig in [made, handed, restored] {
+            try rig.vault.create(name: "Old")
+            try rig.vault.erase()
+        }
+        try made.vault.create(name: "New")
+        try handed.vault.adopt(source.vault.bundle())
+        try restored.vault.restore(kit: source.vault.recoveryKit(passphrase: "a long passphrase"), passphrase: "a long passphrase")
+        for rig in [made, handed, restored] {
+            XCTAssertFalse(try rig.secrets.accounts().contains("erased"))
+            XCTAssertFalse(try rig.vault.snapshot().wasErased)
+        }
+    }
+
+    /// Yap was deleted and installed again: the seed is still in the Keychain.
+    func testASeedFromAnEarlierInstallIsOnlyReplacedByItself() async throws {
+        let pair = Pair(), heard = Heard(), client = automatic(pair, heard)
+        try pair.phone.vault.create(name: "Raj")
+        _ = try await client.keepInStep(with: pair.paired)
+        pair.phone.file.data = nil
+        pair.phone.vault.releaseMemory()
+        XCTAssertTrue(try pair.phone.vault.snapshot().hasForgottenIdentity)
+        let same = try await client.keepInStep(with: pair.paired)
+        XCTAssertEqual(same, .phoneJoined, "the very same person")
+
+        let other = Pair(), asked = Heard()
+        try other.phone.vault.create(name: "Raj")
+        try other.mac.vault.create(name: "Somebody else")
+        other.phone.file.data = nil
+        other.phone.vault.releaseMemory()
+        let accounts = try other.phone.secrets.accounts()
+        let step = try await automatic(other, asked).keepInStep(with: other.paired)
+        XCTAssertEqual(step, .declined)
+        XCTAssertFalse(asked.movedAnything)
+        XCTAssertEqual(try other.phone.secrets.accounts(), accounts, "that seed is the only one there is")
+    }
+
+    func testLockedOnEitherSideNothingGoesOver() async throws {
+        for (phoneHasIt, locksPhone) in [(true, true), (true, false), (false, true), (false, false)] {
+            let pair = Pair(), heard = Heard(), client = automatic(pair, heard)
+            try (phoneHasIt ? pair.phone : pair.mac).vault.create(name: "Raj")
+            let empty = phoneHasIt ? pair.mac : pair.phone
+            pair.phone.vault.releaseMemory()
+            pair.mac.vault.releaseMemory()
+            (locksPhone ? pair.phone : pair.mac).locked.isOn = true
+            pair.phone.file.reads = 0
+            do {
+                _ = try await client.keepInStep(with: pair.paired)
+                XCTFail("locked")
+            } catch {
+                if locksPhone { XCTAssertEqual(error as? YapperVault.Failure, .locked) } else {
+                    XCTAssertEqual(error as? YapperHandoffClient.Failure, .macLocked)
+                }
+            }
+            XCTAssertFalse(heard.movedAnything)
+            if locksPhone {
+                XCTAssertEqual(heard.requests.count, 0)
+                XCTAssertEqual(pair.phone.file.reads, 0)
+            }
+            XCTAssertNil(empty.file.data)
+            XCTAssertEqual(try empty.secrets.accounts(), [])
+        }
+        // It comes on while the Mac's ID is on its way.
+        let pair = Pair(), heard = Heard(), locked = pair.phone.locked
+        try pair.mac.vault.create(name: "Raj")
+        heard.onRequest = { if $0 == .automatic { locked.isOn = true } }
+        do {
+            _ = try await automatic(pair, heard).keepInStep(with: pair.paired)
+            XCTFail("locked meanwhile")
+        } catch { XCTAssertEqual(error as? YapperVault.Failure, .locked) }
+        XCTAssertNil(pair.phone.file.data)
+        XCTAssertEqual(try pair.phone.secrets.accounts(), [])
+    }
+
+    func testAnOldPairingIsAskedNothing() async throws {
+        let pair = Pair(), heard = Heard()
+        try pair.phone.vault.create(name: "Raj")
+        do {
+            _ = try await automatic(pair, heard).keepInStep(with: YapPairedMac(macName: "Old", token: "secret", lastHost: "10.0.0.3"))
+            XCTFail("in the clear")
+        } catch { XCTAssertEqual(error as? YapperHandoffClient.Failure, .needsNewPairing) }
+        XCTAssertEqual(heard.requests.count, 0)
+    }
+
+    /// One that cannot read `auto` is never sent it, and one that is the same person already is kept in step
+    /// with what it does know.
+    func testAMacFromBeforeThisIsStillKeptInStep() async throws {
+        let pair = Pair(), heard = Heard(), client = automatic(pair, heard, isOld: true)
+        try pair.phone.vault.create(name: "Raj")
+        do {
+            _ = try await client.keepInStep(with: pair.paired)
+            XCTFail("it would have to ask somebody")
+        } catch { XCTAssertEqual(error as? YapperHandoffClient.Failure, .macTooOld) }
+        XCTAssertFalse(heard.movedAnything)
+        try pair.mac.vault.adopt(pair.phone.vault.bundle())
+        try pair.mac.vault.take(YapperShare(card: person("Ben").card), trust: .addedViaLink)
+        let step = try await client.keepInStep(with: pair.paired)
+        XCTAssertEqual(step, .merged)
+        XCTAssertFalse(heard.operations.contains(.automatic))
+        try assertOnePerson(pair)
+    }
+
+    func testWhatIsSaidIsReadByBothOldAndNew() throws {
+        // As an older Yap wrote them.
+        let nonce = Data(count: 16).base64EncodedString()
+        let request = try JSONDecoder().decode(
+            YapperHandoff.Request.self, from: Data(#"{"operation":"merge","nonce":"\#(nonce)"}"#.utf8))
+        XCTAssertEqual(request.operation, .merge)
+        XCTAssertNil(request.phone)
+        XCTAssertNil(try JSONDecoder().decode(YapperHandoff.Answer.self, from: Data("{}".utf8)).standing)
+        // And as an older one gets them: nothing new in what it knows.
+        let old = String(decoding: try JSONEncoder().encode(YapperHandoff.Request(operation: .fetch, nonce: Data(count: 16))), as: UTF8.self)
+        XCTAssertFalse(old.contains("phone"))
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(YapperHandoff.Answer()), as: UTF8.self).contains("standing"))
+        XCTAssertEqual(YapperHandoff.Operation.automatic.rawValue, "auto")
+    }
+
+    @MainActor
+    private func eventually(_ what: String, line: UInt = #line, _ isSo: () throws -> Bool) async rethrows {
+        for _ in 0..<1_000 {
+            if try isSo() { return }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTFail(what, line: line)
+    }
+
+    @MainActor
+    func testThePageFollowsByItself() async throws {
+        let pair = Pair(), heard = Heard(), busy = Flag(), model = YapperModel(vault: pair.phone.vault)
+        try pair.mac.vault.create(name: "Raj")
+        let sync = YapperAutoSync(model: model, client: automatic(pair, heard), delay: 0.01)
+        sync.macs = { [pair.paired] }
+        sync.isBusy = { busy.isOn }
+        await sync.run()
+        XCTAssertEqual(heard.requests.count, 0, "locked until the app has said otherwise")
+
+        busy.isOn = true
+        model.setLocked(false)
+        await sync.run()
+        XCTAssertEqual(heard.requests.count, 0, "nothing while somebody is dictating")
+        busy.isOn = false
+
+        // A page that is open shows it with nobody doing anything on it: the lock going off is enough.
+        model.setLocked(true)
+        model.setLocked(false)
+        try await eventually("the Mac's ID") { model.snapshot.card?.name == "Raj" }
+        await sync.run()
+        XCTAssertEqual(sync.status, .idle)
+
+        // An edit goes over by itself, and so does a card that was let in.
+        XCTAssertNotNil(model.attempt { try $0.edit(name: "Raj S", tagline: "", color: 0, monogram: "R") })
+        try await eventually("the edit") { try pair.mac.vault.snapshot().card?.name == "Raj S" }
+        model.open(YapperShare(card: try person("Ben").card).link)
+        model.answer(true)
+        try await eventually("the contact") { try pair.mac.vault.snapshot().book.contacts.map(\.name) == ["Ben"] }
+
+        // What changed on the Mac comes when its stamp is another one. The first only says where it stands.
+        await sync.run()
+        sync.note(stamps: [pair.paired.id: 7])
+        try pair.mac.vault.edit(name: "From the Mac", tagline: "", color: 0, monogram: "R")
+        sync.note(stamps: [pair.paired.id: 8])
+        try await eventually("the Mac's edit") { model.snapshot.card?.name == "From the Mac" }
+
+        pair.phone.locked.isOn = true
+        model.setLocked(true)
+        let asked = heard.requests.count
+        sync.request(always: true)
+        await sync.run()
+        XCTAssertEqual(heard.requests.count, asked)
+        XCTAssertNil(model.snapshot.card)
+    }
+
+    @MainActor
+    func testADifferentIDIsShownAndGoesWithTheLock() async throws {
+        let pair = Pair(), model = YapperModel(vault: pair.phone.vault)
+        try pair.mac.vault.create(name: "Raj on Mac")
+        try pair.phone.vault.create(name: "Raj")
+        let theirs = try XCTUnwrap(pair.mac.vault.snapshot().card)
+        let sync = YapperAutoSync(model: model, client: automatic(pair, Heard()), delay: 60)
+        sync.macs = { [pair.paired] }
+        sync.isBusy = { false }
+        model.setLocked(false)
+        await sync.run()
+        XCTAssertEqual(sync.status, .differs(theirs, mac: "Studio"))
+        XCTAssertEqual(try pair.phone.vault.snapshot().card?.name, "Raj")
+        model.setLocked(true)
+        XCTAssertEqual(sync.status, .idle, "in the same turn")
+        // Nor with another Mac, or none.
+        model.setLocked(false)
+        sync.macs = { [] }
+        await sync.run()
+        XCTAssertEqual(sync.status, .idle)
+    }
+
+    /// Two Macs: what one of them has gets to the other by way of the iPhone, and one that is away keeps
+    /// nobody waiting and is asked again once it is back.
+    @MainActor
+    func testEveryPairedMacIsKeptInStepAndOneThatWasAwayCatchesUp() async throws {
+        let first = Pair(), second = Pair(), heard = Heard(), away = Flag(), model = YapperModel(vault: first.phone.vault)
+        second.paired = {
+            var mac = YapPairedMac(macName: "MacBook", token: "other", lastHost: "10.0.0.9")
+            mac.noteSealedPairing(key: second.macKey.publicKey.rawRepresentation)
+            return mac
+        }()
+        let phoneKey = YapSyncIdentity.key(in: first.tokens).publicKey.rawRepresentation
+        let macs = ["10.0.0.2": (first.mac.vault, first.macKey), "10.0.0.9": (second.mac.vault, second.macKey)]
+        struct Two: YapSyncTransport {
+            let answer: @Sendable (YapHTTPRequest, String) throws -> YapHTTPResponse
+            func send(_ request: YapHTTPRequest, to endpoint: YapSyncEndpoint, timeout: TimeInterval) async throws -> YapHTTPResponse {
+                try answer(request, endpoint.name)
+            }
+        }
+        let client = YapperHandoffClient(
+            transport: Two { request, host in
+                if host == "10.0.0.9", away.isOn { throw YapPeerSyncError.unreachable("") }
+                let (vault, key) = macs[host]!, asked = try JSONDecoder().decode(YapperHandoff.Request.self, from: request.body)
+                heard.note(asked)
+                if asked.operation == .status {
+                    let standing = try vault.standing()
+                    return YapHTTPResponse(status: 200, body: try JSONEncoder().encode(YapperHandoff.Answer(
+                        card: standing.card, standing: .init(digest: standing.digest, wasErased: standing.wasErased))))
+                }
+                if let envelope = asked.envelope {
+                    try vault.adoptIfNobody(YapperHandoff.open(envelope, .toMac, with: key, from: phoneKey, nonce: asked.nonce))
+                }
+                let back = try YapperHandoff.seal(vault.bundle(), .toPhone, from: key, to: phoneKey, nonce: asked.nonce)
+                return YapHTTPResponse(status: 200, body: try JSONEncoder().encode(YapperHandoff.Answer(envelope: back)))
+            },
+            versions: YapMacVersionCheck(gate: .lenient), vault: first.phone.vault, tokens: first.tokens, isPrivacyLocked: { false })
+        try first.mac.vault.create(name: "Raj")
+        let sync = YapperAutoSync(model: model, client: client, delay: 0.01)
+        sync.macs = { [first.paired, second.paired] }
+        sync.isBusy = { false }
+        model.setLocked(false)
+        await sync.run()
+        XCTAssertEqual(try second.mac.vault.standing().digest, try first.mac.vault.standing().digest)
+        XCTAssertEqual(try second.mac.vault.snapshot().card?.name, "Raj")
+
+        try second.mac.vault.take(YapperShare(card: person("Ben").card), trust: .addedViaLink)
+        await sync.run()
+        XCTAssertEqual(try first.mac.vault.snapshot().book.contacts.map(\.name), ["Ben"], "in the same go")
+
+        away.isOn = true
+        try first.mac.vault.edit(name: "Raj S", tagline: "", color: 0, monogram: "R")
+        await sync.run()
+        XCTAssertEqual(try second.mac.vault.snapshot().card?.name, "Raj")
+        XCTAssertEqual(sync.status, .idle, "nothing is said of it")
+        away.isOn = false
+        sync.note(stamps: [second.paired.id: 1])
+        try await eventually("back in reach") { try second.mac.vault.snapshot().card?.name == "Raj S" }
     }
 
     // MARK: - On disk, and people

@@ -87,6 +87,9 @@ final class YapSyncManager: ObservableObject {
     /// People & Voices, which has the voices and takes them in: called with the Primary Sync Mac and
     /// the way to it, and with whether it still is that Mac.
     var onVoicesDue: ((YapPairedMac, YapMacParityClient, @escaping @MainActor () -> Bool) async -> Void)?
+    /// My Yapper ID: called after each sync with the Primary Sync Mac that worked, and the moment any Mac is
+    /// paired, or paired again. That does not wait for the sync, which may be a long one.
+    var onYapperIDDue: (() -> Void)?
     /// Called with the Macs that are no longer paired.
     var onUnpaired: ((Set<UUID>) -> Void)?
     /// Whether automatic sync is switched on in Settings.
@@ -439,6 +442,7 @@ final class YapSyncManager: ObservableObject {
         }
 
         lastComputeCheckAt = Date()
+        onYapperIDDue?()
         if becomesPrimary {
             await syncNow(full: true)
         }
@@ -877,6 +881,7 @@ final class YapSyncManager: ObservableObject {
                 guard let self, self.isPrimary(pairing) else { return }
                 await self.syncVoices()
             }
+            onYapperIDDue?()
             // So do this iPhone's resource samples, to the address that just answered.
             Task { @MainActor [weak self] in
                 // Another Mac's address by now, if there is another Mac.

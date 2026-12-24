@@ -12,7 +12,9 @@ final class PeoplePrivacyGate: ObservableObject {
     @Published private(set) var isShut: Bool
     private(set) var isScreenLocked: Bool
     private(set) var isUserAway = false
-    private(set) var isVaultOn = false
+    private(set) var isVaultOn = false { didSet { vaultSwitch.set(isVaultOn) } }
+    /// The same, for any thread.
+    let vaultSwitch = PhoneSyncLiveFlag(false)
     private var isUnlocked = false
     private var watchers: [(Bool) -> Void] = []
     private var tokens: [(NotificationCenter, NSObjectProtocol)] = []

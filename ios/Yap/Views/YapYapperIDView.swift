@@ -7,9 +7,10 @@ struct YapYapperIDView: View {
     @EnvironmentObject private var model: YapAppModel
     @EnvironmentObject private var sync: YapSyncManager
     @ObservedObject var yapper: YapperModel
+    @ObservedObject var autoSync: YapperAutoSync
 
     private enum Sheet: String, Identifiable {
-        case edit, kit, restore, mac, team
+        case edit, kit, restore, mac, pair, team
         var id: String { rawValue }
     }
 
@@ -27,6 +28,7 @@ struct YapYapperIDView: View {
             } else {
                 Form {
                     messages
+                    conflict
                     if let card = snapshot.card, let share = snapshot.share {
                         mine(card, share)
                         contacts
@@ -46,6 +48,7 @@ struct YapYapperIDView: View {
             // Asked again: when the lock went off, saving that may have taken a second try.
             model.setYapperLocked(model.settings.privacyLockEnabled)
             yapper.reload()
+            autoSync.request()
         }
         .onChange(of: yapper.isLocked) { _, locked in
             guard locked else { return }
@@ -54,12 +57,14 @@ struct YapYapperIDView: View {
             isErasing = false
             name = ""
         }
-        .sheet(item: $sheet) { sheet in
+        .sheet(item: $sheet, onDismiss: { autoSync.request() }) { sheet in
             switch sheet {
             case .edit: YapYapperEditView(yapper: yapper)
             case .kit: YapYapperKitView(yapper: yapper)
             case .restore: YapYapperRestoreView(yapper: yapper, isLocked: { model.yapperLock.isLocked })
             case .mac: YapYapperHandoffView(yapper: yapper, macs: handoffMacs, isLocked: model.yapperLock)
+            // It syncs the ID as soon as the Mac is paired: nothing else has to be opened.
+            case .pair: PairMacSheet().environmentObject(sync)
             case .team: YapYapperTeamView(yapper: yapper, team: nil)
             }
         }
@@ -70,6 +75,36 @@ struct YapYapperIDView: View {
     }
 
     private var handoffMacs: [YapPairedMac] { sync.pairedMacs.filter(YapperHandoffClient.canHandOff) }
+    /// A Mac that was paired before pairings were encrypted from the start, the primary before any other. An
+    /// ID never goes over one of those.
+    private var oldPairing: YapPairedMac? {
+        let old = sync.pairedMacs.filter { !YapperHandoffClient.canHandOff(to: $0) }
+        return old.first(where: \.isPrimarySync) ?? old.first
+    }
+
+    /// Said, and not left out: with the button simply gone nobody can tell why.
+    @ViewBuilder private var pairAgain: some View {
+        if let mac = oldPairing {
+            Section {
+                Button("Pair \(mac.macName) Again…") { sheet = .pair }.accessibilityIdentifier("yapper_pair_again")
+            } footer: {
+                Text("This pairing is from before Yap could sync your Yapper ID encrypted. Pair once more, and your ID, contacts and teams stay the same on both by themselves.")
+            }
+        }
+    }
+
+    @ViewBuilder private var conflict: some View {
+        if case .differs(let theirs, let mac) = autoSync.status, theirs.identityKey != snapshot.card?.identityKey {
+            Section {
+                YapYapperContactLine(card: theirs)
+                Button("Choose Which to Keep…") { sheet = .mac }.accessibilityIdentifier("yapper_conflict_choose")
+            } header: {
+                Text("\(mac) Has a Different ID")
+            } footer: {
+                Text("Nothing was changed. You approve it on your Mac before either one is replaced.")
+            }
+        }
+    }
 
     @ViewBuilder private var messages: some View {
         if let problem = yapper.problem {
@@ -102,11 +137,23 @@ struct YapYapperIDView: View {
                     ? "This iPhone still has the ID you had before. It is used again."
                     : "A card you hand to people you meet. No account and no server: it is made on this iPhone and stays with you.")
             }
+            pairAgain
             Section {
+                if autoSync.status == .asking {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("Looking on your Mac…").foregroundStyle(.secondary)
+                    }
+                    .accessibilityIdentifier("yapper_looking")
+                }
                 if !handoffMacs.isEmpty {
                     Button("Use the One on My Mac…") { sheet = .mac }.accessibilityIdentifier("yapper_from_mac")
                 }
                 Button("Restore from a Recovery Kit…") { sheet = .restore }.accessibilityIdentifier("yapper_restore")
+            } footer: {
+                if snapshot.wasErased, !handoffMacs.isEmpty {
+                    Text("You deleted your ID on this iPhone, so the one on your Mac doesn’t come back by itself.")
+                }
             }
         }
     }
@@ -210,7 +257,8 @@ struct YapYapperIDView: View {
 
     // MARK: Not losing it
 
-    private var safekeeping: some View {
+    @ViewBuilder private var safekeeping: some View {
+        pairAgain
         Section {
             Button("Make a Recovery Kit…") { sheet = .kit }.accessibilityIdentifier("yapper_kit")
             if !handoffMacs.isEmpty {
@@ -222,7 +270,7 @@ struct YapYapperIDView: View {
                 .confirmationDialog("Delete Your Yapper ID?", isPresented: $isErasing, titleVisibility: .visible) {
                     Button("Delete ID, Contacts & Teams", role: .destructive) { yapper.attempt { try $0.erase() } }
                 } message: {
-                    Text("It is deleted from this iPhone. Without a recovery kit or your Mac nobody can bring it back, and your contacts have to add you again.")
+                    Text("It is deleted from this iPhone only. Without a recovery kit or your Mac nobody can bring it back, and your contacts have to add you again.")
                 }
         } header: {
             Text("Keep It Safe")

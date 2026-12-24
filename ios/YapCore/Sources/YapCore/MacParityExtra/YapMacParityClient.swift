@@ -213,14 +213,17 @@ public struct YapMacParityClient: Sendable {
 
     /// Sends `body` to `mac` and reads the answer. Throws a `YapMacParityExtraFailure`, or
     /// `CancellationError`.
+    ///
+    /// - Parameter timeout: less than the endpoint's own, when nobody at the Mac is waited for.
     func post<Body: Encodable, Answer: Decodable>(
-        _ endpoint: YapMacParityEndpoint, _ body: Body, to mac: YapPairedMac, as type: Answer.Type = Answer.self
+        _ endpoint: YapMacParityEndpoint, _ body: Body, to mac: YapPairedMac, timeout: TimeInterval? = nil,
+        as type: Answer.Type = Answer.self
     ) async throws -> Answer {
         try requireUnlocked()
         guard !mac.token.isEmpty else { throw YapMacParityExtraFailure.unauthorized }
         guard !endpoint.needsCompute || mac.computeEnabled else { throw YapMacParityExtraFailure.disabled }
         let response = try await exchange(
-            try Self.request(endpoint, token: mac.token, body: body), with: mac, timeout: endpoint.timeout)
+            try Self.request(endpoint, token: mac.token, body: body), with: mac, timeout: timeout ?? endpoint.timeout)
         try requireUnlocked()
         if let failure = YapMacParityExtraFailure(status: response.status, body: response.body) { throw failure }
         guard response.body.count <= Self.maxAnswerBytes,

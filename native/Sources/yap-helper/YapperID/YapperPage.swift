@@ -8,6 +8,8 @@ struct YapperPage: View {
     @ObservedObject var store: AppStore
     @ObservedObject var desk: YapperDesk
     @ObservedObject var yapper: YapperModel
+    /// Which iPhones are paired, and how.
+    @ObservedObject var phoneSync: PhoneSyncModel
     let people: [QuickSortDesk.Person]
     let onBack: () -> Void
 
@@ -40,6 +42,7 @@ struct YapperPage: View {
                 if let contact = openContactId.flatMap({ snapshot.book.contact($0) }) {
                     YapperContactPage(store: store, yapper: yapper, contact: contact, people: people) { openContactId = nil }
                 } else if let card = snapshot.card, let share = snapshot.share {
+                    if let phone = desk.other(among: phoneSync.snapshot.devices), let theirs = phone.card { conflict(phone.name, theirs) }
                     mine(card, share)
                     contacts
                     teams
@@ -55,7 +58,10 @@ struct YapperPage: View {
             .frame(maxWidth: 720)
             .frame(maxWidth: .infinity)
         }
-        .onAppear { yapper.reload() }
+        .onAppear {
+            yapper.reload()
+            desk.ask()
+        }
         .sheet(item: $sheet) { sheet in
             switch sheet {
             case .edit: YapperEditSheet(yapper: yapper)
@@ -82,7 +88,41 @@ struct YapperPage: View {
                     Button("Create My Yapper ID", action: create).buttonStyle(MatteButtonStyle(prominent: true))
                 }
                 Button("Restore from a Recovery Kit…") { sheet = .restore }.buttonStyle(QuietButtonStyle()).font(.system(size: 11.5))
-                PeopleNote(symbol: "iphone", text: "Have one on your iPhone? There, open Settings → My Yapper ID → Use on My Mac.")
+                phoneNote
+            }
+        }
+    }
+
+    @ViewBuilder private var phoneNote: some View {
+        let phones = phoneSync.snapshot
+        let note = YapperPhoneNote.of(phones.devices, isRunning: phones.isRunning, phones: desk.phones, snapshot: snapshot)
+        HStack(spacing: 8) {
+            if case .coming = note { ProgressView().controlSize(.small) }
+            PeopleNote(symbol: "iphone", text: note?.text ?? "Have one on your iPhone? Pair it with this Mac, and your ID comes here by itself.")
+            Spacer(minLength: 4)
+            switch note {
+            case nil: Button("Pair iPhone…", action: openPairing).buttonStyle(MatteButtonStyle())
+            case .pairAgain: Button("Pair Again…", action: openPairing).buttonStyle(MatteButtonStyle())
+            case .deleted: Button("Sync from iPhone") { desk.useThePhones() }.buttonStyle(MatteButtonStyle())
+            default: EmptyView()
+            }
+        }
+    }
+
+    /// Settings → iPhone & Nearby, where the code to type into the iPhone is shown.
+    private func openPairing() {
+        store.selectedSettingsCategory = .devices
+        store.selectedTab = .settings
+    }
+
+    /// Chosen on the iPhone, which is the one that can ask, and confirmed here with the same four digits.
+    private func conflict(_ name: String, _ theirs: YapperCard) -> some View {
+        PeopleCard {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("\(name) Has a Different ID").font(.system(size: 12.5, weight: .semibold)).accessibilityAddTraits(.isHeader)
+                YapperCardLine(card: theirs, detail: "On \(name)")
+                Text("Nothing was changed. To choose the one to keep, open Settings → My Yapper ID on \(name). This Mac asks you before anything is replaced.")
+                    .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -237,12 +277,21 @@ struct YapperPage: View {
                     Spacer()
                     Button("Delete…") { isErasing = true }.buttonStyle(QuietButtonStyle()).font(.system(size: 11.5))
                 }
+                let phones = phoneSync.snapshot
+                if let note = YapperPhoneNote.of(phones.devices, isRunning: phones.isRunning, phones: [:], snapshot: snapshot),
+                   case .pairAgain = note {
+                    HStack(spacing: 8) {
+                        PeopleNote(symbol: "iphone", text: note.text)
+                        Spacer(minLength: 4)
+                        Button("Pair Again…", action: openPairing).buttonStyle(MatteButtonStyle())
+                    }
+                }
             }
         }
         .confirmationDialog("Delete Your Yapper ID?", isPresented: $isErasing) {
             Button("Delete ID, Contacts & Teams", role: .destructive) { yapper.attempt { try $0.erase() } }
         } message: {
-            Text("It is deleted from this Mac. Without a recovery kit or your iPhone nobody can bring it back.")
+            Text("It is deleted from this Mac only. Without a recovery kit or your iPhone nobody can bring it back.")
         }
     }
 }

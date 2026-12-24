@@ -99,6 +99,9 @@ public struct YapRemoteMacStatus: Codable, Equatable, Sendable {
     }
     /// The Mac's clock when it answered, in seconds since 1970.
     public var updatedAt: Double
+    /// Another number than last time: there is something about the Yapper ID on that Mac to ask it for.
+    /// Read from its answer, and not kept with the status.
+    public private(set) var yapperStamp: Int?
 
     public init(
         macId: String = "",
@@ -161,6 +164,7 @@ public struct YapRemoteMacStatus: Codable, Equatable, Sendable {
             catchUp: readsWords ? (try? c.decodeIfPresent(YapCatchUpDigest.self, forKey: .catchUp)) : nil,
             updatedAt: (try? c.decodeIfPresent(Double.self, forKey: .updatedAt)) ?? 0
         )
+        yapperStamp = try? c.decodeIfPresent(Int.self, forKey: .yapperStamp)
     }
 
     /// Under `privacyLockedUserInfoKey` the words are left out and the status is written
@@ -189,7 +193,7 @@ public struct YapRemoteMacStatus: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case macId, macName, mode, isPaused, startedAt, markCount, vaultLocked, privacyRedacted, recentLine
-        case catchUpWindowMinutes, catchUpBullets, catchUp, updatedAt
+        case catchUpWindowMinutes, catchUpBullets, catchUp, updatedAt, yapperStamp
     }
 
     // MARK: Privacy Lock

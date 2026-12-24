@@ -525,6 +525,8 @@ final class YapAppModel: ObservableObject {
     /// My Yapper ID, and the lock it asks from any thread.
     let yapper: YapperModel
     let yapperLock: YapYapperLock
+    /// Keeps it the same on the paired Macs.
+    let yapperSync: YapperAutoSync
     /// Chats with devices nearby. Nil unless Yap was started to rehearse them.
     private(set) lazy var mesh = YapMeshService.rehearsal(store: store, lock: yapperLock, yapper: yapper, ghost: ghost)
     /// The meetings a title is being worked out for.
@@ -573,7 +575,9 @@ final class YapAppModel: ObservableObject {
         self.people = people
         let yapperLock = YapYapperLock(store: store)
         self.yapperLock = yapperLock
-        self.yapper = .app(lock: yapperLock)
+        let yapper = YapperModel.app(lock: yapperLock)
+        self.yapper = yapper
+        self.yapperSync = .app(yapper, lock: yapperLock)
         self.search = YapGlobalSearchModel(store: store)
         let sync = YapSyncManager(store: store, versions: .standard)
         sync.journal = people.journal
@@ -705,6 +709,7 @@ final class YapAppModel: ObservableObject {
         // Or their name would go on being put to what is said in Ambient Listening.
         people.onVoicesForgotten = { [weak self] in self?.forgetAmbientVoices() }
         people.onVoicesChanged = { [weak self] asked in self?.sync.requestVoiceSync(always: asked) }
+        setupYapperSync()
         sync.onVoicesDue = { [weak people] mac, client, isCurrent in
             await people?.syncVoices(with: mac, over: client, isCurrent: isCurrent)
         }

@@ -36,7 +36,7 @@ struct PeopleHubView: View {
                 QuickSortView(model: model)
             } else if showsYapper {
                 YapperPage(
-                    store: store, desk: store.yapper, yapper: store.yapper.model,
+                    store: store, desk: store.yapper, yapper: store.yapper.model, phoneSync: store.phoneSync,
                     people: model.contents.people) { showsYapper = false }
             } else if let person = openPerson {
                 PersonPage(store: store, model: model, person: person) { openPersonId = nil }

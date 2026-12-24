@@ -197,6 +197,8 @@ final class YapRemoteMacSessionService {
     var onChange: (() -> Void)?
     /// Called after a round in which at least one Mac answered: it is in reach right now.
     var onRoundAnswered: (() -> Void)?
+    /// Called with what the Macs of a round said of the Yapper ID on them.
+    var onYapperStamps: (([UUID: Int]) -> Void)?
 
     /// The paired Macs with their tokens, and the order they are asked in.
     var pairedMacs: () -> [YapPairedMac] = { [] }
@@ -357,6 +359,7 @@ final class YapRemoteMacSessionService {
         if answered {
             onRoundAnswered?()
         }
+        if !result.yapperStamps.isEmpty { onYapperStamps?(result.yapperStamps) }
         if result.preferenceChanged {
             store.saveRemoteLiveMirrorPreference(mergingDismissals(from: result.preference))
         }
