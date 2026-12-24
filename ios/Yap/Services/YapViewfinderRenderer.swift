@@ -4,6 +4,7 @@ import Metal
 import QuartzCore
 import SwiftUI
 import UIKit
+import YapVision
 
 // The viewfinder's picture is the system's, and no table can be put on it. While something has to be
 // (`YapViewfinderStage`), the same frames are drawn once more over it. There is nothing of this at any
@@ -13,6 +14,12 @@ import UIKit
 protocol YapViewfinderStage: Sendable {
     /// On the renderer's queue. The frame is as the sensor lies, and not upright.
     func draw(_ frame: CIImage) -> CIImage
+    /// How long to wait between two frames. 0 is as they come.
+    var interval: TimeInterval { get }
+}
+
+extension YapViewfinderStage {
+    var interval: TimeInterval { 0 }
 }
 
 /// Draws one frame at a time into a layer. What comes meanwhile is left out.
@@ -35,6 +42,7 @@ final class YapViewfinderRenderer: @unchecked Sendable {
     private var placement: Placement?
     private var isDrawing = false
     private var isOver = false
+    private var lastDrawn: TimeInterval = 0
 
     init?(layer: CAMetalLayer, stage: YapViewfinderStage) {
         guard let device = MTLCreateSystemDefaultDevice(), let commands = device.makeCommandQueue() else { return nil }
@@ -67,7 +75,10 @@ final class YapViewfinderRenderer: @unchecked Sendable {
     func see(_ sample: CMSampleBuffer) {
         guard let frame = CMSampleBufferGetImageBuffer(sample) else { return }
         let job = lock.withLock { () -> (YapViewfinderStage, Placement)? in
-            guard !isOver, !isDrawing, let placement else { return nil }
+            let now = ProcessInfo.processInfo.systemUptime
+            // Frames do not come evenly: one that is nearly due is due.
+            guard !isOver, !isDrawing, let placement, now - lastDrawn >= stage.interval * 0.9 else { return nil }
+            lastDrawn = now
             isDrawing = true
             return (stage, placement)
         }
@@ -95,13 +106,7 @@ final class YapViewfinderRenderer: @unchecked Sendable {
 
     /// Upright, and as large as it takes to fill the layer, with the middle in the middle.
     private func placed(_ picture: CIImage, _ placement: Placement, in size: CGSize) -> CIImage {
-        var image = picture
-        switch (Int(placement.angle.rounded()) % 360 + 360) % 360 {
-        case 90: image = image.oriented(.right)
-        case 180: image = image.oriented(.down)
-        case 270: image = image.oriented(.left)
-        default: break
-        }
+        var image = picture.yapTurned(clockwise: placement.angle)
         if placement.isMirrored { image = image.oriented(.upMirrored) }
         let from = image.extent
         guard from.width > 0, from.height > 0 else { return image }
