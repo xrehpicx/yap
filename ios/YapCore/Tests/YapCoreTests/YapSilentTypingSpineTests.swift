@@ -389,10 +389,11 @@ final class YapSilentTypingSpineTests: XCTestCase {
         let expected = [
             "silent & fast typing": "silent", "shorthand": "silent.expand", "discreet": "silent", "can't talk": "silent", "dropped vowels": "silent.telegraph",
             "txt": "silent.telegraph", "back tap": "silent.backbeat", "knock": "silent.backbeat", "stance pad": "silent.replyPad",
-            "reply dial": "silent.replyPad", "gist": "silent.gist", "blind burst": "silent.burst", "whisper": "silent.murmur",
+            "reply dial": "silent.replyPad", "gist": "silent.gist", "blind burst": "silent.burst", "inhale whisper": "silent.murmurInhale",
             "pocket drafts": "silent.pocket", "eye tracking": "silent.glance"
         ]
         for (query, id) in expected { XCTAssertEqual(shown.search(query: query).first?.id, id, query) }
+        XCTAssertTrue(shown.search(query: "whisper").contains(where: { $0.id == "silent.murmur" }), "whisper")
         XCTAssertEqual(YapSettingsCatalog.target(for: "silent"), YapSettingsTarget(.silentTyping))
         XCTAssertEqual(YapSettingsScreen.silentTyping.rawValue, "silent-typing")
         XCTAssertTrue(YapSettingsScreen.silentTyping.hasRoute)

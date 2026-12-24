@@ -318,7 +318,7 @@ final class AmbientTraceEngineTests: XCTestCase {
         mac.advance(960)
         XCTAssertFalse(engine.isPaused)
         engine.stop()
-        XCTAssertEqual(events.map(\.start), [1_798_016_400 + 900])
+        XCTAssertEqual(events.map(\.start), [Double(1_798_016_400 + 900)])
     }
 
     func testAPlaceThatPausesPauses() {
