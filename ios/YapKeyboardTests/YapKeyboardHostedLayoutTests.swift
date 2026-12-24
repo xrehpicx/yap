@@ -2631,6 +2631,7 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         for (what, quiet, waited, note) in [
             ("never said a word", nil, 12.0, "Yap didn't answer"),
             ("stopped saying so", 9.0, 14.0, "Yap didn't answer"),
+            ("said one thing at once", 8.0, 9.0, "Yap didn't answer"),
             ("says so for ever", 1.0, 25.0, "Still working on it"),
         ] as [(String, Double?, Double, String)] {
             let desk = Desk(store: try sharedStore())
@@ -2690,14 +2691,15 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         XCTAssertTrue(desk.viewModel.offersUndoFirst)
         desk.viewModel.keyboardDidDisappear()
 
-        // The same with Privacy Lock on: never by itself.
+        // The same with Privacy Lock on: neither by itself nor behind Insert.
         desk = Desk(store: try sharedStore(privacyLocked: true))
         appear(desk)
         request = try desk.dictate()
         try giveUp(desk, on: request)
         desk.say(.completed, request, text: "seven tonight")
         XCTAssertEqual(desk.inserted, [])
-        XCTAssertEqual(desk.viewModel.pendingText, "seven tonight")
+        XCTAssertNil(desk.viewModel.pendingText)
+        XCTAssertNil(desk.store.loadPendingKeyboardRequest(), "nor is it looked out for")
         desk.viewModel.keyboardDidDisappear()
 
         // Yap heard nothing after all, and says no more about it.
@@ -2709,6 +2711,119 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         XCTAssertNil(desk.store.loadPendingKeyboardRequest())
         XCTAssertNil(desk.viewModel.pendingText)
         desk.viewModel.keyboardDidDisappear()
+    }
+
+    /// Yap has saved the lock, and the keyboard has not heard of it: nothing is posted between
+    /// processes here, so what it last read still says that it is off.
+    private func lockUnheard(_ desk: Desk) {
+        XCTAssertTrue(desk.store.saveSettings(YapSettings(privacyLockEnabled: true)))
+        XCTAssertFalse(desk.viewModel.settings.privacyLockEnabled)
+    }
+
+    func testALockTheKeyboardHasNotHeardOfKeepsLateTextOut() throws {
+        let desk = Desk(store: try sharedStore())
+        appear(desk)
+        let request = try desk.dictate()
+        try giveUp(desk, on: request)
+        lockUnheard(desk)
+        // Nothing has changed in the field: without the lock it would go in.
+        desk.say(.completed, request, text: "seven tonight")
+        XCTAssertEqual(desk.inserted, [])
+        XCTAssertNil(desk.viewModel.pendingText)
+        XCTAssertNil(desk.store.loadPendingKeyboardRequest())
+        // Off again: it does not come back.
+        XCTAssertTrue(desk.store.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true))
+        desk.viewModel.reloadSettings()
+        desk.viewModel.refreshSession()
+        desk.viewModel.insertPending()
+        XCTAssertEqual(desk.inserted, [])
+        XCTAssertNil(desk.viewModel.pendingText)
+        desk.viewModel.keyboardDidDisappear()
+    }
+
+    func testPrivacyLockTakesWhatWaitsAndWhatIsStillToCome() throws {
+        let ends: [(String, (Desk) -> Void)] = [
+            ("Insert, before the keyboard has heard", { $0.viewModel.insertPending() }),
+            ("Yap says so", { $0.viewModel.reloadSettings() }),
+            ("set here", { $0.viewModel.settings.privacyLockEnabled = true }),
+            // Before the first frame, and not when the settings have been read.
+            ("back on screen", { $0.viewModel.keyboardDidDisappear(); $0.viewModel.keyboardWillAppear() }),
+        ]
+        for (what, end) in ends {
+            // One that is offered already.
+            var desk = Desk(store: try sharedStore())
+            appear(desk)
+            var request = try desk.dictate()
+            desk.field = Desk(store: desk.store).field
+            desk.say(.completed, request, text: "seven tonight")
+            XCTAssertEqual(desk.viewModel.pendingText, "seven tonight", what)
+            lockUnheard(desk)
+            end(desk)
+            XCTAssertNil(desk.viewModel.pendingText, what)
+            desk.viewModel.insertPending()
+            XCTAssertEqual(desk.inserted, [], what)
+            desk.viewModel.keyboardDidDisappear()
+
+            // One that is still to come.
+            guard !what.hasPrefix("Insert") else { continue }
+            desk = Desk(store: try sharedStore())
+            appear(desk)
+            request = try desk.dictate()
+            try giveUp(desk, on: request)
+            lockUnheard(desk)
+            end(desk)
+            XCTAssertNil(desk.store.loadPendingKeyboardRequest(), what)
+            XCTAssertTrue(desk.store.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true))
+            appear(desk)
+            desk.say(.completed, request, text: "seven tonight")
+            XCTAssertNil(desk.viewModel.pendingText, what)
+            XCTAssertEqual(desk.inserted, [], what)
+            desk.viewModel.keyboardDidDisappear()
+        }
+    }
+
+    func testAFieldWithoutANameIsNotTypedInOnceTheKeyboardWasAway() throws {
+        let draft = "A message that is long enough "
+        func unnamed() -> YapDocumentAnchor {
+            YapDocumentAnchor(documentID: nil, contextBeforeInput: draft, traits: Self.ordinaryTraits)
+        }
+        // It stayed on screen, and it is not late: as ever.
+        var desk = Desk(store: try sharedStore())
+        desk.field = unnamed()
+        appear(desk)
+        desk.say(.completed, try desk.dictate(), text: "seven tonight")
+        XCTAssertEqual(desk.inserted, ["seven tonight "])
+        desk.viewModel.keyboardDidDisappear()
+
+        // Late: offered.
+        desk = Desk(store: try sharedStore())
+        desk.field = unnamed()
+        appear(desk)
+        var request = try desk.dictate()
+        try giveUp(desk, on: request)
+        desk.say(.completed, request, text: "seven tonight")
+        XCTAssertEqual(desk.inserted, [])
+        XCTAssertEqual(desk.viewModel.pendingText, "seven tonight")
+        desk.viewModel.keyboardDidDisappear()
+
+        // In time, and the keyboard was away: the same one, and the one in another app, where the
+        // same draft is in a field that has no name either.
+        for isAnotherApp in [false, true] {
+            let first = Desk(store: try sharedStore())
+            first.field = unnamed()
+            appear(first)
+            request = try first.dictate()
+            first.viewModel.keyboardDidDisappear()
+            let next = isAnotherApp ? Desk(store: first.store) : first
+            next.field = unnamed()
+            appear(next)
+            next.say(.completed, request, text: "seven tonight")
+            XCTAssertEqual(next.inserted, [], "another app \(isAnotherApp)")
+            XCTAssertEqual(next.viewModel.pendingText, "seven tonight", "another app \(isAnotherApp)")
+            next.viewModel.insertPending()
+            XCTAssertEqual(next.inserted, ["seven tonight "])
+            next.viewModel.keyboardDidDisappear()
+        }
     }
 
     func testLateTextIsOfferedByAKeyboardThatWasClosedMeanwhile() throws {
@@ -2865,6 +2980,8 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
             customContainerURL: storeFolder.appendingPathComponent(id, isDirectory: true), customDefaults: defaults,
             enableDarwinNotifications: false
         )
+        // As Yap does when it is first opened: nothing is offered until the lock is said to be off.
+        XCTAssertTrue(store.saveSettingsOnNewInstall())
         let viewModel = KeyboardExtensionViewModel(store: store, diagnostics: YapDiagnosticLog(directory: store.containerURL))
         var current = field("A message that is long enough ")
         var inserted: [String] = []

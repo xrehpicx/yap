@@ -678,9 +678,9 @@ final class YapBuild6Tests: XCTestCase {
         )
     }
 
-    func testColdWakeReturnToTheSameEmptyFieldAutoInserts() {
+    func testColdWakeReturnToWhatLooksLikeTheSameEmptyFieldIsOffered() {
         // iOS gives the field a new identifier on the way back, and it is empty: the
-        // case that used to stop at "Dictation ready" every time.
+        // same as an empty field of another app, so it is never typed by itself.
         let asked = anchor(fieldA, "", traits: messageTraits)
         let returned = anchor(fieldB, "", traits: messageTraits)
         let decision = YapPendingDeliveryLogic.decide(
@@ -690,13 +690,12 @@ final class YapBuild6Tests: XCTestCase {
             wake: wake(secondsAgo: 12, appearances: 1),
             now: now
         )
-        XCTAssertEqual(decision, .autoInsert)
-        XCTAssertTrue(decision.insertsWithoutAsking)
-        XCTAssertNotEqual(decision, .insert, "it goes in with Undo on offer, not as a certainty")
+        XCTAssertEqual(decision, .askFirst(.likelySameField))
+        XCTAssertFalse(decision.insertsWithoutAsking)
     }
 
-    func testColdWakeReturnWithShortIdenticalTextAutoInserts() {
-        // Too little text to prove anything by itself, but the same, in the same kind of field.
+    func testColdWakeReturnToAFieldWithNoNameAsksFirst() {
+        // The same few words in the same kind of field, and iOS does not say which field it is.
         let asked = anchor(fieldA, "Ok ", traits: messageTraits)
         let returned = anchor(nil, "Ok ", traits: messageTraits)
         XCTAssertEqual(
@@ -707,7 +706,7 @@ final class YapBuild6Tests: XCTestCase {
                 wake: wake(),
                 now: now
             ),
-            .autoInsert
+            .askFirst(.unverifiable)
         )
     }
 
@@ -770,8 +769,8 @@ final class YapBuild6Tests: XCTestCase {
                 now: now
             )
         }
-        XCTAssertEqual(decide(wokeSecondsAgo: 89), .autoInsert)
-        XCTAssertEqual(decide(wokeSecondsAgo: 90), .autoInsert)
+        XCTAssertEqual(decide(wokeSecondsAgo: 89), .askFirst(.likelySameField))
+        XCTAssertEqual(decide(wokeSecondsAgo: 90), .askFirst(.likelySameField))
         XCTAssertEqual(decide(wokeSecondsAgo: 91), .askFirst(.documentChanged))
         // A wake stamped in the future is a clock change, not evidence.
         XCTAssertEqual(decide(wokeSecondsAgo: -30), .askFirst(.documentChanged))
@@ -808,8 +807,8 @@ final class YapBuild6Tests: XCTestCase {
     }
 
     func testCertainMatchesStillInsertPlainly() {
-        // The same document, or the same substantial text: no Undo banner needed. A search field
-        // is not the message field it was asked for in, whatever document it says it is.
+        // The same document. A search field is not the message field it was asked for in, whatever
+        // document it says it is, and the same draft in another document is another draft.
         func decide(_ context: String, _ id: UUID, _ traits: YapTextTraitsFingerprint, _ wake: YapWakeReturn) -> YapPendingDeliveryDecision {
             YapPendingDeliveryLogic.decide(
                 anchor: anchor(fieldA, context, traits: messageTraits), current: anchor(id, context, traits: traits),
@@ -819,7 +818,8 @@ final class YapBuild6Tests: XCTestCase {
         XCTAssertEqual(decide("", fieldA, messageTraits, wake(appearances: 4)), .insert)
         XCTAssertEqual(decide("", fieldA, searchTraits, wake(appearances: 4)), .askFirst(.documentChanged))
         let long = "Thanks for the update, I will look at it"
-        XCTAssertEqual(decide(long, fieldB, messageTraits, wake()), .insert)
+        XCTAssertEqual(decide(long, fieldA, messageTraits, wake()), .insert)
+        XCTAssertFalse(decide(long, fieldB, messageTraits, wake()).insertsWithoutAsking)
         XCTAssertEqual(decide(long, fieldB, searchTraits, wake()), .askFirst(.documentChanged))
         XCTAssertTrue(YapPendingDeliveryDecision.insert.insertsWithoutAsking)
         XCTAssertFalse(YapPendingDeliveryDecision.askFirst(.stale).insertsWithoutAsking)

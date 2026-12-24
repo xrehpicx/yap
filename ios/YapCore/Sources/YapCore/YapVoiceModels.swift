@@ -1199,6 +1199,8 @@ public enum YapFinishWatch {
     public static let staleAfter: TimeInterval = 8
     /// Nobody is kept waiting for longer, whatever Yap says.
     public static let ceiling: TimeInterval = 28
+    /// When the keyboard first looks. No word of Yap's can be `staleAfter` old before.
+    public static let firstLook: TimeInterval = min(staleAfter, YapBridgeTiming.finishTimeout)
 
     /// How long a dictation of `audioSeconds` may take while Yap says that it is at work.
     public static func limit(audioSeconds: Double) -> TimeInterval {
@@ -1218,15 +1220,19 @@ public enum YapFinishWatch {
         request: UUID, askedAt: Date, progress: YapKeyboardProgress?, now: Date = Date()
     ) -> Verdict {
         let waited = now.timeIntervalSince(askedAt)
-        guard let progress, progress.isFresh(for: request, now: now) else {
-            let left = YapBridgeTiming.finishTimeout - waited
-            return left > 0 ? .wait(left) : .gone
+        let quiet = YapBridgeTiming.finishTimeout - waited
+        // One from the future means a clock change: it says nothing.
+        guard let progress, progress.requestId == request,
+              case let age = now.timeIntervalSince1970 - progress.stampedAt, age >= -1 else {
+            // Not a word so far. One may come right after this look, and go stale before the end.
+            return quiet > 0 ? .wait(min(quiet, staleAfter)) : .gone
         }
+        // It did say something, and has stopped: the twelve seconds are for one that never did.
+        let untilStale = staleAfter - age
+        guard untilStale > 0 else { return .gone }
         let left = limit(audioSeconds: progress.audioSeconds) - waited
         guard left > 0 else { return .tooLong }
-        // Nothing is read more often than it is written.
-        let quiet = YapBridgeTiming.finishTimeout - waited
-        return .wait(quiet > 0 ? quiet : min(left, YapBridgeTiming.progressInterval))
+        return .wait(min(untilStale, quiet > 0 ? quiet : min(left, YapBridgeTiming.progressInterval)))
     }
 }
 

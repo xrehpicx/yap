@@ -234,20 +234,26 @@ final class YapBuild4Tests: XCTestCase {
             }
             return YapFinishWatch.verdict(request: request, askedAt: asked, progress: progress, now: now)
         }
-        // A Yap that says nothing gets the twelve seconds it always had.
-        XCTAssertEqual(verdict(0), .wait(12))
+        // A Yap that says nothing gets the twelve seconds it always had. One look before that is
+        // enough: whatever it says after this one is not old by then.
+        XCTAssertEqual(verdict(0), .wait(8))
+        XCTAssertEqual(verdict(8), .wait(4))
         XCTAssertEqual(verdict(11), .wait(1))
         XCTAssertEqual(verdict(12), .gone)
         // One that says that it is at work is waited for past them.
-        XCTAssertEqual(verdict(3, quietFor: 1), .wait(9))
+        XCTAssertEqual(verdict(3, quietFor: 1), .wait(7), "until that word is too old")
+        XCTAssertEqual(verdict(9, quietFor: 1), .wait(3))
         XCTAssertEqual(verdict(12, quietFor: 1), .wait(2))
         XCTAssertEqual(verdict(24, quietFor: 1.9), .wait(1), "no longer than there is left")
         XCTAssertEqual(verdict(25, quietFor: 1), .tooLong)
         // It has gone quiet, or it speaks of another dictation, or the clock was set back.
         XCTAssertEqual(verdict(14, quietFor: 8), .gone)
-        XCTAssertEqual(verdict(14, quietFor: 7.9), .wait(2))
+        XCTAssertEqual(verdict(14, quietFor: 7), .wait(1))
         XCTAssertEqual(verdict(14, quietFor: 1, of: UUID()), .gone)
         XCTAssertEqual(verdict(14, quietFor: -5), .gone)
+        // Neither of those two is a word about this one, so they do not cut the twelve short.
+        XCTAssertEqual(verdict(9, quietFor: 9, of: UUID()), .wait(3))
+        XCTAssertEqual(verdict(9, quietFor: -5), .wait(3))
         // As long as it takes, and never for ever.
         XCTAssertEqual(YapFinishWatch.limit(audioSeconds: 5), 16.5)
         XCTAssertEqual(YapFinishWatch.limit(audioSeconds: 600), 28)
@@ -256,6 +262,35 @@ final class YapBuild4Tests: XCTestCase {
         // Longer than a Mac may take, so this iPhone's own words still make it.
         XCTAssertGreaterThan(YapFinishWatch.limit(audioSeconds: 0), YapComputeTiming.keyboardDeadline(audioSeconds: 600))
         XCTAssertGreaterThanOrEqual(YapFinishWatch.staleAfter, 3 * YapBridgeTiming.progressInterval)
+    }
+
+    /// Yap said one thing, a second after it was asked, and was gone. The keyboard sleeps for as
+    /// long as it is told to and looks again.
+    func testAYapThatStopsTalkingIsGivenUpAfterEightSecondsAndNotTwelve() {
+        func givesUp(lastWordAt: Double?) -> Double {
+            let request = UUID()
+            var waited = YapFinishWatch.firstLook
+            for _ in 0..<50 {
+                let progress = lastWordAt.flatMap { said in
+                    said > waited ? nil : YapKeyboardProgress(
+                        requestId: request, stage: .mac, audioSeconds: 90, stampedAt: asked.addingTimeInterval(said))
+                }
+                let verdict = YapFinishWatch.verdict(
+                    request: request, askedAt: asked, progress: progress, now: asked.addingTimeInterval(waited))
+                guard case .wait(let pause) = verdict else {
+                    XCTAssertEqual(verdict, .gone)
+                    return waited
+                }
+                waited += pause
+            }
+            XCTFail("it never gave up")
+            return waited
+        }
+        XCTAssertEqual(givesUp(lastWordAt: 1), 9)
+        XCTAssertEqual(givesUp(lastWordAt: 0), 8)
+        XCTAssertEqual(givesUp(lastWordAt: 3), 11)
+        XCTAssertEqual(givesUp(lastWordAt: 7), 15)
+        XCTAssertEqual(givesUp(lastWordAt: nil), 12, "not a word")
     }
 
     func testProgressIsInTheSharedStoreAndHoldsNothingThatWasSaid() throws {
@@ -302,6 +337,17 @@ final class YapBuild4Tests: XCTestCase {
         XCTAssertFalse(goesIn(YapDocumentAnchor(documentID: documentA, contextBeforeInput: "See you at 7", traits: plain)))
         XCTAssertFalse(goesIn(YapDocumentAnchor(documentID: documentB, contextBeforeInput: "See you at", traits: plain)))
         XCTAssertFalse(goesIn(YapDocumentAnchor(documentID: documentA, contextBeforeInput: "See you at")))
+        // Not named by iOS, now or when it was asked for, or both: long as the same words are.
+        let long = "Sounds good, see you at"
+        func named(_ id: UUID?) -> YapDocumentAnchor {
+            YapDocumentAnchor(documentID: id, contextBeforeInput: long, traits: plain, at: asked)
+        }
+        for (then, now) in [(nil, nil), (documentA, nil), (nil, documentA)] as [(UUID?, UUID?)] {
+            request.anchor = named(then)
+            XCTAssertFalse(goesIn(named(now)))
+        }
+        request.anchor = named(documentA)
+        XCTAssertTrue(goesIn(named(documentA)))
         request.dropAnchor(.fieldChanged)
         XCTAssertFalse(goesIn(field), "the cursor has been somewhere else")
         request.dropAnchor(.inkLeft)
@@ -315,22 +361,34 @@ final class YapBuild4Tests: XCTestCase {
         XCTAssertNil(old.anchorLoss)
     }
 
-    func testSameTextBeforeTheCursorStandsInForAMissingIdentifier() {
+    func testSameTextStandsInForAMissingIdentifierOnlyWhileTheKeyboardStayed() {
         let text = "Sounds good, see you at"
-        // The keyboard came back in a new process and iOS handed out a new identifier.
-        let anchor = YapDocumentAnchor(documentID: documentA, contextBeforeInput: text, traits: plain, at: asked)
-        let returned = YapDocumentAnchor(documentID: documentB, contextBeforeInput: text, traits: plain, at: asked)
-        XCTAssertEqual(
-            YapPendingDeliveryLogic.decide(anchor: anchor, current: returned, completedAt: asked, now: asked),
-            .insert
-        )
+        func field(_ id: UUID?, _ text: String) -> YapDocumentAnchor {
+            YapDocumentAnchor(documentID: id, contextBeforeInput: text, traits: plain, at: asked)
+        }
+        func decide(_ anchor: YapDocumentAnchor, _ current: YapDocumentAnchor, stayed: Bool) -> YapPendingDeliveryDecision {
+            YapPendingDeliveryLogic.decide(
+                anchor: anchor, current: current, completedAt: asked, isUninterrupted: stayed, now: asked)
+        }
+        // Another document is another document, whatever is written in it.
+        for stayed in [true, false] {
+            XCTAssertEqual(decide(field(documentA, text), field(documentB, text), stayed: stayed), .askFirst(.documentChanged))
+        }
 
-        // No identifier at all, same text.
-        let unnamed = YapDocumentAnchor(documentID: nil, contextBeforeInput: text, traits: plain, at: asked)
-        XCTAssertEqual(
-            YapPendingDeliveryLogic.decide(anchor: unnamed, current: unnamed, completedAt: asked, now: asked),
-            .insert
-        )
+        // No identifier on one side or on both, same text. Once the keyboard was away, that may be
+        // the same draft in another app.
+        for (then, now) in [(nil, nil), (documentA, nil), (nil, documentA)] as [(UUID?, UUID?)] {
+            XCTAssertEqual(decide(field(then, text), field(now, text), stayed: true), .insert)
+            XCTAssertEqual(decide(field(then, text), field(now, text), stayed: false), .askFirst(.unverifiable))
+            XCTAssertEqual(
+                YapPendingDeliveryLogic.decide(
+                    anchor: field(then, text), current: field(now, text), completedAt: asked, now: asked),
+                .askFirst(.unverifiable), "nobody said that it stayed")
+        }
+
+        // The same document with other words in front of the cursor: only without a trip.
+        XCTAssertEqual(decide(field(documentA, text), field(documentA, "Dear"), stayed: true), .insert)
+        XCTAssertEqual(decide(field(documentA, text), field(documentA, "Dear"), stayed: false), .askFirst(.unverifiable))
 
         // A couple of characters prove nothing.
         let short = YapDocumentAnchor(documentID: nil, contextBeforeInput: "Hi", traits: plain, at: asked)

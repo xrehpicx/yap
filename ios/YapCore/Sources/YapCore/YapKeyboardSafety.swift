@@ -211,9 +211,6 @@ public struct YapDocumentAnchor: Codable, Equatable, Sendable {
 public enum YapPendingDeliveryDecision: Equatable, Sendable {
     /// The cursor is where the dictation was asked for: insert it.
     case insert
-    /// It very likely is: insert it, and put Undo right there in the bar. Used on the way
-    /// back from waking Yap, where iOS gives the same field a new identifier.
-    case autoInsert
     /// It might not be. Show "Dictation ready" with Insert and Discard.
     case askFirst(Reason)
 
@@ -224,6 +221,9 @@ public enum YapPendingDeliveryDecision: Equatable, Sendable {
         case documentChanged
         /// Nothing says it is the same field.
         case unverifiable
+        /// It very likely is, on the way back from Yap, where iOS gives the same field a new
+        /// identifier. Another app's empty field looks just the same, so it is offered.
+        case likelySameField
         /// It is, or was asked for in, a field for a password, a code or an identifier, or one
         /// that did not say what it is. Nothing goes in there, asked or not.
         case restrictedField
@@ -231,7 +231,7 @@ public enum YapPendingDeliveryDecision: Equatable, Sendable {
 
     /// The text goes in without asking.
     public var insertsWithoutAsking: Bool {
-        self == .insert || self == .autoInsert
+        self == .insert
     }
 }
 
@@ -256,8 +256,8 @@ public struct YapWakeReturn: Codable, Equatable, Sendable {
 ///
 /// A dictation started in one field must never land in another one: a reply dictated for one
 /// chat, inserted into a different one, is the worst thing this keyboard could do. So text
-/// is only inserted by itself when it is certain that the cursor is where it was asked for,
-/// or, coming straight back from waking Yap, when everything a keyboard can see says so.
+/// is only inserted by itself when it is certain that the cursor is where it was asked for.
+/// Once the keyboard has been away only iOS can say so, by naming the same document.
 public enum YapPendingDeliveryLogic {
     /// Text that has been ready for longer than this is never inserted without asking.
     public static let maximumResultAge: TimeInterval = 60
@@ -270,11 +270,14 @@ public enum YapPendingDeliveryLogic {
     ///   - current: where the cursor is now.
     ///   - completedAt: when Yap finished the text.
     ///   - wake: set when the dictation was started by opening Yap from a cold keyboard.
+    ///   - isUninterrupted: this keyboard has been on screen since it was asked for. One that was
+    ///     away may be in another app now.
     public static func decide(
         anchor: YapDocumentAnchor?,
         current: YapDocumentAnchor,
         completedAt: Date,
         wake: YapWakeReturn? = nil,
+        isUninterrupted: Bool = false,
         now: Date = Date()
     ) -> YapPendingDeliveryDecision {
         // Before anything else: a password field may be the very one the cursor was in, once its
@@ -290,18 +293,19 @@ public enum YapPendingDeliveryLogic {
             return .askFirst(.stale)
         }
         if anchor.isSameDocument(as: current) {
-            return .insert
+            // A page has one document for all of its fields.
+            return isUninterrupted || anchor.hasIdenticalContext(as: current) ? .insert : .askFirst(.unverifiable)
         }
-        // The keyboard came back in a new process, or iOS gave the same field a new
-        // identifier: the same text in front of the cursor is the evidence that is left.
-        if anchor.hasSameContext(as: current) {
-            return .insert
+        // iOS does not name one of the two. The same text in front of the cursor is the evidence
+        // that is left, and it counts only where the keyboard has not been away: the same draft
+        // may be in another app.
+        guard anchor.documentID != nil, current.documentID != nil else {
+            return isUninterrupted && anchor.hasSameContext(as: current) ? .insert : .askFirst(.unverifiable)
         }
         if let wake, isSoftVerified(anchor: anchor, current: current, wake: wake, now: now) {
-            return .autoInsert
+            return .askFirst(.likelySameField)
         }
-        let bothKnown = anchor.documentID != nil && current.documentID != nil
-        return .askFirst(bothKnown ? .documentChanged : .unverifiable)
+        return .askFirst(.documentChanged)
     }
 
     /// What was missing when `decide` said `.askFirst(.unverifiable)`, for the log: which of the
@@ -321,8 +325,8 @@ public enum YapPendingDeliveryLogic {
     }
 
     /// Coming back from waking Yap, iOS hands the field the user left a new identifier, so
-    /// "the same document" can never be shown. All four of these together are taken as
-    /// good enough to insert, with Undo one tap away:
+    /// "the same document" can never be shown. All four of these together say that it very
+    /// likely is. That is no proof, so the text waits behind Insert all the same:
     ///
     /// 1. the text in front of the cursor is what it was (empty to empty counts),
     /// 2. the field's traits are what they were,

@@ -25,7 +25,10 @@ final class KeyboardExtensionViewModel: ObservableObject {
         didSet {
             settingsGeneration &+= 1
             sendTracker.isPrivacyLocked = settings.privacyLockEnabled
-            if settings.privacyLockEnabled { cadence.isBlocked = true }
+            if settings.privacyLockEnabled {
+                cadence.isBlocked = true
+                dropWhatWaits()
+            }
             onPrivacyLockChanged?(settings.privacyLockEnabled)
         }
     }
@@ -125,6 +128,10 @@ final class KeyboardExtensionViewModel: ObservableObject {
     private var overdue: YapKeyboardPendingRequest?
     /// What of its words was in the field by then.
     private var overdueInk: String?
+    /// The overdue one that Privacy Lock had the keyboard forget. Yap may still be reading it.
+    private var droppedOverdue: UUID?
+    /// The dictation that was asked for on this keyboard, which has been on screen ever since.
+    private var uninterruptedRequest: UUID?
     /// When Yap was asked to finish the dictation that is being waited for. `nil` while nobody
     /// waits.
     private(set) var finishAskedAt: Date?
@@ -274,6 +281,8 @@ final class KeyboardExtensionViewModel: ObservableObject {
             }
         }
         if fullAccess { adoptSavedRequest() }
+        // Before the first frame: Privacy Lock may have been turned on while the keyboard was away.
+        dropWhatWaitsIfLocked()
         refreshSession()
         warmthTimer?.invalidate()
         let timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
@@ -345,6 +354,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
     func keyboardDidDisappear() {
         isVisible = false
         isOnScreen = false
+        uninterruptedRequest = nil
         // Yap may change them before the keyboard is back: they are read again then, however
         // soon that is, and an answer that is still on its way is not waited for.
         knowsPrivacyLock = false
@@ -417,6 +427,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
     /// The settings as they are in the store at this moment.
     private func adopt(_ loaded: YapSettings) {
         if loaded != settings { settings = loaded }
+        dropWhatWaitsIfLocked()
         guard isVisible, !knowsPrivacyLock else { return }
         knowsPrivacyLock = true
         onPrivacyLockKnown?()
@@ -460,7 +471,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
     }
 
     /// A dictation started by waking Yap counts how often the keyboard has appeared since:
-    /// only the first time back is taken to be the field the user left.
+    /// only the first time back is it likely to be the field the user left.
     private func countWakeReturn() {
         guard var request = activeRequest, var wake = request.wake else { return }
         wake.appearances += 1
@@ -547,11 +558,10 @@ final class KeyboardExtensionViewModel: ObservableObject {
             ))
             log("direct.insert", ["chars": delivery.text.count, "inserted": showsResultActions])
         case .askFirst:
-            pendingText = delivery.text
-            pendingIsInHistory = true
-            showsResultActions = false
-            store.saveKeyboardDeliveryAck(YapKeyboardDeliveryAck(id: delivery.id, outcome: .pending))
-            log("direct.ask", ["chars": delivery.text.count])
+            // One that may not wait here goes where it would with no keyboard up.
+            let waits = offer(delivery.text)
+            store.saveKeyboardDeliveryAck(YapKeyboardDeliveryAck(id: delivery.id, outcome: waits ? .pending : .ignored))
+            log("direct.ask", ["chars": delivery.text.count, "waits": waits])
         case .ignore:
             break
         }
@@ -814,8 +824,8 @@ final class KeyboardExtensionViewModel: ObservableObject {
             return
         }
         // A new one would cut off the one that Yap is still reading, and all that was said in it.
-        if let late = overdue, YapLateDelivery.isAwaited(late),
-           store.loadKeyboardProgress()?.isFresh(for: late.id, now: Date()) == true {
+        if let late = overdue.flatMap({ YapLateDelivery.isAwaited($0) ? $0.id : nil }) ?? droppedOverdue,
+           store.loadKeyboardProgress()?.isFresh(for: late, now: Date()) == true {
             log("start.refused", ["trigger": trigger.rawValue, "why": "still_finishing"])
             return flash("Still working on the last one", duration: 3)
         }
@@ -941,9 +951,11 @@ final class KeyboardExtensionViewModel: ObservableObject {
     private func begin(_ request: YapKeyboardPendingRequest) {
         endInk()
         activeRequest = request
+        uninterruptedRequest = request.id
         finishAskedAt = nil
         overdue = nil
         overdueInk = nil
+        droppedOverdue = nil
         store.savePendingKeyboardRequest(request)
         liveText = ""
         audioLevel = 0
@@ -985,7 +997,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
         watchdog?.cancel()
         finishAskedAt = Date()
         watchdog = Task { @MainActor [weak self] in
-            var pause = YapBridgeTiming.finishTimeout
+            var pause = YapFinishWatch.firstLook
             while true {
                 try? await Task.sleep(for: .seconds(pause))
                 guard !Task.isCancelled, let next = self?.lookAtFinish(of: requestId) else { return }
@@ -1042,6 +1054,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
     /// The text the keyboard had stopped waiting for, if it has come: behind Insert, and by
     /// itself only where nothing has changed since it was asked for (`YapLateDelivery`).
     private func takeOverdue(now: Date = Date()) {
+        dropWhatWaitsIfLocked()
         guard let request = overdue else { return }
         let session = store.loadKeyboardSession()
         let isAnswer = session.requestId == request.id
@@ -1091,9 +1104,10 @@ final class KeyboardExtensionViewModel: ObservableObject {
             pendingIsInHistory = true
             return withhold(text)
         }
+        // As it is saved, and not as this keyboard last heard: this may be its first word since.
         let goesIn = YapLateDelivery.insertsByItself(
             request, current: currentAnchor?(), completedAt: completedAt,
-            isPrivacyLocked: settings.privacyLockEnabled, now: now)
+            isPrivacyLocked: isPrivacyLockOnOrUnknown, now: now)
         log("deliver.late", [
             "request": request.id,
             "decision": goesIn ? "auto_insert" : "ask",
@@ -1104,10 +1118,49 @@ final class KeyboardExtensionViewModel: ObservableObject {
         if goesIn {
             land(text, offersUndo: true)
         } else {
-            pendingText = text
-            pendingIsInHistory = true
-            showsResultActions = false
+            offer(text)
         }
+    }
+
+    // MARK: - Privacy Lock and What Waits
+
+    /// Privacy Lock is on in what is saved, or there is no telling, or it was when it was last read.
+    private var isPrivacyLockOnOrUnknown: Bool { settings.privacyLockEnabled || !store.isPrivacyLockConfirmedOff() }
+
+    /// Has `text` wait behind Insert and Discard. With Privacy Lock on nothing does: it is left
+    /// where it is. Returns whether it waits.
+    @discardableResult
+    private func offer(_ text: String, isInHistory: Bool = true) -> Bool {
+        pendingIsInHistory = isInHistory
+        showsResultActions = false
+        guard !isPrivacyLockOnOrUnknown else {
+            dropWhatWaits()
+            flashNotTyped()
+            return false
+        }
+        pendingText = text
+        return true
+    }
+
+    /// Privacy Lock is on: what waits behind Insert and Discard goes, and text that is still to
+    /// come is not looked out for any more.
+    private func dropWhatWaits() {
+        if pendingText != nil {
+            pendingText = nil
+            stopTimingSend()
+            log("pending.locked")
+        }
+        if let late = overdue {
+            log("overdue.locked", ["request": late.id])
+            droppedOverdue = late.id
+            forgetOverdue()
+        }
+    }
+
+    /// The settings are read only when there is something to lose.
+    private func dropWhatWaitsIfLocked() {
+        guard pendingText != nil || overdue != nil, isPrivacyLockOnOrUnknown else { return }
+        dropWhatWaits()
     }
 
     /// Whether the cursor is still in the field the dictation was asked for in. Once it was not,
@@ -1225,8 +1278,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
         } else {
             // It may be a password field that has not said so. In the next one it can be asked.
             if inkRequest != nil { leaveInk?() }
-            pendingText = text
-            showsResultActions = false
+            offer(text, isInHistory: pendingIsInHistory)
         }
     }
 
@@ -1257,18 +1309,16 @@ final class KeyboardExtensionViewModel: ObservableObject {
         case .different:
             // It was heard differently in the end. Both in one field would be a mess.
             log("deliver", ["request": request.id, "decision": "ask", "reason": "ink_differs", "chars": text.count])
-            pendingText = text
-            pendingIsInHistory = true
-            showsResultActions = false
+            offer(text)
             return
         }
         let decision = currentAnchor.map {
-            YapPendingDeliveryLogic.decide(anchor: request.anchor, current: $0(), completedAt: completedAt)
+            YapPendingDeliveryLogic.decide(
+                anchor: request.anchor, current: $0(), completedAt: completedAt,
+                isUninterrupted: uninterruptedRequest == request.id)
         }
         guard decision == .insert, case .insert(let words) = dictationArrives?(rest) ?? .insert(rest) else {
-            pendingText = rest
-            pendingIsInHistory = true
-            showsResultActions = false
+            offer(rest)
             return
         }
         log("deliver", ["request": request.id, "decision": "ink_rest", "chars": words.count])
@@ -1460,9 +1510,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
                 return
             case .untidy:
                 log("deliver", ["request": request.id, "decision": "ask", "reason": "ink_untidy", "chars": text.count])
-                pendingText = text
-                pendingIsInHistory = true
-                showsResultActions = false
+                offer(text)
                 return
             case .none:
                 // An app that cannot have marked text: it goes in as it always did.
@@ -1476,7 +1524,8 @@ final class KeyboardExtensionViewModel: ObservableObject {
                 anchor: request.anchor,
                 current: current,
                 completedAt: completedAt,
-                wake: request.wake
+                wake: request.wake,
+                isUninterrupted: uninterruptedRequest == request.id
             )
         } else {
             decision = .askFirst(.unverifiable)
@@ -1485,11 +1534,6 @@ final class KeyboardExtensionViewModel: ObservableObject {
         case .insert:
             log("deliver", ["request": request.id, "decision": "insert", "chars": text.count])
             land(text)
-        case .autoInsert:
-            // Everything a keyboard can see says this is the field the user left to wake
-            // Yap. It goes in, with Undo leading the bar in case it is not.
-            log("deliver", ["request": request.id, "decision": "auto_insert", "chars": text.count])
-            land(text, offersUndo: true)
         case .askFirst(let reason):
             log("deliver", [
                 "request": request.id, "decision": "ask", "reason": reason.rawValue,
@@ -1498,9 +1542,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
                 "lost": request.anchorLoss?.rawValue,
                 "chars": text.count
             ])
-            pendingText = text
-            pendingIsInHistory = request.isLipReading != true
-            showsResultActions = false
+            offer(text, isInHistory: request.isLipReading != true)
         }
     }
 
@@ -1564,6 +1606,10 @@ final class KeyboardExtensionViewModel: ObservableObject {
     /// Insert on "Dictation ready".
     func insertPending() {
         guard let text = pendingText else { return }
+        guard !isPrivacyLockOnOrUnknown else {
+            dropWhatWaits()
+            return flashNotTyped()
+        }
         pendingText = nil
         log("pending.insert", ["chars": text.count])
         deliver(text)
