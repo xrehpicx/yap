@@ -52,6 +52,12 @@ final class YapSyncManagerPairingTests: XCTestCase {
             set { lock.withLock { _extras = newValue } }
         }
         private var _extras: [String: Int] = [:]
+        /// What it answers `/v1/remote/selection` with. A Mac from before Reach has none.
+        var selection: Data? {
+            get { lock.withLock { _selection } }
+            set { lock.withLock { _selection = newValue } }
+        }
+        private var _selection: Data?
         /// Takes a sync, and is gone before it has answered.
         var breaksOff: Bool {
             get { lock.withLock { _breaksOff } }
@@ -156,6 +162,8 @@ final class YapSyncManagerPairingTests: XCTestCase {
             if let status = extras[request.path] {
                 frame.status = status
                 frame.body = status == 200 ? Data(#"{"ok":true,"accepted":1}"#.utf8) : refusal
+            } else if request.path == YapRemoteMacAPI.selectionPath, let selection {
+                frame.body = selection
             } else if request.path.hasPrefix("/v1/update/"), !updates.isEmpty {
                 XCTAssertEqual(opened.frame.headers["x-yap-sync-version"], "2", "said inside the seal")
                 guard let report = nextUpdate() else { throw YapPeerSyncError.unreachable("") }
@@ -912,6 +920,67 @@ final class YapSyncManagerPairingTests: XCTestCase {
             XCTAssertNotEqual(request.path, "/v1/pair")
             XCTAssertFalse(request.headers["Authorization"]?.hasPrefix("Bearer") == true, request.path)
         }
+    }
+
+    // MARK: - Reach
+
+    private func selected(_ text: String) -> Data {
+        Data(#"{"ok":true,"text":"\#(text)","sourceMacName":"Studio","charCount":5,"truncated":false,"capturedAt":1766200000,"reason":null}"#.utf8)
+    }
+
+    func testTheSelectionOfTheMacIsKeptForTheKeyboardAndGoesWithTheLock() async throws {
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true))
+        let manager = try await launchPinned(), kept = YapVoiceMagicStore<YapReachSelectionPayload>(store: store)
+        manager.setPrivacyLocked(false)
+        mac.selection = selected("Ship the beta")
+        guard case .selection(let payload) = try await manager.fetchSelection() else { return XCTFail("nothing") }
+        XCTAssertEqual(payload.text, "Ship the beta")
+        XCTAssertEqual(kept.load(isPrivacyLocked: false), payload)
+        let request = try XCTUnwrap(mac.requests.last { $0.path == YapRemoteMacAPI.selectionPath })
+        XCTAssertFalse(request.headers["Authorization"]?.hasPrefix("Bearer") == true, "sealed like everything else")
+
+        // A Mac that declines takes away what the last one left.
+        mac.selection = Data(#"{"ok":false,"text":null,"sourceMacName":"Studio","charCount":0,"truncated":false,"capturedAt":1,"reason":"secureField"}"#.utf8)
+        let declined = try await manager.fetchSelection()
+        XCTAssertEqual(declined, .declined(.secureField))
+        XCTAssertNil(kept.load(isPrivacyLocked: false))
+
+        mac.selection = selected("Ship the beta")
+        _ = try await manager.fetchSelection()
+        manager.setPrivacyLocked(true)
+        XCTAssertNil(kept.load(isPrivacyLocked: false), "gone from the file, and not only hidden")
+    }
+
+    func testTheSelectionIsNotAskedForNorKeptUnderTheLock() async throws {
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true))
+        let manager = try await launchPinned(), kept = YapVoiceMagicStore<YapReachSelectionPayload>(store: store)
+        mac.selection = selected("Ship the beta")
+        manager.setPrivacyLocked(true)
+        var outcome = try await manager.fetchSelection()
+        XCTAssertEqual(outcome, .privacyLocked)
+        XCTAssertEqual(count(YapRemoteMacAPI.selectionPath), 0)
+
+        // On and off again while the Mac answers.
+        manager.setPrivacyLocked(false)
+        mac.onRequest = { path in
+            guard path == YapRemoteMacAPI.selectionPath else { return }
+            manager.setPrivacyLocked(true)
+            manager.setPrivacyLocked(false)
+        }
+        outcome = try await manager.fetchSelection()
+        XCTAssertEqual(outcome, .privacyLocked)
+        XCTAssertNil(kept.load(isPrivacyLocked: false))
+        mac.onRequest = { _ in }
+
+        // Only saved, or not to be read: nobody has told the manager.
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: true)))
+        let asked = count(YapRemoteMacAPI.selectionPath)
+        outcome = try await manager.fetchSelection()
+        XCTAssertEqual(outcome, .privacyLocked)
+        try Data("{".utf8).write(to: folder.appendingPathComponent("yap.shared.settings.v1.json"))
+        outcome = try await manager.fetchSelection()
+        XCTAssertEqual(outcome, .privacyLocked)
+        XCTAssertEqual(count(YapRemoteMacAPI.selectionPath), asked)
     }
 
     // MARK: - Settings that cannot be saved

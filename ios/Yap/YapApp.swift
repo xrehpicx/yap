@@ -1,3 +1,4 @@
+import CoreSpotlight
 import SwiftUI
 import YapCore
 
@@ -33,6 +34,10 @@ struct YapApp: App {
                 .onOpenURL { url in
                     model.handleIncomingURL(url)
                 }
+                // Tapped in Spotlight.
+                .onContinueUserActivity(CSSearchableItemActionType) { activity in
+                    if let url = YapSpotlightService.link(of: activity) { model.handleIncomingURL(url) }
+                }
                 .onContinueUserActivity(YapLockedCameraHandoff.activityType) { _ in
                     // "Open Yap" in the locked camera: carry on in Yap's own camera, with
                     // what was already taken brought in.
@@ -48,6 +53,7 @@ struct YapApp: App {
                 YapTraceService.shared.becameActive()
                 model.sync.resumeBrowsing()
                 YapShareInboxCoordinator.shared.refresh()
+                YapSpotlightService.shared.becameActive()
             }
             if phase != .active {
                 // What was typed in the last moment. Once the iPhone is locked, the notes'
@@ -56,6 +62,7 @@ struct YapApp: App {
             }
             if phase == .background {
                 model.sceneDidEnterBackground()
+                YapSpotlightService.shared.enteredBackground()
                 model.sync.pauseBrowsing()
                 // The last moment before the phone may be locked: tell the locked camera
                 // what to open on, and which meeting its photos belong to.

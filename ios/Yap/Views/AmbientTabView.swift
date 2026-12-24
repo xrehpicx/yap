@@ -111,6 +111,13 @@ struct AmbientTabView: View {
                         model.widgetDestination = nil
                         open(photo: id, scroller: scroller)
                     }
+                    // `yap://moment/<uuid>`, for something that was heard. As with a photo, it may
+                    // have been asked for before this tab was drawn.
+                    .task(id: model.linkedMoment) {
+                        guard let moment = model.linkedMoment else { return }
+                        model.linkedMoment = nil
+                        if !isPrivacyLocked { show(day: moment.day, itemID: moment.itemID, scroller: scroller) }
+                    }
             }
             // A link that leads to another tab is not left behind the photo one opened.
             .onChange(of: model.selectedTab) { _, tab in
@@ -665,13 +672,17 @@ struct AmbientTabView: View {
 
     /// A related moment is shown open, in its own day.
     private func show(_ moment: YapRelatedMoment, scroller: ScrollViewProxy) {
+        show(day: moment.day, itemID: moment.itemID, scroller: scroller)
+    }
+
+    private func show(day: String, itemID: String, scroller: ScrollViewProxy) {
         endSearch()
         filter = .all
-        select(day: moment.day)
-        expanded.insert(moment.itemID)
+        select(day: day)
+        expanded.insert(itemID)
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(120))
-            withAnimation { scroller.scrollTo(moment.itemID, anchor: .top) }
+            withAnimation { scroller.scrollTo(itemID, anchor: .top) }
         }
     }
 

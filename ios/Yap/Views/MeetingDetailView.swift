@@ -1,6 +1,18 @@
 import SwiftUI
 import YapCore
 
+private struct YapTakesLinkedPlaceKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    /// The meeting's page is the one a link opens (`YapAppModel.linkedPlace`).
+    var yapTakesLinkedPlace: Bool {
+        get { self[YapTakesLinkedPlaceKey.self] }
+        set { self[YapTakesLinkedPlaceKey.self] = newValue }
+    }
+}
+
 /// One meeting, wherever it was recorded: opened from the Meetings list, from Vibes, and
 /// from a meeting's row on the Ambient timeline.
 ///
@@ -25,6 +37,7 @@ import YapCore
 struct MeetingDetailView: View {
     let meetingID: String
 
+    @Environment(\.yapTakesLinkedPlace) private var takesLinkedPlace
     @EnvironmentObject private var model: YapAppModel
     @EnvironmentObject private var library: YapEditorialLibraryModel
     @ObservedObject private var visual = YapVisualCaptureService.shared
@@ -363,6 +376,8 @@ struct MeetingDetailView: View {
             studio.cancel()
             handoff.withdraw()
             playback.stop()
+            // A page with nothing to play did not take it.
+            if takesLinkedPlace, let place = model.linkedPlace, place.meetingID == entry.session?.id { model.linkedPlace = nil }
         }
     }
 
@@ -399,13 +414,25 @@ struct MeetingDetailView: View {
         .onAppear {
             playback.load(meeting: entry.session?.id, startedAt: data.start, span: data.timeline.span)
             playback.turns = data.timeline.turns
+            goToLinkedPlace(entry)
         }
+        // The page was open already.
+        .onChange(of: model.linkedPlace) { goToLinkedPlace(entry) }
         .onChange(of: data.timeline.turns) { _, turns in
             playback.turns = turns
         }
         .onChange(of: data.timeline.span) { _, span in
             playback.load(meeting: entry.session?.id, startedAt: data.start, span: span)
         }
+    }
+
+    /// Puts the playhead where a link asked for (`yap://meeting/<uuid>?t=<seconds>`). Only on the
+    /// Meetings tab, where the link leads: another tab may have the same meeting open.
+    private func goToLinkedPlace(_ entry: YapMeetingLibraryEntry) {
+        guard takesLinkedPlace, let place = model.linkedPlace, let seconds = place.seconds,
+              place.meetingID == entry.session?.id else { return }
+        model.linkedPlace = nil
+        playback.seek(to: Double(seconds))
     }
 
     /// The conversation's title block at the top of the deck: its cover as a small sleeve,

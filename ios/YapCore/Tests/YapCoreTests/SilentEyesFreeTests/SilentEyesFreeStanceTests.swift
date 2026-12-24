@@ -140,6 +140,80 @@ final class SilentEyesFreeStanceTests: XCTestCase {
         XCTAssertEqual(YapStanceAmbient.lines(from: store, about: message), [])
     }
 
+    // MARK: - What a reply is about
+
+    func testATopicIsTheMessagesOwnWords() {
+        let expected: [(message: String, heard: String, topic: String?)] = [
+            ("Any news on the restaurant for dinner?", "We need to book the restaurant for Friday dinner", "the restaurant"),
+            ("Dinner on Friday?", "dinner is at Ana's on Friday", "dinner"),
+            ("Can you send your report?", "I still have to finish the report", "my report"),
+            ("Did you get my tickets?", "the ticket is on the kitchen table", "your tickets"),
+            ("Is the new office ready?", "the office opens on Monday", "the new office"),
+            ("How did the launch review go?", "Move the launch review to Thursday", "the launch review"),
+            ("Is Priya coming?", "I think Priya said she is late", "Priya"),
+            ("Is Priya Sharma coming?", "I think Priya said she is late", "Priya Sharma"),
+            // Nothing in both, or no telling whether it is a thing.
+            ("Happy birthday!", "We need to book the restaurant", nil),
+            ("Can you send it over?", "I will send it", nil),
+            ("Are you free on Friday?", "dinner is on Friday", nil),
+            ("What time works?", "it is time to go", nil),
+            ("Is it ok for 7?", "at 7 or at 8", nil),
+            ("", "dinner", nil), ("Dinner?", "", nil),
+        ]
+        for (message, heard, topic) in expected {
+            XCTAssertEqual(YapStanceReplies.topic(of: message, heard: heard), topic, message)
+        }
+    }
+
+    /// What was said around the user is for the user. Whoever gets the reply reads nothing in it that
+    /// they did not write themselves.
+    func testNothingThatOnlyAmbientHeardIsInAReply() throws {
+        let message = "Any news on the restaurant for dinner?"
+        let heard = "Marta wants the restaurant on Hill Street at 19:30 because Leo lost his job"
+        let topic = try XCTUnwrap(YapStanceReplies.topic(of: message, heard: heard))
+        let secrets = Set(YapOnDeviceText.words(heard)).subtracting(YapOnDeviceText.words(message))
+        for kind in YapStanceMessageKind.allCases {
+            for cell in YapStanceCell.allCases {
+                let plain = YapStanceReplies.reply(for: kind, at: cell), reply = YapStanceReplies.reply(for: kind, about: topic, at: cell)
+                let added = Set(YapOnDeviceText.words(reply)).subtracting(YapOnDeviceText.words(plain))
+                XCTAssertTrue(added.isDisjoint(with: secrets), reply)
+                XCTAssertFalse(reply.contains("%"))
+                XCTAssertTrue(YapOnDeviceText.numbers(reply).subtracting(["1"]).isEmpty, reply)
+            }
+        }
+    }
+
+    func testAPlainOrAWarmReplyNamesTheTopicAndABriefOneDoesNot() {
+        func reply(_ kind: YapStanceMessageKind, _ answer: YapStanceCell.Answer, _ tone: YapStanceCell.Tone) -> String {
+            YapStanceReplies.reply(for: kind, about: "the restaurant", at: YapStanceCell(answer, tone))
+        }
+        XCTAssertEqual(reply(.question, .open, .plain), "I'm not sure about the restaurant. Let me find out.")
+        XCTAssertEqual(reply(.plan, .yes, .plain), "About the restaurant: yes, that works for me.")
+        XCTAssertEqual(reply(.request, .open, .warm), "Thanks for asking! Let me check about the restaurant and get back to you.")
+        for kind in YapStanceMessageKind.allCases {
+            for cell in YapStanceCell.allCases {
+                let named = YapStanceReplies.reply(for: kind, about: "the restaurant", at: cell)
+                let isNamed = cell.tone != .brief && kind != .thanks && kind != .apology
+                XCTAssertEqual(named.contains("the restaurant"), isNamed, "\(kind) \(cell)")
+                if !isNamed { XCTAssertEqual(named, YapStanceReplies.reply(for: kind, at: cell)) }
+            }
+            XCTAssertEqual(Set(YapStanceCell.allCases.map { YapStanceReplies.reply(for: kind, about: "dinner", at: $0) }).count, 9)
+        }
+    }
+
+    /// The pad in the keyboard, which has no model, and what Settings says of it.
+    func testThePadUsesWhatAmbientHeardWithoutAModel() throws {
+        let pad = try source("Shared/Keyboard/YapReplyPadView.swift")
+        XCTAssertTrue(pad.contains("topic = heard.flatMap { YapStanceReplies.topic(of: source, heard: $0) }"))
+        XCTAssertTrue(pad.contains("YapStanceReplies.reply(for: kind, about: topic, at: cell)"))
+        for file in ["Shared/Keyboard/YapReplyPadView.swift", "Shared/Keyboard/YapEyesFreeLane.swift"] {
+            XCTAssertFalse(try source(file).contains("FoundationModels"), file)
+        }
+        let settings = try source("Yap/Views/YapSilentTypingSettingsView.swift")
+        XCTAssertFalse(settings.contains("Lets a reply draw on what was said around you"))
+        XCTAssertTrue(settings.contains("Shows a line Ambient heard about the message."))
+    }
+
     // MARK: - The keyboard and Yap
 
     private func source(_ path: String) throws -> String {

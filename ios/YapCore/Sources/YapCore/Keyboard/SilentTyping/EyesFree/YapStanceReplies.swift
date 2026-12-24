@@ -39,14 +39,24 @@ public enum YapStanceMessageKind: String, CaseIterable, Sendable {
 /// Replies that need no model: they are there as fast as the finger moves, in the keyboard itself.
 ///
 /// None says anything the user did not choose with the finger: no reason, no time and no promise.
+/// With something that Ambient heard, a Plain or a Warm reply says what it is about
+/// (`YapStanceTopic`). A Brief one stays brief.
 public enum YapStanceReplies {
     public static func reply(to message: String, at cell: YapStanceCell) -> String {
         reply(for: YapStanceMessageKind(message: message), at: cell)
     }
 
-    /// The same, once it is known what the message wants.
-    public static func reply(for kind: YapStanceMessageKind, at cell: YapStanceCell) -> String {
-        (replies[kind] ?? replies[.other]!)[cell.answer.rawValue][cell.tone.rawValue]
+    /// What `message` is about, going by a line from `YapStanceAmbient`. In the message's own words.
+    public static func topic(of message: String, heard: String) -> String? {
+        YapStanceTopic.shared(by: message, and: heard)
+    }
+
+    /// The same, once it is known what the message wants and what it is about.
+    public static func reply(for kind: YapStanceMessageKind, about topic: String? = nil, at cell: YapStanceCell) -> String {
+        if let topic, let named = named[kind]?[cell.answer.rawValue][cell.tone.rawValue] {
+            return named.replacingOccurrences(of: "%", with: topic)
+        }
+        return (replies[kind] ?? replies[.other]!)[cell.answer.rawValue][cell.tone.rawValue]
     }
 
     /// The message as the pad shows it: the beginning, on one line.
@@ -85,6 +95,143 @@ public enum YapStanceReplies {
             ["Agreed.", "Yes, I agree.", "Yes, I completely agree! Thanks for sharing."]
         ]
     ]
+
+    /// The same with what it is about in place of "%": a thing, several, or somebody. They mean what
+    /// the others mean. To a thank-you or an apology there is nothing to add.
+    private static let named: [YapStanceMessageKind: [[String?]]] = [
+        .plan: [
+            [nil, "About %: I can't make that one, sorry.",
+             "About %: I'd love to, but I can't make it this time. Hope we can do it soon!"],
+            [nil, "I'm not sure about % yet. Let me check and get back to you.",
+             "Sounds lovely! Let me check about % and I'll get back to you."],
+            [nil, "About %: yes, that works for me.", "About %: yes, that sounds great! Looking forward to it."]
+        ],
+        .request: [
+            [nil, "About %: I'm not able to do that, sorry.",
+             "About %: I'm so sorry, I can't help with this one. Thanks for understanding!"],
+            [nil, "Let me check about % and get back to you.",
+             "Thanks for asking! Let me check about % and get back to you."],
+            [nil, "About %: yes, I can do that.", "About %: of course, happy to help!"]
+        ],
+        .question: [
+            [nil, "About %: no, I don't think so.", "About %: I don't think so, sorry! Thanks for checking with me."],
+            [nil, "I'm not sure about %. Let me find out.",
+             "Good question! I'm not sure about %, but let me find out for you."],
+            [nil, "About %: yes, that's right.", "About %: yes, absolutely! Thanks for checking."]
+        ],
+        .other: [
+            [nil, "I don't agree about %.", "I see where you're coming from, but I see it differently about %."],
+            [nil, "Thanks for letting me know about %.", "Thank you so much for letting me know about %!"],
+            [nil, "Yes, I agree about %.", "Yes, I completely agree about %! Thanks for sharing."]
+        ]
+    ]
+}
+
+// MARK: - What it is about
+
+/// The thing that a message and a line Ambient heard are both about, in the message's own words.
+///
+/// It is always something the sender wrote. A name, a day or a place that only Ambient heard is on
+/// the pad for the user to read, and is never put into what somebody else will get. Words and their
+/// neighbours are all it looks at: no model, so it can run in the keyboard. English only, and where
+/// there is no telling whether a word is the name of a thing there is no topic.
+enum YapStanceTopic {
+    /// "the restaurant", "dinner", "your new report", "Priya". The first in the message.
+    static func shared(by message: String, and heard: String) -> String? {
+        let text = String(YapOnDeviceText.straight(message).prefix(maximumLength))
+        let said = Set(YapOnDeviceText.words(heard).map(singular))
+        // Words and the marks between them: what ends a sentence ends a phrase too.
+        let tokens = YapOnDeviceText.matches(#"[\p{L}\p{M}\p{N}'-]+|[^\p{L}\p{M}\p{N}'\s-]+"#, in: text)
+        for (index, token) in tokens.enumerated() {
+            let word = token.lowercased()
+            guard word.count > 2, word.count <= 24, word.allSatisfy(\.isLetter), !vague.contains(word),
+                  !YapOnDeviceText.content(word).isEmpty, said.contains(singular(word)) else { continue }
+            let next = tokens.indices.contains(index + 1) ? tokens[index + 1].lowercased() : nil
+            let before = index > 0 ? tokens[index - 1].lowercased() : nil
+            // A capital in the middle of a sentence, in both: somebody, or somewhere.
+            if let before, !isMark(before), isCapital(token), isName(token, in: heard) {
+                let rest = tokens[(index + 1)...].prefix(2).prefix { isCapital($0) && $0.allSatisfy(\.isLetter) }
+                return ([determiners[before], token].compactMap { $0 } + rest).joined(separator: " ")
+            }
+            guard endsAThing(next) else { continue }
+            if let before, let determiner = determiners[before] { return "\(determiner) \(token)" }
+            // "The new report", where "new" says which one.
+            if index > 1, let before, before.allSatisfy(\.isLetter), !prepositions.contains(before), !followers.contains(before),
+               (!verbs.contains(before) && !verbs.contains(word)) || heard.lowercased().contains("\(before) \(word)"),
+               let determiner = determiners[tokens[index - 2].lowercased()] {
+                return "\(determiner) \(before) \(token)"
+            }
+            // Without a "the" it may as well be something to do: "Cancel, please", "for pay".
+            guard !verbs.contains(word) else { continue }
+            if let before, prepositions.contains(before) { return token }
+            // First in its sentence it has a capital that need not be its own.
+            if before.map(isMark) ?? true, next.map({ isMark($0) || prepositions.contains($0) }) ?? true {
+                return isCapital(token) && isName(token, in: heard) ? token : word
+            }
+        }
+        return nil
+    }
+
+    private static let maximumLength = 400
+
+    /// How a thing in the message is called by whoever answers it.
+    private static let determiners = [
+        "the": "the", "a": "the", "an": "the", "any": "the", "some": "the",
+        "my": "your", "your": "my", "our": "our", "his": "his", "their": "their",
+    ]
+    private static let prepositions: Set<String> = [
+        "for", "about", "on", "at", "in", "with", "from", "by", "of", "before", "after", "during", "until",
+    ]
+    /// What can come right behind a thing without being part of its name.
+    private static let followers: Set<String> = [
+        "is", "are", "was", "were", "and", "or", "but", "so", "if", "that", "this", "to", "as", "be", "been", "have", "has", "had",
+        "will", "would", "could", "should", "can", "may", "might", "please", "thanks", "you", "we", "i", "they", "he", "she", "it",
+        "when", "where", "who", "ready", "done", "arrive", "arrived", "come", "start", "happen", "go", "look", "looks", "work",
+        "works", "today", "tonight", "tomorrow", "yesterday", "now", "again", "still", "yet", "already", "next", "last", "ok", "okay",
+    ]
+    /// They say nothing about what it is about.
+    private static let vague: Set<String> = [
+        "news", "thing", "things", "stuff", "time", "times", "way", "lot", "bit", "one", "ones", "day", "days", "week", "today",
+        "tonight", "tomorrow", "yesterday", "now", "idea", "question", "update", "help", "message", "people", "someone", "somebody",
+        "anyone", "anybody", "everyone", "everybody", "something", "anything", "everything", "nothing", "other", "others", "same",
+        "last", "next", "first", "new", "old", "good", "great", "best", "free", "available", "sure", "sorry", "not", "all", "more",
+        "most", "much", "many", "few", "course", "case", "example", "least", "once", "home", "fact", "touch", "person", "moment",
+        "while", "minute", "minutes", "second", "hour", "hours", "month", "year", "morning", "afternoon", "evening", "night", "noon",
+        "weekend", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "january", "february", "march",
+        "april", "june", "july", "august", "september", "october", "november", "december", "what", "when", "where", "which", "who",
+        "why", "how", "yes", "hey", "hello", "here", "back",
+    ]
+    private static let verbs: Set<String> = [
+        "meet", "join", "come", "call", "talk", "work", "want", "need", "know", "think", "see", "say", "tell", "ask", "give", "get",
+        "got", "take", "make", "made", "send", "sent", "bring", "buy", "book", "check", "look", "find", "found", "let", "put", "keep",
+        "leave", "left", "start", "stop", "move", "change", "cancel", "finish", "wait", "try", "use", "pay", "paid", "pick", "drop",
+        "order", "plan", "run", "sign", "ship", "launch", "review", "write", "read", "open", "close", "going", "coming", "done",
+        "sleep", "eat", "drive", "walk", "visit", "fix", "test", "cut", "like", "love", "hope", "thank", "remember", "forget",
+        "running", "late", "early", "ready", "busy", "tired", "happy",
+    ]
+
+    private static func endsAThing(_ next: String?) -> Bool {
+        guard let next, !isMark(next) else { return true }
+        return prepositions.contains(next) || followers.contains(next)
+    }
+
+    /// Not one that joins what is on either side of it, as in "his/her" and "AT&T".
+    private static func isMark(_ token: String) -> Bool {
+        guard let first = token.unicodeScalars.first else { return false }
+        return !CharacterSet.alphanumerics.contains(first) && !["/", "&", "@", "#", "_", "'", "-"].contains(first)
+    }
+
+    private static func isCapital(_ token: String) -> Bool { token.first?.isUppercase == true }
+
+    private static func isName(_ word: String, in heard: String) -> Bool {
+        // Written so after another word: then the capital is its own. Only letters are in it.
+        return heard.range(of: #"[\p{L}\p{N},] \#(word)\b"#, options: .regularExpression) != nil
+    }
+
+    /// "Tickets" is "ticket" too.
+    private static func singular(_ word: String) -> String {
+        word.count > 3 && word.hasSuffix("s") && !word.hasSuffix("ss") ? String(word.dropLast()) : word
+    }
 }
 
 // MARK: - The prompt

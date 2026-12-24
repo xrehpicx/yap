@@ -122,7 +122,10 @@ final class YapPeopleModel: ObservableObject {
         }
         isLocked = locked
         // Read again from the files, for a page that is still open.
-        if !locked { reload() }
+        if !locked {
+            reload()
+            reloadSyncs()
+        }
     }
 
     // MARK: Reading
@@ -338,6 +341,8 @@ final class YapPeopleModel: ObservableObject {
             // Or a voice that was deleted on the Mac would go on being named in Ambient Listening.
             if outcome.removed > 0 { onVoicesForgotten() }
             reload()
+            // It has a receipt too.
+            reloadSyncs(quietly: true)
         } catch {
             yapLog(.sync, "people.sync_failed", ["code": YapDiagnosticLog.code(for: error)])
         }
@@ -515,9 +520,12 @@ final class YapPeopleModel: ObservableObject {
 
     // MARK: Sync History
 
-    func reloadSyncs() {
+    /// - Parameter quietly: after a sync, which nobody here asked for: what the page says went wrong
+    ///   stays as it is.
+    func reloadSyncs(quietly: Bool = false) {
         guard !isLocked else { return }
-        if let read = attempt({ try journal.receipts() }), read != syncs { syncs = read }
+        let read = quietly ? try? journal.receipts() : attempt { try journal.receipts() }
+        if let read, read != syncs { syncs = read }
     }
 
     func canRevert(_ sync: YapSyncReceipt) -> Bool { journal.canRevert(sync) }

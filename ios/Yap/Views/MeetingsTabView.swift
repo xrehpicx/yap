@@ -47,6 +47,10 @@ struct MeetingsTabView: View {
                     LiveMeetingView(path: $model.meetingsNavigation.path)
                 case .meeting(let id):
                     MeetingDetailView(meetingID: id)
+                        .environment(\.yapTakesLinkedPlace, true)
+                        // A link can put another meeting in the place of this one: nothing typed
+                        // or played here is taken along.
+                        .id(id)
                 case .notes:
                     NotesWallView(notes: model.notes, papers: notePapers) { id in
                         model.meetingsNavigation.path.append(.note(id))

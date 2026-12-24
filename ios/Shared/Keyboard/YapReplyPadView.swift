@@ -65,7 +65,9 @@ final class YapReplyPadModel: ObservableObject {
     /// The message, on one line.
     @Published private(set) var message = ""
     /// Something Ambient heard that is about it.
-    @Published var heard: String?
+    @Published var heard: String? {
+        didSet { topic = heard.flatMap { YapStanceReplies.topic(of: source, heard: $0) } }
+    }
     /// The message, all of it.
     private(set) var source = ""
     /// What the model wrote, and for which place.
@@ -75,6 +77,8 @@ final class YapReplyPadModel: ObservableObject {
     /// Goes up each time the pad opens or closes: an answer to an earlier one is not for this one.
     private(set) var round = 0
     private var kind = YapStanceMessageKind.other
+    /// What both of them are about: the pad's own replies name it.
+    private var topic: String?
 
     var cell: YapStanceCell { grid.cell }
 
@@ -82,7 +86,7 @@ final class YapReplyPadModel: ObservableObject {
     var text: String? {
         guard phase == .ready else { return nil }
         if let written, written.cell == cell { return written.text }
-        return YapStanceReplies.reply(for: kind, at: cell)
+        return YapStanceReplies.reply(for: kind, about: topic, at: cell)
     }
 
     func begin() { clear() }

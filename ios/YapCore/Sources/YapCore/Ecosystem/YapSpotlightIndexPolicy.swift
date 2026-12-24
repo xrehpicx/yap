@@ -245,7 +245,7 @@ public enum YapSpotlightIndexPolicy {
     }
 }
 
-/// `yap://meeting/<uuid>?t=<seconds>`, both ways.
+/// `yap://meeting/<uuid>?t=<seconds>` and `yap://moment/<uuid>`, both ways.
 public enum YapSpotlightLink {
     public struct Destination: Equatable, Sendable {
         public var meetingID: UUID
@@ -292,6 +292,24 @@ public enum YapSpotlightLink {
         return Destination(meetingID: id, seconds: seconds)
     }
 
+    /// `yap://moment/<uuid>`: a mark, a photo, or something Ambient Listening heard.
+    /// `YapMomentPlace` finds where that is.
+    public static func moment(_ id: UUID) -> URL {
+        var parts = URLComponents()
+        parts.scheme = YapWidgetLink.scheme
+        parts.host = "moment"
+        parts.path = "/\(id.uuidString.lowercased())"
+        return parts.url!
+    }
+
+    /// `nil` for a link that is not written the way `moment(_:)` writes it.
+    public static func momentID(for url: URL) -> UUID? {
+        let text = url.absoluteString
+        let start = "\(YapWidgetLink.scheme)://moment/"
+        guard text.utf8.count == start.utf8.count + 36, text.prefix(start.count).lowercased() == start else { return nil }
+        return UUID(uuidString: String(text.dropFirst(start.count)))
+    }
+
     /// The link of an entry the user tapped. iOS hands back its identifier and nothing else
     /// (`CSSearchableItemActivityIdentifier`), so the identifier holds all the link needs.
     public static func url(forItemIdentifier identifier: String) -> URL? {
@@ -322,5 +340,51 @@ public enum YapSpotlightLink {
     private static func seconds(from text: String) -> Int? {
         guard (1...5).contains(text.utf8.count), text.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
         return Int(text).flatMap { $0 <= maxSeconds ? $0 : nil }
+    }
+}
+
+/// Where the moment of a `yap://moment/<uuid>` link is.
+public enum YapMomentPlace: Equatable, Sendable {
+    /// Marked in a meeting that is on this iPhone.
+    case meeting(YapSpotlightLink.Destination)
+    /// A photo in the Ambient timeline.
+    case photo(UUID)
+    /// Something Ambient Listening heard, or a mark on its own: a row of the timeline, and the day
+    /// it is on.
+    case ambient(day: String, itemID: String)
+
+    /// `nil` for a moment that is not here, or not any more.
+    ///
+    /// An Ambient moment goes by any of its turns or its marks: it is named after its first turn,
+    /// and that can change as it is synced.
+    public init?(
+        of id: UUID, bookmarks: [YapMomentBookmark], meetings: Set<UUID>, timeline: YapAmbientTimelineSnapshot
+    ) {
+        if let mark = bookmarks.first(where: { $0.id == id }), mark.source == .meeting {
+            guard let meeting = mark.sessionId, meetings.contains(meeting) else { return nil }
+            self = .meeting(.init(meetingID: meeting, seconds: YapSpotlightLink.wholeSeconds(mark.offsetSeconds)))
+            return
+        }
+        for day in timeline.days {
+            for item in day.items {
+                let isHere: Bool
+                switch item {
+                case .visual(let photo):
+                    guard photo.id == id else { continue }
+                    self = .photo(id)
+                    return
+                case .bookmark(let mark):
+                    isHere = mark.id == id
+                case .episode(let episode):
+                    isHere = episode.turns.contains { $0.id == id } || episode.bookmarks.contains { $0.id == id }
+                case .meeting, .saved, .quiet:
+                    isHere = false
+                }
+                guard isHere else { continue }
+                self = .ambient(day: day.key, itemID: item.id)
+                return
+            }
+        }
+        return nil
     }
 }

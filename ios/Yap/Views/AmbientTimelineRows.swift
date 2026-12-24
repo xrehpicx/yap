@@ -91,7 +91,9 @@ struct AmbientDayScrubber: View {
                     }
                 }
 
-                ForEach(items) { item in
+                // Not by the items' own ids: those are the rows' on the rail, and a page that scrolls to
+                // one would find its mark here first, and stay where it is.
+                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                     mark(item, x: x)
                 }
 

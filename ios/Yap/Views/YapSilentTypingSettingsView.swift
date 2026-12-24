@@ -83,12 +83,14 @@ private struct YapSilentTypingPage: View {
                 .yapSettingRow("silent_burst_ticks")
             toggle(.replyPad, "Reply Pad", "Copy a message, tap Reply, slide between No and Yes, Brief and Warm")
                 .yapSettingRow("silent_reply_pad")
-            toggle(.replyAmbient, "Use What Ambient Heard", "Lets a reply draw on what was said around you")
+            toggle(.replyAmbient, "Use What Ambient Heard", "Shows a line Ambient heard about the message. Plain and Warm replies can then name what it’s about")
                 .yapSettingRow("silent_reply_ambient")
         } header: {
             Text("Eyes-Free & One-Handed")
         } footer: {
-            Text("Pocket Drafts and the Reply Pad need Full Access, and are put away while Privacy Lock is on.")
+            Text(config.isOn(.replyAmbient)
+                ? "Pocket Drafts and the Reply Pad need Full Access, and are put away while Privacy Lock is on. In other apps, a name, a day or a place that only Ambient heard is shown to you and never put in a reply."
+                : "Pocket Drafts and the Reply Pad need Full Access, and are put away while Privacy Lock is on.")
         }
     }
 

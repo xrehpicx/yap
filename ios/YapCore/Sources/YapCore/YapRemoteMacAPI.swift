@@ -64,6 +64,7 @@ public struct YapRemoteMacAPI: Sendable {
 
     public static let statusPath = "/v1/remote/status"
     public static let actionPath = "/v1/remote/action"
+    public static let selectionPath = "/v1/remote/selection"
     public static let streamChunkPath = "/v1/compute/stream/chunk"
     public static let streamFinishPath = "/v1/compute/stream/finish"
     public static let streamCancelPath = "/v1/compute/stream/cancel"
@@ -80,6 +81,10 @@ public struct YapRemoteMacAPI: Sendable {
 
     public static func actionRequest(token: String, body: YapRemoteMacActionRequest) throws -> YapHTTPRequest {
         try post(actionPath, token: token, body: body)
+    }
+
+    public static func selectionRequest(token: String) -> YapHTTPRequest {
+        YapHTTPRequest(method: "GET", path: selectionPath, headers: authorization(token))
     }
 
     public static func streamChunkRequest(token: String, body: YapComputeStreamChunkRequest) throws -> YapHTTPRequest {
@@ -176,6 +181,28 @@ public struct YapRemoteMacAPI: Sendable {
         }
         let answer = try Self.answer(YapRemoteMacActionResponse.self, in: response, privacyLocked: privacyLocked)
         return Self.filledIn(answer, from: mac)
+    }
+
+    // MARK: Reach
+
+    /// `GET /v1/remote/selection`: the text selected on `mac` right now.
+    ///
+    /// A Mac that hands none over says why, and that is an answer (`.declined`). What is thrown is a
+    /// `YapComputeFailure`: `.unsupported` is a Mac from before Reach.
+    ///
+    /// - Parameter isPrivacyLocked: this iPhone's Privacy Lock, read from the store each time. It is
+    ///   asked before the Mac is, and again before anything in the answer is decoded.
+    public func fetchSelection(
+        on mac: YapPairedMac,
+        now: @Sendable () -> Date = { Date() },
+        isPrivacyLocked: @Sendable () -> Bool
+    ) async throws -> YapReachSelectionOutcome {
+        guard !isPrivacyLocked() else { return .privacyLocked }
+        let askedAt = now()
+        let request = Self.selectionRequest(token: mac.token)
+        let response = try await exchange(request, with: mac, timeout: YapRemoteMacTiming.actionTimeout)
+        guard !isPrivacyLocked() else { return .privacyLocked }
+        return try Self.answer(YapReachSelectionResponse.self, in: response).outcome(from: mac, askedAt: askedAt)
     }
 
     // MARK: Streaming Compute
