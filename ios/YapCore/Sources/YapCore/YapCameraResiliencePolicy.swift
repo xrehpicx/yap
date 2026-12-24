@@ -63,10 +63,12 @@ public enum YapCameraResiliencePolicy {
     // MARK: Frame Rate
 
     /// The most frames a second the camera takes under `pressure`. `nil`: no limit.
+    ///
+    /// A camera that has been open for a while is slightly warm, and iOS advises fewer frames only
+    /// above that. The viewfinder stays at 60 there; the page's edge is looked for less often instead.
     public static func frameRateCap(for pressure: YapCameraPressure) -> Double? {
         switch pressure {
-        case .nominal: return nil
-        case .fair: return 30
+        case .nominal, .fair: return nil
         case .serious, .critical, .shutdown: return 24
         }
     }

@@ -113,14 +113,19 @@ enum YapFilmDeveloper {
         return image.cropped(to: frame).transformed(by: CGAffineTransform(translationX: -frame.minX, y: -frame.minY))
     }
 
-    /// Also what the viewfinder is drawn with.
-    static func apply(_ grade: YapFilmGrade, to image: CIImage, in space: CGColorSpace? = nil) -> CIImage {
+    private static func apply(_ grade: YapFilmGrade, to image: CIImage, in space: CGColorSpace) -> CIImage {
+        let filter = filter(for: grade, in: space)
+        filter.setValue(image, forKey: kCIInputImageKey)
+        return filter.outputImage ?? image
+    }
+
+    /// Also what the viewfinder is drawn with (`YapFilmStage`).
+    static func filter(for grade: YapFilmGrade, in space: CGColorSpace? = nil) -> CIFilter {
         let filter = CIFilter.colorCubeWithColorSpace()
-        filter.inputImage = image
         filter.cubeDimension = Float(grade.side)
         filter.cubeData = grade.table
         filter.colorSpace = space ?? self.space
-        return filter.outputImage ?? image
+        return filter
     }
 
     /// `YapCameraOpticsTests` measures the same steps against the size a photo may have.

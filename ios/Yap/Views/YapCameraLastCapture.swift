@@ -34,7 +34,7 @@ struct YapCameraLastCapture<Shape: InsettableShape>: View {
                     }
                 }
                 .clipShape(shape)
-                .yapMediaZoomSource(last.id, group: state.zoomGroup, cornerRadius: radius)
+                .modifier(YapCameraZoomSource(id: last.id, group: state.zoomGroup, radius: radius, isOnStage: state.isOnStage))
                 .contentShape(shape)
                 .padding(touchOutset)
                 .contentShape(touchOutset == EdgeInsets() ? AnyShape(shape) : AnyShape(Rectangle()))
@@ -65,4 +65,29 @@ struct YapCameraLastCapture<Shape: InsettableShape>: View {
                 .accessibilityHidden(true)
         }
     }
+}
+
+/// Where the page of the last capture grows out of. On the stage nothing opens, and a UIKit view cannot
+/// be a part of the one picture a housing is there.
+private struct YapCameraZoomSource: ViewModifier {
+    let id: UUID
+    let group: String
+    let radius: CGFloat
+    let isOnStage: Bool
+
+    func body(content: Content) -> some View {
+        if isOnStage {
+            content
+        } else {
+            content.yapMediaZoomSource(id, group: group, cornerRadius: radius)
+        }
+    }
+}
+
+/// The microphone's level, five times a second while Yap is listening. Nothing otherwise.
+struct YapCameraLevels<Content: View>: View {
+    @ObservedObject private var meter = YapDeckMeter.shared
+    @ViewBuilder var content: ([Double]) -> Content
+
+    var body: some View { content(meter.history.levels) }
 }

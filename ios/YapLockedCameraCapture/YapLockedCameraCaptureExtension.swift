@@ -1224,7 +1224,6 @@ struct YapLockedCameraScreen: View {
     private var hardware: YapHardwareDeckStyle { context?.deckStyle ?? .default }
 
     private func deckState(width: CGFloat, bottomInset: CGFloat) -> YapCameraDeckState {
-        let raw = Double(camera.currentRawZoom)
         return YapCameraDeckState(
             theme: theme,
             deck: YapDeck(camera: theme, base: YapDeck(hardware)),
@@ -1238,16 +1237,13 @@ struct YapLockedCameraScreen: View {
             isBackCamera: camera.isBackCamera,
             lenses: camera.isBackCamera ? camera.zoomSetup.options : [],
             zoomSetup: camera.zoomSetup,
-            rawZoom: raw,
-            readout: YapCameraReadout.line(
-                displayFactor: camera.isBackCamera ? camera.zoomSetup.displayFactor(forRawZoom: raw) : nil,
-                isVideo: camera.isRecording, videoQuality: camera.videoQuality),
+            zoom: YapCameraZoomLevel(camera.currentRawZoom),
             // Never a moment of Yap's: there is no way to one from here.
             last: nil,
             sampleLast: camera.latestThumbnail,
             canScanPages: true,
-            levels: [],
-            quality: camera.videoQuality.rawValue,
+            isListening: false,
+            videoQuality: camera.videoQuality,
             canImport: false,
             shootsOnEverySurface: true,
             isOnPages: mode == .page,

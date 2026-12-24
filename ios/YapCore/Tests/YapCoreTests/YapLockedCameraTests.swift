@@ -427,7 +427,7 @@ final class YapLockedCameraTests: XCTestCase {
                 XCTAssertFalse(text.contains(other), "\(other) in \(file)")
             }
             let imports = Set(text.components(separatedBy: "\n").filter { $0.hasPrefix("import ") })
-            XCTAssertTrue(imports.isSubset(of: ["import SwiftUI", "import UIKit", "import YapCore"]), file)
+            XCTAssertTrue(imports.isSubset(of: ["import Observation", "import SwiftUI", "import UIKit", "import YapCore"]), file)
         }
     }
 

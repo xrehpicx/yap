@@ -885,6 +885,7 @@ final class YapAppModel: ObservableObject {
     /// the app that is in front now shows it, finishes it and has the text behind Insert. Without
     /// that the microphone key there would start another, and cut this one off.
     func sceneDidEnterBackground() {
+        saveWaitingSettings()
         guard isDictating, let mine = context, mine.source == .app, mine.requestId == nil, !mine.isSandbox,
               !mine.isIsland, mine.note == nil, mine.keyboardNote == nil,
               // Asked of the store too: the lock may have come on without Yap having heard yet.
@@ -4693,8 +4694,17 @@ final class YapAppModel: ObservableObject {
     /// What the camera's controls are drawn as. The camera follows at once, open or not.
     func setCameraTheme(_ theme: YapCameraThemeID) {
         guard settings.cameraTheme != theme else { return }
+        // Something else could not be saved, and it may be Privacy Lock: that is not put off.
+        let isUrgent = settingsSaveRetry != nil && !isThemeSavePutOff
         settings.cameraTheme = theme
-        saveSettings()
+        if isUrgent {
+            saveSettings()
+        } else {
+            // Themes are swiped through. Saving has the whole store read again on the main thread, and
+            // nothing else in Yap goes by the theme: it is done once, when the swiping is over.
+            retrySettingsSave(unless: false, putOffFor: Self.themeSaveWait)
+            isThemeSavePutOff = true
+        }
         yapLog(.app, "camera.theme", ["theme": theme.rawValue])
     }
 
@@ -5683,25 +5693,42 @@ final class YapAppModel: ObservableObject {
     /// The store saves nothing while Yap Keyboard is in the middle of saving. What the user
     /// chose here, Privacy Lock above all, is saved a moment later then, and is not replaced
     /// by the stored settings before that (`adoptStoredSettings`).
-    private func retrySettingsSave(unless isSaved: Bool) {
+    ///
+    /// - Parameter putOffFor: nothing has failed, and the first try is only made after this long.
+    private func retrySettingsSave(unless isSaved: Bool, putOffFor wait: TimeInterval? = nil) {
         settingsSaveRetry?.cancel()
         settingsSaveRetry = nil
+        isThemeSavePutOff = false
         guard !isSaved else {
             settingsWereSaved()
             return
         }
-        yapLog(.app, "settings.save_retry")
+        if wait == nil { yapLog(.app, "settings.save_retry") }
         settingsSaveRetry = Task { @MainActor [weak self] in
-            await YapSaveRetry.run {
+            await YapSaveRetry.run(firstWait: wait ?? 0.5) {
                 guard let self else { return true }
-                // First what was saved meanwhile, or this would undo it.
-                self.adoptStoredSettings()
-                guard self.store.saveSettings(self.settings, explicitUnlock: self.unlockWaitsToBeSaved) else { return false }
-                self.settingsSaveRetry = nil
-                self.settingsWereSaved()
-                return true
+                return self.saveWaitingSettings()
             }
         }
+    }
+
+    /// How long a theme waits to be saved after the last one was chosen.
+    private static let themeSaveWait: TimeInterval = 1.5
+    /// All that waits to be saved is a theme.
+    private var isThemeSavePutOff = false
+
+    /// Saves what waits to be saved. True once nothing does.
+    @discardableResult
+    private func saveWaitingSettings() -> Bool {
+        guard settingsSaveRetry != nil else { return true }
+        // First what was saved meanwhile, or this would undo it.
+        adoptStoredSettings()
+        guard store.saveSettings(settings, explicitUnlock: self.unlockWaitsToBeSaved) else { return false }
+        settingsSaveRetry?.cancel()
+        settingsSaveRetry = nil
+        isThemeSavePutOff = false
+        settingsWereSaved()
+        return true
     }
 
     private func settingsWereSaved() {

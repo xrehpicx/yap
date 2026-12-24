@@ -395,7 +395,7 @@ final class YapCameraThemeTests: XCTestCase {
         for part in ["AVCapture", "previewLayer", "YapCameraController", "camera.start", "camera.stop", "YapVisualCaptureService", "moments"] {
             XCTAssertFalse(picker.contains(part), part)
         }
-        XCTAssertTrue(picker.contains("YapCameraDeck(state: state(theme), actions: .none)"))
+        XCTAssertTrue(picker.contains("YapCameraDeckView(state: state(theme), actions: .none)"))
         let camera = try code("Yap/Views/YapCameraCaptureView.swift")
         let clear = try XCTUnwrap(camera.range(of: "private var isViewfinderClear: Bool {"))
         XCTAssertTrue(camera[clear.upperBound...].prefix(250).contains("!isChoosingTheme"), "the volume buttons are no shutter there")
@@ -642,7 +642,7 @@ final class YapCameraThemeTests: XCTestCase {
         XCTAssertTrue(meter.contains("touchOutset: EdgeInsets(top: 11, leading: 6, bottom: 1, trailing: 6)"))
         XCTAssertTrue(meter.contains(".padding(.vertical, 11)"), "all of it is inside the name")
         let last = try block("struct YapCameraLastCapture<Shape: InsettableShape>: View {", in: code("Yap/Views/YapCameraLastCapture.swift"))
-        assertInOrder([".yapMediaZoomSource(", ".padding(touchOutset)", ".contentShape(touchOutset", ".padding(EdgeInsets("], in: last)
+        assertInOrder([".modifier(YapCameraZoomSource(", ".padding(touchOutset)", ".contentShape(touchOutset", ".padding(EdgeInsets("], in: last)
     }
 
     private func assertInOrder(_ parts: [String], in text: String, file: StaticString = #filePath, line: UInt = #line) {

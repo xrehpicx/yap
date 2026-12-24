@@ -157,6 +157,8 @@ public final class YapSharedStore: @unchecked Sendable {
     /// Privacy Lock went on and that could not be saved. It counts with the next save, even
     /// when the lock is off again by then.
     private var hasUncountedPrivacyLock = false
+    /// What the saved settings last said of Privacy Lock, and the very bytes that said it.
+    private var lastPrivacyLockReading: (copies: Set<Data?>, state: SavedPrivacyLockState)?
     /// The photo records as last read, and the state of their file then.
     private var visualMomentCache: (stamp: VisualMomentFileStamp, moments: [YapVisualMoment])?
 
@@ -423,6 +425,15 @@ public final class YapSharedStore: @unchecked Sendable {
         // A copy in the defaults and no file: it was lost, or the disk would not take it. The next
         // save that can be written puts it back, with the lock on unless the user turned it off.
         if case .missing = file { return .onOrUnknown }
+        // The settings are read each time, whoever saved them. Working out what they say takes many
+        // times longer, and the camera asks between two frames: the same bytes say the same.
+        if let last = lastPrivacyLockReading, last.copies == copies { return last.state }
+        let state = Self.privacyLockState(in: copies, decoder: decoder)
+        lastPrivacyLockReading = (copies, state)
+        return state
+    }
+
+    private static func privacyLockState(in copies: Set<Data?>, decoder: JSONDecoder) -> SavedPrivacyLockState {
         var generation: UInt64 = 0
         for copy in copies {
             guard let data = copy, YapStrictJSON.hasOneReading(data),

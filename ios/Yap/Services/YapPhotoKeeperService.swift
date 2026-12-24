@@ -97,11 +97,12 @@ final class YapLensSmudgeWatcher: ObservableObject {
         let started = generation
         let sampler = Sampler()
         frames.listen(Self.tapKey) { [weak self] frame in
-            guard let picture = sampler.picture(of: frame, isPrivacyLocked: isPrivacyLocked) else { return }
-            Task.detached(priority: .utility) {
-                defer { sampler.isDone() }
-                guard !isPrivacyLocked(), let confidence = await YapPhotoKeeperService.smudge(in: picture) else { return }
-                await self?.saw(confidence, started: started, isPrivacyLocked: isPrivacyLocked)
+            sampler.sample(frame, isPrivacyLocked: isPrivacyLocked) { [weak self] picture in
+                Task.detached(priority: .utility) {
+                    defer { sampler.isDone() }
+                    guard !isPrivacyLocked(), let confidence = await YapPhotoKeeperService.smudge(in: picture) else { return }
+                    await self?.saw(confidence, started: started, isPrivacyLocked: isPrivacyLocked)
+                }
             }
         }
     }
@@ -164,15 +165,20 @@ final class YapLensSmudgeWatcher: ObservableObject {
         }
     }
 
-    /// On the camera's own queue. A frame is copied before this returns: one that is held on to holds
-    /// up the camera.
+    /// Makes a picture of a frame when it is time for one, and only of one at a time. On the camera's own
+    /// queue nothing is done but to see whether it is: reading the saved lock and copying the frame take
+    /// longer than a frame is shown. It is let go of as soon as it is copied.
     private final class Sampler: @unchecked Sendable {
+        private let queue = DispatchQueue(label: "com.yap-dictate.ios.camera.lens", qos: .utility)
         private let lock = NSLock()
         private var isBusy = false
         private var last: TimeInterval = 0
-        private let context = CIContext(options: [.cacheIntermediates: false])
+        /// Only touched on `queue`, which it is made on as well.
+        private lazy var context = CIContext(options: [.cacheIntermediates: false])
 
-        func picture(of frame: CMSampleBuffer, isPrivacyLocked: () -> Bool) -> CGImage? {
+        func sample(
+            _ frame: CMSampleBuffer, isPrivacyLocked: @escaping @Sendable () -> Bool, then: @escaping @Sendable (CGImage) -> Void
+        ) {
             let now = ProcessInfo.processInfo.systemUptime
             let isDue = lock.withLock { () -> Bool in
                 guard !isBusy, now - last >= YapLensSmudgePolicy.interval else { return false }
@@ -180,19 +186,24 @@ final class YapLensSmudgeWatcher: ObservableObject {
                 isBusy = true
                 return true
             }
-            guard isDue else { return nil }
+            guard isDue else { return }
+            // Nobody writes in a frame the camera has given out.
+            nonisolated(unsafe) let frame = frame
+            queue.async {
+                if let picture = autoreleasepool(invoking: { self.picture(of: frame, isPrivacyLocked: isPrivacyLocked) }) {
+                    then(picture)
+                } else {
+                    self.isDone()
+                }
+            }
+        }
+
+        private func picture(of frame: CMSampleBuffer, isPrivacyLocked: () -> Bool) -> CGImage? {
             // A warm iPhone has better things to do.
             guard ProcessInfo.processInfo.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue, !isPrivacyLocked(),
-                  let buffer = CMSampleBufferGetImageBuffer(frame) else {
-                isDone()
-                return nil
-            }
+                  let buffer = CMSampleBufferGetImageBuffer(frame) else { return nil }
             let image = CIImage(cvPixelBuffer: buffer)
-            guard let picture = context.createCGImage(image, from: image.extent) else {
-                isDone()
-                return nil
-            }
-            return picture
+            return context.createCGImage(image, from: image.extent)
         }
 
         func isDone() {

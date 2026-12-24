@@ -62,6 +62,7 @@ struct YapCameraGridDeck: View {
         .background { rules(column: column) }
         .padding(.bottom, max(state.bottomInset - 4, 4))
         .frame(maxWidth: .infinity)
+        .yapCameraFlat(isOn: state.isOnStage)
         .background(
             Color.black
                 .overlay(alignment: .top) { Rectangle().fill(Color.white.opacity(0.2)).frame(height: 1 / 3) }

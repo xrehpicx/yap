@@ -36,8 +36,13 @@ final class YapViewfinderRenderer: @unchecked Sendable {
     }
 
     private let layer: CAMetalLayer
-    private let commands: MTLCommandQueue
-    private let context: CIContext
+    private let device: MTLDevice
+    /// What draws the frames. Made with the first of them and on `queue`, where it is used: it takes
+    /// longer than a frame is shown, and the main thread has the viewfinder's controls to move.
+    private lazy var tools: (commands: MTLCommandQueue, context: CIContext)? = {
+        guard let commands = device.makeCommandQueue() else { return nil }
+        return (commands, CIContext(mtlCommandQueue: commands, options: [.workingColorSpace: space, .cacheIntermediates: false]))
+    }()
     private let space = CGColorSpace(name: CGColorSpace.sRGB)!
     private let queue = DispatchQueue(label: "com.yap-dictate.ios.camera.viewfinder", qos: .userInteractive)
 
@@ -51,11 +56,10 @@ final class YapViewfinderRenderer: @unchecked Sendable {
     private var isWiped = false
 
     init?(layer: CAMetalLayer, stage: YapViewfinderStage) {
-        guard let device = MTLCreateSystemDefaultDevice(), let commands = device.makeCommandQueue() else { return nil }
+        guard let device = MTLCreateSystemDefaultDevice() else { return nil }
         self.layer = layer
         self.stage = stage
-        self.commands = commands
-        context = CIContext(mtlCommandQueue: commands, options: [.workingColorSpace: space, .cacheIntermediates: false])
+        self.device = device
         layer.device = device
         layer.pixelFormat = .bgra8Unorm
         layer.colorspace = space
@@ -106,7 +110,7 @@ final class YapViewfinderRenderer: @unchecked Sendable {
 
     /// - Returns: whether it is on its way to the screen.
     private func draw(_ picture: CIImage, _ placement: Placement) -> Bool {
-        guard let drawable = layer.nextDrawable(), let buffer = commands.makeCommandBuffer() else { return false }
+        guard let (commands, context) = tools, let drawable = layer.nextDrawable(), let buffer = commands.makeCommandBuffer() else { return false }
         // As large as this one is: the layer can have been given another size since.
         let size = CGSize(width: drawable.texture.width, height: drawable.texture.height)
         let destination = CIRenderDestination(mtlTexture: drawable.texture, commandBuffer: buffer)

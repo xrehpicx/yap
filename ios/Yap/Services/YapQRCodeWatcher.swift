@@ -17,7 +17,7 @@ final class YapQRCodeWatcher: NSObject, AVCaptureMetadataOutputObjectsDelegate, 
     var onSee: (([YapQRCodeSighting], TimeInterval) -> Void)?
 
     private let output = AVCaptureMetadataOutput()
-    private let queue = DispatchQueue(label: "com.yap-dictate.ios.camera.codes", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "com.yap-dictate.ios.camera.codes", qos: .utility)
     private let lock = NSLock()
     private var paused = true
     private var enabled = false

@@ -390,6 +390,7 @@ struct YapCameraPlateDeck: View {
             .offset(y: Size.strip + Size.shutterDrop - Size.shutter / 2)
         }
         .frame(maxWidth: .infinity)
+        .yapCameraFlat(isOn: state.isOnStage)
         .background(YapCameraSlab(deck: state.deck))
     }
 
@@ -427,7 +428,7 @@ struct YapCameraPlateDeck: View {
                 YapCameraLookPair(state: state, actions: actions, size: 46 * side)
                 Spacer(minLength: ruler + 12)
                 HStack(alignment: .top, spacing: 10 * side) {
-                    YapCameraReading(parts: [state.zoomReading, state.lensReading])
+                    YapCameraZoomed { YapCameraReading(parts: [state.zoomReading, state.lensReading]) }
                         .frame(width: 73 * side)
                     YapCameraClipProgress(state: state) { progress, left in
                         YapCameraReading(
@@ -512,6 +513,7 @@ struct YapCameraSlipstreamDeck: View {
         .padding(.horizontal, 6)
         .padding(.bottom, 6)
         .frame(maxWidth: .infinity)
+        .yapCameraFlat(isOn: state.isOnStage)
         .background(YapCameraSlab(deck: state.deck))
     }
 
@@ -616,7 +618,7 @@ struct YapCameraSlipstreamDeck: View {
     /// The readings and the two keys on the black beside the silver.
     private var column: some View {
         VStack(alignment: .trailing, spacing: 9) {
-            YapCameraReading(parts: [state.zoomReading, state.lensReading], size: 14)
+            YapCameraZoomed { YapCameraReading(parts: [state.zoomReading, state.lensReading], size: 14) }
             YapCameraClipProgress(state: state) { progress, left in
                 YapCameraReading(
                     parts: [.init(value: state.isRecording ? left : state.quality, name: "CLIP", isDim: !state.isRecording)],

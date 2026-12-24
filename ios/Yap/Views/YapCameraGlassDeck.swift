@@ -11,7 +11,7 @@ struct YapCameraGlassDeck: View {
 
     var body: some View {
         VStack(spacing: 14) {
-            if !state.lenses.isEmpty { lenses }
+            if !state.lenses.isEmpty { YapCameraZoomed { lenses } }
             words
             HStack(spacing: 0) {
                 YapCameraLastCapture(
@@ -24,7 +24,7 @@ struct YapCameraGlassDeck: View {
                         .font(.system(size: 18, weight: .medium))
                         .foregroundStyle(state.isBackCamera ? .white : YapDeckInk.orange)
                         .frame(width: 48, height: 48)
-                        .yapCameraGlass(in: Circle())
+                        .yapCameraGlass(in: Circle(), isPlain: state.isOnStage)
                         .contentShape(Circle())
                 }
                 .frame(maxWidth: .infinity)
@@ -35,6 +35,7 @@ struct YapCameraGlassDeck: View {
         .padding(.top, 18)
         .padding(.bottom, max(state.bottomInset - 2, 14))
         .frame(maxWidth: .infinity)
+        .yapCameraFlat(isOn: state.isOnStage)
         .background {
             // Enough shade for white on a white wall, and nothing to see the edge of.
             LinearGradient(
@@ -68,7 +69,7 @@ struct YapCameraGlassDeck: View {
             }
         }
         .padding(.horizontal, 4)
-        .yapCameraGlass(in: Capsule())
+        .yapCameraGlass(in: Capsule(), isPlain: state.isOnStage)
         .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: state.activeLensID)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("camera_lens_picker")

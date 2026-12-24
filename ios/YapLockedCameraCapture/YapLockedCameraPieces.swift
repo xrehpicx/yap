@@ -49,6 +49,13 @@ struct YapCameraLastCapture<Shape: InsettableShape>: View {
     }
 }
 
+/// The locked camera does not read Yap's live microphone meter.
+struct YapCameraLevels<Content: View>: View {
+    @ViewBuilder var content: ([Double]) -> Content
+
+    var body: some View { content([]) }
+}
+
 /// Thirds of what is kept of the picture.
 struct YapLockedCameraGrid: View {
     let ratio: YapCameraAspectRatio
