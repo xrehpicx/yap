@@ -609,7 +609,7 @@ final class YapCameraLensAndSyncTests: XCTestCase {
         }
         // A clip is the meeting's it was begun in.
         XCTAssertTrue(camera.contains("let meetingId = model.activeMeeting?.id\n        YapHaptics.medium()"))
-        XCTAssertTrue(camera.contains("visual.capture(clip: clip, kind: kind, meetingId: meetingId, look: look)"))
+        XCTAssertTrue(camera.contains("visual.capture(clip: clip, kind: kind, meetingId: meetingId, look: look, permit: permit)"))
     }
 
     func testTheShutterSavesAtOnceAndASmallPillOffersUndo() throws {

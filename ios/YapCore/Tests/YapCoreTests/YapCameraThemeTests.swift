@@ -451,7 +451,7 @@ final class YapCameraThemeTests: XCTestCase {
         XCTAssertEqual(camera.components(separatedBy: "isChoosingTheme = true").count - 1, 1)
         try assertInOrder(["!isLockedNow() else { return }", "press.startLocked()"], in: block("private func recordHandsFree() {", in: camera))
         try assertInOrder(["!isLockedNow() else { return }", "press.began("], in: block("private func shutter(_ event: YapShutterEvent) {", in: camera))
-        try assertInOrder(["!isLockedNow() else {", "camera.startRecording {"], in: block("private func startClip() {", in: camera))
+        try assertInOrder(["!isLockedNow(), let permit = visual.lookPermit() else {", "camera.startRecording {"], in: block("private func startClip() {", in: camera))
         // The last picture is not left standing behind the deck.
         try assertInOrder(["} else if isPrivacyLocked {", "YapCameraPreview("], in: block("private var viewfinder: some View {", in: camera))
 
@@ -485,13 +485,98 @@ final class YapCameraThemeTests: XCTestCase {
             in: code("Yap/Services/YapClipRecorder.swift"))
         // One that had ended already is asked about before it is saved, and before it is stored.
         try assertInOrder(
-            ["camera.startRecording {", "guard !isLockedNow() else {", "removeItem(at: clip.url)", "return", "save(clip,"],
+            [
+                "let permit = visual.lookPermit()", "camera.startRecording {", "guard !isLockedNow(), visual.lookPermit() == permit else {",
+                "removeItem(at: clip.url)", "return", "save(clip,", "permit: permit"
+            ],
             in: block("private func startClip() {", in: camera))
+    }
+
+    /// What `startRunning()` waits for can take as long as the user does: the permission prompt, or a
+    /// call. The lock is read from the disk again after it, on every way to a running session.
+    func testTheSessionAsksTheSavedLockRightBeforeItRuns() throws {
+        let camera = try code("Yap/Views/YapCameraCaptureView.swift")
+        XCTAssertEqual(camera.components(separatedBy: "session.startRunning()").count - 1, 2, "a start that nobody checked")
+        try assertInOrder(
+            ["configure(position:", "guard self.lifecycle.isCurrent(ticket) else { return }", "guard !self.isRefusedByPrivacyLock(ticket) else { return }", "self.session.startRunning()"],
+            in: block("private func configureAndRun(_ ticket: Int) {", in: camera))
+        try assertInOrder(
+            ["clips.reattach(", "guard !isRefusedByPrivacyLock(ticket) else { return }", "session.startRunning()"],
+            in: block("private func resume(_ ticket: Int, zoom: CGFloat, track: YapClipAudio.Track) {", in: camera))
+        // The prompt's answer goes the same way.
+        XCTAssertTrue(try block("func start() {", in: camera).contains("case .run: self.configureAndRun(ticket)"))
+
+        try assertInOrder(
+            ["guard !YapSharedStore.shared.isPrivacyLockConfirmedOff() else { return false }", "session.stopRunning()", "guard self.lifecycle.isCurrent(ticket) else { return }", "self.lockRefusals += 1", "return true"],
+            in: block("private func isRefusedByPrivacyLock(_ ticket: Int) -> Bool {", in: camera))
+        // The viewfinder is held as for any lock, and is not left on "starting" when it is off again.
+        try assertInOrder(
+            ["closeForPrivacyLock()", "reopenAfterPrivacyLock()"], in: block(".onChange(of: camera.lockRefusals) {", in: camera))
+    }
+
+    /// A clip is kept by the permit from before it began, until it is in the store.
+    func testAClipIsKeptOnlyWhenTheLockWasOffFromItsStartUntilItIsStored() throws {
         let service = try code("Yap/Services/YapVisualCaptureService.swift")
-        let capture = try XCTUnwrap(service.range(of: "        clip: YapRecordedClip,"))
+        try assertInOrder(
+            ["guard app?.settings.privacyLockEnabled == false else { return nil }", "store.lookPermit(locksSeen: locksSeen)"],
+            in: block("func lookPermit() -> YapLookPermit? {", in: service))
+        let start = try XCTUnwrap(service.range(of: "        clip: YapRecordedClip,"))
+        let end = try XCTUnwrap(service.range(of: "static func clipKind(", range: start.upperBound..<service.endIndex))
+        let capture = String(service[start.upperBound..<end.lowerBound])
         assertInOrder(
-            ["let locksBefore = locksSeen", "YapVisualVideoProcessor.prepare(", "guard locksSeen == locksBefore, !isLockedNow() else {", "removeItem(at: clip.url)", "return nil", "store.addVisualMoment("],
-            in: String(service[capture.upperBound...]))
+            [
+                "permit: YapLookPermit?\n", "YapVisualVideoProcessor.prepare(", "guard let permit, lookPermit() == permit else {",
+                "removeItem(at: clip.url)", "return nil", "store.addVisualMoment(", "guard lookPermit() == permit else {",
+                "store.deleteVisualMoment(id: id)", "return nil", "return moment"
+            ], in: capture)
+        XCTAssertFalse(capture.contains("permit = lookPermit()"), "one from after the clip says nothing of it")
+
+        // The permit itself, on a store that another process saves to as well.
+        let suite = "yap-camera-lock-\(UUID().uuidString)"
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(suite, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let saved = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer {
+            try? FileManager.default.removeItem(at: folder)
+            saved.removePersistentDomain(forName: suite)
+        }
+        let app = YapSharedStore(customContainerURL: folder, customDefaults: saved, enableDarwinNotifications: false)
+        let keyboard = YapSharedStore(customContainerURL: folder, customDefaults: saved, enableDarwinNotifications: false)
+        XCTAssertTrue(app.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true))
+        let began = try XCTUnwrap(app.lookPermit(locksSeen: 0))
+        XCTAssertEqual(app.lookPermit(locksSeen: 0), began)
+        XCTAssertNotEqual(app.lookPermit(locksSeen: 1), began, "a lock the app saw and could not save")
+
+        let clip = folder.appendingPathComponent("clip.mov")
+        try Data("clip".utf8).write(to: clip)
+        let id = UUID()
+        let moment = YapVisualMoment(
+            id: id, capturedAt: Date(), kind: .ambientPhoto,
+            video: YapVisualVideo(
+                filename: YapVisualVideo.filename(for: id), durationSeconds: 2, pixelWidth: 4, pixelHeight: 3,
+                hasAudio: false, byteCount: 4))
+        XCTAssertTrue(app.addVisualMoment(moment, posterJPEG: Data("poster".utf8), movieAt: clip))
+        XCTAssertTrue(keyboard.saveSettings(YapSettings(privacyLockEnabled: true)))
+        XCTAssertNil(app.lookPermit(locksSeen: 0), "locked while it was being stored")
+        XCTAssertTrue(app.deleteVisualMoment(id: id))
+        XCTAssertTrue(app.loadVisualMoments().isEmpty)
+        let left = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: nil)?.compactMap { ($0 as? URL)?.lastPathComponent } ?? []
+        XCTAssertFalse(left.contains { moment.filenames.contains($0) }, "neither the clip nor its first frame is left")
+
+        XCTAssertTrue(keyboard.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true))
+        XCTAssertNotNil(app.lookPermit(locksSeen: 0))
+        XCTAssertNotEqual(app.lookPermit(locksSeen: 0), began, "on and off again while it was recorded")
+    }
+
+    /// The shutter goes down before the lock and comes up after it: no photo.
+    func testThePhotoAsksTheLockAsTheShutterIsLetGoAndBeforeItIsSaved() throws {
+        let camera = try code("Yap/Views/YapCameraCaptureView.swift")
+        try assertInOrder(
+            [
+                "guard !isLockedNow(), let permit = visual.lookPermit() else { return }", "camera.capturePhoto {", "} _: { data in",
+                "guard !isLockedNow(), visual.lookPermit() == permit else {", "return", "guard let data else {", "save(data,"
+            ], in: block("private func shoot() {", in: camera))
+        XCTAssertEqual(camera.components(separatedBy: "camera.capturePhoto {").count - 1, 1)
     }
 
     // MARK: - Something to Press

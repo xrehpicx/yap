@@ -106,6 +106,9 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
     @Published private(set) var interruption: YapCameraInterruption?
     /// The camera failed and is being started again.
     @Published private(set) var isRecovering = false
+    /// How often the camera was about to start, or to come back, and did not: Privacy Lock was on
+    /// in the saved settings by then.
+    @Published private(set) var lockRefusals = 0
     /// No camera here, and a made-up one in its place: the Simulator, in a Debug build.
     @Published private(set) var isSimulated = false
 
@@ -324,6 +327,9 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
                 self.observePressure(of: device)
             }
             guard self.lifecycle.isCurrent(ticket) else { return }
+            // Asked here and not only as the viewfinder came up: iOS may have been waiting for the
+            // user to allow the camera since.
+            guard !self.isRefusedByPrivacyLock(ticket) else { return }
             self.pages.isPaused = false
             if !self.session.isRunning {
                 self.session.startRunning()
@@ -354,6 +360,19 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
                 self.setPinchZoom(rawFactor: zoom)
             }
         }
+    }
+
+    /// Whether Privacy Lock keeps the camera off, as the settings are saved now, whichever process
+    /// saved them. Settings that cannot be read count as locked. The session is stopped then, also
+    /// one that iOS has started again by itself, and the viewfinder hears of it. On the session queue.
+    private func isRefusedByPrivacyLock(_ ticket: Int) -> Bool {
+        guard !YapSharedStore.shared.isPrivacyLockConfirmedOff() else { return false }
+        session.stopRunning()
+        DispatchQueue.main.async {
+            guard self.lifecycle.isCurrent(ticket) else { return }
+            self.lockRefusals += 1
+        }
+        return true
     }
 
     /// Points the session at the camera on `position`: one video input, the photo output, the
@@ -907,6 +926,8 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
             session.commitConfiguration()
             sessionTrack = sounds ?? .pictureOnly(.chosen)
         }
+        // The camera can have been away for as long as a call.
+        guard !isRefusedByPrivacyLock(ticket) else { return }
         pages.isPaused = false
         if !session.isRunning {
             session.startRunning()
@@ -1716,6 +1737,12 @@ struct YapCameraCaptureView: View {
             if locked { isChoosingLook = false }
             if locked { closeForPrivacyLock() } else { reopenAfterPrivacyLock() }
         }
+        // The camera found the lock on before anybody here had. Held until it goes off, which it may
+        // have done already.
+        .onChange(of: camera.lockRefusals) {
+            closeForPrivacyLock()
+            reopenAfterPrivacyLock()
+        }
         .fullScreenCover(isPresented: $isScanningPages) {
             YapDocumentCamera { pages in
                 isScanningPages = false
@@ -2498,6 +2525,8 @@ struct YapCameraCaptureView: View {
     private func shoot() {
         guard camera.isOperable, viewing == nil else { return }
         guard !camera.isCapturing else { return }
+        // Asked again as the shutter is let go: the lock can have come on since it was pressed.
+        guard !isLockedNow(), let permit = visual.lookPermit() else { return }
         // A caption still being dictated belongs to the photo before this one.
         visual.finishVoiceCaption()
         failureMessage = nil
@@ -2516,6 +2545,11 @@ struct YapCameraCaptureView: View {
                 shutterFlash = false
             }
         } _: { data in
+            // Nor is a photo kept that the lock came on over. It did not fail, and nothing is said.
+            guard !isLockedNow(), visual.lookPermit() == permit else {
+                takenOutline = nil
+                return
+            }
             guard let data else {
                 failureMessage = "That photo didn't come out. Try again."
                 YapHaptics.warning()
@@ -2617,7 +2651,9 @@ struct YapCameraCaptureView: View {
     // MARK: Recording a Clip
 
     private func startClip() {
-        guard !camera.isSwitchingSound, !isSaving, !isLockedNow() else {
+        // The permit is from before the camera begins. A lock that comes on at any time after that,
+        // also one that has gone off again, costs the clip.
+        guard !camera.isSwitchingSound, !isSaving, !isLockedNow(), let permit = visual.lookPermit() else {
             press.clipEnded()
             return
         }
@@ -2644,26 +2680,27 @@ struct YapCameraCaptureView: View {
                 finishClosing()
                 return
             }
-            // The lock can have come on as the clip ended.
-            guard !isLockedNow() else {
+            // The lock can have come on while it ran, or as it ended.
+            guard !isLockedNow(), visual.lookPermit() == permit else {
                 try? FileManager.default.removeItem(at: clip.url)
                 press.clipEnded()
                 finishClosing()
                 return
             }
-            save(clip, kind: kind, meetingId: meetingId, look: look, destination: destination)
+            save(clip, kind: kind, meetingId: meetingId, look: look, permit: permit, destination: destination)
         }
     }
 
     private func save(
-        _ clip: YapRecordedClip, kind: YapVisualMomentKind, meetingId: UUID?, look: YapCaptureLook, destination: String
+        _ clip: YapRecordedClip, kind: YapVisualMomentKind, meetingId: UUID?, look: YapCaptureLook,
+        permit: YapLookPermit, destination: String
     ) {
         isSaving = true
         // The lock button ends a clip as well, and Yap is on its way to the background then.
         let hold = YapBackgroundHold(name: "YapClipSave")
         Task { @MainActor in
             defer { hold.end() }
-            let moment = await visual.capture(clip: clip, kind: kind, meetingId: meetingId, look: look)
+            let moment = await visual.capture(clip: clip, kind: kind, meetingId: meetingId, look: look, permit: permit)
             isSaving = false
             if let moment {
                 show(
@@ -2672,7 +2709,7 @@ struct YapCameraCaptureView: View {
                 )
                 YapHaptics.light()
                 AccessibilityNotification.Announcement("Clip saved").post()
-            } else if !isLockedNow() {
+            } else if !isLockedNow(), visual.lookPermit() == permit {
                 failureMessage = "That clip couldn't be saved."
                 YapHaptics.warning()
             }
