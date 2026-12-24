@@ -58,8 +58,11 @@ final class YapYapperStep {
         defer { isRunning = false }
         repeat {
             goesAgain = false
-            // Opens no Keychain and calls no Mac for somebody who has no Yapper ID.
-            guard !yapper.isLocked, yapper.vault.isInUse, let mac = mac() else { return }
+            // Opens no Keychain and calls no Mac for somebody who has no Yapper ID, or while it is locked.
+            // Both are read from files, and not on the main thread. Something may be asked for meanwhile.
+            let vault = yapper.vault
+            guard !yapper.isLocked, await Task.detached(priority: .utility, operation: { !vault.isShut && vault.isInUse }).value,
+                  !yapper.isLocked, let mac = mac() else { continue }
             let background = YapBackgroundHold(name: "YapYapperStep")
             defer { background.end() }
             let before = last?.mac == mac.id ? last?.step : nil

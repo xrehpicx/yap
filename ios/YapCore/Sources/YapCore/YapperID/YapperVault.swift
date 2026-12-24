@@ -130,13 +130,15 @@ public final class YapperVault: @unchecked Sendable {
     public func releaseMemory() { lock.withLock { loaded = nil } }
 
     /// Privacy Lock as it is right now.
-    var isShut: Bool { isLocked() }
+    public var isShut: Bool { isLocked() }
+    /// The same for photos.
+    var arePhotosOpen: Bool { !isLocked() && !arePhotosShut() }
 
     // MARK: The file
 
     private func requireUnlocked() throws { if isLocked() { throw Failure.locked } }
 
-    private func requirePhotosOpen() throws {
+    func requirePhotosOpen() throws {
         try requireUnlocked()
         if arePhotosShut() { throw Failure.photosShut }
     }
@@ -160,17 +162,19 @@ public final class YapperVault: @unchecked Sendable {
         return state
     }
 
+    /// To seal the file and the photos with, made the first time.
+    private func sealingKey() throws -> SymmetricKey {
+        if let kept = try secrets.secret(Self.fileKeyAccount), kept.count == 32 { return SymmetricKey(data: kept) }
+        let new = YapperID.randomBytes(32)
+        try requireUnlocked()
+        try secrets.save(new, Self.fileKeyAccount)
+        return SymmetricKey(data: new)
+    }
+
     private func write(_ state: State) throws {
         do {
-            var key = try secrets.secret(Self.fileKeyAccount)
-            if key?.count != 32 {
-                let new = YapperID.randomBytes(32)
-                try requireUnlocked()
-                try secrets.save(new, Self.fileKeyAccount)
-                key = new
-            }
             let plain = try JSONEncoder().encode(state)
-            let sealed = try ChaChaPoly.seal(plain, using: SymmetricKey(data: key!), authenticating: Self.fileMark).combined
+            let sealed = try ChaChaPoly.seal(plain, using: sealingKey(), authenticating: Self.fileMark).combined
             // The last thing before it: the lock may have come on while this was being worked out.
             try requireUnlocked()
             try file.write(Self.fileMark + sealed)
@@ -404,7 +408,8 @@ public final class YapperVault: @unchecked Sendable {
     private func keep(_ jpeg: Data, _ hash: Data) throws {
         guard let photos else { return }
         do {
-            let sealed = try ChaChaPoly.seal(jpeg, using: photoKey(), authenticating: Self.photoMark + hash).combined
+            // Photos are kept before the file is, so there may be no key yet.
+            let sealed = try ChaChaPoly.seal(jpeg, using: sealingKey(), authenticating: Self.photoMark + hash).combined
             try requirePhotosOpen()
             // Until something says whose it is, it is nobody's.
             hasStrayPhotos = true
@@ -531,6 +536,8 @@ public final class YapperVault: @unchecked Sendable {
                 bundle.photos = try given(state, Set(wants).union(state.photos.subtracting(other.book.photos(and: other.avatar))), beside: bundle)
             }
             try requireUnlocked()
+            // The mute may have come on while they were being read.
+            if arePhotosShut() { (bundle.wants, bundle.photos) = (nil, nil) }
             return bundle
         }
     }
@@ -540,7 +547,7 @@ public final class YapperVault: @unchecked Sendable {
         let hashes = [state.avatar?.hash].compactMap { $0 } + state.book.contacts.compactMap(\.avatar?.hash)
         var room = YapperHandoff.photoRoom(beside: try JSONEncoder().encode(bundle).count), given: [Data] = [], seen = Set<Data>()
         for hash in hashes where wanted.contains(hash) && seen.insert(hash).inserted {
-            guard let photo = try? open(hash), photo.count <= room else { continue }
+            guard arePhotosOpen, let photo = try? open(hash), photo.count <= room else { continue }
             room -= photo.count
             given.append(photo)
         }

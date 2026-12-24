@@ -4,6 +4,7 @@ import CryptoKit
 import Foundation
 import ImageIO
 import SwiftUI
+import UniformTypeIdentifiers
 import XCTest
 @testable import yap_helper
 
@@ -93,7 +94,7 @@ final class YapperPhotoTests: XCTestCase {
         gate.authenticate = { $0(true) }
         XCTAssertNotNil(model.attempt { try $0.create(name: "Raj") })
         await model.draft(photo: YapperPictures.file(YapperPictures.image(300, 300)))
-        XCTAssertTrue(model.edit(name: "Raj", tagline: "", color: 0, monogram: "R"))
+        await assertSaves(model, "Raj", true)
         let avatar = try XCTUnwrap(model.snapshot.avatar)
         let locks: [(String, () -> Void, () -> Void)] = [
             ("screen", { gate.setScreenLocked(true) }, { gate.setScreenLocked(false) }),
@@ -124,7 +125,7 @@ final class YapperPhotoTests: XCTestCase {
         let muted = PhoneSyncLiveFlag(false), desk = desk(PeoplePrivacyGate(isScreenLocked: false, observing: false), muted: muted), model = desk.model
         XCTAssertNotNil(model.attempt { try $0.create(name: "Raj") })
         await model.draft(photo: YapperPictures.file(YapperPictures.image(300, 300)))
-        XCTAssertTrue(model.edit(name: "Raj", tagline: "", color: 0, monogram: "R"))
+        await assertSaves(model, "Raj", true)
         let avatar = try XCTUnwrap(model.snapshot.avatar)
         XCTAssertNotNil(model.picture(of: avatar))
         muted.set(true)
@@ -153,6 +154,170 @@ final class YapperPhotoTests: XCTestCase {
             contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
                 .appendingPathComponent("Sources/yap-helper/YapperID/YapperMac.swift"), encoding: .utf8)
         XCTAssertTrue(mac.contains("arePhotosShut: { mute.withLock { $0 }() }"))
+    }
+
+    // MARK: - The panel and what is dropped
+
+    /// Stands in for the panel and the disk.
+    @MainActor
+    private final class Choosing {
+        let picker = YapperPhotoPicker()
+        private(set) var opened = 0, closed = 0
+        private(set) var answer: (URL?) -> Void = { _ in }
+        let reads = Reads()
+
+        final class Reads: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            var onRead: @Sendable () -> Void = {}
+            var count: Int { lock.withLock { value } }
+            func read() -> Data { lock.withLock { value += 1 }; onRead(); return Data([1]) }
+        }
+
+        init() {
+            let reads = reads
+            picker.read = { _ in reads.read() }
+            picker.present = { [weak self] onDone in
+                self?.opened += 1
+                self?.answer = onDone
+                return {
+                    self?.closed += 1
+                    // As the real one does when it is cancelled.
+                    onDone(nil)
+                }
+            }
+        }
+    }
+
+    /// Until everything that is under way on the main thread and off it has had its turn.
+    @MainActor
+    private func settle(_ isDone: () -> Bool = { false }) async {
+        for _ in 0..<40 where !isDone() { try? await Task.sleep(nanoseconds: 10_000_000) }
+    }
+
+    @MainActor
+    func testAnOpenPanelClosesWithEveryLockAndWhatItSaysThenIsForNobody() async throws {
+        let gate = PeoplePrivacyGate(isScreenLocked: false, observing: false), muted = PhoneSyncLiveFlag(false)
+        let desk = desk(gate, muted: muted), model = desk.model, file = folder.appendingPathComponent("me.jpg")
+        gate.authenticate = { $0(true) }
+        XCTAssertNotNil(model.attempt { try $0.create(name: "Raj") })
+        let locks: [(String, () -> Void, () -> Void)] = [
+            ("screen", { gate.setScreenLocked(true) }, { gate.setScreenLocked(false) }),
+            ("vault", { gate.setVaultOn(true) }, { gate.unlock() }),
+            ("mute", { muted.set(true); model.photoPrivacyChanged() }, { muted.set(false); model.photoPrivacyChanged() }),
+        ]
+        for (name, lock, unlock) in locks {
+            let choosing = Choosing(), picker = choosing.picker
+            var picked = 0
+            picker.choose(for: model) { _ in picked += 1 }
+            XCTAssertEqual(choosing.opened, 1, name)
+            lock()
+            XCTAssertEqual(choosing.closed, 1, "\(name): in the same turn")
+            choosing.answer(file)
+            // Locked it does not open at all, and nothing can be dropped.
+            picker.choose(for: model) { _ in picked += 1 }
+            XCTAssertEqual(choosing.opened, 1, name)
+            XCTAssertFalse(picker.drop([NSItemProvider(object: file as NSURL)], for: model) { _ in picked += 1 }, name)
+            unlock()
+            // A late answer to the panel from before is not one to a question from now.
+            choosing.answer(file)
+            await settle()
+            XCTAssertEqual(choosing.reads.count, 0, name)
+            XCTAssertEqual(picked, 0, name)
+            picker.choose(for: model) { _ in picked += 1 }
+            choosing.answer(file)
+            await settle { picked > 0 }
+            XCTAssertEqual(choosing.reads.count, 1, name)
+            XCTAssertEqual(picked, 1, name)
+            XCTAssertEqual(choosing.closed, 1, "\(name): it closed by itself")
+        }
+    }
+
+    /// The mute is in force, and the page has not been told.
+    @MainActor
+    func testTheMuteIsAskedAfreshBeforeAnythingIsReadOrHandedOn() async throws {
+        let muted = PhoneSyncLiveFlag(false), desk = desk(PeoplePrivacyGate(isScreenLocked: false, observing: false), muted: muted)
+        let model = desk.model, file = folder.appendingPathComponent("me.jpg"), choosing = Choosing(), picker = choosing.picker
+        XCTAssertNotNil(model.attempt { try $0.create(name: "Raj") })
+        var picked = 0
+        picker.choose(for: model) { _ in picked += 1 }
+        muted.set(true)
+        choosing.answer(file)
+        await settle()
+        XCTAssertEqual(choosing.reads.count, 0, "it came on while the panel was open")
+        picker.choose(for: model) { _ in picked += 1 }
+        XCTAssertEqual(choosing.opened, 1)
+        XCTAssertFalse(picker.drop([NSItemProvider(object: file as NSURL)], for: model) { _ in picked += 1 })
+
+        muted.set(false)
+        choosing.reads.onRead = { muted.set(true) }
+        picker.choose(for: model) { _ in picked += 1 }
+        choosing.answer(file)
+        await settle()
+        XCTAssertEqual(choosing.reads.count, 1)
+        XCTAssertEqual(picked, 0, "it came on while the file was being read")
+    }
+
+    @MainActor
+    func testWhatIsDroppedIsForNobodyOnceALockCameOnOrTheWellIsGone() async throws {
+        let gate = PeoplePrivacyGate(isScreenLocked: false, observing: false), desk = desk(gate), model = desk.model
+        XCTAssertNotNil(model.attempt { try $0.create(name: "Raj") })
+        let file = folder.appendingPathComponent("me.jpg"), picture = YapperPictures.file(YapperPictures.image(90, 90))
+        let image = NSItemProvider()
+        image.registerDataRepresentation(forTypeIdentifier: UTType.jpeg.identifier, visibility: .all) { $0(picture, nil); return nil }
+        for (name, provider) in [("file", NSItemProvider(object: file as NSURL)), ("image", image)] {
+            let choosing = Choosing(), picker = choosing.picker
+            var picked = 0
+            XCTAssertTrue(picker.drop([provider], for: model) { _ in picked += 1 }, name)
+            await settle { picked > 0 }
+            XCTAssertEqual(picked, 1, name)
+            let reads = choosing.reads.count
+
+            XCTAssertTrue(picker.drop([provider], for: model) { _ in picked += 1 }, name)
+            gate.setScreenLocked(true)
+            gate.setScreenLocked(false)
+            await settle()
+            XCTAssertEqual(picked, 1, name)
+            XCTAssertTrue(picker.drop([provider], for: model) { _ in picked += 1 }, name)
+            picker.stop()
+            await settle()
+            XCTAssertEqual(picked, 1, name)
+            XCTAssertEqual(choosing.reads.count, reads, name)
+        }
+    }
+
+    /// The shared rules, on this Mac's own files.
+    func testAMacThatIsNobodyYetKeepsThePhotosItIsHandedAndAMuteHoldsThemBack() throws {
+        let muted = PhoneSyncLiveFlag(false), own = folder.appendingPathComponent("phone")
+        let phone = YapperVault(
+            secrets: YapperMemorySecrets(), file: YapperFile(directory: own), photos: YapperPhotoFolder(directory: own), kind: .iPhone, isLocked: { false })
+        // Asked for the photo it has got, it turns the mute on: that is after the reading has begun.
+        let mac = YapperVault(
+            secrets: YapperMemorySecrets(), file: YapperFile(directory: home), photos: MutingPhotos(YapperPhotoFolder(directory: home), muted),
+            kind: .mac, isLocked: { false }, arePhotosShut: { muted.isOn })
+        try phone.create(name: "Raj")
+        let asks = try phone.bundle()
+        try phone.edit(name: "Raj", tagline: "", color: 0, monogram: "R", photo: .set(YapperPictures.photo()))
+        var bundle = try phone.bundle()
+        bundle.photos = [YapperPictures.photo()]
+        try mac.adopt(bundle)
+        XCTAssertEqual(try mac.snapshot().missingPhotos, [])
+        XCTAssertEqual(try files().count, 1)
+        let back = try mac.bundle(for: asks)
+        XCTAssertTrue(muted.isOn)
+        XCTAssertNil(back.photos)
+        XCTAssertNil(back.wants)
+        muted.set(false)
+        XCTAssertThrowsError(try mac.photo(XCTUnwrap(mac.snapshot().avatar))) { XCTAssertEqual($0 as? YapperVault.Failure, .photosShut) }
+    }
+
+    private struct MutingPhotos: YapperPhotoStoring {
+        let folder: YapperPhotoFolder, muted: PhoneSyncLiveFlag
+        init(_ folder: YapperPhotoFolder, _ muted: PhoneSyncLiveFlag) { (self.folder, self.muted) = (folder, muted) }
+        func photo(_ name: String) throws -> Data? { defer { muted.set(true) }; return try folder.photo(name) }
+        func writePhoto(_ data: Data, _ name: String) throws { try folder.writePhoto(data, name) }
+        func removePhoto(_ name: String) throws { try folder.removePhoto(name) }
+        func photoNames() throws -> [String] { try folder.photoNames() }
     }
 
     // MARK: - The iPhone, against the engine itself
@@ -299,6 +464,15 @@ final class YapperPhotoTests: XCTestCase {
         XCTAssertEqual(locked.status, 403)
         XCTAssertNil(locked.answer?.stamp)
     }
+}
+
+/// Saves as the editor does, off the main thread.
+@MainActor
+private func assertSaves(
+    _ model: YapperModel, _ name: String, _ expected: Bool, _ message: String = "", file: StaticString = #filePath, line: UInt = #line
+) async {
+    let saved = await model.edit(name: name, tagline: "", color: 0, monogram: "R")
+    XCTAssertEqual(saved, expected, message, file: file, line: line)
 }
 
 /// Pictures as a camera makes them, and what is left in a file.

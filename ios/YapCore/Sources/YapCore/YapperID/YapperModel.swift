@@ -31,6 +31,8 @@ public final class YapperModel: ObservableObject, @unchecked Sendable {
     @Published private(set) var pictures: [Data: CGImage] = [:]
     /// What was picked in the editor and is not saved yet.
     @Published public private(set) var draft: YapperPhotoDraft?
+    /// A card is being saved, and is not saved a second time meanwhile.
+    @Published public private(set) var isSaving = false
     /// Photos are hidden although names are not (`YapperVault.arePhotosShut`): monograms are shown.
     @Published public private(set) var arePhotosHidden = false
     /// Goes up when the photos were let go of, so that whatever shows one asks for it again.
@@ -106,15 +108,42 @@ public final class YapperModel: ObservableObject, @unchecked Sendable {
         if !hidden { pictureRound += 1 }
     }
 
+    /// Whether a photo may be shown or taken in, by what is saved right now and not only by what this was
+    /// told. Changes nothing, so a view may ask while it is being drawn.
+    public var arePhotosOpen: Bool { !isLocked && !arePhotosHidden && vault.arePhotosOpen }
+
+    /// The same, and lets go of everything when it finds that nobody has said so yet.
     private func mayShowPhotos() -> Bool {
+        // First: letting go again and again would have the views ask again and again.
+        guard !isLocked else { return false }
+        if vault.isShut {
+            lockedMeanwhile()
+            return false
+        }
         if vault.arePhotosShut() != arePhotosHidden { photoPrivacyChanged() }
-        return !isLocked && !arePhotosHidden
+        return !arePhotosHidden
     }
 
     /// The photo when it is here already: `loadPicture` gets it. Nil while locked, and the monogram is shown.
     public func picture(of avatar: YapperAvatar?) -> CGImage? {
-        guard !isLocked, !arePhotosHidden, let hash = avatar?.hash else { return nil }
-        return pictures[hash]
+        // The lock last, since it is read from a file: only for what would be shown.
+        guard let hash = avatar?.hash, let picture = pictures[hash], arePhotosOpen else { return nil }
+        return picture
+    }
+
+    /// The one that was picked and is not saved yet, by the same rule.
+    public var draftPicture: CGImage? {
+        guard let picture = draft?.picture, arePhotosOpen else { return nil }
+        return picture
+    }
+
+    private func keep(_ picture: CGImage, _ hash: Data) {
+        guard pictures[hash] == nil else { return }
+        pictureOrder.append(hash)
+        var next = pictures
+        next[hash] = picture
+        while pictureOrder.count > Self.pictureLimit { next[pictureOrder.removeFirst()] = nil }
+        pictures = next
     }
 
     /// Reads a photo off the main thread. The lock is asked before it is read, after, and once more here.
@@ -126,15 +155,10 @@ public final class YapperModel: ObservableObject, @unchecked Sendable {
             Result { try vault.photo(avatar).flatMap { YapperPhoto.image($0, side: Self.pictureSide) } }
         }
         let result = await work.value
-        guard !vault.isShut else { return lockedMeanwhile() }
         // One that cannot be read is shown as a monogram, and there is nothing to say about it.
         guard mayShowPhotos(), round == pictureRound, !Task.isCancelled, snapshot.photos.contains(hash), let picture = try? result.get()
         else { return }
-        if pictures[hash] == nil { pictureOrder.append(hash) }
-        var next = pictures
-        next[hash] = picture
-        while pictureOrder.count > Self.pictureLimit { next[pictureOrder.removeFirst()] = nil }
-        pictures = next
+        keep(picture, hash)
     }
 
     /// The editor opens, or closes without saving.
@@ -150,13 +174,21 @@ public final class YapperModel: ObservableObject, @unchecked Sendable {
         draftRound += 1
         let round = draftRound
         let made = await attemptSlowly(rereads: false) { vault -> (Data, CGImage) in
-            let jpeg = try YapperPhoto.make(from: data)
-            guard !vault.isShut else { throw YapperVault.Failure.locked }
+            let jpeg = try Self.make(from: data, for: vault)
             guard let picture = YapperPhoto.image(jpeg, side: Self.pictureSide) else { throw YapperPhoto.Failure.notAPicture }
             return (jpeg, picture)
         }
         guard let (jpeg, picture) = made, mayShowPhotos(), !Task.isCancelled, round == draftRound else { return }
         draft = YapperPhotoDraft(change: .set(jpeg), picture: picture)
+    }
+
+    /// The lock and the mute are asked before anything of it is decoded, and again after.
+    private static func make(from data: Data, for vault: YapperVault) throws -> Data {
+        try Task.checkCancellation()
+        try vault.requirePhotosOpen()
+        let jpeg = try YapperPhoto.make(from: data)
+        try vault.requirePhotosOpen()
+        return jpeg
     }
 
     public func draftNoPhoto() {
@@ -165,17 +197,23 @@ public final class YapperModel: ObservableObject, @unchecked Sendable {
         draft = YapperPhotoDraft(change: .remove, picture: nil)
     }
 
-    /// Whether the card was saved, with the photo of the draft.
+    /// Whether the card was saved, with the photo of the draft. Sealed and written off the main thread.
+    @MainActor
     @discardableResult
-    public func edit(name: String, tagline: String, color: Int, monogram: String) -> Bool {
-        let photo = draft?.change ?? .keep, picture = draft?.picture
-        guard attempt({
+    public func edit(name: String, tagline: String, color: Int, monogram: String) async -> Bool {
+        guard !isSaving else { return false }
+        isSaving = true
+        defer { isSaving = false }
+        let photo = draft?.change ?? .keep, picture = draft?.picture, round = pictureRound
+        let done: Void? = await attemptSlowly {
             try $0.edit(name: name, tagline: tagline, color: color, monogram: monogram, photo: photo)
-        }) != nil else { return false }
-        // Shown at once, and not when it has been read again.
-        if let picture, let hash = snapshot.avatar?.hash, pictures[hash] == nil {
-            pictures[hash] = picture
-            pictureOrder.append(hash)
+        }
+        guard done != nil else { return false }
+        // Shown at once, and not when it has been read again. Unless photos were let go of meanwhile, or
+        // another device's is meant by now.
+        if let picture, case .set(let jpeg) = photo, mayShowPhotos(), round == pictureRound {
+            let hash = YapperPhoto.hash(jpeg)
+            if snapshot.photos.contains(hash) { keep(picture, hash) }
         }
         dropDraft()
         onEdited()
@@ -188,7 +226,7 @@ public final class YapperModel: ObservableObject, @unchecked Sendable {
         guard mayShowPhotos() else { return }
         let done: Void? = await attemptSlowly { vault in
             guard let data else { return try vault.setPhoto(.remove, ofContact: id) }
-            try vault.setPhoto(.set(YapperPhoto.make(from: data)), ofContact: id)
+            try vault.setPhoto(.set(Self.make(from: data, for: vault)), ofContact: id)
         }
         if done != nil { onEdited() }
     }
@@ -249,6 +287,8 @@ public final class YapperModel: ObservableObject, @unchecked Sendable {
             lockedMeanwhile()
             return nil
         } catch is CancellationError { return nil } catch {
+            // The mute came on, and this has not been told yet.
+            if error as? YapperVault.Failure == .photosShut { photoPrivacyChanged() }
             problem = Self.text(for: error)
             return nil
         }

@@ -16,6 +16,13 @@ final class YapperPhotoTests: XCTestCase {
         var isOn: Bool { get { lock.withLock { value } } set { lock.withLock { value = newValue } } }
     }
 
+    private final class Counter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = 0
+        var count: Int { lock.withLock { value } }
+        func next() -> Int { lock.withLock { value += 1; return value } }
+    }
+
     private final class MemoryFile: YapperFileStoring, @unchecked Sendable {
         var data: Data?
         var onWrite: () -> Void = {}
@@ -309,7 +316,7 @@ final class YapperPhotoTests: XCTestCase {
         model.draftNoPhoto()
         XCTAssertEqual(rig.photos.reads, reads, "nothing is read")
         XCTAssertNil(model.draft)
-        XCTAssertFalse(model.edit(name: "X", tagline: "", color: 0, monogram: "X"))
+        await assertSaves(model, "X", false)
 
         // The page says unlocked, and what is saved says locked: what is saved counts.
         rig.locked.isOn = false
@@ -355,7 +362,7 @@ final class YapperPhotoTests: XCTestCase {
         XCTAssertEqual(rig.photos.reads, reads)
         XCTAssertThrowsError(try rig.vault.photo(avatar)) { XCTAssertEqual($0 as? YapperVault.Failure, .photosShut) }
         XCTAssertThrowsError(try rig.set(.remove))
-        XCTAssertTrue(model.edit(name: "Raj S", tagline: "", color: 0, monogram: "R"), "the rest can be changed")
+        await assertSaves(model, "Raj S", true, "the rest can be changed")
         let bundle = try rig.vault.bundle(for: rig.vault.bundle())
         XCTAssertNil(bundle.photos)
         XCTAssertNil(bundle.wants)
@@ -381,15 +388,15 @@ final class YapperPhotoTests: XCTestCase {
         await model.draft(photo: YapperPictures.file(YapperPictures.image(300, 300)))
         XCTAssertNotNil(model.draft)
         model.dropDraft()
-        XCTAssertTrue(model.edit(name: "Raj", tagline: "", color: 0, monogram: "R"))
+        await assertSaves(model, "Raj", true)
         XCTAssertNil(model.snapshot.avatar)
         XCTAssertEqual(rig.photos.files, [:])
         await model.draft(photo: YapperPictures.file(YapperPictures.image(300, 300)))
-        XCTAssertTrue(model.edit(name: "Raj", tagline: "", color: 0, monogram: "R"))
+        await assertSaves(model, "Raj", true)
         XCTAssertNotNil(model.picture(of: model.snapshot.avatar), "shown at once")
         XCTAssertNil(model.draft)
         model.draftNoPhoto()
-        XCTAssertTrue(model.edit(name: "Raj", tagline: "", color: 0, monogram: "R"))
+        await assertSaves(model, "Raj", true)
         XCTAssertNil(model.snapshot.avatar?.hash)
         XCTAssertTrue(model.pictures.isEmpty)
         XCTAssertEqual(rig.photos.files, [:])
@@ -627,6 +634,221 @@ final class YapperPhotoTests: XCTestCase {
         XCTAssertEqual(try pair.mac.shown(), YapperPictures.photo(1))
     }
 
+    // MARK: - What the first review found
+
+    /// Somebody else switched the lock on, and the page has not been told: what is saved counts everywhere.
+    @MainActor
+    func testTheSavedLockCountsBeforeThePageIsTold() async throws {
+        let rig = Rig(), model = YapperModel(vault: rig.vault)
+        try rig.vault.create(name: "Raj")
+        try rig.set(.set(YapperPictures.photo(1)))
+        let maya = try rig.add("Maya"), picked = YapperPictures.file(YapperPictures.image(300, 300))
+        let ways: [(String, @MainActor () async -> Void)] = [
+            ("draft", { await model.draft(photo: picked) }), ("remove", { model.draftNoPhoto() }),
+            ("load", { await model.loadPicture(of: maya.avatar) }), ("contact", { await model.setPhoto(picked, ofContact: maya.id) }),
+            ("contact, none", { await model.setPhoto(nil, ofContact: maya.id) }), ("save", { await assertSaves(model, "X", false) }),
+        ]
+        for (name, way) in ways {
+            rig.locked.isOn = false
+            model.setLocked(false)
+            model.reload()
+            let avatar = try XCTUnwrap(model.snapshot.avatar)
+            await model.loadPicture(of: avatar)
+            await model.draft(photo: picked)
+            XCTAssertNotNil(model.picture(of: avatar), name)
+            XCTAssertNotNil(model.draftPicture, name)
+            let files = rig.photos.files, reads = rig.photos.reads
+
+            rig.locked.isOn = true
+            XCTAssertFalse(model.arePhotosOpen, name)
+            XCTAssertNil(model.picture(of: avatar), name)
+            XCTAssertNil(model.draftPicture, name)
+            await way()
+            XCTAssertTrue(model.isLocked, name)
+            XCTAssertTrue(model.pictures.isEmpty, name)
+            XCTAssertNil(model.draft, name)
+            XCTAssertNil(model.snapshot.card, name)
+            XCTAssertEqual(rig.photos.files, files, name)
+            XCTAssertEqual(rig.photos.reads, reads, name)
+            // Whoever shows a photo asks again when they were let go of, and that must come to an end.
+            let round = model.pictureRound
+            await model.loadPicture(of: avatar)
+            model.draftNoPhoto()
+            XCTAssertEqual(model.pictureRound, round, name)
+        }
+    }
+
+    /// The mute alone, which nobody has told of either.
+    @MainActor
+    func testTheMuteCountsBeforeThePageIsTold() async throws {
+        let rig = Rig(.mac), model = YapperModel(vault: rig.vault)
+        try rig.vault.create(name: "Raj")
+        try rig.set(.set(YapperPictures.photo(1)))
+        model.setLocked(false)
+        model.reload()
+        let avatar = model.snapshot.avatar
+        await model.loadPicture(of: avatar)
+        await model.draft(photo: YapperPictures.file(YapperPictures.image(300, 300)))
+        rig.shut.isOn = true
+        XCTAssertNil(model.picture(of: avatar))
+        XCTAssertNil(model.draftPicture)
+        // The vault refuses the photo, and what is held goes with that.
+        await assertSaves(model, "Raj", false)
+        XCTAssertTrue(model.arePhotosHidden)
+        XCTAssertTrue(model.pictures.isEmpty)
+        XCTAssertNil(model.draft)
+        XCTAssertFalse(model.isLocked)
+    }
+
+    /// The lock is asked right before a picture is decoded, and again after.
+    @MainActor
+    func testAPictureIsNotDecodedOnceTheLockIsOn() async throws {
+        for (asked, isDecoded) in [(1, false), (2, true)] {
+            let counter = Counter(), rig = Rig(), locked = rig.locked
+            try rig.vault.create(name: "Raj")
+            // Comes on when it is asked for the first or the second time off the main thread.
+            let vault = YapperVault(secrets: rig.secrets, file: rig.file, photos: rig.photos, kind: .iPhone, isLocked: {
+                if !Thread.isMainThread, counter.next() == asked { locked.isOn = true }
+                return locked.isOn
+            })
+            let model = YapperModel(vault: vault)
+            model.setLocked(false)
+            model.reload()
+            // Decoding this would say that it is no picture. Of one that is, the second question is the last.
+            await model.draft(photo: isDecoded ? YapperPictures.file(YapperPictures.image(300, 300)) : Data("no picture".utf8))
+            XCTAssertEqual(counter.count, asked)
+            XCTAssertTrue(model.isLocked)
+            XCTAssertNil(model.problem)
+            XCTAssertNil(model.draft)
+        }
+    }
+
+    @MainActor
+    func testASavedPhotoIsNotHeldWhenPhotosWereShutMeanwhile() async throws {
+        let rig = Rig(.mac), model = YapperModel(vault: rig.vault), shut = rig.shut
+        try rig.vault.create(name: "Raj")
+        model.setLocked(false)
+        model.reload()
+        await model.draft(photo: YapperPictures.file(YapperPictures.image(300, 300)))
+        rig.file.onWrite = { shut.isOn = true }
+        await assertSaves(model, "Raj", true)
+        XCTAssertNotNil(model.snapshot.avatar?.hash, "it was saved")
+        XCTAssertTrue(model.pictures.isEmpty)
+        XCTAssertTrue(model.arePhotosHidden)
+
+        // The lock, on and off again while it is being written.
+        rig.file.onWrite = {}
+        shut.isOn = false
+        model.photoPrivacyChanged()
+        await model.draft(photo: YapperPictures.file(YapperPictures.image(400, 300)))
+        let writing = expectation(description: "writing"), goOn = DispatchSemaphore(value: 0)
+        rig.file.onWrite = { writing.fulfill(); goOn.wait() }
+        let saving = Task { await model.edit(name: "Raj", tagline: "", color: 0, monogram: "R") }
+        await fulfillment(of: [writing], timeout: 10)
+        rig.file.onWrite = {}
+        // Lets go of the pictures at once, and then waits for the vault: the file has to go on by itself.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) { goOn.signal() }
+        model.lockForAMoment()
+        _ = await saving.value
+        XCTAssertTrue(model.pictures.isEmpty)
+    }
+
+    @MainActor
+    func testNoMorePhotosAreHeldThanThereIsRoomFor() async throws {
+        let rig = Rig(), model = YapperModel(vault: rig.vault)
+        try rig.vault.create(name: "Raj")
+        for index in 0..<YapperModel.pictureLimit {
+            let contact = try rig.add("Person \(index)")
+            try rig.vault.setPhoto(.set(YapperPictures.photo(UInt64(index + 1))), ofContact: contact.id)
+        }
+        model.setLocked(false)
+        model.reload()
+        for contact in model.snapshot.book.contacts { await model.loadPicture(of: contact.avatar) }
+        XCTAssertEqual(model.pictures.count, YapperModel.pictureLimit)
+        await model.draft(photo: YapperPictures.file(YapperPictures.image(300, 300)))
+        await assertSaves(model, "Raj", true)
+        XCTAssertEqual(model.pictures.count, YapperModel.pictureLimit)
+        XCTAssertNotNil(model.picture(of: model.snapshot.avatar))
+        XCTAssertNil(model.picture(of: model.snapshot.book.contacts[0].avatar), "the oldest made room")
+    }
+
+    @MainActor
+    func testACardIsWrittenOffTheMainThreadAndOnce() async throws {
+        let rig = Rig(), model = YapperModel(vault: rig.vault), onMain = Flag(), writes = Counter()
+        try rig.vault.create(name: "Raj")
+        model.setLocked(false)
+        model.reload()
+        await model.draft(photo: YapperPictures.file(YapperPictures.image(300, 300)))
+        rig.file.onWrite = {
+            _ = writes.next()
+            if Thread.isMainThread { onMain.isOn = true }
+        }
+        let first = Task { await model.edit(name: "Raj S", tagline: "", color: 0, monogram: "R") }
+        let second = Task { await model.edit(name: "Raj S", tagline: "", color: 0, monogram: "R") }
+        let results = [await first.value, await second.value]
+        XCTAssertEqual(results, [true, false], "pressed twice")
+        XCTAssertEqual(writes.count, 1)
+        XCTAssertFalse(onMain.isOn)
+        XCTAssertFalse(model.isSaving)
+        XCTAssertEqual(model.snapshot.card?.name, "Raj S")
+        XCTAssertNotNil(model.picture(of: model.snapshot.avatar))
+    }
+
+    func testAMuteThatComesOnWhilePhotosAreReadSendsNone() throws {
+        let rig = Rig(.mac), other = Rig()
+        try rig.vault.create(name: "Raj")
+        try other.vault.adopt(rig.vault.bundle())
+        try rig.set(.set(YapperPictures.photo(1)))
+        let maya = try rig.add("Maya")
+        try rig.vault.setPhoto(.set(YapperPictures.photo(2)), ofContact: maya.id)
+        let asks = try other.vault.bundle()
+        XCTAssertEqual(try rig.vault.bundle(for: asks).photos?.count, 2)
+        let reads = rig.photos.reads
+        rig.photos.onRead = { rig.shut.isOn = true }
+        let bundle = try rig.vault.bundle(for: asks)
+        XCTAssertNil(bundle.photos)
+        XCTAssertNil(bundle.wants)
+        XCTAssertEqual(rig.photos.reads, reads + 1, "and the next one is not even read")
+        XCTAssertEqual(bundle.book.contacts.count, 1)
+    }
+
+    /// No file has been written on this device, so there is no key to seal a photo with yet.
+    func testANewDeviceKeepsThePhotosItIsHandedAtOnce() throws {
+        let rig = Rig(), new = Rig(.mac)
+        try rig.vault.create(name: "Raj")
+        try rig.set(.set(YapperPictures.photo(1)))
+        var bundle = try rig.vault.bundle()
+        bundle.photos = [YapperPictures.photo(1)]
+        try new.vault.adopt(bundle)
+        XCTAssertEqual(try new.shown(), YapperPictures.photo(1))
+        XCTAssertEqual(try new.vault.snapshot().missingPhotos, [])
+        XCTAssertEqual(new.photos.files.count, 1)
+        // Read again from what was written, with the one key there is.
+        new.vault.releaseMemory()
+        XCTAssertEqual(try new.shown(), YapperPictures.photo(1))
+    }
+
+    /// The views of the app are in no test target. What they ask, and in which order, is looked up.
+    func testTheAppAsksTheLockBeforeItTakesAPhotoIn() throws {
+        let ios = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let sheets = try String(contentsOf: ios.appendingPathComponent("Yap/Views/YapYapperSheets.swift"), encoding: .utf8)
+        let app = try String(contentsOf: ios.appendingPathComponent("Yap/Services/YapYapperID.swift"), encoding: .utf8)
+        XCTAssertTrue(sheets.contains(#"Button("Remove Photo", role: .destructive) { if !isLocked() { onRemove() } }"#))
+        try assertInOrder(["private func take(", "!isLocked() else", "await load()", "!isLocked() else", "await onPick(data)"], in: sheets)
+        try assertInOrder(["didFinishPickingMediaWithInfo", "guard !isLocked() else", "jpegData("], in: sheets)
+        XCTAssertEqual(sheets.components(separatedBy: ".onDisappear { photoWork?.cancel() }").count, 3, "the editor and the contact")
+        try assertInOrder([".onChange(of: yapper.isLocked)", "work?.cancel()"], in: sheets)
+        XCTAssertFalse(sheets.contains("draft?.picture)"), "only by way of `draftPicture`")
+        try assertInOrder(["func run() async", "Task.detached", "!vault.isShut && vault.isInUse", "YapBackgroundHold(", "keepInStep("], in: app)
+    }
+
+    private func assertInOrder(_ parts: [String], in text: String, line: UInt = #line) throws {
+        var from = text.startIndex
+        for part in parts {
+            from = try XCTUnwrap(text.range(of: part, range: from..<text.endIndex), "\(part) is missing, or comes too early", line: line).upperBound
+        }
+    }
+
     // MARK: - On disk
 
     func testThePhotosAreInAPrivateFolderOutOfBackups() throws {
@@ -657,6 +879,15 @@ private extension YapperModel {
         setLocked(true)
         setLocked(false)
     }
+}
+
+/// Saves as the editor does, off the main thread.
+@MainActor
+private func assertSaves(
+    _ model: YapperModel, _ name: String, _ expected: Bool, _ message: String = "", file: StaticString = #filePath, line: UInt = #line
+) async {
+    let saved = await model.edit(name: name, tagline: "", color: 0, monogram: "R")
+    XCTAssertEqual(saved, expected, message, file: file, line: line)
 }
 
 /// Pictures as a camera makes them, and what is left in a file.

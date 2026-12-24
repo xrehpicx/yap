@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -33,6 +34,104 @@ struct YapperHint: View {
     var body: some View { Text(text).font(.system(size: 11.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
 }
 
+/// Gets a photo from a file that is chosen or dropped. The locks are asked afresh at every step: before
+/// the panel opens, when it closes, before anything is read, and before it is handed on. When one comes on
+/// the panel closes, and whatever is still on its way is for nobody, also once the lock is off again.
+@MainActor
+final class YapperPhotoPicker: ObservableObject {
+    /// Shows a panel and says what was chosen, or nil. What it returns closes the panel.
+    var present: (@escaping (URL?) -> Void) -> () -> Void = YapperPhotoPicker.openPanel
+    var read: @Sendable (URL) -> Data = { YapperDesk.read($0, upTo: YapperPhoto.maxSourceBytes) }
+
+    private var closePanel: (() -> Void)?
+    private var work: Task<Void, Never>?
+    private var loading: Progress?
+    private var watch: AnyCancellable?
+    /// Goes up with every photo that is asked for, and when nobody is to get one any more.
+    private var round = 0
+
+    func choose(for yapper: YapperModel, _ onPick: @escaping (Data) -> Void) {
+        // One that is open already, and maybe behind another window, makes room for the new one.
+        guard yapper.arePhotosOpen else { return }
+        let round = begin(for: yapper)
+        closePanel = present { [weak self] url in
+            guard let self, round == self.round else { return }
+            closePanel = nil
+            guard let url else { return stop() }
+            take(url, for: yapper, round, onPick)
+        }
+    }
+
+    func drop(_ providers: [NSItemProvider], for yapper: YapperModel, _ onPick: @escaping (Data) -> Void) -> Bool {
+        guard yapper.arePhotosOpen, let provider = providers.first else { return false }
+        let round = begin(for: yapper)
+        if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+            loading = provider.loadObject(ofClass: URL.self) { [weak self] url, _ in
+                DispatchQueue.main.async {
+                    guard let self, let url, url.isFileURL else { return }
+                    self.take(url, for: yapper, round, onPick)
+                }
+            }
+        } else {
+            loading = provider.loadDataRepresentation(for: .image) { [weak self] data, _ in
+                DispatchQueue.main.async {
+                    guard let self, let data else { return }
+                    self.give(data, for: yapper, round, onPick)
+                }
+            }
+        }
+        return true
+    }
+
+    /// The well is gone, or a lock came on.
+    func stop() {
+        round += 1
+        watch = nil
+        work?.cancel()
+        work = nil
+        loading?.cancel()
+        loading = nil
+        let close = closePanel
+        // First, or the panel would say that it was closed to somebody who still listens.
+        closePanel = nil
+        close?()
+    }
+
+    private func begin(for yapper: YapperModel) -> Int {
+        stop()
+        // By itself, and not through the view: that one may be taken down before it hears of it.
+        watch = yapper.$isLocked.combineLatest(yapper.$arePhotosHidden).sink { [weak self] locked, hidden in
+            guard locked || hidden else { return }
+            MainActor.assumeIsolated { self?.stop() }
+        }
+        return round
+    }
+
+    private func take(_ url: URL, for yapper: YapperModel, _ round: Int, _ onPick: @escaping (Data) -> Void) {
+        guard round == self.round, yapper.arePhotosOpen else { return }
+        let vault = yapper.vault, read = read
+        work = Task { [weak self] in
+            let data = await Task.detached { vault.arePhotosOpen ? read(url) : nil }.value
+            guard !Task.isCancelled, let data else { return }
+            self?.give(data, for: yapper, round, onPick)
+        }
+    }
+
+    private func give(_ data: Data, for yapper: YapperModel, _ round: Int, _ onPick: (Data) -> Void) {
+        guard round == self.round, yapper.arePhotosOpen else { return }
+        onPick(data)
+    }
+
+    private static func openPanel(_ onDone: @escaping (URL?) -> Void) -> () -> Void {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.image]
+        panel.prompt = "Choose"
+        // Not `runModal`: that would hold up whoever wants to close it.
+        panel.begin { onDone($0 == .OK ? panel.url : nil) }
+        return { panel.cancel(nil) }
+    }
+}
+
 /// A photo to click or to drop another one on, with what can be done about it beside it.
 struct YapperPhotoWell<Face: View>: View {
     @ObservedObject var yapper: YapperModel
@@ -42,6 +141,7 @@ struct YapperPhotoWell<Face: View>: View {
     let onRemove: () -> Void
     @ViewBuilder var face: Face
     @State private var isTargeted = false
+    @StateObject private var picker = YapperPhotoPicker()
 
     var body: some View {
         HStack(spacing: 14) {
@@ -59,38 +159,11 @@ struct YapperPhotoWell<Face: View>: View {
             }
         }
         .disabled(yapper.arePhotosHidden)
-        .onDrop(of: [.fileURL, .image], isTargeted: $isTargeted, perform: drop)
+        .onDrop(of: [.fileURL, .image], isTargeted: $isTargeted) { picker.drop($0, for: yapper, onPick) }
+        .onDisappear { picker.stop() }
     }
 
-    private func choose() {
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.image]
-        panel.prompt = "Choose"
-        // The Mac may have been locked while it was open.
-        guard panel.runModal() == .OK, let url = panel.url, !yapper.isLocked else { return }
-        take(url)
-    }
-
-    private func take(_ url: URL) {
-        Task { @MainActor in
-            let data = await Task.detached { YapperDesk.read(url, upTo: YapperPhoto.maxSourceBytes) }.value
-            onPick(data)
-        }
-    }
-
-    private func drop(_ providers: [NSItemProvider]) -> Bool {
-        guard !yapper.isLocked, !yapper.arePhotosHidden, let provider = providers.first else { return false }
-        if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-            _ = provider.loadObject(ofClass: URL.self) { url, _ in
-                DispatchQueue.main.async { if let url, url.isFileURL { take(url) } }
-            }
-        } else {
-            _ = provider.loadDataRepresentation(for: .image) { data, _ in
-                DispatchQueue.main.async { if let data { onPick(data) } }
-            }
-        }
-        return true
-    }
+    private func choose() { picker.choose(for: yapper, onPick) }
 }
 
 struct YapperEditSheet: View {
@@ -125,10 +198,10 @@ struct YapperEditSheet: View {
         } buttons: {
             Button("Cancel") { dismiss() }.buttonStyle(MatteButtonStyle()).keyboardShortcut(.cancelAction)
             Button("Save") {
-                if yapper.edit(name: name, tagline: tagline, color: color, monogram: monogram) { dismiss() }
+                Task { if await yapper.edit(name: name, tagline: tagline, color: color, monogram: monogram) { dismiss() } }
             }
             .buttonStyle(MatteButtonStyle(prominent: true))
-            .disabled(YapperName.name(name).isEmpty)
+            .disabled(yapper.isSaving || YapperName.name(name).isEmpty)
             .keyboardShortcut(.defaultAction)
         }
         .onAppear {
@@ -149,7 +222,7 @@ struct YapperEditSheet: View {
             let typed = YapperName.monogram(monogram)
             YapperFace(
                 monogram: YapperMonogram(text: typed.isEmpty ? YapperName.initials(of: name) : typed, color: color, size: 72),
-                picture: yapper.draft?.picture)
+                picture: yapper.draftPicture)
         }
     }
 }
