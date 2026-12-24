@@ -1,0 +1,304 @@
+import Foundation
+
+// The camera's themes: which housing the controls under the viewfinder are drawn as.
+//
+//   Theme    `YapCameraThemeID`, kept in `YapSettings.cameraTheme`
+//   Spec     what a theme's housing carries itself, and what stays in the row at the top
+//   Stage    where the framed camera, the caption and the rail are in the theme picker
+//   Curves   how a page of the picker comes and goes as it is swiped
+//   Look     the detents of the look dial
+//
+// A theme only changes how the camera is drawn. What it takes, keeps and sends is the same in all
+// of them. Nothing here draws, so all of it can be unit tested.
+
+// MARK: - Theme
+
+/// What the camera is drawn as. Chosen in the camera itself, and in Settings under Camera.
+public enum YapCameraThemeID: String, Codable, CaseIterable, Identifiable, Sendable {
+    /// The camera of the hardware deck: it changes as the deck does.
+    case classic
+    /// A black action plate, cut out round its shutter.
+    case plate
+    /// The same plate in bead-blasted silver, cut on the diagonal.
+    case slipstream
+    /// An amber display over two engraved dials.
+    case lightMeter
+    /// Hairline cells, and one lime disc.
+    case limeGrid
+    /// No housing at all: glass on the picture.
+    case glass
+    /// A white compact with a black data screen.
+    case dataBack
+
+    /// What a new install has, and one from before there were themes: nothing changes for it.
+    public static let `default`: YapCameraThemeID = .classic
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .classic: return "Classic"
+        case .plate: return "Plate"
+        case .slipstream: return "Slipstream"
+        case .lightMeter: return "Light Meter"
+        case .limeGrid: return "Lime Grid"
+        case .glass: return "Glass"
+        case .dataBack: return "Data Back"
+        }
+    }
+
+    /// One line under the name in the picker.
+    public var tagline: String {
+        switch self {
+        case .classic: return "The housing of your hardware deck"
+        case .plate: return "Black action plate, scooped shutter"
+        case .slipstream: return "Blasted silver, cut on the diagonal"
+        case .lightMeter: return "Amber display, two engraved dials"
+        case .limeGrid: return "Hairline cells, one lime shutter"
+        case .glass: return "No housing, only the picture"
+        case .dataBack: return "White compact, black data screen"
+        }
+    }
+
+    /// A theme a newer build wrote that this one does not have is the default, not an error that
+    /// costs the rest of the settings.
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = YapCameraThemeID(rawValue: raw) ?? .default
+    }
+}
+
+public extension YapSharedStore {
+    /// The camera theme in the saved settings. Reads `.classic` until one is chosen.
+    var cameraTheme: YapCameraThemeID {
+        loadSettings().cameraTheme
+    }
+
+    /// Saves `theme` into the settings, leaving every other setting as it is.
+    func saveCameraTheme(_ theme: YapCameraThemeID) {
+        var settings = loadSettings()
+        guard settings.cameraTheme != theme else { return }
+        settings.cameraTheme = theme
+        saveSettings(settings)
+    }
+}
+
+// MARK: - Spec
+
+/// What a theme's housing has on it, so that nothing is on the screen twice and nothing is
+/// missing: the camera draws in the row at the top whatever the housing leaves there.
+public struct YapCameraThemeSpec: Equatable, Sendable {
+    public enum Slot: Equatable, Sendable {
+        /// The row at the top of the screen, beside Close.
+        case chrome
+        /// The theme's own housing.
+        case housing
+    }
+
+    public enum ClipClock: Equatable, Sendable {
+        /// The black capsule at the top (`YapCameraIslandHUD`), which all of these share.
+        case island
+        /// The housing's own display.
+        case housing
+    }
+
+    public let look: Slot
+    public let importKey: Slot
+    public let clipClock: ClipClock
+    /// The housing has a dial with every look on it, and needs no strip to choose from.
+    public let hasLookDial: Bool
+
+    /// - Parameter deck: the hardware deck, which is what `.classic` is drawn as.
+    public static func spec(for theme: YapCameraThemeID, deck: YapHardwareDeckStyle) -> YapCameraThemeSpec {
+        switch theme {
+        case .classic:
+            // The sampler and the white housing have the clip's clock on the deck.
+            return .init(look: .chrome, importKey: .chrome, clipClock: deck == .monolith ? .island : .housing, hasLookDial: false)
+        case .plate, .slipstream:
+            return .init(look: .housing, importKey: .housing, clipClock: .island, hasLookDial: false)
+        case .lightMeter:
+            return .init(look: .housing, importKey: .chrome, clipClock: .housing, hasLookDial: true)
+        case .limeGrid, .dataBack:
+            return .init(look: .housing, importKey: .chrome, clipClock: .housing, hasLookDial: false)
+        case .glass:
+            return .init(look: .chrome, importKey: .chrome, clipClock: .island, hasLookDial: false)
+        }
+    }
+}
+
+// MARK: - Island HUD
+
+public enum YapCameraIsland {
+    /// As tall as Close beside it: the row does not change its height as a clip begins.
+    public static let height = 44.0
+    public static let margin = 16.0
+    public static let closeWidth = 44.0
+    public static let gap = 12.0
+
+    /// The widest the capsule may be. It is centred on the screen and never reaches Close.
+    public static func maximumWidth(screenWidth: Double) -> Double {
+        max(0, screenWidth - 2 * (margin + closeWidth + gap))
+    }
+}
+
+// MARK: - Stage
+
+/// The theme picker: the whole camera screen, made small and framed as a phone, with the theme's
+/// name under it and the rail of themes at the bottom.
+///
+/// The picture in the frame is the camera's own, scaled, so the numbers here are what the camera
+/// screen is scaled by and moved to.
+public struct YapCameraStageLayout: Equatable, Sendable {
+    /// What the small screen is a picture of, in points.
+    public let screenWidth: Double
+    public let screenHeight: Double
+    public let scale: Double
+    /// The middle of the small screen, in the container.
+    public let centreX: Double
+    public let centreY: Double
+    public let captionTop: Double
+    public let captionHeight: Double
+    public let railTop: Double
+    /// Where the caption and the rail begin. 0, but on an iPhone on its side: the phone is on the
+    /// left there, and they are beside it.
+    public let panelLeading: Double
+
+    public static let railHeight = 60.0
+    /// Between the phone and what is over and under it: its frame is drawn in here.
+    public static let phoneGap = 16.0
+    /// So that a phone is always seen, however large the text is.
+    public static let minimumScale = 0.24
+    public static let maximumScale = 0.72
+
+    /// - Parameters:
+    ///   - header: the row over the phone, with Done in it. 0 where a navigation bar has it.
+    ///   - caption: how tall the name, its line and the key under them are, at the user's text size.
+    public init(
+        screenWidth: Double, screenHeight: Double, containerWidth: Double, containerHeight: Double,
+        topInset: Double, bottomInset: Double, header: Double, caption: Double
+    ) {
+        let width = max(1, screenWidth), height = max(1, screenHeight)
+        self.screenWidth = width
+        self.screenHeight = height
+        captionHeight = max(0, caption)
+        // On a phone without a home indicator the rail is still not on the edge.
+        let foot = max(bottomInset, 12)
+        let rail = containerHeight - foot - Self.railHeight
+        let top = topInset + header + Self.phoneGap
+        let room = rail - captionHeight - Self.phoneGap - top
+        railTop = rail
+        captionTop = rail - captionHeight
+        if containerHeight < 500, containerWidth > containerHeight {
+            // The frame, and what is cut out of the screen on that side, are clear of the edge.
+            let tall = containerHeight - foot - Self.phoneGap - top
+            scale = min(max(min(tall / height, (containerWidth / 2 - 124) / width), Self.minimumScale / 2), Self.maximumScale)
+            centreX = containerWidth * 0.27
+            centreY = top + tall / 2
+            panelLeading = containerWidth / 2
+            return
+        }
+        // The frame and its keys stand out a little on both sides.
+        let fitted = min(room / height, (containerWidth - 48) / width)
+        scale = min(max(fitted, Self.minimumScale), Self.maximumScale)
+        let used = height * scale
+        centreX = containerWidth / 2
+        centreY = top + max(room, used) / 2
+        panelLeading = 0
+    }
+
+    public var phoneWidth: Double { screenWidth * scale }
+    public var phoneHeight: Double { screenHeight * scale }
+
+    /// How much the screen is scaled with the stage this far open: at 0 it is the camera itself.
+    public func scale(openness: Double) -> Double {
+        1 + (scale - 1) * openness
+    }
+}
+
+// MARK: - Curves
+
+/// How the picker's pages come and go. `distance` is how many pages one is from the middle:
+/// negative before it, 0 in the middle, and not whole while a finger is swiping.
+public enum YapCameraStageCurve {
+    private static func near(_ distance: Double) -> Double {
+        guard distance.isFinite else { return 0 }
+        return 1 - min(abs(distance), 1)
+    }
+
+    /// 1 in the middle and 0 a page away, slow at both ends.
+    public static func presence(_ distance: Double) -> Double {
+        let t = near(distance)
+        return t * t * (3 - 2 * t)
+    }
+
+    /// A housing sits back a little on its way in and out.
+    public static func deckScale(_ distance: Double) -> Double {
+        0.9 + 0.1 * presence(distance)
+    }
+
+    public static func deckOpacity(_ distance: Double) -> Double {
+        0.35 + 0.65 * presence(distance)
+    }
+
+    /// Gone before the next one is there, so that two names are never read over each other.
+    public static func captionOpacity(_ distance: Double) -> Double {
+        max(0, 1 - 2.2 * abs(distance.isFinite ? distance : 1))
+    }
+
+    public static func railScale(_ distance: Double) -> Double {
+        0.74 + 0.26 * presence(distance)
+    }
+
+    public static func railOpacity(_ distance: Double) -> Double {
+        0.42 + 0.58 * presence(distance)
+    }
+
+    /// The page in the middle at `progress`, out of `count`.
+    public static func page(at progress: Double, count: Int) -> Int {
+        guard count > 0, progress.isFinite else { return 0 }
+        return min(max(Int(progress.rounded()), 0), count - 1)
+    }
+
+    /// The page has come to rest.
+    public static func isSettled(_ progress: Double) -> Bool {
+        progress.isFinite && abs(progress - progress.rounded()) < 0.01
+    }
+}
+
+// MARK: - Look Dial
+
+/// The dial with every look on it: Original, and then the days, newest first. It clicks from one
+/// to the next and stops at both ends.
+public enum YapCameraLookDial {
+    /// The widest two looks are apart. More of them are closer together, and never go round twice.
+    public static let widestSpacing = 40.0
+
+    public static func spacing(count: Int) -> Double {
+        guard count > 1 else { return widestSpacing }
+        return min(widestSpacing, 330 / Double(count - 1))
+    }
+
+    /// The look under the index once a dial that stood at `start` has been turned by `degrees`,
+    /// clockwise. Turning it clockwise brings the one before under the index.
+    public static func index(from start: Int, turnedBy degrees: Double, count: Int) -> Int {
+        guard count > 0 else { return 0 }
+        guard degrees.isFinite else { return min(max(start, 0), count - 1) }
+        let steps = (degrees / spacing(count: count)).rounded()
+        return min(max(start - Int(min(max(steps, -720), 720)), 0), count - 1)
+    }
+
+    /// `TUE`: what a day is engraved as. The date itself when it cannot be read.
+    public static func engraving(forDay day: String, calendar: Calendar = .current, locale: Locale = .current) -> String {
+        guard YapLookRecipe.isDay(day) else { return day }
+        let parts = day.split(separator: "-").compactMap { Int($0) }
+        guard parts.count == 3,
+              let date = calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2], hour: 12))
+        else { return day }
+        let formatter = DateFormatter()
+        formatter.calendar = calendar
+        formatter.timeZone = calendar.timeZone
+        formatter.locale = locale
+        formatter.setLocalizedDateFormatFromTemplate("EEE")
+        return formatter.string(from: date).uppercased(with: locale)
+    }
+}

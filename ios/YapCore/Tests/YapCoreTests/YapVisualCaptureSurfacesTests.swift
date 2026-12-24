@@ -2632,7 +2632,7 @@ final class YapVisualCaptureSurfacesWiringTests: XCTestCase {
         assertInOrder(["if moment.isLocked {", "YapLockedMomentFace(", "} else {", "picture.shows(moment)", "Image(uiImage: picture.image)", "YapDecodedPicture.load(for: moment"], in: deck)
         XCTAssertEqual(deck.components(separatedBy: "uiImage").count - 1, 1)
         for fades in [".opacity)", "withAnimation", "memoryImage("] { XCTAssertFalse(deck.contains(fades), fades) }
-        let last = try block(try code("Yap/Views/YapCameraDecks.swift"), "private struct YapCameraLastCapture<Shape: InsettableShape>: View {")
+        let last = try block(try code("Yap/Views/YapCameraDecks.swift"), "struct YapCameraLastCapture<Shape: InsettableShape>: View {")
         assertInOrder(["if last.isLocked {", "YapLockedMomentFace(", "} else {", "YapDeckVisualThumb(", ".id(last.imageFilename)"], in: last)
     }
 

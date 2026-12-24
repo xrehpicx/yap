@@ -16,12 +16,20 @@ import YapCore
 //   Alabaster       the lenses on a frosted strip over the picture, surface pills, a
 //                   dot-matrix readout, the halo shutter, the last capture, Flip
 //
+// Those three are the Classic theme, which follows the hardware deck. The other themes
+// (`YapCameraThemeID`) have a file each: `YapCameraPlateDeck`, `YapCameraLightMeterDeck`,
+// `YapCameraGridDeck`, `YapCameraGlassDeck` and `YapCameraDataBackDeck`. All of them are given the
+// state and the actions below and nothing else, and put their faces on the controls in here and
+// in `YapCameraThemeKit`, so a tap does the same in every one.
+//
 // Nothing on them says that the camera is ready: that is what a camera is.
 
 // MARK: - State
 
 /// Everything a camera deck shows. Made by the camera screen from the camera itself.
 struct YapCameraDeckState {
+    var theme: YapCameraThemeID = .classic
+    /// The colours of the theme's housing: the hardware deck itself for Classic.
     var deck: YapDeck
     var surface: YapCameraSurface
     /// Whether the next clip has sound, and whether that is the user's to say.
@@ -43,12 +51,21 @@ struct YapCameraDeckState {
     var readout: String
     /// The newest photo or clip there is. `nil` under Privacy Lock.
     var last: YapVisualMoment?
+    /// Stands in for it on the stage of the theme picker in Settings. Nobody's photo.
+    var sampleLast: UIImage?
     /// Where its page grows out of its thumbnail.
     var zoom: Namespace.ID
     /// The system's own scanner for several pages can be used here.
     var canScanPages: Bool
     /// The microphone's level, when Yap is listening: the strip of the sampler shows it.
     var levels: [Double]
+    /// `4K`, `HD`: what a clip is recorded as.
+    var quality = YapCameraReadout.VideoQuality.hd1080.rawValue
+    /// The looks, for a housing that has them. `nil` without any, and under Privacy Lock.
+    var look: YapCameraLookState?
+    /// Photos from the library can be brought in now.
+    var canImport = true
+    var isPrivacyLocked = false
     /// The deck's width, and the room under it the home indicator needs.
     var width: CGFloat
     var bottomInset: CGFloat
@@ -83,6 +100,11 @@ struct YapCameraDeckActions {
     var openLast: () -> Void
     /// Several pages of paper, with the system's own scanner.
     var scanPages: () -> Void
+    /// The look on or off, the strip of looks, and one look by its day (`nil` is Original).
+    var toggleLook: () -> Void = {}
+    var chooseLook: () -> Void = {}
+    var pickLook: (String?) -> Void = { _ in }
+    var importPhotos: () -> Void = {}
 }
 
 /// The camera's bottom deck in the chosen housing.
@@ -95,10 +117,14 @@ struct YapCameraDeck: View {
             if state.surface == .scan {
                 YapCameraScanDeck(state: state, actions: actions)
             } else {
-                switch state.deck.style {
-                case .monolith: YapCameraMonolithDeck(state: state, actions: actions)
-                case .teComposer: YapCameraTEDeck(state: state, actions: actions)
-                case .alabaster: YapCameraAlabasterDeck(state: state, actions: actions)
+                switch state.theme {
+                case .classic: classic
+                case .plate: YapCameraPlateDeck(state: state, actions: actions)
+                case .slipstream: YapCameraSlipstreamDeck(state: state, actions: actions)
+                case .lightMeter: YapCameraLightMeterDeck(state: state, actions: actions)
+                case .limeGrid: YapCameraGridDeck(state: state, actions: actions)
+                case .glass: YapCameraGlassDeck(state: state, actions: actions)
+                case .dataBack: YapCameraDataBackDeck(state: state, actions: actions)
                 }
             }
         }
@@ -116,12 +142,21 @@ struct YapCameraDeck: View {
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("camera_deck")
     }
+
+    @ViewBuilder
+    private var classic: some View {
+        switch state.deck.style {
+        case .monolith: YapCameraMonolithDeck(state: state, actions: actions)
+        case .teComposer: YapCameraTEDeck(state: state, actions: actions)
+        case .alabaster: YapCameraAlabasterDeck(state: state, actions: actions)
+        }
+    }
 }
 
 // MARK: - Shared Pieces
 
 /// How long the clip has been recording, counted from when it began.
-private struct YapCameraClipClock<Content: View>: View {
+struct YapCameraClipClock<Content: View>: View {
     let since: Date?
     @ViewBuilder var content: (String) -> Content
 
@@ -138,11 +173,13 @@ private struct YapCameraClipClock<Content: View>: View {
 /// The shutter, whatever it looks like: a tap, a hold, and a slide up while it holds. Round it
 /// is the ring that fills as a clip runs, and on the ring, before one does, whether it will have
 /// sound.
-private struct YapCameraShutter<Label: View>: View {
+struct YapCameraShutter<Label: View>: View {
     let state: YapCameraDeckState
     let actions: YapCameraDeckActions
     /// The ring's width across, from the middle of its line.
     let ring: CGFloat
+    /// Off on a housing that has the switch for a clip's sound somewhere else.
+    var showsSound = true
     @ViewBuilder var label: Label
 
     /// The finger is down. iOS sets it back however the touch ends, also when it is taken away
@@ -199,8 +236,10 @@ private struct YapCameraShutter<Label: View>: View {
             .overlay {
                 // On the ring, low on the right: over it are the lenses of the dial, and the way
                 // the finger goes to lock a clip.
-                YapCameraSoundKey(state: state, action: actions.toggleSound)
-                    .offset(x: ring / 2 * 0.74, y: ring / 2 * 0.74)
+                if showsSound {
+                    YapCameraSoundKey(state: state, action: actions.toggleSound)
+                        .offset(x: ring / 2 * 0.74, y: ring / 2 * 0.74)
+                }
             }
     }
 }
@@ -237,7 +276,7 @@ private struct YapCameraSoundKey: View {
     let action: () -> Void
 
     var body: some View {
-        Button(action: action) {
+        YapCameraSoundSwitch(state: state, action: action) {
             Image(systemName: state.sound.symbolName)
                 .font(.system(size: 11, weight: .bold))
                 .foregroundStyle(state.sound.hasSound ? Color.black : Color.white)
@@ -248,6 +287,17 @@ private struct YapCameraSoundKey: View {
                 .padding(9)
                 .contentShape(Circle())
         }
+    }
+}
+
+/// The switch for a clip's sound, whatever it looks like.
+struct YapCameraSoundSwitch<Face: View>: View {
+    let state: YapCameraDeckState
+    let action: () -> Void
+    @ViewBuilder var face: Face
+
+    var body: some View {
+        Button(action: action) { face }
         .buttonStyle(YapDeckPressStyle())
         .disabled(!state.isOperable)
         // Settled once a clip runs, and still said.
@@ -260,44 +310,70 @@ private struct YapCameraSoundKey: View {
 }
 
 /// Capture, Scan and the system's page scanner, as the housings put them side by side.
-private struct YapCameraSurfaceKeys<Key: View>: View {
+struct YapCameraSurfaceKeys<Key: View>: View {
     let state: YapCameraDeckState
     let actions: YapCameraDeckActions
+    var spacing: CGFloat = 6
     /// A key's face: its title, its symbol, and whether it is the surface shown.
     @ViewBuilder var key: (String, String, Bool) -> Key
 
     var body: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: spacing) {
             ForEach(YapCameraSurface.allCases) { surface in
-                let isSelected = surface == state.surface
-                Button {
-                    actions.setSurface(surface)
-                } label: {
+                YapCameraSurfaceKey(state: state, actions: actions, surface: surface) { isSelected in
                     key(surface.title, surface.symbolName, isSelected)
                 }
-                .buttonStyle(YapDeckPressStyle())
-                .disabled(state.isRecording)
-                .accessibilityLabel(surface.title)
-                .accessibilityHint(surface == .capture ? "Takes photos and clips" : "Reads text and codes, and keeps nothing")
-                .accessibilityAddTraits(isSelected ? [.isSelected] : [])
-                .accessibilityIdentifier("camera_surface_\(surface.rawValue)")
             }
             if state.canScanPages {
-                Button(action: actions.scanPages) {
+                YapCameraPagesKey(state: state, actions: actions) {
                     key("Pages", "doc.viewfinder", false)
                 }
-                .buttonStyle(YapDeckPressStyle())
-                .disabled(state.isRecording)
-                .accessibilityLabel("Scan Pages")
-                .accessibilityHint("Scans several pages of paper")
-                .accessibilityIdentifier("camera_scan_pages")
             }
         }
     }
 }
 
+/// Snap or Scan.
+struct YapCameraSurfaceKey<Face: View>: View {
+    let state: YapCameraDeckState
+    let actions: YapCameraDeckActions
+    let surface: YapCameraSurface
+    @ViewBuilder var face: (Bool) -> Face
+
+    var body: some View {
+        let isSelected = surface == state.surface
+        Button {
+            actions.setSurface(surface)
+        } label: {
+            face(isSelected)
+        }
+        .buttonStyle(YapDeckPressStyle())
+        .disabled(state.isRecording)
+        .accessibilityLabel(surface.title)
+        .accessibilityHint(surface == .capture ? "Takes photos and clips" : "Reads text and codes, and keeps nothing")
+        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+        .accessibilityIdentifier("camera_surface_\(surface.rawValue)")
+    }
+}
+
+/// The system's page scanner. For where it can be used: `canScanPages`.
+struct YapCameraPagesKey<Face: View>: View {
+    let state: YapCameraDeckState
+    let actions: YapCameraDeckActions
+    @ViewBuilder var face: Face
+
+    var body: some View {
+        Button(action: actions.scanPages) { face }
+            .buttonStyle(YapDeckPressStyle())
+            .disabled(state.isRecording)
+            .accessibilityLabel("Scan Pages")
+            .accessibilityHint("Scans several pages of paper")
+            .accessibilityIdentifier("camera_scan_pages")
+    }
+}
+
 /// The last photo or clip taken, as a button that opens it. Empty until there is one.
-private struct YapCameraLastCapture<Shape: InsettableShape>: View {
+struct YapCameraLastCapture<Shape: InsettableShape>: View {
     let state: YapCameraDeckState
     let action: () -> Void
     let width: CGFloat
@@ -330,6 +406,13 @@ private struct YapCameraLastCapture<Shape: InsettableShape>: View {
             .accessibilityLabel(last.isVideo ? "Last Clip" : "Last Photo")
             .accessibilityHint("Shows it, with its words, Redact, Lock and Delete")
             .accessibilityIdentifier("camera_last_capture")
+        } else if let sample = state.sampleLast {
+            Image(uiImage: sample)
+                .resizable()
+                .scaledToFill()
+                .frame(width: width, height: height)
+                .clipShape(shape)
+                .accessibilityHidden(true)
         } else {
             shape
                 .fill(state.deck.dark ? Color.white.opacity(0.05) : Color.black.opacity(0.06))
@@ -344,7 +427,7 @@ private struct YapCameraLastCapture<Shape: InsettableShape>: View {
     }
 }
 
-private extension View {
+extension View {
     func yapCameraLens(_ option: YapCameraLensOption, isActive: Bool, value: String) -> some View {
         accessibilityLabel("\(option.label) times zoom")
             .accessibilityValue(isActive ? value : "")

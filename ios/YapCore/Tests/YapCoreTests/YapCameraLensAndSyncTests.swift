@@ -557,6 +557,14 @@ final class YapCameraLensAndSyncTests: XCTestCase {
         XCTAssertTrue(decks.contains(".accessibilityIdentifier(\"camera_lens_dial\")"))
         XCTAssertEqual(decks.components(separatedBy: ".accessibilityIdentifier(\"camera_lens_picker\")").count - 1, 2)
         XCTAssertEqual(decks.components(separatedBy: ".yapCameraLens(option, isActive:").count - 1, 3)
+        // Those are Classic's. The themes have theirs from the two wrappers that name them.
+        let kit = code(try source("Yap/Views/YapCameraThemeKit.swift"))
+        XCTAssertEqual(kit.components(separatedBy: ".yapCameraLens(option, isActive:").count - 1, 2)
+        for housing in ["Plate", "LightMeter", "Grid", "Glass", "DataBack"] {
+            let deck = code(try source("Yap/Views/YapCamera\(housing)Deck.swift"))
+            XCTAssertTrue(deck.contains("YapCameraZoomControl(") || deck.contains("YapCameraLensKey("), housing)
+            XCTAssertFalse(deck.contains("actions.selectLens("), housing)
+        }
     }
 
     func testAClipTakesTheMicrophoneOnlyWhenNothingElseInYapHasIt() throws {

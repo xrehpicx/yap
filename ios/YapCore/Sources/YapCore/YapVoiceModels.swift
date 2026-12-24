@@ -635,6 +635,8 @@ public struct YapSettings: Codable, Equatable, Sendable {
     /// Which hardware the camera, Ambient, a live meeting and a saved conversation are
     /// drawn as. Chosen in Settings, under Appearance.
     public var hardwareDeckStyle: YapHardwareDeckStyle
+    /// What the camera's own controls are drawn as. Classic is the hardware deck's camera.
+    public var cameraTheme: YapCameraThemeID
     /// Keep the audio of each meeting on this iPhone, so its page can play it back. On
     /// unless it is switched off: a meeting is then kept as its transcript alone. The audio
     /// stays here: it is never synced or uploaded, and goes when the meeting is deleted.
@@ -706,6 +708,7 @@ public struct YapSettings: Codable, Equatable, Sendable {
         soundTaggingEnabled: Bool = true,
         moodAnalysisEnabled: Bool = true,
         hardwareDeckStyle: YapHardwareDeckStyle = .default,
+        cameraTheme: YapCameraThemeID = .default,
         keepMeetingAudio: Bool = true,
         airPodsStemPinchEnabled: Bool = false,
         airPodsStemPinchMode: YapAirPodsStemPinchMode = .privacyMute,
@@ -750,6 +753,7 @@ public struct YapSettings: Codable, Equatable, Sendable {
         self.soundTaggingEnabled = soundTaggingEnabled
         self.moodAnalysisEnabled = moodAnalysisEnabled
         self.hardwareDeckStyle = hardwareDeckStyle
+        self.cameraTheme = cameraTheme
         self.keepMeetingAudio = keepMeetingAudio
         self.airPodsStemPinchEnabled = airPodsStemPinchEnabled
         self.airPodsStemPinchMode = airPodsStemPinchMode
@@ -817,6 +821,8 @@ public struct YapSettings: Codable, Equatable, Sendable {
         // the default style, and the audio of meetings from then on is kept.
         hardwareDeckStyle = (try? c.decodeIfPresent(YapHardwareDeckStyle.self, forKey: .hardwareDeckStyle))
             ?? d.hardwareDeckStyle
+        // Settings from before the themes have none: the camera stays the deck's.
+        cameraTheme = (try? c.decodeIfPresent(YapCameraThemeID.self, forKey: .cameraTheme)) ?? d.cameraTheme
         keepMeetingAudio = flag(.keepMeetingAudio, d.keepMeetingAudio)
         airPodsStemPinchEnabled = flag(.airPodsStemPinchEnabled, d.airPodsStemPinchEnabled)
         airPodsStemPinchMode = (try? c.decodeIfPresent(YapAirPodsStemPinchMode.self, forKey: .airPodsStemPinchMode))

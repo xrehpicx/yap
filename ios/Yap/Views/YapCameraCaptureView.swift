@@ -29,8 +29,11 @@ import YapCore
 // the deck, a pinch zooms between them, and the camera always opens on 1×
 // (`YapCameraLensPlanner`).
 //
-// Everything under the viewfinder is the hardware deck, in the housing chosen in Settings
-// (`YapCameraDeck`): the surfaces, the lens stops, the shutter, the last capture and Flip.
+// Everything under the viewfinder is the deck, in the housing of the camera's theme
+// (`YapCameraDeck`): the surfaces, the lens stops, the shutter, the last capture and Flip. What a
+// theme's housing also has, like the look, is not in the row at the top (`YapCameraThemeSpec`).
+// The theme is chosen here on a stage the camera itself is shown on, small and live
+// (`YapCameraThemeStage`), or in Settings.
 
 // MARK: - Capture Session
 
@@ -1424,7 +1427,7 @@ private struct YapCameraPreview: UIViewRepresentable {
 
 // MARK: - Frosted Glass
 
-private extension View {
+extension View {
     /// Liquid Glass where there is any, the thin material before that. Always monochrome.
     @ViewBuilder
     func yapCameraGlass<S: Shape>(in shape: S) -> some View {
@@ -1485,6 +1488,14 @@ struct YapCameraCaptureView: View {
     @State private var isChoosingLook = false
     /// The camera was opened for a clip and has said how one is taken. Once.
     @State private var hasExplainedClips = false
+    /// The theme's stage is up, and how far the camera has gone into the phone on it.
+    @State private var isChoosingTheme = false
+    @State private var stageOpenness = 0.0
+    @State private var stageCaption: CGFloat = 116
+    @State private var themes = YapCameraThemeBrowser()
+    @State private var lookMemo = YapCameraLookMemo()
+    /// The stage's decks have a last capture too, which nothing opens out of.
+    @Namespace private var stageZoom
 
     /// The lock as the app has it, or as the saved settings do: either is enough.
     private var isPrivacyLocked: Bool {
@@ -1524,18 +1535,29 @@ struct YapCameraCaptureView: View {
     /// Nothing is over the viewfinder. Only then are the volume buttons and the Camera Control
     /// a shutter.
     private var isViewfinderClear: Bool {
-        viewing == nil && !isScanningPages && !isPickingPhotos && surface == .capture && scenePhase == .active
+        viewing == nil && !isScanningPages && !isPickingPhotos && !isChoosingTheme && surface == .capture && scenePhase == .active
     }
 
     var body: some View {
         GeometryReader { geo in
+            let insets = geo.safeAreaInsets
+            let screen = CGSize(
+                width: geo.size.width + insets.leading + insets.trailing, height: geo.size.height + insets.top + insets.bottom)
+            let stage = stageLayout(screen: screen, insets: insets)
             ZStack {
                 // The picture fills the screen and never sizes it: whatever is wider than
                 // the screen is cut off, and the deck keeps the screen's width.
                 Color.black
-                    .overlay { viewfinder }
-                    .clipped()
+                    .overlay {
+                        Color.black
+                            .overlay { viewfinder }
+                            .frame(width: screen.width, height: screen.height)
+                            .clipped()
+                            // On the theme's stage it is the phone's, and still the same one.
+                            .yapCameraOnStage(stage, openness: stageOpenness, container: screen)
+                    }
                     .ignoresSafeArea()
+                    .accessibilityHidden(isChoosingTheme)
 
                 Color.white
                     .opacity(shutterFlash ? 0.55 : 0)
@@ -1545,15 +1567,31 @@ struct YapCameraCaptureView: View {
                 VStack(spacing: 0) {
                     topBar
                     Spacer(minLength: 12)
-                    message
-                        .padding(.bottom, 10)
+                    Group {
+                        // Out of the housing that has the look, over what is said there.
+                        if isChoosingLook, isLookInHousing, !camera.isRecording {
+                            lookStrip
+                                .padding(.horizontal, 16)
+                        } else {
+                            message
+                        }
+                    }
+                    .padding(.bottom, 10)
                     YapCameraDeck(
-                        state: deckState(width: geo.size.width, bottomInset: geo.safeAreaInsets.bottom),
+                        state: deckState(theme: theme, width: geo.size.width, bottomInset: geo.safeAreaInsets.bottom),
                         actions: deckActions
                     )
                 }
                 // The deck goes down to the edge of the screen, under the home indicator.
                 .ignoresSafeArea(.container, edges: .bottom)
+                // The stage begins with the same deck in the same place.
+                .opacity(isChoosingTheme ? 0 : 1)
+                .allowsHitTesting(!isChoosingTheme)
+                .accessibilityHidden(isChoosingTheme)
+
+                if isChoosingTheme {
+                    themeStage(stage, screen: screen, insets: insets)
+                }
 
                 if let flattening {
                     YapPageFlattenOverlay(page: flattening, target: pillThumbnailFrame) {
@@ -1672,6 +1710,8 @@ struct YapCameraCaptureView: View {
             isCamera: true,
             isFilming: camera.isRecording
         ))
+        // A container, or its name would take the place of those of the keys in it.
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("camera_capture_view")
     }
 
@@ -1687,6 +1727,9 @@ struct YapCameraCaptureView: View {
         visual.requestedSurface = wanted
         hint = nil
         isChoosingLook = false
+        // A link can ask for Scan with the stage up. It is Snap's.
+        isChoosingTheme = false
+        stageOpenness = 0
         if wanted == .scan {
             camera.stop()
             camera.whenIdle { if surface == .scan { scan.begin() } }
@@ -1717,9 +1760,10 @@ struct YapCameraCaptureView: View {
         )
     }
 
-    private func deckState(width: CGFloat, bottomInset: CGFloat) -> YapCameraDeckState {
+    private func deckState(theme: YapCameraThemeID, width: CGFloat, bottomInset: CGFloat) -> YapCameraDeckState {
         YapCameraDeckState(
-            deck: model.deck,
+            theme: theme,
+            deck: YapDeck(camera: theme, base: model.deck),
             surface: surface,
             sound: clipSound,
             isRecording: camera.isRecording,
@@ -1736,6 +1780,10 @@ struct YapCameraCaptureView: View {
             zoom: zoom,
             canScanPages: YapDocumentCamera.isSupported,
             levels: visual.isMicrophoneInUse ? meter.history.levels : [],
+            quality: camera.videoQuality.rawValue,
+            look: lookState,
+            canImport: !isSaving,
+            isPrivacyLocked: isPrivacyLocked,
             width: width,
             bottomInset: bottomInset
         )
@@ -1760,8 +1808,94 @@ struct YapCameraCaptureView: View {
             scanPages: {
                 guard !camera.isRecording else { return }
                 isScanningPages = true
-            }
+            },
+            toggleLook: toggleLook,
+            chooseLook: chooseLook,
+            pickLook: { visual.lookSelection = selection(of: $0) },
+            importPhotos: importPhotos
         )
+    }
+
+    // MARK: Theme
+
+    private var theme: YapCameraThemeID { model.settings.cameraTheme }
+
+    /// What the theme's housing has on it, and what is left to the row at the top.
+    private var themeSpec: YapCameraThemeSpec { .spec(for: theme, deck: model.deck.style) }
+
+    /// The deck of Scan is the same in every theme, and has neither the look nor Import on it.
+    private var isLookInHousing: Bool { surface == .capture && themeSpec.look == .housing }
+    private var isImportInHousing: Bool { surface == .capture && themeSpec.importKey == .housing }
+
+    private func stageLayout(screen: CGSize, insets: EdgeInsets) -> YapCameraStageLayout {
+        YapCameraStageLayout(
+            screenWidth: screen.width, screenHeight: screen.height, containerWidth: screen.width, containerHeight: screen.height,
+            topInset: insets.top, bottomInset: insets.bottom, header: 52, caption: stageCaption
+        )
+    }
+
+    /// The camera steps back into a phone, with its themes on either side of it. The session goes
+    /// on: the picture on the stage is the one that was full screen.
+    private func themeStage(_ layout: YapCameraStageLayout, screen: CGSize, insets: EdgeInsets) -> some View {
+        // Over a clear page of its own, so that its size is not the size of what is beside it.
+        Color.clear.overlay {
+            ZStack {
+                VStack(spacing: 0) {
+                    YapCameraThemeTopRow(browser: themes, deck: model.deck.style, hasLook: lookState != nil)
+                        .padding(.top, insets.top + 8)
+                    Spacer(minLength: 0)
+                    YapCameraThemeDecks(browser: themes, width: screen.width) { theme in
+                        var state = deckState(theme: theme, width: screen.width, bottomInset: insets.bottom)
+                        state.zoom = stageZoom
+                        return state
+                    }
+                }
+                .yapCameraOnStage(layout, openness: stageOpenness, container: screen)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+                YapCameraThemeStage(
+                    browser: themes, layout: layout, openness: stageOpenness, hasIsland: insets.top > 50, headerTop: insets.top + 4,
+                    applied: theme, apply: { model.setCameraTheme($0) }, done: closeThemes, captionHeight: { stageCaption = $0 }
+                )
+            }
+            .frame(width: screen.width, height: screen.height)
+        }
+        .ignoresSafeArea()
+        .onAppear {
+            guard !reduceMotion else {
+                stageOpenness = 1
+                return
+            }
+            withAnimation(.spring(response: 0.46, dampingFraction: 0.88)) { stageOpenness = 1 }
+        }
+        .accessibilityAction(.escape, closeThemes)
+    }
+
+    private func openThemes() {
+        guard !camera.isRecording, !isChoosingTheme else { return }
+        YapHaptics.light()
+        isChoosingLook = false
+        hint = nil
+        themes.open(on: theme)
+        isChoosingTheme = true
+    }
+
+    private func closeThemes() {
+        guard isChoosingTheme, stageOpenness > 0 else { return }
+        YapHaptics.light()
+        // Done before the page had come to rest: it is what is being looked at.
+        model.setCameraTheme(themes.theme)
+        themes.go(to: YapCameraThemeBrowser.index(of: themes.theme), animated: !reduceMotion)
+        guard !reduceMotion else {
+            stageOpenness = 0
+            isChoosingTheme = false
+            return
+        }
+        withAnimation(.spring(response: 0.4, dampingFraction: 0.92)) {
+            stageOpenness = 0
+        } completion: {
+            isChoosingTheme = false
+        }
     }
 
     /// Opens a stored photo or clip over the viewfinder. None is under Privacy Lock.
@@ -1874,19 +2008,22 @@ struct YapCameraCaptureView: View {
                 .accessibilityLabel("Close Camera")
                 .accessibilityIdentifier("camera_close_button")
                 Spacer(minLength: 0)
-                // The sampler and the white housing have the clip's clock on the deck.
-                if camera.isRecording, model.deck.style == .monolith {
-                    clipClock
-                        .transition(.opacity.combined(with: .scale(scale: 0.9)))
-                }
                 if !camera.isRecording {
                     HStack(spacing: 10) {
-                        lookLamp
-                        libraryButton
+                        if !isLookInHousing { lookLamp }
+                        if !isImportInHousing { libraryButton }
+                        if surface == .capture { themeButton }
                     }
                 }
             }
-            if isChoosingLook, !camera.isRecording { lookStrip }
+            // A housing with a display has the clip's clock on it.
+            .overlay {
+                if camera.isRecording, themeSpec.clipClock == .island {
+                    islandHUD
+                        .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                }
+            }
+            if isChoosingLook, !isLookInHousing, !camera.isRecording { lookStrip }
             if surface == .capture {
                 pauseChip
             }
@@ -1901,11 +2038,7 @@ struct YapCameraCaptureView: View {
 
     /// Photos that were taken before, for Ambient.
     private var libraryButton: some View {
-        Button {
-            YapHaptics.light()
-            isChoosingLook = false
-            isPickingPhotos = true
-        } label: {
+        Button(action: importPhotos) {
             Image(systemName: "photo.on.rectangle")
                 .font(.system(size: 16, weight: .semibold))
                 .frame(width: 44, height: 44)
@@ -1918,6 +2051,28 @@ struct YapCameraCaptureView: View {
         .transition(.opacity)
     }
 
+    private func importPhotos() {
+        guard !isSaving, !camera.isRecording else { return }
+        YapHaptics.light()
+        isChoosingLook = false
+        isPickingPhotos = true
+    }
+
+    /// The way to the themes.
+    private var themeButton: some View {
+        Button(action: openThemes) {
+            Image(systemName: "swatchpalette")
+                .font(.system(size: 16, weight: .semibold))
+                .frame(width: 44, height: 44)
+                .yapCameraGlass(in: Circle())
+        }
+        .accessibilityLabel("Camera Theme")
+        .accessibilityValue(theme.displayName)
+        .accessibilityHint("Chooses how the camera's controls look")
+        .accessibilityIdentifier("camera_theme_button")
+        .transition(.opacity)
+    }
+
     /// The lamp, once there is a look to light it in: not on a day with no Vibes and none in the
     /// week before it, and not under Privacy Lock.
     @ViewBuilder
@@ -1925,23 +2080,56 @@ struct YapCameraCaptureView: View {
         let looks = visual.looks
         if !looks.isEmpty {
             let look = visual.lookSelection.look(in: looks, today: todayKey)
-            YapLookLamp(isLit: look != nil, label: look.map { YapDayLook.label(forDay: $0.day) } ?? "Off") {
-                YapHaptics.light()
-                if look != nil {
-                    visual.lookSelection = .original
-                } else if looks.contains(where: { $0.day == todayKey }) {
-                    visual.lookSelection = .today
-                } else {
-                    // Today has none yet. Which of the days before it is the user's to say.
-                    isChoosingLook = true
-                }
-            } onHold: {
-                YapHaptics.medium()
-                isChoosingLook.toggle()
-            }
+            YapLookLamp(
+                isLit: look != nil, label: look.map { YapDayLook.label(forDay: $0.day) } ?? "Off",
+                onTap: toggleLook, onHold: chooseLook
+            )
             .yapCameraGlass(in: Circle())
             .transition(.opacity)
         }
+    }
+
+    private func toggleLook() {
+        let looks = visual.looks
+        YapHaptics.light()
+        if visual.lookSelection.look(in: looks, today: todayKey) != nil {
+            visual.lookSelection = .original
+        } else if looks.contains(where: { $0.day == todayKey }) {
+            visual.lookSelection = .today
+        } else if isLookInHousing, themeSpec.hasLookDial, let newest = looks.first {
+            // The dial has no strip to choose from: the newest is the next one on it.
+            visual.lookSelection = .day(newest.day)
+        } else {
+            // Today has none yet. Which of the days before it is the user's to say.
+            isChoosingLook = !looks.isEmpty
+        }
+    }
+
+    private func chooseLook() {
+        guard !visual.looks.isEmpty else { return }
+        YapHaptics.medium()
+        isChoosingLook.toggle()
+    }
+
+    /// What is kept for a day that was picked: today stays today as the days go by.
+    private func selection(of day: String?) -> YapLookSelection {
+        day.map { $0 == todayKey ? .today : .day($0) } ?? .original
+    }
+
+    /// The looks for a housing that has them on it. None under Privacy Lock, as in the row at the top.
+    private var lookState: YapCameraLookState? {
+        let looks = visual.looks
+        let today = todayKey
+        return lookMemo.state(
+            looks: looks, current: visual.lookSelection.look(in: looks, today: today), today: today, palettes: { lookPalettes }
+        )
+    }
+
+    private var lookPalettes: [String: YapVibesPalette] {
+        Dictionary(
+            model.vibes.snapshot.days.compactMap { day in day.palette.map { (day.date, $0) } },
+            uniquingKeysWith: { first, _ in first }
+        )
     }
 
     /// Today, the days of the last week that have a look, and Original. One tap, and it is gone.
@@ -1951,14 +2139,11 @@ struct YapCameraCaptureView: View {
         if !looks.isEmpty {
             YapLookStripView(
                 looks: looks,
-                palettes: Dictionary(
-                    model.vibes.snapshot.days.compactMap { day in day.palette.map { (day.date, $0) } },
-                    uniquingKeysWith: { first, _ in first }
-                ),
+                palettes: lookPalettes,
                 current: visual.lookSelection.look(in: looks, today: todayKey)
             ) { picked in
                 YapHaptics.light()
-                visual.lookSelection = picked.map { $0.day == todayKey ? .today : .day($0.day) } ?? .original
+                visual.lookSelection = selection(of: picked?.day)
                 isChoosingLook = false
             }
             .yapCameraGlass(in: Capsule())
@@ -1996,24 +2181,15 @@ struct YapCameraCaptureView: View {
         }
     }
 
-    /// `● 0:14` in the corner while a clip is recording.
-    private var clipClock: some View {
-        HStack(spacing: 6) {
-            Circle().fill(YapDeckInk.red).frame(width: 8, height: 8)
-                .shadow(color: YapDeckInk.red.opacity(0.9), radius: 3)
-            TimelineView(.periodic(from: .now, by: 0.5)) { context in
-                Text(YapCameraReadout.clock(camera.recordingStartedAt.map { context.date.timeIntervalSince($0) } ?? 0))
-                    .font(.system(size: 13.5, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(.white)
-            }
+    /// The clip's clock, on Close's row and clear of Close, for the housings without one.
+    private var islandHUD: some View {
+        GeometryReader { geo in
+            // The row is the screen's width without its margins.
+            let widest = YapCameraIsland.maximumWidth(screenWidth: geo.size.width + 2 * YapCameraIsland.margin)
+            YapCameraIslandHUD(state: deckState(theme: theme, width: geo.size.width, bottomInset: 0), actions: deckActions)
+                .frame(maxWidth: widest)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .padding(.horizontal, 11)
-        .frame(height: 34)
-        .background(Color.black.opacity(0.55), in: Capsule())
-        .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75))
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Recording")
-        .accessibilityIdentifier("camera_clip_clock")
     }
 
     /// Close. In the middle of a clip the clip is ended and saved first.

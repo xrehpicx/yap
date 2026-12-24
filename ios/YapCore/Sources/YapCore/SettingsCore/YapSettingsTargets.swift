@@ -11,6 +11,7 @@ public enum YapSettingsScreen: String, CaseIterable, Sendable {
 
     // The pages with a route. The names are the routes' own, as in `yap://settings/<name>`.
     case sounds
+    case camera
     case keyboard
     case keyboardSandbox = "keyboard-sandbox"
     case keyboardThemes = "keyboard-themes"
@@ -101,6 +102,7 @@ public extension YapSettingsCatalog {
 
             "look.deck": .init(.hub, "settings_deck_style_picker", section: appearance),
             "look.set": .init(.hub, "settings_hardware_set", section: appearance),
+            "camera.theme": .init(.camera),
             "sound.effects": .init(.hub, "settings_sound_effects", section: "Sound Effects"),
             "sound.pack": .init(.sounds),
 

@@ -5,6 +5,7 @@ import YapCore
 /// Yap. Each row says in a word or two how its page is set.
 ///
 ///   Appearance              Hardware Deck Style: Monolith Disc · TE Composer · Alabaster
+///   Camera                  Camera Theme
 ///   Sound Effects           On or off · Sound Pack
 ///   Features                Ambient & Meetings · Dictation & Correction · Keyboard · Vibes & Visual Capture
 ///   Connected & Compute     Paired Computers & Sync · Compute & Streaming · On-Device Models & Storage
@@ -42,6 +43,7 @@ struct SettingsTabView: View {
                     resultsSection
                 } else {
                     appearanceSection
+                    cameraSection
                     soundSection
                     featuresSection
                     connectedSection
@@ -128,6 +130,8 @@ struct SettingsTabView: View {
             PrivacySettingsView()
         case .sounds:
             SoundPackSettingsView()
+        case .camera:
+            YapCameraThemeSettingsView()
         }
     }
 
@@ -219,6 +223,24 @@ struct SettingsTabView: View {
         } footer: {
             Text("Applies to Camera, Ambient, and Meetings. Each deck brings its own sounds and keyboard theme, except one you chose yourself.")
                 .accessibilityIdentifier("settings_deck_style_footer")
+        }
+    }
+
+    // MARK: - Camera
+
+    /// What the camera's own controls are drawn as. Classic goes with the deck above.
+    private var cameraSection: some View {
+        Section {
+            YapSettingsLink(
+                .camera, "Camera Theme",
+                systemImage: "camera",
+                value: model.settings.cameraTheme.displayName,
+                identifier: "settings_camera_theme"
+            )
+        } header: {
+            Text("Camera")
+        } footer: {
+            Text("Classic matches your hardware deck. The other themes stay the same with any deck.")
         }
     }
 
