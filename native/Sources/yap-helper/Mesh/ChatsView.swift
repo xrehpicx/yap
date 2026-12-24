@@ -30,14 +30,14 @@ struct ChatsView: View {
     @ViewBuilder private func panes(_ width: CGFloat) -> some View {
         if width < Self.stacked {
             if let thread = model.thread {
-                if model.showsInfo { info(thread) } else { chat(thread) { model.open(nil) } }
+                if model.showsInfo { info(thread) } else { chat(thread, isCovered: false) { model.open(nil) } }
             } else { ChatListView(model: model, desk: desk) }
         } else {
             HStack(spacing: 0) {
                 ChatListView(model: model, desk: desk).frame(width: min(max(width * 0.3, 260), 340))
                 line
                 if let thread = model.thread {
-                    chat(thread, nil).frame(maxWidth: .infinity)
+                    chat(thread, isCovered: model.showsInfo && width < Self.threePanes, nil).frame(maxWidth: .infinity)
                         .overlay(alignment: .trailing) {
                             if model.showsInfo, width < Self.threePanes {
                                 info(thread).frame(width: 280).background(Palette.paper(scheme)).overlay(alignment: .leading) { line }
@@ -60,8 +60,8 @@ struct ChatsView: View {
 
     private var line: some View { Rectangle().fill(Surface.hairline(scheme)).frame(width: 0.5) }
 
-    private func chat(_ thread: ChatThreadModel, _ goBack: (() -> Void)?) -> some View {
-        ChatThreadView(thread: thread, model: model, desk: desk, store: store, goBack: goBack).id(ObjectIdentifier(thread))
+    private func chat(_ thread: ChatThreadModel, isCovered: Bool, _ goBack: (() -> Void)?) -> some View {
+        ChatThreadView(thread: thread, model: model, desk: desk, store: store, isUnderInfo: isCovered, goBack: goBack).id(ObjectIdentifier(thread))
     }
 
     private func info(_ thread: ChatThreadModel) -> some View {

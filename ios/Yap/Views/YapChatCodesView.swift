@@ -12,12 +12,15 @@ struct YapChatCodesView: View {
 
     private var current: YapperContact { yapper.snapshot.book.contact(contact.id) ?? contact }
 
+    /// Asked of both: whichever hears of the lock first hides the page.
+    private var isLocked: Bool { yapper.isLocked || model.settings.privacyLockEnabled }
+
     var body: some View {
-        Group { if yapper.isLocked { YapChatsLockedView() } else { page } }
-            .navigationTitle(yapper.isLocked ? "" : "Compare Codes")
+        Group { if isLocked { YapChatsLockedView() } else { page } }
+            .navigationTitle(isLocked ? "" : "Compare Codes")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar(.hidden, for: .tabBar)
-            .onChange(of: yapper.isLocked) { _, isLocked in if isLocked { isScanning = false } }
+            .onChange(of: isLocked) { _, isLocked in if isLocked { isScanning = false } }
     }
 
     private var page: some View {

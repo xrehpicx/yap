@@ -32,16 +32,19 @@ struct YapChatInfoView: View {
     private var name: String { contact?.name ?? thread.contact.name }
     private var chat: YapMeshConversation? { chats.conversation(id) }
 
+    /// Asked of both: whichever hears of the lock first hides the page.
+    private var isLocked: Bool { chats.isLocked || model.settings.privacyLockEnabled }
+
     var body: some View {
-        Group { if chats.isLocked { YapChatsLockedView() } else { page } }
-            .navigationTitle(chats.isLocked ? "" : "Chat Info")
+        Group { if isLocked { YapChatsLockedView() } else { page } }
+            .navigationTitle(isLocked ? "" : "Chat Info")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar(.hidden, for: .tabBar)
             .task(id: chats.revision) {
-                guard let read = try? await chats.engine.media(with: thread.contact), !chats.isLocked else { return }
+                guard let read = try? await chats.engine.media(with: thread.contact), !isLocked else { return }
                 media = read.reversed()
             }
-            .onChange(of: chats.isLocked) { _, isLocked in if isLocked { (media, viewing, isDeleting) = ([], nil, false) } }
+            .onChange(of: isLocked) { _, isLocked in if isLocked { (media, viewing, isDeleting) = ([], nil, false) } }
             .onAppear { thread.reload() }
             .fullScreenCover(item: $viewing) { YapChatPhotoViewer(message: $0, name: name, thread: thread, chats: chats) }
     }

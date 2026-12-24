@@ -105,6 +105,7 @@ struct YapChatShareSheet: View {
                 if let contact = chats.contact(id) {
                     YapChatSendPreview(draft: draft, name: contact.name, media: chats.media) { finished in
                         dismiss()
+                        guard !model.yapperLock.isLocked else { return }
                         chats.show(id)
                         chats.thread(contact.card).confirm(finished)
                     }

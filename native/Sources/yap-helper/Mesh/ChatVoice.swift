@@ -78,17 +78,17 @@ final class ChatPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate, @unch
     private let isLocked: () -> Bool
     private var player: AVAudioPlayer?
     private var duration: TimeInterval = 0
-    private var clock: Timer?
+    /// Runs only while something is heard.
+    private(set) var clock: Timer?
 
     init(isLocked: @escaping () -> Bool) { self.isLocked = isLocked }
 
     func progress(of id: Data) -> Double { id == current && duration > 0 ? min(1, position / duration) : 0 }
 
     func toggle(_ id: Data, duration: TimeInterval, file: @escaping () async throws -> Data, failed: @escaping (String) -> Void) {
-        guard !isLocked() else { return }
+        guard !isLocked() else { return stop() }
         if id == current, let player {
-            if isPlaying { player.pause() } else { player.play() }
-            isPlaying = player.isPlaying
+            if isPlaying { pause() } else { begin(player) }
             return
         }
         stop()
@@ -97,24 +97,40 @@ final class ChatPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate, @unch
         Task { @MainActor [weak self] in
             do {
                 let data = try await file()
-                // The lock may have come on, or another one was pressed.
-                guard let self, self.current == id, !self.isLocked() else { return }
+                // Another one was pressed, or the lock may have come on.
+                guard let self, self.current == id else { return }
+                guard !self.isLocked() else { return self.stop() }
                 let player = try AVAudioPlayer(data: data, fileTypeHint: YapMeshVoiceCodec.typeHint)
                 player.delegate = self
                 player.enableRate = true
-                player.rate = self.rate
                 self.player = player
-                self.isPlaying = player.play()
-                self.clock = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
-                    guard let self, let player = self.player else { return }
-                    self.position = min(self.duration, player.currentTime)
-                }
+                self.begin(player)
             } catch {
                 guard let self, self.current == id else { return }
                 self.stop()
                 failed(YapMeshWords.problem(error))
             }
         }
+    }
+
+    private func begin(_ player: AVAudioPlayer) {
+        guard !isLocked() else { return stop() }
+        player.rate = rate
+        isPlaying = player.play()
+        guard isPlaying else { return stop() }
+        clock?.invalidate()
+        clock = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+            guard let self, let player = self.player else { return }
+            guard !self.isLocked() else { return self.stop() }
+            self.position = min(self.duration, player.currentTime)
+        }
+    }
+
+    private func pause() {
+        clock?.invalidate()
+        clock = nil
+        player?.pause()
+        isPlaying = false
     }
 
     func seek(_ id: Data, to fraction: Double) {

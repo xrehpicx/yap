@@ -71,22 +71,31 @@ public enum YapMeshVoiceCodec {
         ])
     }
 
-    /// Back to samples, for a recognizer. Nil when it is something else.
+    /// No note is longer. A few bytes can stand for a second of silence, so what somebody sent is held to this
+    /// before any of it is unpacked, and while it is.
+    static let maxSamples = Int(YapMeshVoiceRecorder.longest * sampleRate)
+
+    /// As many as the longest note has, and those that an encoder puts around it.
+    static func maxPackets(_ rate: Int) -> Int { Int((YapMeshVoiceRecorder.longest * Double(rate) / 1_024).rounded(.up)) + 8 }
+
+    /// Back to samples, for a recognizer. Nil when it is something else, or longer than a note can be.
     public static func decode(_ data: Data) -> [Float]? {
         let bytes = [UInt8](data)
         var packets: [Range<Int>] = [], place = 0, rate = 0, channels = 0
         while place + 7 <= bytes.count {
-            guard bytes[place] == 0xFF, bytes[place + 1] & 0xF6 == 0xF0 else { return nil }
+            // The last two bits: one block in each packet, and not up to four.
+            guard bytes[place] == 0xFF, bytes[place + 1] & 0xF6 == 0xF0, bytes[place + 6] & 3 == 0 else { return nil }
             let front = bytes[place + 1] & 1 == 1 ? 7 : 9
             let length = Int(bytes[place + 3] & 3) << 11 | Int(bytes[place + 4]) << 3 | Int(bytes[place + 5] >> 5)
             let index = Int(bytes[place + 2] >> 2 & 15)
             guard length > front, place + length <= bytes.count, index < rates.count else { return nil }
-            rate = rates[index]
-            channels = Int(bytes[place + 2] & 1) << 2 | Int(bytes[place + 3] >> 6)
+            let itsChannels = Int(bytes[place + 2] & 1) << 2 | Int(bytes[place + 3] >> 6)
+            if packets.isEmpty { (rate, channels) = (rates[index], itsChannels) }
+            guard rates[index] == rate, itsChannels == channels, packets.count < maxPackets(rate) else { return nil }
             packets.append(place + front..<place + length)
             place += length
         }
-        guard !packets.isEmpty, channels == 1 || channels == 2, let pcm, let aac = aac(Double(rate), UInt32(channels)),
+        guard place == bytes.count, !packets.isEmpty, channels == 1 || channels == 2, let pcm, let aac = aac(Double(rate), UInt32(channels)),
               let converter = AVAudioConverter(from: aac, to: pcm), let largest = packets.map(\.count).max(),
               let output = AVAudioPCMBuffer(pcmFormat: pcm, frameCapacity: 8_192) else { return nil }
         let input = AVAudioCompressedBuffer(format: aac, packetCapacity: 1, maximumPacketSize: largest)
@@ -110,8 +119,9 @@ public enum YapMeshVoiceCodec {
                 return input
             }
             guard status != .error, error == nil else { return nil }
-            if let channel = output.floatChannelData?[0] { samples += UnsafeBufferPointer(start: channel, count: Int(output.frameLength)) }
-            if status == .endOfStream || output.frameLength == 0 { return samples }
+            let count = min(Int(output.frameLength), maxSamples - samples.count)
+            if let channel = output.floatChannelData?[0] { samples += UnsafeBufferPointer(start: channel, count: count) }
+            if status == .endOfStream || output.frameLength == 0 || samples.count >= maxSamples { return samples }
         }
     }
 }
@@ -179,6 +189,9 @@ public final class YapMeshVoiceRecorder: ObservableObject, @unchecked Sendable {
     /// Another one with every note. What comes back for an earlier one is dropped.
     private var turn = 0
     private var began: TimeInterval = 0
+    /// The microphone was told to stop. It is told once: a second press, the five minutes or the app being put away
+    /// find the note on its way already.
+    private var isEnding = false
 
     /// - Parameters:
     ///   - isLocked: Privacy Lock, read afresh.
@@ -231,7 +244,8 @@ public final class YapMeshVoiceRecorder: ObservableObject, @unchecked Sendable {
 
     /// Let go, or Send pressed.
     public func finish() {
-        if phase == .preview, let note {
+        if phase == .preview {
+            guard let note, !isLocked() else { return cancel() }
             reset()
             return send(note)
         }
@@ -264,6 +278,7 @@ public final class YapMeshVoiceRecorder: ObservableObject, @unchecked Sendable {
 
     private func reset(keepsTurn: Bool = false) {
         if !keepsTurn { turn += 1 }
+        isEnding = false
         phase = .idle
         seconds = 0
         levels = []
@@ -273,13 +288,14 @@ public final class YapMeshVoiceRecorder: ObservableObject, @unchecked Sendable {
     }
 
     private func end(_ body: @escaping (Note) -> Void, late: @escaping (YapMeshAttachment.Transcript) -> Void) {
-        guard isRecording else { return }
+        guard isRecording, !isEnding else { return }
         guard now() - began >= Self.shortest else {
             microphone.cancel()
             reset()
             hint = "Hold to record."
             return
         }
+        isEnding = true
         let turn = turn
         var recorded: Note?, isGone = false, transcript: YapMeshAttachment.Transcript?, isDone = false
         func go() {

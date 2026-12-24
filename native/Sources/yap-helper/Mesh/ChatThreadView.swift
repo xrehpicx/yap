@@ -8,6 +8,8 @@ struct ChatThreadView: View {
     @ObservedObject var model: ChatsModel
     @ObservedObject var desk: MeshDesk
     @ObservedObject var store: AppStore
+    /// Chat Info lies over most of it.
+    let isUnderInfo: Bool
     /// In a narrow window the list is behind it.
     let goBack: (() -> Void)?
     @Environment(\.colorScheme) private var scheme
@@ -19,11 +21,17 @@ struct ChatThreadView: View {
     @State private var finding = ""
     @State private var isFinding = false
     @State private var isDropping = false
+    @State private var isPicking = false
+    @State private var isOnScreen = false
+    @State private var page = UUID()
     @FocusState private var isFindFocused: Bool
 
     private var id: String { thread.contact.yapperID }
     private var contact: YapperContact? { desk.contact(id) }
     private var name: String { contact?.name ?? thread.contact.name }
+
+    /// Something lies over the chat, and what comes in under it is not seen.
+    private var isCovered: Bool { isUnderInfo || isPicking || thread.sending != nil || details != nil || viewing != nil }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -35,12 +43,18 @@ struct ChatThreadView: View {
             if let problem = thread.problem { PeopleNote(symbol: "exclamationmark.circle", text: problem, tint: .orange).padding(.horizontal, 14) }
             if contact == nil {
                 YapperHint("\(name) isn’t in your contacts any more.").padding(14)
-            } else { ChatComposerView(thread: thread, recorder: thread.recorder, voice: model.voice, player: model.player, name: name, store: store) }
+            } else { ChatComposerView(thread: thread, recorder: thread.recorder, voice: model.voice, player: model.player, name: name, store: store, isPicking: $isPicking) }
         }
         .overlay { if isDropping { RoundedRectangle(cornerRadius: 10).strokeBorder(Palette.accent, lineWidth: 2).padding(6) } }
         .overlay { if let viewing { viewer(viewing) } }
         .onDrop(of: [.image, .fileURL], isTargeted: $isDropping, perform: drop)
         .background { keys }
+        .onAppear { isOnScreen = true }
+        .onDisappear {
+            isOnScreen = false
+            model.setInFront(thread, page: page, false)
+        }
+        .onChange(of: isOnScreen && !isCovered, initial: true) { _, isInFront in model.setInFront(thread, page: page, isInFront) }
         .sheet(item: $thread.sending) { ChatSendPreview(draft: $0, name: name, myName: desk.yapper.snapshot.card?.name ?? "", cancel: { thread.sending = nil }, send: thread.confirm) }
         .sheet(item: $details) { message in
             VStack(alignment: .leading, spacing: 8) {
@@ -245,12 +259,8 @@ struct ChatThreadView: View {
     }
 
     private func drop(_ items: [NSItemProvider]) -> Bool {
-        guard contact != nil, let item = items.first(where: { $0.canLoadObject(ofClass: NSURL.self) || $0.hasItemConformingToTypeIdentifier(UTType.image.identifier) })
-        else { return false }
-        item.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
-            guard let data, let draft = ChatMedia.photo(data) else { return DispatchQueue.main.async { thread.show("Only pictures can be sent.") } }
-            DispatchQueue.main.async { if !desk.isLockedNow { thread.sending = draft } }
-        }
-        return true
+        guard contact != nil else { return false }
+        let desk = desk, thread = thread
+        return ChatMedia.take(items, isLocked: { desk.isLockedNow }, done: { thread.preview($0) })
     }
 }

@@ -93,4 +93,43 @@ final class YapChatSourceAuditTests: XCTestCase {
         XCTAssertTrue(recorder.contains(".accessibilityAction { start(isHeld: false) }"))
         XCTAssertTrue(try code("ios/Yap/Views/YapChatBubbleViews.swift").contains(".accessibilityAdjustableAction"))
     }
+
+    /// The player is in the app's own target, so what it asks and when is read from its source.
+    func testThePlayerAsksTheLockWhereverItCouldGoOn() throws {
+        let player = try XCTUnwrap(code("ios/Yap/Services/YapChatVoiceService.swift").components(separatedBy: "final class YapChatPlayer").last)
+        func body(_ name: String) throws -> String {
+            try XCTUnwrap(XCTUnwrap(player.components(separatedBy: "func \(name)(").dropFirst().first, name).components(separatedBy: "\n    }\n").first)
+        }
+        XCTAssertTrue(player.contains("private var isLocked: Bool { app.yapperLock.isLocked || YapMeetingPlaybackGate.shared.isLocked }"))
+        let toggle = try body("toggle"), begin = try body("begin")
+        XCTAssertTrue(toggle.contains("guard !isLocked else { return stop() }"))
+        let after = try XCTUnwrap(toggle.components(separatedBy: "try await file()").last)
+        XCTAssertTrue(after.contains("guard !self.isLocked else { return self.stop() }"), "nothing stays marked as playing")
+        XCTAssertTrue(try XCTUnwrap(begin.components(separatedBy: "player.play()").first).contains("guard !isLocked else { return stop() }"))
+        XCTAssertTrue(try XCTUnwrap(begin.components(separatedBy: "Timer.scheduledTimer").last).contains("guard !self.isLocked else { return self.stop() }"))
+        let free = try body("sessionIsFree")
+        XCTAssertTrue(free.contains("!app.yapperLock.isLocked, YapAudioSessionClaims.shared.isCurrent(claim) else { return stop() }"))
+        XCTAssertFalse(player.contains("claim { _ in }"), "whoever waits is told")
+        for word in ["routeChangeNotification", "oldDeviceUnavailable", "interruptionNotification", "InterruptionType.began"] {
+            XCTAssertTrue(player.contains(word), word)
+        }
+    }
+
+    func testPagesAskBothLocksAndNothingIsSentUnderOne() throws {
+        for name in ["YapChatThreadView", "YapChatsTabView", "YapChatInfoView", "YapChatCodesView"] {
+            XCTAssertTrue(try code("ios/Yap/Views/\(name).swift").contains("|| model.settings.privacyLockEnabled }"), name)
+        }
+        let sheet = try XCTUnwrap(code("ios/Yap/Views/YapChatsTabView.swift").components(separatedBy: "struct YapChatShareSheet").last)
+        let before = try XCTUnwrap(sheet.components(separatedBy: "chats.show(id)").first)
+        XCTAssertTrue(before.contains("guard !model.yapperLock.isLocked else { return }"))
+        XCTAssertFalse(before.contains(".confirm("))
+    }
+
+    func testOnlyWhatRunsOutIsDrawnAgainEveryMinute() throws {
+        for file in ["ios/Yap/Views/YapChatBubbleViews.swift", "native/Sources/yap-helper/Mesh/ChatBubbleViews.swift"] {
+            let parts = try code(file).components(separatedBy: "TimelineView(")
+            XCTAssertEqual(parts.count, 2, file)
+            XCTAssertTrue(parts[0].hasSuffix("if media.attachment.expires == nil { strip(media, now: Date()) } else {\n            "), file)
+        }
+    }
 }

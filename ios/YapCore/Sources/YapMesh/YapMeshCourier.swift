@@ -171,7 +171,11 @@ extension YapMeshMailroom {
         for index in 0..<attachment.pieces {
             guard let sealed = try store.blobs.read(index, YapMeshBlobs.length(index, attachment), id),
                   let piece = try? YapMeshBlob.open(sealed, index, of: attachment) else {
-                try change { try db.run("UPDATE attachments SET have = 0 WHERE message = ?1", [.blob(id)]) }
+                // Cut short or changed on the disk: it is of no use, and is fetched whole once more.
+                try change {
+                    try db.run("UPDATE attachments SET have = 0 WHERE message = ?1", [.blob(id)])
+                    doomed.insert(id)
+                }
                 throw YapMesh.Failure.notHere
             }
             file += piece

@@ -238,16 +238,21 @@ struct ChatBubble: View {
         }
     }
 
-    private func strip(_ media: YapMeshMedia) -> some View {
-        TimelineView(.everyMinute) { context in
-            HStack(alignment: .lastTextBaseline, spacing: 8) {
-                Text(YapMeshWords.strip(media.attachment, isMine: isMine, name: name, now: context.date))
-                    .font(.system(size: 10.5)).fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 0)
-                footer
-            }
-            .foregroundStyle(quiet)
+    @ViewBuilder private func strip(_ media: YapMeshMedia) -> some View {
+        // Only what runs out has something to count down.
+        if media.attachment.expires == nil { strip(media, now: Date()) } else {
+            TimelineView(.everyMinute) { strip(media, now: $0.date) }
         }
+    }
+
+    private func strip(_ media: YapMeshMedia, now: Date) -> some View {
+        HStack(alignment: .lastTextBaseline, spacing: 8) {
+            Text(YapMeshWords.strip(media.attachment, isMine: isMine, name: name, now: now))
+                .font(.system(size: 10.5)).fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            footer
+        }
+        .foregroundStyle(quiet)
     }
 
     // MARK: Photo

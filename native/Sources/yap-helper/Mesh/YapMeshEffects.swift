@@ -81,7 +81,24 @@ extension YapMeshMailroom {
         } else if isNew {
             arrivals.append(id)
         }
+        try catchUp(op, by: author)
         try expire(id)
+    }
+
+    /// What was said about a message before the message itself was here.
+    private func catchUp(_ op: YapMeshOp, by author: Data) throws {
+        guard try db.int("SELECT EXISTS (SELECT 1 FROM ops WHERE target = ?1)", [.blob(op.id)]) == 1 else { return }
+        for kind in try db.all(
+            """
+            SELECT DISTINCT kind FROM ops WHERE target = ?1 AND kind IN (?2, ?3) AND conversation = ?4 AND struck = 0 AND stripped = 0
+                AND author_device IN (SELECT device FROM devices WHERE identity = ?5)
+            """,
+            [.blob(op.id), .int(Int64(YapMeshOpKind.delete.rawValue)), .int(Int64(YapMeshOpKind.revoke.rawValue)), .blob(op.conversation),
+             .blob(author)], { YapMeshOpKind(rawValue: UInt8(clamping: $0.int(0))) }) where kind == .delete || op.kind == .media {
+            arrivals.removeAll { $0 == op.id }
+            try wipe(op.id, kind == .delete ? .deleted : .takenBack)
+        }
+        try workOut(op.id)
     }
 
     private struct Shown {
@@ -139,6 +156,7 @@ extension YapMeshMailroom {
         try db.first(
             """
             SELECT id, t FROM ops WHERE target = ?1 AND kind = ?2 AND struck = 0 AND stripped = 0
+                AND conversation = (SELECT conversation FROM messages WHERE id = ?1)
                 AND author_device IN (SELECT device FROM devices WHERE identity = ?3)
             ORDER BY t DESC, depth DESC, author_device DESC, seq DESC, id DESC LIMIT 1
             """, [.blob(target), .int(Int64(kind.rawValue)), .blob(identity)]) { ($0.blob(0), $0.number(1)) }.flatMap { id, time in
@@ -299,7 +317,6 @@ extension YapMeshMailroom {
         } else {
             try show(op, by: device.identity)
             forgetOld(op)
-            try workOut(op.id)
         }
         return true
     }

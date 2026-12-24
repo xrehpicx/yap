@@ -398,4 +398,39 @@ final class YapMeshEditDeleteTests: XCTestCase {
         }
         return nil
     }
+
+    /// Something about a message that is not here yet, written without naming it as what came before. It is kept, and
+    /// counts once the message is here.
+    func testWhatWasSaidOfAMessageBeforeItCameCountsOnceItIsHere() throws {
+        for (kind, rest) in [(YapMeshOpKind.delete, Data()), (.revoke, Data()), (.edit, Data("changed".utf8)), (.reaction, Data("👍".utf8))] {
+            let four = try four(), isMedia = kind == .revoke, chat = four.theirs.chat(four.ada)
+            // On her iPhone, which nobody meets for now.
+            let id = isMedia ? try four.phone.share(Data(count: 900), to: four.ben) : try four.phone.say("first", to: four.ben)
+            // Her Mac has not heard of it, and speaks of it.
+            _ = try four.mac.room.change { try four.mac.room.write(kind, in: chat, YapMeshAbout(id, rest).body, with: four.ben.card) }
+            // So does somebody who did not write it. That never counts.
+            if kind == .delete || kind == .edit {
+                let other = isMedia ? "" : "not yours"
+                _ = try four.theirMac.room.change {
+                    try four.theirMac.room.write(.edit, in: chat, YapMeshAbout(id, Data(other.utf8)).body, with: four.ada.card)
+                }
+            }
+            try YapMeshBench.meet(four.mac, four.theirs)
+            XCTAssertEqual(try four.theirs.messages(four.ada).count, 0)
+            try four.meetAll()
+            for (index, device) in four.all.enumerated() {
+                let messages = try device.messages(four.other(index)), what = "\(kind.rawValue), device \(index)"
+                XCTAssertEqual(messages.count, 1, what)
+                switch kind {
+                case .delete, .revoke:
+                    XCTAssertEqual(messages.first?.removal, kind == .delete ? .deleted : .takenBack, what)
+                    XCTAssertEqual(device.files, [], what)
+                    XCTAssertEqual(try device.count("SELECT COUNT(*) FROM attachments"), 0, what)
+                    XCTAssertEqual(try device.count("SELECT COUNT(*) FROM messages WHERE unread = 1 OR body_sealed IS NOT NULL"), 0, what)
+                case .edit: XCTAssertEqual(messages.first?.words, "changed", what)
+                default: XCTAssertEqual(messages.first?.reactions.map(\.emoji), ["👍"], what)
+                }
+            }
+        }
+    }
 }

@@ -247,6 +247,161 @@ final class MeshChatsTests: XCTestCase {
         XCTAssertEqual(draft.finished(caption: "", expires: nil, myName: "Ben", givesNames: false).names, ["Ben", ""])
     }
 
+    // MARK: - What is read, and what is played
+
+    func testOnlyWhatIsInFrontOfSomebodyIsRead() async throws {
+        let mac = try await mac()
+        mac.desk.setNearby(true)
+        mac.chats.setShown(true)
+        await eventually("linked") { !mac.desk.status.linked.isEmpty }
+        try await mac.phone.send("one", to: mac.me)
+        await eventually("one") { mac.desk.unreadChats == 1 }
+        mac.chats.open(mac.maya.card.yapperID)
+        let thread = try XCTUnwrap(mac.chats.thread)
+        await eventually("shown") { thread.messages.count == 1 }
+        XCTAssertFalse(thread.isSeen, "no page has said that it is there")
+        let page = UUID()
+        // The page is there, and something lies over it: a photo, a sheet or Chat Info.
+        mac.chats.setInFront(thread, page: page, true)
+        await eventually("read") { mac.desk.unreadChats == 0 }
+        mac.chats.setInFront(thread, page: page, false)
+        try await mac.phone.send("two", to: mac.me)
+        await eventually("two") { thread.messages.count == 2 && mac.desk.unreadChats == 1 }
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(mac.desk.unreadChats, 1)
+        mac.chats.setInFront(thread, page: page, true)
+        await eventually("read as well") { mac.desk.unreadChats == 0 }
+        // Drawn on another page, and the one before is gone only after that.
+        let next = UUID()
+        mac.chats.setInFront(thread, page: next, true)
+        mac.chats.setInFront(thread, page: page, false)
+        XCTAssertTrue(thread.isSeen)
+        // Another tab.
+        mac.chats.setShown(false)
+        XCTAssertFalse(thread.isSeen)
+        mac.chats.setShown(true)
+        XCTAssertTrue(thread.isSeen)
+        // The page of a chat that is not the open one any more says nothing for the one that is.
+        mac.chats.open(nil)
+        mac.chats.setInFront(thread, page: page, true)
+        XCTAssertFalse(thread.isSeen)
+    }
+
+    /// Drawn in a window, with Chat Info beside the chat, over it, and instead of it.
+    func testChatInfoOverTheChatHidesIt() async throws {
+        let mac = try await mac()
+        mac.desk.setNearby(true)
+        await eventually("linked") { !mac.desk.status.linked.isEmpty }
+        try await mac.phone.send("one", to: mac.me)
+        await eventually("one") { mac.desk.unreadChats == 1 }
+        mac.chats.open(mac.maya.card.yapperID)
+        let thread = try XCTUnwrap(mac.chats.thread), store = AppStore(config: Config(), state: DaemonState())
+        store.mesh = mac.desk
+        store.chats = mac.chats
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 600), styleMask: [.borderless], backing: .buffered, defer: false)
+        let host = NSHostingView(rootView: ChatsView(store: store))
+        host.sizingOptions = []
+        window.contentView = host
+        for (width, showsInfo, isSeen) in [(900, false, true), (900, true, true), (700, true, false), (700, false, true), (620, true, false), (620, false, true), (900, false, true), (620, false, true)] {
+            mac.chats.showsInfo = showsInfo
+            window.setContentSize(NSSize(width: width, height: 600))
+            // Long enough for a page that goes to say so.
+            for _ in 0..<15 {
+                host.layoutSubtreeIfNeeded()
+                try await Task.sleep(nanoseconds: 20_000_000)
+            }
+            await eventually("\(width), info \(showsInfo)") {
+                host.layoutSubtreeIfNeeded()
+                return thread.isSeen == isSeen
+            }
+        }
+    }
+
+    func testThePlayerStopsUnderTheLockAndItsClockWithThePause() async throws {
+        let lock = PhoneSyncLiveFlag(false), player = ChatPlayer(isLocked: { lock.isOn }), id = Data([1])
+        // Nobody has to hear a test.
+        let file = try XCTUnwrap(YapMeshVoiceCodec.encode(Array(repeating: 0, count: 16_000 * 20)))
+        func press() { player.toggle(id, duration: 20, file: { file }, failed: { XCTFail($0) }) }
+        press()
+        for _ in 0..<100 where player.current != nil && !player.isPlaying { try await Task.sleep(nanoseconds: 20_000_000) }
+        try XCTSkipUnless(player.isPlaying, "this Mac has nothing to play through")
+        XCTAssertNotNil(player.clock)
+        press()
+        XCTAssertFalse(player.isPlaying)
+        XCTAssertNil(player.clock)
+        XCTAssertEqual(player.current, id)
+        press()
+        XCTAssertTrue(player.isPlaying)
+        XCTAssertNotNil(player.clock)
+        // Nobody tells it about the lock.
+        lock.set(true)
+        await eventually("stopped") { player.current == nil && !player.isPlaying && player.clock == nil }
+        press()
+        XCTAssertNil(player.current)
+        // It comes on while the file is on its way.
+        lock.set(false)
+        player.toggle(id, duration: 20, file: {
+            lock.set(true)
+            return file
+        }, failed: { XCTFail($0) })
+        XCTAssertEqual(player.current, id)
+        await eventually("nothing left") { player.current == nil }
+        XCTAssertFalse(player.isPlaying)
+    }
+
+    // MARK: - Dropped on a chat
+
+    func testAFileFromTheFinderIsTakenAndNothingUnderTheLock() async throws {
+        final class Taken: @unchecked Sendable { var drafts: [ChatDraft?] = [] }
+        let folder = folder(), lock = PhoneSyncLiveFlag(false), taken = Taken()
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let photo = folder.appendingPathComponent("ridge.png"), words = folder.appendingPathComponent("notes.txt")
+        try picture().write(to: photo)
+        try Data("no picture".utf8).write(to: words)
+        func drop(_ item: NSItemProvider) -> Bool { ChatMedia.take([item], isLocked: { lock.isOn }, done: { taken.drafts.append($0) }) }
+        // As the Finder says it: where the file is, and not what is in it.
+        let finder = NSItemProvider(object: photo as NSURL)
+        XCTAssertFalse(finder.hasItemConformingToTypeIdentifier("public.image"))
+        XCTAssertTrue(drop(finder))
+        await eventually("the photo") { taken.drafts.count == 1 }
+        XCTAssertEqual(taken.drafts[0]?.outgoing.width, 1_200)
+        XCTAssertTrue(drop(NSItemProvider(object: words as NSURL)))
+        await eventually("no picture") { taken.drafts.count == 2 }
+        XCTAssertNil(taken.drafts[1])
+        let data = try picture(), browser = NSItemProvider()
+        browser.registerDataRepresentation(forTypeIdentifier: "public.png", visibility: .all) { $0(data, nil); return nil }
+        XCTAssertTrue(drop(browser))
+        await eventually("the picture itself") { taken.drafts.count == 3 }
+        XCTAssertNotNil(taken.drafts[2])
+        lock.set(true)
+        XCTAssertFalse(drop(NSItemProvider(object: photo as NSURL)))
+        // On while it is read.
+        lock.set(false)
+        let late = NSItemProvider()
+        late.registerDataRepresentation(forTypeIdentifier: "public.png", visibility: .all) {
+            lock.set(true)
+            $0(data, nil)
+            return nil
+        }
+        XCTAssertTrue(drop(late))
+        try await Task.sleep(nanoseconds: 500_000_000)
+        XCTAssertEqual(taken.drafts.count, 3)
+    }
+
+    func testAChosenFileIsOnlyReadWhenItIsAPictureOfASensibleSize() throws {
+        let folder = folder()
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let huge = folder.appendingPathComponent("huge.png")
+        XCTAssertTrue(FileManager.default.createFile(atPath: huge.path, contents: try picture()))
+        XCTAssertNotNil(ChatMedia.photo(at: huge))
+        let handle = try FileHandle(forWritingTo: huge)
+        try handle.truncate(atOffset: UInt64(ChatMedia.maxFile) + 1)
+        try handle.close()
+        XCTAssertNil(ChatMedia.photo(at: huge))
+        XCTAssertNil(ChatMedia.photo(at: folder))
+        XCTAssertNil(ChatMedia.photo(at: folder.appendingPathComponent("missing.png")))
+    }
+
     // MARK: - No way out
 
     func testNothingOnTheMacSavesOrSharesWhatOthersSent() throws {

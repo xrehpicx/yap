@@ -189,25 +189,30 @@ struct YapChatBubble: View {
     }
 
     /// Whose it is, where it is from, how long it stays, and the time.
-    private func strip(_ media: YapMeshMedia) -> some View {
-        TimelineView(.everyMinute) { context in
-            let words = YapMeshWords.strip(media.attachment, isMine: isMine, name: name, now: context.date)
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .lastTextBaseline, spacing: 10) {
-                    Text(words).font(.yap(12, relativeTo: .caption1, limit: 2)).lineLimit(1)
+    @ViewBuilder private func strip(_ media: YapMeshMedia) -> some View {
+        // Only what runs out has something to count down.
+        if media.attachment.expires == nil { strip(media, now: Date()) } else {
+            TimelineView(.everyMinute) { strip(media, now: $0.date) }
+        }
+    }
+
+    private func strip(_ media: YapMeshMedia, now: Date) -> some View {
+        let words = YapMeshWords.strip(media.attachment, isMine: isMine, name: name, now: now)
+        return ViewThatFits(in: .horizontal) {
+            HStack(alignment: .lastTextBaseline, spacing: 10) {
+                Text(words).font(.yap(12, relativeTo: .caption1, limit: 2)).lineLimit(1)
+                Spacer(minLength: 0)
+                footer
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text(words).font(.yap(12, relativeTo: .caption1, limit: 2)).fixedSize(horizontal: false, vertical: true)
+                HStack {
                     Spacer(minLength: 0)
                     footer
                 }
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(words).font(.yap(12, relativeTo: .caption1, limit: 2)).fixedSize(horizontal: false, vertical: true)
-                    HStack {
-                        Spacer(minLength: 0)
-                        footer
-                    }
-                }
             }
-            .foregroundStyle(quiet)
         }
+        .foregroundStyle(quiet)
     }
 
     // MARK: Photo

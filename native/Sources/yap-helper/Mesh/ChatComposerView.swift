@@ -9,9 +9,10 @@ struct ChatComposerView: View {
     @ObservedObject var player: ChatPlayer
     let name: String
     @ObservedObject var store: AppStore
+    /// The chat is under the list of moments and meetings.
+    @Binding var isPicking: Bool
     @Environment(\.colorScheme) private var scheme
     @FocusState private var isWriting: Bool
-    @State private var isPicking = false
     @State private var isDown = false
     /// Falls back by itself, also when the system takes the press away and the gesture never ends.
     @GestureState private var isTouched = false
@@ -39,8 +40,8 @@ struct ChatComposerView: View {
     private var field: some View {
         HStack(alignment: .bottom, spacing: 4) {
             Menu {
-                Button("Photo…", action: choosePhoto)
-                Button("Moment or Meeting Clip…") { isPicking = true }
+                Button("Photo…") { thread.choosePhoto() }
+                Button("Moment or Meeting Clip…") { if !thread.isLockedNow { isPicking = true } }
             } label: { Image(systemName: "plus").font(.system(size: 13, weight: .medium)) }
             .menuStyle(.borderlessButton).menuIndicator(.hidden).tint(Palette.ink(scheme)).frame(width: 26, height: 30).accessibilityLabel("Attach")
             TextField("Message", text: $thread.draft, axis: .vertical).lineLimit(1...6).textFieldStyle(.plain).font(.system(size: 13))
@@ -159,16 +160,6 @@ struct ChatComposerView: View {
         .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 6)
     }
 
-    private func choosePhoto() {
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.image]
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        Task { @MainActor in
-            let draft = await Task.detached(priority: .userInitiated) { (try? Data(contentsOf: url)).flatMap { ChatMedia.photo($0) } }.value
-            guard thread.chats?.isLocked == false else { return }
-            if let draft { thread.sending = draft } else { thread.show("That picture couldn’t be read.") }
-        }
-    }
 }
 
 /// The one look at something before it goes.
@@ -253,6 +244,7 @@ private struct ChatConversationPicker: View {
     private var list: some View {
         List(sessions) { session in
             Button {
+                guard !thread.isLockedNow else { return leave() }
                 let folder = URL(fileURLWithPath: session.directoryPath, isDirectory: true)
                 guard let read = MeetingStore.loadTranscript(in: folder), let spoken = ChatMedia.spoken(read) else { return thread.show("That can’t be read.") }
                 doc = (read, folder, spoken.lines)
@@ -282,16 +274,25 @@ private struct ChatConversationPicker: View {
         .listStyle(.inset)
     }
 
+    /// Nothing that was read stays.
+    private func leave() {
+        (doc, first, last) = (nil, nil, nil)
+        close()
+    }
+
     private func next() {
+        guard !thread.isLockedNow else { return leave() }
         guard let doc, let first else { return }
         let from = min(first, last ?? first), to = max(first, last ?? first)
         isWorking = true
         Task { @MainActor in
-            let draft = await Task.detached(priority: .userInitiated) { ChatMedia.clip(doc.document, in: doc.folder, from: from, to: to) }.value
+            let draft = await Task.detached(priority: .userInitiated) {
+                thread.isLockedNow ? nil : ChatMedia.clip(doc.document, in: doc.folder, from: from, to: to)
+            }.value
             isWorking = false
-            guard thread.chats?.isLocked == false else { return close() }
-            close()
-            if let draft { DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { if thread.chats?.isLocked == false { thread.sending = draft } } }
+            leave()
+            guard !thread.isLockedNow, let draft else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { if !thread.isLockedNow { thread.sending = draft } }
         }
     }
 }

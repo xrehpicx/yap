@@ -132,28 +132,45 @@ final class YapChatPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
     private var player: AVAudioPlayer?
     private var duration: TimeInterval = 0
     private var claim: YapAudioSessionClaims.Claim?
+    /// The session is being switched off for whoever had it before. It begins once that is over.
+    private var isWaiting = false
     private var clock: Timer?
+    private var observers: [NSObjectProtocol] = []
 
     init(app: YapAppModel) {
         self.app = app
         super.init()
+        let center = NotificationCenter.default
+        observers = [
+            center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] note in
+                let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+                // AirPods taken out: a note does not go on out loud.
+                guard raw == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue else { return }
+                MainActor.assumeIsolated { self?.hush() }
+            },
+            center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
+                let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+                guard raw == AVAudioSession.InterruptionType.began.rawValue else { return }
+                MainActor.assumeIsolated { self?.hush() }
+            }
+        ]
         YapMeetingPlaybackGate.shared.register(self) { [weak self] in self?.stop() }
         YapAudiblePlayback.shared.register(self) { [weak self] in self?.isPlaying == true }
     }
 
+    deinit { observers.forEach(NotificationCenter.default.removeObserver) }
+
     private var isMicrophoneInUse: Bool { YapVisualCaptureService.shared.isMicrophoneInUse }
+    /// Privacy Lock as it is saved, and the lock of whatever plays in Yap.
+    private var isLocked: Bool { app.yapperLock.isLocked || YapMeetingPlaybackGate.shared.isLocked }
 
     func progress(of id: Data) -> Double { id == current && duration > 0 ? min(1, position / duration) : 0 }
 
-    /// `file` is only asked for when it is needed, and gate and lock are asked after it came.
+    /// `file` is only asked for when it is needed, and the lock is asked again after it came.
     func toggle(_ id: Data, duration: TimeInterval, file: @escaping () async throws -> Data, failed: @escaping (String) -> Void) {
-        guard !YapMeetingPlaybackGate.shared.isLocked else { return }
+        guard !isLocked else { return stop() }
         if id == current, let player {
-            if isPlaying {
-                player.pause()
-                isPlaying = false
-                clock?.invalidate()
-            } else { begin(player) }
+            if isPlaying { pause() } else if !isWaiting { begin(player) }
             return
         }
         stop()
@@ -162,7 +179,8 @@ final class YapChatPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
         Task { [weak self] in
             do {
                 let data = try await file()
-                guard let self, self.current == id, !YapMeetingPlaybackGate.shared.isLocked, !self.app.yapperLock.isLocked else { return }
+                guard let self, self.current == id else { return }
+                guard !self.isLocked else { return self.stop() }
                 let player = try AVAudioPlayer(data: data, fileTypeHint: YapMeshVoiceCodec.typeHint)
                 player.delegate = self
                 player.enableRate = true
@@ -177,6 +195,8 @@ final class YapChatPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
     }
 
     private func begin(_ player: AVAudioPlayer) {
+        guard !isLocked else { return stop() }
+        guard hasSession() else { return }
         guard switchSessionOn() else { return stop() }
         player.rate = rate
         isPlaying = player.play()
@@ -185,9 +205,22 @@ final class YapChatPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
         clock = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, let player = self.player else { return }
+                guard !self.isLocked else { return self.stop() }
                 self.position = min(self.duration, player.currentTime)
             }
         }
+    }
+
+    private func pause() {
+        clock?.invalidate()
+        clock = nil
+        player?.pause()
+        isPlaying = false
+    }
+
+    /// Nothing is heard from now on without another press, also not what was about to begin.
+    private func hush() {
+        if isPlaying { pause() } else if isWaiting || player == nil { stop() }
     }
 
     func seek(_ id: Data, to fraction: Double) {
@@ -207,6 +240,7 @@ final class YapChatPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
         player?.stop()
         player = nil
         isPlaying = false
+        isWaiting = false
         position = 0
         current = nil
         guard let claim else { return }
@@ -215,14 +249,28 @@ final class YapChatPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
         if isMicrophoneInUse { YapAudioSessionClaims.shared.relinquish(claim) } else { app.speechService.releaseAudioSession(claim) }
     }
 
+    /// Whether it can begin now. Otherwise it begins by itself as soon as the session is free.
+    private func hasSession() -> Bool {
+        guard !isMicrophoneInUse, claim.map({ !YapAudioSessionClaims.shared.isCurrent($0) }) ?? true else { return true }
+        let (claim, mustWait) = YapAudioSessionClaims.shared.claim { [weak self] claim in
+            Task { @MainActor in self?.sessionIsFree(claim) }
+        }
+        self.claim = claim
+        isWaiting = mustWait
+        return !mustWait
+    }
+
+    private func sessionIsFree(_ claim: YapAudioSessionClaims.Claim) {
+        guard isWaiting, self.claim == claim, let player else { return }
+        isWaiting = false
+        // Somebody else has begun with it meanwhile, or the lock came on.
+        guard !app.yapperLock.isLocked, YapAudioSessionClaims.shared.isCurrent(claim) else { return stop() }
+        begin(player)
+    }
+
     /// While Yap has the microphone the session is the recorder's, and this plays through it as it is.
     private func switchSessionOn() -> Bool {
         guard !isMicrophoneInUse else { return true }
-        if claim == nil {
-            let (claim, mustWait) = YapAudioSessionClaims.shared.claim { _ in }
-            self.claim = claim
-            guard !mustWait else { return false }
-        }
         let session = AVAudioSession.sharedInstance()
         do {
             try session.setCategory(.playback, mode: .spokenAudio)

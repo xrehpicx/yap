@@ -236,4 +236,23 @@ final class YapMeshBlobTests: XCTestCase {
         XCTAssertLessThanOrEqual(read.text.utf8.count, 24_050)
         XCTAssertEqual(read.lines.first?.voice, 0)
     }
+
+    /// Cut short or changed on the disk. What is left of it does not stay there.
+    func testADamagedFileIsRemovedAndFetchedWhole() throws {
+        let three = try three(), plain = file(2 * YapMeshBlob.pieceBytes + 50), id = try three.phone.share(plain, to: three.ben)
+        for isCut in [true, false] {
+            try YapMeshBench.meet(three.phone, three.theirs)
+            XCTAssertEqual(try three.theirs.file(id), plain)
+            let path = three.theirs.folder.appendingPathComponent("Blobs/\(id.hex)"), handle = try FileHandle(forUpdating: path)
+            if isCut { try handle.truncate(atOffset: UInt64(YapMeshBlob.sealedBytes + 10)) } else {
+                try handle.seek(toOffset: UInt64(YapMeshBlob.sealedBytes + 10))
+                try handle.write(contentsOf: Data(repeating: 0xA5, count: 32))
+            }
+            try handle.close()
+            XCTAssertMeshFailure(.notHere, try three.theirs.file(id))
+            XCTAssertEqual(three.theirs.files, [], "cut: \(isCut)")
+        }
+        try YapMeshBench.meet(three.phone, three.theirs)
+        XCTAssertEqual(try three.theirs.file(id), plain)
+    }
 }

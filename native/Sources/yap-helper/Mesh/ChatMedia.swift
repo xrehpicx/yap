@@ -27,9 +27,46 @@ struct ChatDraft: Identifiable {
 enum ChatMedia {
     private static let longestEdge = 2_560
 
+    /// Larger than any picture somebody sends. Nothing of a larger file is read.
+    static let maxFile = 256 * 1_024 * 1_024
+    private static let uncached = [kCGImageSourceShouldCache: false] as CFDictionary
+
     static func photo(_ data: Data, source: YapMeshAttachment.Attribution.Source = .library, takenAt: Date = Date()) -> ChatDraft? {
-        guard let reader = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
-              let image = scaled(reader, longestEdge), let file = jpeg(image, 0.85) else { return nil }
+        guard data.count <= maxFile, let reader = CGImageSourceCreateWithData(data as CFData, uncached) else { return nil }
+        return photo(reader, source, takenAt)
+    }
+
+    /// A file that was chosen or dropped. Read by ImageIO as far as it needs it, and never whole into memory first.
+    static func photo(at url: URL) -> ChatDraft? {
+        guard url.isFileURL else { return nil }
+        let url = url.resolvingSymlinksInPath()
+        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]), values.isRegularFile == true,
+              let size = values.fileSize, size <= maxFile, let reader = CGImageSourceCreateWithURL(url as CFURL, uncached) else { return nil }
+        return photo(reader, .library, Date())
+    }
+
+    /// What was dropped on a chat: a file, as from the Finder, or the picture itself, as from a browser. `done` is
+    /// told on the main thread, with nil when it is no picture, and never under the lock.
+    static func take(
+        _ items: [NSItemProvider], isLocked: @escaping @Sendable () -> Bool, done: @escaping @Sendable (ChatDraft?) -> Void
+    ) -> Bool {
+        guard !isLocked() else { return false }
+        @Sendable func finish(_ make: () -> ChatDraft?) {
+            guard !isLocked() else { return }
+            let draft = make()
+            DispatchQueue.main.async { if !isLocked() { done(draft) } }
+        }
+        if let item = items.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) {
+            _ = item.loadObject(ofClass: URL.self) { url, _ in finish { url.flatMap { photo(at: $0) } } }
+            return true
+        }
+        guard let item = items.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.image.identifier) }) else { return false }
+        item.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in finish { data.flatMap { photo($0) } } }
+        return true
+    }
+
+    private static func photo(_ reader: CGImageSource, _ source: YapMeshAttachment.Attribution.Source, _ takenAt: Date) -> ChatDraft? {
+        guard let image = scaled(reader, longestEdge), let file = jpeg(image, 0.85) else { return nil }
         var outgoing = YapMeshOutgoing(kind: .photo, file: file, mime: "image/jpeg", source: source, time: takenAt)
         (outgoing.width, outgoing.height) = (image.width, image.height)
         for (edge, quality) in [(320, 0.6), (256, 0.5), (200, 0.45), (140, 0.4), (90, 0.3)] {

@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import Foundation
+import UniformTypeIdentifiers
 import UserNotifications
 
 /// What the Chats tab of this Mac's window has open. Main thread, and emptied by whatever shuts `MeshDesk`.
@@ -19,8 +20,10 @@ final class ChatsModel: ObservableObject {
     private let notifier = ChatNotifier()
     private var observations: Set<AnyCancellable> = []
     private var turn = 0
-    /// The tab is in front: what comes into the open chat is read.
+    /// The tab is in front.
     private var isShown = false
+    /// The page of a chat with nothing over it. With the tab in front, what comes into it is read.
+    private var inFront: (page: UUID, chat: ObjectIdentifier)?
 
     init(desk: MeshDesk) {
         self.desk = desk
@@ -40,6 +43,7 @@ final class ChatsModel: ObservableObject {
         pictures.removeAllObjects()
         selected = nil
         thread = nil
+        inFront = nil
         showsInfo = false
         search = ""
         isStarting = false
@@ -58,10 +62,21 @@ final class ChatsModel: ObservableObject {
         guard id != selected, !desk.isLockedNow else { return }
         thread?.setSeen(false)
         thread?.recorder.cancel()
+        thread?.stopChoosing()
         selected = id
         thread = id.flatMap(desk.card).map { ChatThreadModel(contact: $0, chats: desk, voice: voice, player: player) }
-        thread?.setSeen(isShown)
+        inFront = nil
+        thread?.reload()
     }
+
+    /// Said by the page of a chat: whether it is there, and nothing hides it. A window that gets narrower draws the
+    /// same chat on another page, and the one before may say that it is gone after the new one has come.
+    func setInFront(_ thread: ChatThreadModel, page: UUID, _ isInFront: Bool) {
+        if isInFront { inFront = (page, ObjectIdentifier(thread)) } else if inFront?.page == page { inFront = nil }
+        thread === self.thread ? settleSeen() : thread.setSeen(false)
+    }
+
+    private func settleSeen() { if let thread { thread.setSeen(isShown && inFront?.chat == ObjectIdentifier(thread)) } }
 
     /// Somebody went to another tab. With the Ambient Vault on they are asked again when they come back.
     func left() { desk.gate.leave() }
@@ -72,7 +87,7 @@ final class ChatsModel: ObservableObject {
             player.stop()
             thread?.recorder.cancel()
         }
-        thread?.setSeen(shown)
+        settleSeen()
     }
 
     /// Command-Down and Command-Up.
@@ -111,6 +126,11 @@ final class ChatThreadModel: YapMeshThread, @unchecked Sendable {
     private var toastEnd: DispatchWorkItem?
     private var observations: Set<AnyCancellable> = []
     private var lastVoice: Task<Data?, Never>?
+    /// Open while a photo is being chosen.
+    private var panel: NSOpenPanel?
+
+    /// The lock as it is now, and not as it was last told.
+    var isLockedNow: Bool { (chats as? MeshDesk)?.isLockedNow ?? true }
 
     init(contact: YapperCard, chats: MeshDesk, voice: ChatVoice, player: ChatPlayer) {
         self.voice = voice
@@ -132,6 +152,7 @@ final class ChatThreadModel: YapMeshThread, @unchecked Sendable {
     override func letGo() {
         super.letGo()
         recorder?.cancel()
+        stopChoosing()
         sending = nil
         toast = nil
         lastVoice = nil
@@ -143,6 +164,38 @@ final class ChatThreadModel: YapMeshThread, @unchecked Sendable {
         let end = DispatchWorkItem { [weak self] in self?.toast = nil }
         toastEnd = end
         DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: end)
+    }
+
+    // MARK: A photo
+
+    /// Nothing waits for the panel, so the lock can close it.
+    @MainActor
+    func choosePhoto() {
+        guard !isLockedNow, panel == nil else { return }
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.image]
+        self.panel = panel
+        panel.begin { [weak self, weak panel] answer in
+            guard let self, let panel, self.panel === panel else { return }
+            self.panel = nil
+            guard answer == .OK, let url = panel.url, !self.isLockedNow else { return }
+            Task { @MainActor in
+                let draft = await Task.detached(priority: .userInitiated) { ChatMedia.photo(at: url) }.value
+                self.preview(draft)
+            }
+        }
+    }
+
+    func stopChoosing() {
+        guard let open = panel else { return }
+        panel = nil
+        MainActor.assumeIsolated { open.cancel(nil) }
+    }
+
+    /// The one look at it before it goes. Nil when it was no picture.
+    func preview(_ draft: ChatDraft?) {
+        guard !isLockedNow else { return }
+        if let draft { sending = draft } else { show("Only pictures can be sent.") }
     }
 
     func sendText() {
@@ -206,7 +259,7 @@ final class ChatThreadModel: YapMeshThread, @unchecked Sendable {
     }
 
     func copy(_ message: YapMeshMessage) {
-        guard case .text(let text) = message.body, chats?.isLocked == false else { return }
+        guard case .text(let text) = message.body, !isLockedNow else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
         show("Copied")

@@ -7,13 +7,14 @@ final class YapChatVoiceTests: XCTestCase {
     private final class Microphone: YapMeshMicrophone {
         var heard: ((Double, String) -> Void)?, lost: ((String) -> Void)?
         var recorded: (([Float]) -> Void)?, transcript: ((YapMeshAttachment.Transcript?) -> Void)?
-        var cancelled = 0, starts = 0
+        var cancelled = 0, starts = 0, stops = 0
 
         func start(heard: @escaping (Double, String) -> Void, lost: @escaping (String) -> Void) {
             starts += 1
             (self.heard, self.lost) = (heard, lost)
         }
         func stop(_ recorded: @escaping ([Float]) -> Void, transcript: @escaping (YapMeshAttachment.Transcript?) -> Void) {
+            stops += 1
             (self.recorded, self.transcript) = (recorded, transcript)
         }
         func cancel() { cancelled += 1 }
@@ -227,5 +228,100 @@ final class YapChatVoiceTests: XCTestCase {
             broken[Int.random(in: 0..<broken.count)] ^= UInt8.random(in: 1...255)
             _ = YapMeshVoiceCodec.decode(broken.prefix(Int.random(in: 1...broken.count)))
         }
+    }
+
+    // MARK: What somebody else can send as a note
+
+    /// Where each packet begins, from the lengths in their headers.
+    private func packets(_ file: Data) -> [Range<Int>] {
+        var found: [Range<Int>] = [], place = 0
+        while place + 7 <= file.count {
+            let length = Int(file[place + 3] & 3) << 11 | Int(file[place + 4]) << 3 | Int(file[place + 5] >> 5)
+            found.append(place..<place + length)
+            place += length
+        }
+        return found
+    }
+
+    func testAFileOfMorePacketsThanANoteHasIsNotUnpacked() throws {
+        let file = try XCTUnwrap(YapMeshVoiceCodec.encode(Array(repeating: 0, count: 16_000))), packet = file[try XCTUnwrap(packets(file).last)]
+        func repeated(_ count: Int) -> Data { (0..<count).reduce(into: Data(capacity: count * packet.count)) { data, _ in data.append(packet) } }
+        let most = YapMeshVoiceCodec.maxPackets(16_000)
+        XCTAssertEqual(most, 4_696)
+        XCTAssertNil(YapMeshVoiceCodec.decode(repeated(most + 1)))
+        // Two hours out of a few bytes each.
+        XCTAssertNil(YapMeshVoiceCodec.decode(repeated(112_500)))
+        // The most there can be comes out no longer than a note.
+        let samples = try XCTUnwrap(YapMeshVoiceCodec.decode(repeated(most)))
+        XCTAssertLessThanOrEqual(samples.count, YapMeshVoiceCodec.maxSamples)
+        XCTAssertGreaterThan(samples.count, YapMeshVoiceCodec.maxSamples - 16_000)
+    }
+
+    func testTheLongestNoteStillComesBackWhole() throws {
+        let file = try XCTUnwrap(YapMeshVoiceCodec.encode(Self.tone(YapMeshVoiceRecorder.longest)))
+        XCTAssertEqual(Double(try XCTUnwrap(YapMeshVoiceCodec.decode(file)).count) / 16_000, 300, accuracy: 0.2)
+    }
+
+    func testEveryPacketIsOfTheSameKindAndNothingComesAfterTheLast() throws {
+        let file = try XCTUnwrap(YapMeshVoiceCodec.encode(Self.tone(1))), all = packets(file)
+        XCTAssertEqual(all.last?.upperBound, file.count)
+        XCTAssertNotNil(YapMeshVoiceCodec.decode(file))
+        func changed(_ change: (inout Data, Int) -> Void) -> Data {
+            var copy = file
+            change(&copy, all[3].lowerBound)
+            return copy
+        }
+        XCTAssertNil(YapMeshVoiceCodec.decode(changed { $0[$1 + 2] = $0[$1 + 2] & 0xC3 | 4 << 2 }), "another rate")
+        XCTAssertNil(YapMeshVoiceCodec.decode(changed { $0[$1 + 3] = $0[$1 + 3] & 0x3F | 2 << 6 }), "another number of channels")
+        XCTAssertNil(YapMeshVoiceCodec.decode(changed { $0[$1 + 6] |= 3 }), "four blocks in one packet")
+        for more in [1, 6, 7, 40] { XCTAssertNil(YapMeshVoiceCodec.decode(file + Data(count: more)), "\(more) bytes after it") }
+        XCTAssertNil(YapMeshVoiceCodec.decode(file.dropLast()))
+    }
+
+    // MARK: Ending once
+
+    func testASecondPressDoesNotStopItTwiceNorLoseIt() {
+        let desk = Desk()
+        desk.recorder.start(isHeld: false)
+        desk.speak(3)
+        desk.recorder.finish()
+        // Pressed again, the five minutes are over, the app is put away, and the finger is taken: all before the samples are here.
+        desk.time += 400
+        desk.recorder.finish()
+        desk.recorder.stopForPreview()
+        desk.recorder.interrupt()
+        desk.speak(0)
+        XCTAssertEqual(desk.microphone.stops, 1)
+        XCTAssertEqual(desk.microphone.cancelled, 0)
+        desk.deliver(3)
+        desk.microphone.transcript?(.init("Once."))
+        XCTAssertEqual(desk.sent.map { $0.transcript?.text }, ["Once."])
+        XCTAssertEqual(desk.recorder.phase, .idle)
+        // And the next one can be ended as well, also after one that was thrown away while it ended.
+        for isThrownAway in [true, false] {
+            desk.recorder.start(isHeld: false)
+            desk.speak(2)
+            desk.recorder.finish()
+            if isThrownAway { desk.recorder.cancel() }
+            desk.deliver(2)
+            desk.microphone.transcript?(nil)
+        }
+        XCTAssertEqual(desk.microphone.stops, 3)
+        XCTAssertEqual(desk.sent.count, 2)
+    }
+
+    func testSendInThePreviewAsksTheLock() {
+        let desk = Desk()
+        desk.recorder.start(isHeld: false)
+        desk.speak(2)
+        desk.recorder.stopForPreview()
+        desk.deliver(2)
+        desk.microphone.transcript?(nil)
+        XCTAssertEqual(desk.recorder.phase, .preview)
+        desk.isLocked = true
+        desk.recorder.finish()
+        XCTAssertEqual(desk.sent.count, 0)
+        XCTAssertNil(desk.recorder.note)
+        XCTAssertEqual(desk.recorder.phase, .idle)
     }
 }
