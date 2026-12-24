@@ -486,6 +486,22 @@ final class AmbientLedgerTimelineTests: XCTestCase {
         return seen.count
     }
 
+    /// Over the cards, in the colours of the day's photos; and nothing of it is left once Ambient is muted
+    /// or there is no leave for it.
+    func testTheDayChordIsOverTheCardsAndGoesWithTheLock() throws {
+        let desk = DayCardDesk.shared, before = desk.pass
+        defer { desk.pass = before }
+        let size = CGSize(width: 1160, height: 780)
+        desk.pass = { nil }
+        let none = try render(Self.store(cover: false), size, dark: false, "day_chord_no_leave", settled: true)
+        desk.pass = { MacPrivacyPass(privacy: { .open }, epoch: { 0 }) }
+        let shown = try render(Self.store(cover: false), size, dark: false, "day_chord_light", settled: true)
+        try render(Self.store(cover: false), size, dark: true, "day_chord_dark", settled: true)
+        try render(Self.store(cover: false), CGSize(width: 580, height: 700), dark: false, "day_chord_narrow", settled: true)
+        XCTAssertNotEqual(shown.tiffRepresentation, none.tiffRepresentation)
+        try render(Self.store(muted: true, cover: false), size, dark: false, "day_chord_muted", settled: true)
+    }
+
     func testTheTimelineIsDrawnInBothAppearances() throws {
         for dark in [true, false] {
             let look = dark ? "dark" : "light"

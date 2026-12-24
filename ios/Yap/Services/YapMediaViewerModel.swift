@@ -17,6 +17,7 @@ protocol YapMediaViewerHost: AnyObject {
     func setInspector(open: Bool, isAtWords: Bool)
     func share(_ moments: [YapVisualMoment], original: Bool)
     func showLiftedStickers(_ lifted: YapLiftedSticker)
+    func showCard(of moment: YapVisualMoment, as kind: YapPhotoCardKind)
     func close()
 }
 
@@ -610,6 +611,12 @@ final class YapMediaViewerModel: ObservableObject {
         }
     }
 
+    func makeCard(_ kind: YapPhotoCardKind) {
+        guard mayAct, let moment, YapPostcardComposer.isOffered(for: moment) else { return }
+        clip.pause()
+        host?.showCard(of: moment, as: kind)
+    }
+
     func openLiftedStickers() {
         guard !visual.isLockedNow() else { return }
         host?.showLiftedStickers(YapLiftedSticker())
@@ -721,6 +728,15 @@ final class YapMomentSharer {
             self.staged = copies
             self.present(copies.map(\.url), from: presenter)
         }
+    }
+
+    /// Hands over cards that were made for it (`YapCardSession`). They are deleted as the sheet goes, and
+    /// when it does not come up.
+    func share(cards copies: [YapStagedMoment], from presenter: UIViewController?) {
+        guard sheet == nil, !copies.isEmpty, !visual.isLockedNow(), let presenter else { return copies.forEach { $0.remove() } }
+        dropCopies()
+        staged = copies
+        present(copies.map(\.url), from: presenter)
     }
 
     private func present(_ urls: [URL], from presenter: UIViewController) {

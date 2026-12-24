@@ -38,6 +38,25 @@ public final class YapStagedMoment: Sendable {
         guard (try? staging.save(jpegData, as: name)) != nil else { return nil }
     }
 
+    /// A card made for sharing (`YapDayCards`). `name` is what whoever gets it sees: letters, digits and
+    /// `-`, with something after it so that no two are the same file.
+    public init?(card data: Data, name: String, as kind: CardKind, inTemporary temporary: URL = FileManager.default.temporaryDirectory) {
+        let isPlain = !name.isEmpty && name.utf8.count <= 40 && name.utf8.allSatisfy { byte in
+            byte == 0x2D || (0x30...0x39).contains(byte) || (0x41...0x5A).contains(byte) || (0x61...0x7A).contains(byte)
+        }
+        let directory = temporary.appendingPathComponent(Self.directoryName, isDirectory: true)
+        guard isPlain, !data.isEmpty, let found = try? YapDrawerFolder.descriptor(of: directory, creating: true) else { return nil }
+        defer { close(found) }
+        let file = "\(name)-\(UUID().uuidString.lowercased().prefix(8)).\(kind.rawValue)"
+        url = directory.appendingPathComponent(file, isDirectory: false)
+        let staging = YapDrawerDirectory(descriptor: found, protector: .sameAsFolder)
+        guard (try? staging.save(data, as: file)) != nil else { return nil }
+    }
+
+    public enum CardKind: String, Sendable {
+        case png, pdf
+    }
+
     deinit { remove() }
 
     public func remove() {

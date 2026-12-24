@@ -330,6 +330,10 @@ struct MediaViewerToolbar: View {
         Menu {
             if model.graded != nil { Button("Copy Original") { model.copy(original: true) } }
             Button("Export…") { model.export() }
+            if model.cardPicture != nil {
+                Button("Glimpse…") { model.makeCard(.glimpse) }
+                Button("Postcard…") { model.makeCard(.postcard) }
+            }
             Button("Show in Finder") { model.revealInFinder() }.disabled(model.isUnlockedForNow)
             if model.clip == nil {
                 Divider()

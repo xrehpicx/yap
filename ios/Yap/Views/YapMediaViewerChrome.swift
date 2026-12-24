@@ -121,6 +121,7 @@ private struct YapViewerMoreMenu: View {
                             Button("Copy Text", systemImage: "doc.on.doc") { model.copy(text) }
                                 .accessibilityIdentifier("visual_detail_copy_text")
                         }
+                        if YapPostcardComposer.isOffered(for: moment) { YapCardButtons(make: model.makeCard) }
                         // A day's cover is a picture, and not one behind a lock.
                         if !moment.isVideo, !moment.isLocked {
                             Button(
@@ -307,7 +308,7 @@ struct YapViewerBottomBar: View {
                         .accessibilityIdentifier("visual_detail_share_photo")
                     Button("Share Original", systemImage: "photo") { model.share(original: true) }
                         .accessibilityIdentifier("visual_detail_share_original")
-                    if YapPostcardComposer.isOffered(for: moment) { YapPostcardComposer(moment: moment) }
+                    if YapPostcardComposer.isOffered(for: moment) { YapCardButtons(make: model.makeCard) }
                 } label: { YapViewerKeyFace(symbol: "square.and.arrow.up") }
             } else {
                 Button { model.share() } label: { YapViewerKeyFace(symbol: "square.and.arrow.up") }

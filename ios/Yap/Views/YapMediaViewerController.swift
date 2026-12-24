@@ -548,6 +548,12 @@ final class YapMediaViewerController: UIViewController, YapMediaViewerHost, UIGe
         sharer.share(moments, original: original) { [weak self] in self?.inspector ?? self }
     }
 
+    func showCard(of moment: YapVisualMoment, as kind: YapPhotoCardKind) {
+        guard !model.isPrivacyLocked, !model.visual.isLockedNow() else { return }
+        let sheet = UIHostingController(rootView: YapPostcardComposer(moment: moment, kind: kind).environmentObject(model.app))
+        (inspector ?? self).present(sheet, animated: true)
+    }
+
     func showLiftedStickers(_ lifted: YapLiftedSticker) {
         guard !model.isPrivacyLocked, !model.visual.isLockedNow() else { return }
         let sheet = UIHostingController(rootView: YapLiftedStickerSheet(lifted: lifted).environmentObject(model.app))

@@ -50,6 +50,12 @@ let package = Package(
         .library(
             name: "YapMesh",
             targets: ["YapMesh"]
+        ),
+        // Draws the day cards: Glimpse, Postcard and Day Sheet. Linked by the Yap app only: an extension
+        // has no use for it, and the keyboard no room.
+        .library(
+            name: "YapCards",
+            targets: ["YapCards"]
         )
     ],
     targets: [
@@ -87,9 +93,14 @@ let package = Package(
             dependencies: ["YapCore"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
+        .target(
+            name: "YapCards",
+            dependencies: ["YapCore"],
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
         .testTarget(
             name: "YapCoreTests",
-            dependencies: ["YapCore", "YapVision", "YapTelemetry", "YapSemantics", "YapTrace", "YapSearch", "YapMesh"],
+            dependencies: ["YapCore", "YapVision", "YapTelemetry", "YapSemantics", "YapTrace", "YapSearch", "YapMesh", "YapCards"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         )
     ]

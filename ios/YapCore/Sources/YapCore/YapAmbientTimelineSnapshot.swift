@@ -219,6 +219,12 @@ public struct YapAmbientTimelineSnapshot: Equatable, Sendable {
         days.first { $0.items.contains { $0.id == id } }?.key
     }
 
+    /// When nothing was recorded on a day, and why. None under Privacy Lock.
+    func gaps(on key: String) -> [YapTimelineGapSpan] { gaps[key] ?? [] }
+
+    /// What Trace has of a day. None under Privacy Lock.
+    public func traceEvents(on key: String) -> [YapTraceEvent] { trace[key]?.events ?? [] }
+
     public var hasGaps: Bool {
         !gaps.isEmpty
     }

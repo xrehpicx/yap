@@ -61,6 +61,9 @@ struct AmbientTabView: View {
     /// Every photo there is, on a page of its own.
     @State private var isShowingAllPhotos = false
     @State private var isShowingMonth = false
+    /// The day whose sheet is open.
+    @State private var sheetDay: SheetDay?
+    @StateObject private var chords = YapDayChordModel()
     @StateObject private var selection = YapMomentSelection()
     @State private var toast: String?
     /// The line a search led to, while it is marked.
@@ -91,6 +94,10 @@ struct AmbientTabView: View {
                 for: YapVisualCaptureService.shared.moment(id)?.capturedAt ?? Date(), calendar: .current
             )
         }
+    }
+
+    private struct SheetDay: Identifiable {
+        let id: String
     }
 
     private struct OpenedSaved: Identifiable {
@@ -318,6 +325,10 @@ struct AmbientTabView: View {
                             )
                             // Seven of them are as wide as the cards under them, with the numbers in line.
                             .padding(.horizontal, -4)
+                            if chords.day == dayKey, filter == .all, !isPrivacyLocked {
+                                AmbientDayChordRow(chord: chords.chord) { openSheet(dayKey) }
+                                    .padding(.top, -4)
+                            }
                         }
                         .padding(.top, 12)
                         // The day's cover, washed faintly behind the date and the week. It rises out of
@@ -469,6 +480,7 @@ struct AmbientTabView: View {
             if locked { selection.end() }
             if locked { filter = .all }
             if locked { isShowingMonth = false }
+            if locked { sheetDay = nil }
         }
         .onChange(of: filter) { _, _ in selection.end() }
         .onChange(of: dayKey) { _, _ in selection.end() }
@@ -479,6 +491,8 @@ struct AmbientTabView: View {
         .sheet(isPresented: $isShowingMonth) {
             AmbientMonthSheet(timeline: library.ambient, selected: dayKey, today: todayKey, onSelect: turn(to:))
         }
+        .sheet(item: $sheetDay) { YapDaySheetView(day: $0.id, app: model) }
+        .onAppear { chords.follow(model) }
         .sheet(isPresented: $model.isShowingCatchUpSheet) {
             QuickCatchUpSheetView()
                 .environmentObject(model)
@@ -501,6 +515,13 @@ struct AmbientTabView: View {
     private func openMonth() {
         guard !visual.isLockedNow() else { return visual.refreshPrivacyLock() }
         isShowingMonth = true
+    }
+
+    /// Everything on it is private: asked of the saved settings again.
+    private func openSheet(_ day: String) {
+        guard !visual.isLockedNow() else { return visual.refreshPrivacyLock() }
+        YapHaptics.light()
+        sheetDay = SheetDay(id: day)
     }
 
     /// What Vibes has of the day is private too.
@@ -1058,6 +1079,14 @@ struct AmbientTabView: View {
                 } label: {
                     Label("Go to Today", systemImage: "calendar")
                 }
+            }
+            if !isPrivacyLocked, library.ambient.cardSource(on: dayKey)?.isEmpty == false {
+                Button {
+                    openSheet(dayKey)
+                } label: {
+                    Label("Day Sheet", systemImage: "rectangle.grid.2x2")
+                }
+                .accessibilityIdentifier("ambient_day_sheet")
             }
             if hasTimeline, !isPrivacyLocked, YapAskTheTapeRow.isOffered {
                 Button {

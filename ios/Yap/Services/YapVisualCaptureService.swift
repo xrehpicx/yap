@@ -1128,6 +1128,29 @@ final class YapVisualCaptureService: ObservableObject {
         }
     }
 
+    /// "Save to Photos" for a card (`YapDayCards`). It goes the way a photo's own copy goes, and Privacy
+    /// Lock calls it off the same way, up to the very change in the library.
+    func saveToPhotos(card png: Data) async -> YapPhotosSaveOutcome {
+        guard !isLockedNow(), let ticket = photoSaves.beginExplicit() else { return .refusedByPrivacyLock }
+        let gate = photoSaves, store = store
+        // A card is of no one photo: whatever is noted of its copy names none.
+        let work = Task.detached(priority: .userInitiated) {
+            await Self.addToPhotos(.photo(png), of: UUID(), gate: gate, ticket: ticket, store: store)
+        }
+        photoSaveTasks[ticket] = Task {
+            await withTaskCancellationHandler { _ = await work.value } onCancel: { work.cancel() }
+        }
+        var end = await work.value
+        end.isDue = false
+        gate.finish(ticket)
+        photoSaveEnded(ticket, end)
+        switch end.why {
+        case nil: return .saved
+        case "permission": return .noPermission
+        default: return isLockedNow() ? .refusedByPrivacyLock : .failed
+        }
+    }
+
     private func photoSaveEnded(_ ticket: YapPhotoSaveGate.Ticket, _ end: YapPhotosCopyEnd) {
         photoSaveTasks[ticket] = nil
         if !end.isDue { momentPhotoSaves.ended(ticket) }
