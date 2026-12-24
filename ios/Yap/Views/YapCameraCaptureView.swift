@@ -23,6 +23,10 @@ import YapCore
 // Under Privacy Lock the camera still takes photos and shows none that are stored: no thumbnail,
 // and nothing to open.
 //
+// A QR code in the picture gets four corners round it, and a pill above the deck that opens it: a
+// payment in the user's own UPI app, a link in the app it belongs to. Nothing of it is kept
+// (`YapQRCodeWatcher`).
+//
 // Scan reads and keeps nothing: `YapScanSurfaceView`.
 //
 // The back camera is all of its lenses at once. Its stops (0.5×, 1×, 2×, 3× or 5×) are on
@@ -108,6 +112,8 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
 
     /// Records the clips, and decides whether one has sound.
     let clips = YapClipRecorder()
+    /// The QR code in view.
+    let codes = YapLiveQRCode()
 
     /// The shutter, the lenses and Flip have something to work.
     var isOperable: Bool {
@@ -184,6 +190,7 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
         pages.onChange = { [weak self] quad in
             DispatchQueue.main.async { self?.pageChanged(to: quad) }
         }
+        codes.frameInViewfinder = { [weak self] bounds in self?.frameInViewfinder(of: bounds) ?? .null }
         let center = NotificationCenter.default
         center.addObserver(
             self, selector: #selector(sessionWasInterrupted(_:)),
@@ -266,10 +273,12 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
     /// The viewfinder is gone. Called on the main thread. From this line on no start that
     /// is still under way may turn the camera on, and the shutter does nothing.
     ///
-    /// Nothing is published: the screen is on its way out and has nothing left to draw.
+    /// Nothing is published but that the QR code is gone: the screen is on its way out and has
+    /// nothing left to draw.
     func stop() {
         lifecycle.stop()
         heldZoom = nil
+        codes.purge()
         // Holds on to the controller, whose last reference SwiftUI may drop before this runs:
         // the microphone is still to be let go of.
         queue.async { [self] in
@@ -425,6 +434,8 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
         }
         // After the movie output: a camera that cannot do both films, and shows no page's edge.
         pages.attach(to: session)
+        // And last of all: the least of what the camera is for.
+        codes.watcher.attach(to: session)
         DispatchQueue.main.async {
             self.videoQuality = quality
             self.pageOutline = nil
@@ -528,6 +539,21 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
             let point = previewLayer.layerPointConverted(fromCaptureDevicePoint: CGPoint(x: corner.x, y: corner.y))
             return YapPagePoint(x: Double(point.x), y: Double(point.y))
         })
+    }
+
+    /// From the camera's terms to the preview layer's own points. Main thread.
+    private func frameInViewfinder(of bounds: CGRect) -> CGRect {
+        #if DEBUG && targetEnvironment(simulator)
+        if isSimulated {
+            let screen = UIScreen.main.bounds.size
+            return CGRect(
+                x: bounds.minX * screen.width, y: bounds.minY * screen.height,
+                width: bounds.width * screen.width, height: bounds.height * screen.height
+            )
+        }
+        #endif
+        guard previewLayer.connection != nil else { return .null }
+        return previewLayer.layerRectConverted(fromMetadataOutputRect: bounds)
     }
 
     /// Off the main thread nothing is waited for: true once the session has stopped, for
@@ -1424,7 +1450,7 @@ private struct YapCameraPreview: UIViewRepresentable {
 
 // MARK: - Frosted Glass
 
-private extension View {
+extension View {
     /// Liquid Glass where there is any, the thin material before that. Always monochrome.
     @ViewBuilder
     func yapCameraGlass<S: Shape>(in shape: S) -> some View {
@@ -1527,6 +1553,11 @@ struct YapCameraCaptureView: View {
         viewing == nil && !isScanningPages && !isPickingPhotos && surface == .capture && scenePhase == .active
     }
 
+    /// A QR code in the picture is offered: not during a clip, and not under anything else.
+    private var isReadingCodes: Bool {
+        model.settings.cameraLiveQREnabled && isViewfinderClear && !camera.isRecording && !isChoosingLook
+    }
+
     var body: some View {
         GeometryReader { geo in
             ZStack {
@@ -1545,6 +1576,7 @@ struct YapCameraCaptureView: View {
                 VStack(spacing: 0) {
                     topBar
                     Spacer(minLength: 12)
+                    codeOffer
                     message
                         .padding(.bottom, 10)
                     YapCameraDeck(
@@ -1581,6 +1613,8 @@ struct YapCameraCaptureView: View {
             camera.clips.activateAudioSession = { [speech = model.speechService] in try speech.activateClipAudioSession($0, switchOn: $1) }
             camera.clips.deactivateAudioSession = { [speech = model.speechService] in speech.releaseAudioSession($0) }
             meter.watch()
+            camera.codes.watcher.isEnabled = model.settings.cameraLiveQREnabled
+            camera.codes.setActive(isReadingCodes)
             // A link can have asked for the other surface while this was being put up.
             surface = visual.requestedSurface
             guard surface == .capture else {
@@ -1591,6 +1625,7 @@ struct YapCameraCaptureView: View {
         }
         .onDisappear {
             meter.unwatch()
+            camera.codes.setActive(false)
             camera.stop()
             scan.end()
             holdTimer?.cancel()
@@ -1615,6 +1650,9 @@ struct YapCameraCaptureView: View {
         // The clip ended without the shutter: it reached its longest, or iOS took the camera.
         .onChange(of: camera.isRecording) { _, isRecording in
             if !isRecording { press.clipEnded() }
+        }
+        .onChange(of: isReadingCodes, initial: true) { _, isReading in
+            camera.codes.setActive(isReading)
         }
         .onChange(of: isViewfinderClear) { _, isClear in
             if !isClear { shutter(.cancelled) }
@@ -1653,6 +1691,7 @@ struct YapCameraCaptureView: View {
             if locked { viewing = nil }
             if locked { flattening = nil }
             if locked { isChoosingLook = false }
+            if locked { camera.codes.purge() }
         }
         .fullScreenCover(isPresented: $isScanningPages) {
             YapDocumentCamera { pages in
@@ -1795,6 +1834,7 @@ struct YapCameraCaptureView: View {
                 YapCameraPreview(camera: camera, isShutterEnabled: isViewfinderClear, onShutter: { shutter($0) })
                     .modifier(YapViewfinderLook(look: viewfinderLook))
                     .overlay { YapPageGlow(outline: camera.pageOutline) }
+                    .overlay { YapQRCodeReticle(outline: camera.codes.outline) }
             case .denied:
                 unavailable(
                     title: "Camera Access Is Off",
@@ -1817,6 +1857,7 @@ struct YapCameraCaptureView: View {
                 YapCameraSampleScene()
                     .modifier(YapViewfinderLook(look: viewfinderLook))
                     .accessibilityIdentifier("camera_sample_scene")
+                    .overlay { YapQRCodeReticle(outline: camera.codes.outline) }
                 #else
                 unavailable(
                     title: "No Camera",
@@ -2026,6 +2067,46 @@ struct YapCameraCaptureView: View {
         camera.stopRecording()
     }
 
+    // MARK: QR Codes
+
+    /// The code in the picture, in a pill, or the payment apps for it once that is held down.
+    @ViewBuilder
+    private var codeOffer: some View {
+        if surface == .capture {
+            YapQRCodeOffer(
+                live: camera.codes, defaultUPIApp: model.settings.defaultUPIApp,
+                onOpen: { open($0, scanned: $1, upiApp: $2) },
+                onSetDefault: { app in
+                    YapHaptics.light()
+                    model.settings.defaultUPIApp = app
+                    model.saveSettings()
+                },
+                onCopyID: { address in
+                    model.copyToClipboard(address)
+                    show(hint: "UPI ID copied")
+                }
+            )
+        }
+    }
+
+    /// The pill was tapped: out of Yap and into the app the code is for.
+    private func open(_ action: YapQRCodeAction, scanned: String, upiApp: YapUPIApp) {
+        YapHaptics.light()
+        Task { @MainActor in
+            switch await YapQRCodeLauncher.shared.perform(action, scanned: scanned, upiApp: upiApp) {
+            case .copied(let text):
+                show(hint: text)
+                AccessibilityNotification.Announcement(text).post()
+            case .failed(let text):
+                YapHaptics.warning()
+                show(hint: text)
+                AccessibilityNotification.Announcement(text).post()
+            case .opened, .ignored:
+                break
+            }
+        }
+    }
+
     // MARK: Message
 
     /// Above the deck, and only when there is something to say: what went wrong, "Saved" with
@@ -2205,6 +2286,7 @@ struct YapCameraCaptureView: View {
             // A volume button pressed while a photo is open at full size is not a shutter.
             guard camera.isOperable, isViewfinderClear else { return }
             isChoosingLook = false
+            camera.codes.endChoice()
             press.began(at: now)
             holdTimer?.cancel()
             holdTimer = Task { @MainActor in

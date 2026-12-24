@@ -632,6 +632,10 @@ public struct YapSettings: Codable, Equatable, Sendable {
     public var soundTaggingEnabled: Bool
     /// Read a mood off each turn.
     public var moodAnalysisEnabled: Bool
+    /// Offer to open a QR code the camera sees while it is there to take a photo.
+    public var cameraLiveQREnabled: Bool
+    /// The payment app a UPI code is opened in.
+    public var defaultUPIApp: YapUPIApp
     /// Which hardware the camera, Ambient, a live meeting and a saved conversation are
     /// drawn as. Chosen in Settings, under Appearance.
     public var hardwareDeckStyle: YapHardwareDeckStyle
@@ -705,6 +709,8 @@ public struct YapSettings: Codable, Equatable, Sendable {
         dayChordEnabled: Bool = false,
         soundTaggingEnabled: Bool = true,
         moodAnalysisEnabled: Bool = true,
+        cameraLiveQREnabled: Bool = true,
+        defaultUPIApp: YapUPIApp = .automatic,
         hardwareDeckStyle: YapHardwareDeckStyle = .default,
         keepMeetingAudio: Bool = true,
         airPodsStemPinchEnabled: Bool = false,
@@ -749,6 +755,8 @@ public struct YapSettings: Codable, Equatable, Sendable {
         self.dayChordEnabled = dayChordEnabled
         self.soundTaggingEnabled = soundTaggingEnabled
         self.moodAnalysisEnabled = moodAnalysisEnabled
+        self.cameraLiveQREnabled = cameraLiveQREnabled
+        self.defaultUPIApp = defaultUPIApp
         self.hardwareDeckStyle = hardwareDeckStyle
         self.keepMeetingAudio = keepMeetingAudio
         self.airPodsStemPinchEnabled = airPodsStemPinchEnabled
@@ -813,6 +821,9 @@ public struct YapSettings: Codable, Equatable, Sendable {
         dayChordEnabled = flag(.dayChordEnabled, d.dayChordEnabled)
         soundTaggingEnabled = flag(.soundTaggingEnabled, d.soundTaggingEnabled)
         moodAnalysisEnabled = flag(.moodAnalysisEnabled, d.moodAnalysisEnabled)
+        cameraLiveQREnabled = flag(.cameraLiveQREnabled, d.cameraLiveQREnabled)
+        // An app that a later build knows and this one does not reads as Automatic.
+        defaultUPIApp = (try? c.decodeIfPresent(YapUPIApp.self, forKey: .defaultUPIApp)) ?? d.defaultUPIApp
         // Added with the hardware decks. Settings from before have neither: the decks are
         // the default style, and the audio of meetings from then on is kept.
         hardwareDeckStyle = (try? c.decodeIfPresent(YapHardwareDeckStyle.self, forKey: .hardwareDeckStyle))

@@ -155,6 +155,9 @@
 		1007A2000000000000000004 /* YapPostcardComposer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1007A1000000000000000004 /* YapPostcardComposer.swift */; };
 		1007A2000000000000000005 /* YapSnapOfferSlot.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1007A1000000000000000005 /* YapSnapOfferSlot.swift */; };
 		1007A2000000000000000006 /* YapLookViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1007A1000000000000000006 /* YapLookViews.swift */; };
+		95C0A2000000000000000001 /* YapQRCodeWatcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = 95C0A1000000000000000001 /* YapQRCodeWatcher.swift */; };
+		95C0A2000000000000000002 /* YapQRCodeLauncher.swift in Sources */ = {isa = PBXBuildFile; fileRef = 95C0A1000000000000000002 /* YapQRCodeLauncher.swift */; };
+		95C0A2000000000000000003 /* YapQRCodeViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 95C0A1000000000000000003 /* YapQRCodeViews.swift */; };
 		CA18A2000000000000000004 /* YapScanSurfaceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA18A1000000000000000004 /* YapScanSurfaceView.swift */; };
 		CA18A2000000000000000005 /* YapScanTextIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA18A1000000000000000005 /* YapScanTextIntent.swift */; };
 		DC12A2000000000000000001 /* YapDeckKit.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC12A1000000000000000001 /* YapDeckKit.swift */; };
@@ -508,6 +511,9 @@
 		1007A1000000000000000004 /* YapPostcardComposer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapPostcardComposer.swift"; path = "Yap/Views/YapPostcardComposer.swift"; sourceTree = "<group>"; };
 		1007A1000000000000000005 /* YapSnapOfferSlot.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapSnapOfferSlot.swift"; path = "Yap/Views/YapSnapOfferSlot.swift"; sourceTree = "<group>"; };
 		1007A1000000000000000006 /* YapLookViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapLookViews.swift"; path = "Yap/Views/YapLookViews.swift"; sourceTree = "<group>"; };
+		95C0A1000000000000000001 /* YapQRCodeWatcher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapQRCodeWatcher.swift"; path = "Yap/Services/YapQRCodeWatcher.swift"; sourceTree = "<group>"; };
+		95C0A1000000000000000002 /* YapQRCodeLauncher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapQRCodeLauncher.swift"; path = "Yap/Services/YapQRCodeLauncher.swift"; sourceTree = "<group>"; };
+		95C0A1000000000000000003 /* YapQRCodeViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapQRCodeViews.swift"; path = "Yap/Views/YapQRCodeViews.swift"; sourceTree = "<group>"; };
 		CA18A1000000000000000004 /* YapScanSurfaceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapScanSurfaceView.swift"; path = "Yap/Views/YapScanSurfaceView.swift"; sourceTree = "<group>"; };
 		CA18A1000000000000000005 /* YapScanTextIntent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapScanTextIntent.swift"; path = "Yap/Intents/YapScanTextIntent.swift"; sourceTree = "<group>"; };
 		DC12A1000000000000000001 /* YapDeckKit.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapDeckKit.swift"; path = "Yap/Views/YapDeckKit.swift"; sourceTree = "<group>"; };
@@ -837,6 +843,9 @@
 				1007A1000000000000000005 /* YapSnapOfferSlot.swift */,
 				1007A1000000000000000006 /* YapLookViews.swift */,
 				CA18A1000000000000000004 /* YapScanSurfaceView.swift */,
+				95C0A1000000000000000001 /* YapQRCodeWatcher.swift */,
+				95C0A1000000000000000002 /* YapQRCodeLauncher.swift */,
+				95C0A1000000000000000003 /* YapQRCodeViews.swift */,
 				CA18A1000000000000000005 /* YapScanTextIntent.swift */,
 				DC12A1000000000000000001 /* YapDeckKit.swift */,
 				DC12A1000000000000000002 /* YapDeckPlatters.swift */,
@@ -1448,6 +1457,9 @@
 				1007A2000000000000000005 /* YapSnapOfferSlot.swift in Sources */,
 				1007A2000000000000000006 /* YapLookViews.swift in Sources */,
 				CA18A2000000000000000004 /* YapScanSurfaceView.swift in Sources */,
+				95C0A2000000000000000001 /* YapQRCodeWatcher.swift in Sources */,
+				95C0A2000000000000000002 /* YapQRCodeLauncher.swift in Sources */,
+				95C0A2000000000000000003 /* YapQRCodeViews.swift in Sources */,
 				CA18A2000000000000000005 /* YapScanTextIntent.swift in Sources */,
 				DC12A2000000000000000001 /* YapDeckKit.swift in Sources */,
 				DC12A2000000000000000002 /* YapDeckPlatters.swift in Sources */,

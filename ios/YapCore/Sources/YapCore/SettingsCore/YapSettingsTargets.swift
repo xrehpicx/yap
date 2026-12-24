@@ -86,7 +86,7 @@ public extension YapSettingsCatalog {
         let appearance = "Appearance", typing = "Typing & Autocorrect", touch = "Touch, Sound & Feedback"
         let layout = "Voice & Layout", delivery = "Output & Delivery", cleanup = "Formatting & Repair"
         let covers = "Day Covers & Visual Capture", audio = "Audio Intelligence"
-        let snaps = "Look & Snaps"
+        let snaps = "Look & Snaps", codes = "QR & UPI"
         func key(_ name: String, _ section: String?) -> YapSettingsTarget {
             YapSettingsTarget(.keyboard, "keyboard_pref_\(name)", section: section)
         }
@@ -262,6 +262,8 @@ public extension YapSettingsCatalog {
             "vibes.saveToPhotos": .init(.vibes, "vibes_settings_save_to_photos", section: covers),
             "vibes.dayLook": .init(.vibes, "vibes_settings_day_look", section: snaps),
             "vibes.lookOffDocuments": .init(.vibes, "vibes_settings_look_off_documents", section: snaps),
+            "vibes.liveQR": .init(.vibes, "vibes_settings_live_qr", section: codes),
+            "vibes.defaultUPIApp": .init(.vibes, "vibes_settings_default_upi_app", section: codes),
             "vibes.sounds": .init(.vibes, "vibes_settings_sound_tagging", section: audio),
             "vibes.moods": .init(.vibes, "vibes_settings_mood_analysis", section: audio),
 
