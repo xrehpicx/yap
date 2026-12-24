@@ -101,7 +101,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             self.fileTranscriber.cancel()
             self.hud.privacyClosed()
             self.store?.yapper.model.photoPrivacyChanged()
-            MainActor.assumeIsolated { self.ghost?.refresh() }
+            MainActor.assumeIsolated {
+                self.ghost?.refresh()
+                DayCardDesk.shared.privacyClosed()
+            }
         }
         if Thread.isMainThread { end() } else { DispatchQueue.main.async(execute: end) }
     }
@@ -364,6 +367,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         ResourceUsageMonitor.shared.start()
         CallAudioGuard.startWatching()
         DictationAudioStore.startRetention()
+        // Cards that were being shared when Yap crashed, whether or not a photo is looked at this time.
+        Task.detached(priority: .utility) { DayCardStaging.removeLeftovers() }
         NSApp.mainMenu = Self.makeMainMenu(target: self)
         installSignalHandlers()
         // Writing to a hook that already exited must never take the daemon down.
@@ -7928,6 +7933,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         actions.privacyEpoch = { [systemPrivacyEpoch] in systemPrivacyEpoch.count }
         let pass = actions.privacyPass
+        MainActor.assumeIsolated { DayCardDesk.shared.pass = pass }
         actions.transcribeFile = { [weak self] url in self?.transcribeFileForUser(url, pass: pass()) }
         actions.notify = { [weak self] symbol, title, detail in
             guard let self, self.config.hud, self.phase.isIdle else { return }

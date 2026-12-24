@@ -634,6 +634,35 @@ final class MediaViewerModel: ObservableObject, MediaCanvasDelegate {
 
     var canShare: Bool { phase == .ready && !(isUnlockedForNow && unlocked?.details.isClip == true) }
 
+    /// What a card is made of, or nil when there is to be none: a clip, a photo with a lock of its own, and
+    /// anything of a sealed moment, unlocked right now or not.
+    var cardPicture: DayCardSource.Picture? {
+        guard let item, let store, phase == .ready, draft == nil, unlocked == nil, !item.isClip else { return nil }
+        let sealed = Set(store.meetingSessions.lazy.filter(\.isEncrypted).map(\.id))
+        if let id = item.meetingId, sealed.contains(id) { return nil }
+        let moments = AmbientTimelineStore.moments(from: store.meetingSessions)
+        switch item.content {
+        case .photo(let photo):
+            guard !AmbientTimelineStore.visiblePhotos([photo], moments: moments, unlockedSessionId: nil).isEmpty else { return nil }
+            return DayCardSource.Picture(photo)
+        case .attachment(let attachment):
+            guard !AmbientTimelineStore.visibleAttachments([attachment], moments: moments, unlockedSessionId: nil).isEmpty else { return nil }
+            return DayCardSource.Picture(attachment)
+        }
+    }
+
+    func makeCard(_ kind: DayCardModel.Kind) {
+        guard let picture = cardPicture else { return }
+        let time = picture.capturedAt.timeIntervalSince1970
+        let there = AmbientTraceCoalescer.stays(store?.trace.events(on: picture.capturedAt) ?? [])
+            .filter { $0.precision != .desk && $0.start <= time && ($0.end ?? .infinity) >= time }
+        let stay = there.last { $0.precision == .city } ?? there.last
+        let previews = item.flatMap { previewImages[$0.id] }?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+            .map { [picture.id: YapCardImage(image: $0)] } ?? [:]
+        DayCardDesk.shared.open(
+            .photo(picture, as: kind, place: stay.map { ($0.label, $0.precision == .city) }), previews: previews, store: store)
+    }
+
     func share(from view: NSView) {
         guard let item, canShare else { return }
         let name = exportName

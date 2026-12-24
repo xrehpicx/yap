@@ -153,10 +153,10 @@ final class YapSettingsSearchTests: XCTestCase {
 
     func testEverySwitchInSettingsIsInTheCatalog() throws {
         // Not rows of Settings: what is running or paired just now, and the older copy of a
-        // keyboard preference. And the four in `YapSettingsCatalog.notBuiltYet`.
+        // keyboard preference. And the three in `YapSettingsCatalog.notBuiltYet`.
         let elsewhere: Set = [
             "ambientListeningEnabled", "macCompanionConnected", "autoListenOnKeyboardAppear",
-            "glimpseEnabled", "snapContextEnabled", "snapPasteEnabled", "dayChordEnabled"
+            "glimpseEnabled", "snapContextEnabled", "snapPasteEnabled"
         ]
         let saved = try XCTUnwrap(try object(YapSettings()))
         func check(_ changed: [String: Any], _ name: String) throws {

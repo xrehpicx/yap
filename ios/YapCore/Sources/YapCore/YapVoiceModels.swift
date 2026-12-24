@@ -653,8 +653,9 @@ public struct YapSettings: Codable, Equatable, Sendable {
     public var snapContextEnabled: Bool
     /// Offer the text of a scan on Yap Keyboard for a short while.
     public var snapPasteEnabled: Bool
-    /// Play a quiet chord made from a past day as it is opened.
-    public var dayChordEnabled: Bool
+    /// Show the colours and the rhythm of a day under its date in Ambient (`YapDayChord`). Yap up to
+    /// 0.1.88 saved a `dayChordEnabled` that nobody could see or change, and it is not read.
+    public var showsDayChord: Bool
     /// Tag turns with the sounds heard around them, like laughter or applause.
     public var soundTaggingEnabled: Bool
     /// Read a mood off each turn.
@@ -739,7 +740,7 @@ public struct YapSettings: Codable, Equatable, Sendable {
         glimpseEnabled: Bool = true,
         snapContextEnabled: Bool = true,
         snapPasteEnabled: Bool = true,
-        dayChordEnabled: Bool = false,
+        showsDayChord: Bool = true,
         soundTaggingEnabled: Bool = true,
         moodAnalysisEnabled: Bool = true,
         cameraLiveQREnabled: Bool = true,
@@ -788,7 +789,7 @@ public struct YapSettings: Codable, Equatable, Sendable {
         self.glimpseEnabled = glimpseEnabled
         self.snapContextEnabled = snapContextEnabled
         self.snapPasteEnabled = snapPasteEnabled
-        self.dayChordEnabled = dayChordEnabled
+        self.showsDayChord = showsDayChord
         self.soundTaggingEnabled = soundTaggingEnabled
         self.moodAnalysisEnabled = moodAnalysisEnabled
         self.cameraLiveQREnabled = cameraLiveQREnabled
@@ -859,7 +860,7 @@ public struct YapSettings: Codable, Equatable, Sendable {
         glimpseEnabled = flag(.glimpseEnabled, d.glimpseEnabled)
         snapContextEnabled = flag(.snapContextEnabled, d.snapContextEnabled)
         snapPasteEnabled = flag(.snapPasteEnabled, d.snapPasteEnabled)
-        dayChordEnabled = flag(.dayChordEnabled, d.dayChordEnabled)
+        showsDayChord = flag(.showsDayChord, d.showsDayChord)
         soundTaggingEnabled = flag(.soundTaggingEnabled, d.soundTaggingEnabled)
         moodAnalysisEnabled = flag(.moodAnalysisEnabled, d.moodAnalysisEnabled)
         cameraLiveQREnabled = flag(.cameraLiveQREnabled, d.cameraLiveQREnabled)

@@ -300,6 +300,7 @@ public extension YapSettingsCatalog {
             "vibes.saveToPhotos": .init(.vibes, "vibes_settings_save_to_photos", section: covers),
             "vibes.dayLook": .init(.vibes, "vibes_settings_day_look", section: snaps),
             "vibes.lookOffDocuments": .init(.vibes, "vibes_settings_look_off_documents", section: snaps),
+            "vibes.dayChord": .init(.vibes, "vibes_settings_day_chord", section: snaps),
             "vibes.liveQR": .init(.vibes, "vibes_settings_live_qr", section: codes),
             "vibes.defaultUPIApp": .init(.vibes, "vibes_settings_default_upi_app", section: codes),
             "vibes.sounds": .init(.vibes, "vibes_settings_sound_tagging", section: audio),

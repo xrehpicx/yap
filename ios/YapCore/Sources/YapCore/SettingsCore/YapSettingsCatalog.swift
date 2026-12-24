@@ -29,7 +29,7 @@ public enum YapSettingsCatalog {
 
     /// Saved, but what they switch is not in Yap yet. As above: out of here, with a row in
     /// `VibesSettingsView` and a target, once it is.
-    public static let notBuiltYet: Set<String> = ["vibes.glimpse", "vibes.snapContext", "vibes.snapPaste", "vibes.dayChord"]
+    public static let notBuiltYet: Set<String> = ["vibes.glimpse", "vibes.snapContext", "vibes.snapPaste"]
 
     // MARK: - Look & Feel, Sound
 
@@ -466,8 +466,8 @@ public enum YapSettingsCatalog {
                .vibes, .primary, \.settings.snapContextEnabled),
         toggle("vibes.snapPaste", "Snap Paste", ["scan", "clipboard", "keyboard", "text"],
                .vibes, .primary, \.settings.snapPasteEnabled),
-        toggle("vibes.dayChord", "Day Chord", ["sound", "music"],
-               .vibes, .primary, \.settings.dayChordEnabled)
+        toggle("vibes.dayChord", "Day Chord", ["colour", "color", "palette", "rhythm", "day sheet"],
+               .vibes, .primary, \.settings.showsDayChord)
     ]
 
     // MARK: - Mac, Privacy & Storage

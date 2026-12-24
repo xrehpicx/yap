@@ -842,6 +842,9 @@ struct AmbientTimelineView: View {
                         .padding(.bottom, 6)
                     }
                     AmbientHeaderHairline(isFinalizing: snap.pendingSlicesCount > 0, scheme: scheme, animate: !reduceMotion)
+                    if shownKind == .all, !isSearching, page.day == selectedDay {
+                        dayChord(items: items, metrics: metrics)
+                    }
                     ledgerSheet(items: items, metrics: metrics)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                         .overlay {
@@ -866,6 +869,29 @@ struct AmbientTimelineView: View {
         }
         .animation(.easeOut(duration: 0.15), value: timelineDropTargeted)
         .overlay(alignment: .bottomTrailing) { MeetingAttachmentNotice(attachments: attachmentsModel) }
+    }
+
+    /// The colours and the rhythm of the day, and the way to its Day Sheet.
+    @ViewBuilder
+    private func dayChord(items: [AmbientTimelineItem], metrics: AmbientLedgerMetrics) -> some View {
+        let source = DayCardSource(
+            day: selectedDay, items: items, photos: page.photos.byMoment, attachments: page.attachments.byMoment,
+            quotes: quotesBySession, docs: docs, sealing: sealingMomentIds)
+        if !source.isEmpty {
+            let previews = cardPreviews
+            DayChordLine(
+                source: source, previews: previews, isLocked: snap.isPrivacyMuted || attachmentsModel.privacy.ambientVaultLocked
+            ) { DayCardDesk.shared.open(.day(source), previews: previews, store: store) }
+                .padding(.horizontal, metrics.margin)
+                .padding(.top, 10)
+        }
+    }
+
+    /// A preview's own pictures, so that an off-screen render never reads a file.
+    private var cardPreviews: [String: YapCardImage] {
+        guard let preview = store.ambientPreview else { return [:] }
+        return preview.photoImages.merging(attachmentsModel.previewImages) { first, _ in first }
+            .compactMapValues { $0.cgImage(forProposedRect: nil, context: nil, hints: nil).map(YapCardImage.init(image:)) }
     }
 
     private var ledgerDropTargeted: Bool { timelineDropTargeted || deckPreview?.isDropTargeted == true }
