@@ -78,6 +78,7 @@ final class YapLensSmudgeWatcher: ObservableObject {
 
     private var policy = YapLensSmudgePolicy()
     private weak var tap: YapCameraFrameTap?
+    private static let tapKey = "lens-smudge"
     /// Goes up when what is under way is not to be heard of any more.
     private var generation = 0
     private var hiding: Task<Void, Never>?
@@ -89,13 +90,13 @@ final class YapLensSmudgeWatcher: ObservableObject {
     /// - Parameter isPrivacyLocked: the saved lock, and on when it cannot be read. Asked on any thread.
     func watch(_ frames: YapCameraFrameTap?, isPrivacyLocked: @escaping @Sendable () -> Bool) {
         guard #available(iOS 26.0, *), frames !== tap else { return }
-        tap?.listen(nil)
+        tap?.listen(Self.tapKey, nil)
         tap = frames
         generation += 1
         guard let frames else { return }
         let started = generation
         let sampler = Sampler()
-        frames.listen { [weak self] frame in
+        frames.listen(Self.tapKey) { [weak self] frame in
             guard let picture = sampler.picture(of: frame, isPrivacyLocked: isPrivacyLocked) else { return }
             Task.detached(priority: .utility) {
                 defer { sampler.isDone() }
@@ -128,7 +129,7 @@ final class YapLensSmudgeWatcher: ObservableObject {
 
     /// Privacy Lock came on, or the camera is gone.
     func purge() {
-        tap?.listen(nil)
+        tap?.listen(Self.tapKey, nil)
         tap = nil
         generation += 1
         policy = YapLensSmudgePolicy()
