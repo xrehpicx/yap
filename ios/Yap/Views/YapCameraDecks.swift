@@ -66,6 +66,8 @@ struct YapCameraDeckState {
     /// Photos from the library can be brought in now.
     var canImport = true
     var isPrivacyLocked = false
+    /// Natural, the shape and the recipe, for a housing that has them. No name under Privacy Lock.
+    var craft: YapCameraCraftState?
     /// The deck's width, and the room under it the home indicator needs.
     var width: CGFloat
     var bottomInset: CGFloat
@@ -105,6 +107,7 @@ struct YapCameraDeckActions {
     var chooseLook: () -> Void = {}
     var pickLook: (String?) -> Void = { _ in }
     var importPhotos: () -> Void = {}
+    var craft: YapCameraCraftActions?
 }
 
 /// The camera's bottom deck in the chosen housing.

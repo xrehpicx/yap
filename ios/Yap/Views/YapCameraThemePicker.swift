@@ -149,6 +149,7 @@ struct YapCameraThemeTopRow: View {
             Spacer(minLength: 0)
             key("camera.filters") { $0.look == .chrome && hasLook }
             key("photo.on.rectangle") { $0.importKey == .chrome }
+            glyph("camera.aperture")
             glyph("swatchpalette")
         }
         .padding(.horizontal, 16)
