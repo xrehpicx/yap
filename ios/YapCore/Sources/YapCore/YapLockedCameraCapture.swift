@@ -375,7 +375,7 @@ public struct YapLockedCaptureSessionGate: Equatable, Sendable {
 public final class YapLockedCaptureIntake {
     /// One reading of a folder.
     public struct Pass: Equatable, Sendable {
-        /// Everything in the folder, Yap's photos or not.
+        /// Everything in the folder, Yap's photos or not, but for the camera's breadcrumbs.
         public var files = 0
         public var imported = 0
         public var failed = 0
@@ -471,7 +471,9 @@ public final class YapLockedCaptureIntake {
     }
 
     private func importOnce(at directory: URL) async -> Pass {
-        let names = listing(directory)
+        // The camera's word on how its launches went is not something it took: a folder with only that
+        // in it is as good as empty, and is left alone.
+        let names = listing(directory).filter { YapLockedCameraBreadcrumb.number(ofFileName: $0) == nil }
         let files = YapLockedCaptureFile.photos(inDirectoryListing: names)
         var pass = Pass(files: names.count)
         for file in files {
@@ -495,5 +497,360 @@ public final class YapLockedCaptureIntake {
             report(pass)
         }
         return pass
+    }
+}
+
+// MARK: - The Gate
+
+/// Whether the locked camera may be on, and what it shows until it knows.
+///
+/// The camera is off until Yap's word says that Privacy Lock is not on, and Yap's word is read from
+/// the system, which may be slow with it, may never answer, and may be asked again before it has.
+/// So the screen is drawn from this and from nothing else, and every way through it ends in one of
+/// three answers: `open`, `locked`, or `unknown`, which is no answer and says so. It is `checking`
+/// only while a read is being waited for, and `read` always comes back.
+///
+/// The screen that owns it tells it of four things, in the turn they happen: a read was begun, a
+/// read came back, the read was given up, and the camera was left or come back to.
+public struct YapLockedCameraGate: Equatable, Sendable {
+    public enum Phase: String, CaseIterable, Sendable {
+        /// Yap's word is being read. Nothing is on.
+        case checking
+        /// Privacy Lock is off, by Yap's own word, read while the camera was in front.
+        case open
+        /// Privacy Lock is on.
+        case locked
+        /// There is no telling: no word, none in time, or the camera was left.
+        case unknown
+    }
+
+    /// What reading Yap's word came to.
+    public enum Reading: Equatable, Sendable {
+        case answered(YapCameraCaptureContext)
+        /// There is none, or it cannot be read.
+        case none
+        /// No answer in time.
+        case timedOut
+        /// Given up on by whoever asked.
+        case cancelled
+
+        public var context: YapCameraCaptureContext? {
+            guard case .answered(let context) = self else { return nil }
+            return context
+        }
+    }
+
+    /// How long one try at Yap's word may take.
+    public static let readTimeout: Duration = .seconds(2)
+    /// How long after a try that ran out of time the second one begins.
+    public static let retryPause: Duration = .milliseconds(300)
+    /// How long the screen is only black before it says that it is waiting.
+    public static let spinnerDelay: Duration = .milliseconds(250)
+    /// How long the camera has to start once it has been told to.
+    public static let startTimeout: Duration = .seconds(4)
+
+    public private(set) var phase = Phase.checking
+    /// The camera was seen to go to the background, and has not been seen back since.
+    public private(set) var isAway = false
+    /// The number of the newest read.
+    public private(set) var ticket = 0
+    /// The read being waited for. An answer to any other is late, and is dropped.
+    private var waiting: Int?
+
+    public init() {}
+
+    /// A read is being waited for.
+    public var isReading: Bool { waiting != nil }
+
+    /// A read begins, and whatever was being waited for is no longer. An open camera stays open
+    /// while it is asked again; anything else is `checking` until the answer. Away, there is still
+    /// no telling: nothing that is read then opens it.
+    @discardableResult
+    public mutating func begin() -> Int {
+        ticket += 1
+        waiting = ticket
+        if phase != .open, !isAway { phase = .checking }
+        return ticket
+    }
+
+    /// The read numbered `ticket` came back. `true`: it was the one being waited for, with the
+    /// camera in front, and `phase` is now what it said. `false`: it says nothing to anybody. A
+    /// newer read has taken its place, or the camera was left, which is no time to open it.
+    public mutating func settle(_ ticket: Int, _ reading: Reading) -> Bool {
+        guard waiting == ticket else { return false }
+        waiting = nil
+        guard !isAway else {
+            phase = .unknown
+            return false
+        }
+        switch reading {
+        case .answered(let context):
+            phase = context.isPrivacyLocked ? .locked : .open
+        case .none, .timedOut, .cancelled:
+            phase = .unknown
+        }
+        return true
+    }
+
+    /// The read being waited for is given up, with none after it: there is no telling.
+    public mutating func cancel() {
+        waiting = nil
+        phase = .unknown
+    }
+
+    /// The camera went to the background. Privacy Lock can be turned on from there, so what was
+    /// known is not any more.
+    public mutating func leave() {
+        isAway = true
+        cancel()
+    }
+
+    /// The camera is in front again. `true` when it had been away, and Yap is to be asked again.
+    @discardableResult
+    public mutating func comeBack() -> Bool {
+        guard isAway else { return false }
+        isAway = false
+        return true
+    }
+
+    /// Reads Yap's word without ever waiting on it for good: each try has `timeout`, and a try
+    /// that found nothing or ran out of time is made once more. `read` itself may never return. It
+    /// is then left behind.
+    public static func read(
+        timeout: Duration = readTimeout,
+        retryPause: Duration = retryPause,
+        _ read: @escaping @Sendable () async -> YapCameraCaptureContext?
+    ) async -> Reading {
+        var missed = Reading.none
+        for attempt in 0..<2 {
+            if attempt > 0, missed == .timedOut {
+                try? await Task.sleep(for: retryPause)
+            }
+            guard !Task.isCancelled else { return .cancelled }
+            let reading = await once(timeout: timeout, read)
+            switch reading {
+            case .answered, .cancelled: return reading
+            case .none, .timedOut: missed = reading
+            }
+        }
+        return missed
+    }
+
+    /// One try: whichever of the answer, the clock and being given up on comes first.
+    private static func once(
+        timeout: Duration, _ read: @escaping @Sendable () async -> YapCameraCaptureContext?
+    ) async -> Reading {
+        let race = Race()
+        let reader = Task { race.finish(await read().map(Reading.answered) ?? .none) }
+        let clock = Task {
+            guard (try? await Task.sleep(for: timeout)) != nil else { return }
+            race.finish(.timedOut)
+        }
+        let reading = await withTaskCancellationHandler {
+            await withCheckedContinuation { race.wait($0) }
+        } onCancel: {
+            race.finish(.cancelled)
+        }
+        reader.cancel()
+        clock.cancel()
+        return reading
+    }
+
+    /// The first of them to finish is the answer, and the rest are too late.
+    private final class Race: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Reading, Never>?
+        private var first: Reading?
+
+        func wait(_ continuation: CheckedContinuation<Reading, Never>) {
+            lock.lock()
+            let first = first
+            if first == nil { self.continuation = continuation }
+            lock.unlock()
+            if let first { continuation.resume(returning: first) }
+        }
+
+        func finish(_ reading: Reading) {
+            lock.lock()
+            guard first == nil else { return lock.unlock() }
+            first = reading
+            let continuation = continuation
+            self.continuation = nil
+            lock.unlock()
+            continuation?.resume(returning: reading)
+        }
+    }
+}
+
+// MARK: - Breadcrumb
+
+/// How one launch of the locked camera went, left in its session folder for Yap to report.
+///
+/// The extension has no shared container and no network, so it cannot write to Yap's log. It
+/// leaves this instead: `yap-diag-<n>.json`, at most 512 bytes, with words from a fixed list and
+/// numbers and nothing else. Nothing in it is the user's, which is why it is written under
+/// Privacy Lock too, and why Yap may read it then. Reading one takes nothing on trust: whatever
+/// the file holds, only those words and numbers within their bounds come out of it.
+public struct YapLockedCameraBreadcrumb: Equatable, Sendable {
+    public static let prefix = "yap-diag"
+    public static let fileExtension = "json"
+    public static let maximumBytes = 512
+    /// How many of them a session folder keeps.
+    public static let kept = 8
+    static let numbers = 1...999_999
+
+    /// What the camera had come to.
+    public enum Camera: String, CaseIterable, Sendable {
+        /// Never told to start.
+        case idle, starting, running, denied, unavailable, held
+        /// Told to start, and still not running after `YapLockedCameraGate.startTimeout`.
+        case stalled
+    }
+
+    /// Whether Yap may use the camera, as iOS had it at launch.
+    public enum Access: String, CaseIterable, Sendable {
+        case notDetermined, restricted, denied, authorized, other
+    }
+
+    /// The last thing the scene was seen to become. `unseen`: it never changed.
+    public enum Scene: String, CaseIterable, Sendable {
+        case unseen, active, inactive, background
+    }
+
+    /// What the last read came to. `pending`: it had not come back.
+    public enum Read: String, CaseIterable, Sendable {
+        case pending, answered, none, timedOut, cancelled
+
+        public init(_ reading: YapLockedCameraGate.Reading) {
+            switch reading {
+            case .answered: self = .answered
+            case .none: self = .none
+            case .timedOut: self = .timedOut
+            case .cancelled: self = .cancelled
+            }
+        }
+    }
+
+    public var phase = YapLockedCameraGate.Phase.checking
+    public var read = Read.pending
+    /// How many reads were begun.
+    public var reads = 0
+    /// How long the last read took to come back.
+    public var readMilliseconds = 0
+    public var camera = Camera.idle
+    /// From being told to start to running. 0 when it never ran.
+    public var cameraMilliseconds = 0
+    public var access = Access.other
+    public var scene = Scene.unseen
+    /// How often the camera was left.
+    public var leaves = 0
+    /// How often it was told to start and did not.
+    public var stalls = 0
+    /// How long the extension had been up when this was written.
+    public var upMilliseconds = 0
+
+    public init() {}
+
+    // MARK: Name
+
+    public static func fileName(_ number: Int) -> String {
+        "\(prefix)-\(number).\(fileExtension)"
+    }
+
+    /// The number in a name `fileName` wrote. `nil` for anything else in the folder.
+    public static func number(ofFileName name: String) -> Int? {
+        let head = "\(prefix)-", tail = ".\(fileExtension)"
+        guard name.hasPrefix(head), name.hasSuffix(tail), name.utf8.count > head.utf8.count + tail.utf8.count else { return nil }
+        let digits = name.dropFirst(head.count).dropLast(tail.count)
+        guard digits.count <= 6, digits.first != "0", digits.allSatisfy({ $0.isASCII && $0.isNumber }),
+              let number = Int(digits), numbers.contains(number) else { return nil }
+        return number
+    }
+
+    /// The breadcrumbs in a session folder, oldest first.
+    public static func names(inDirectoryListing names: [String]) -> [String] {
+        names.compactMap { name in number(ofFileName: name).map { ($0, name) } }.sorted { $0.0 < $1.0 }.map(\.1)
+    }
+
+    /// The number of the next launch's.
+    public static func nextNumber(inDirectoryListing names: [String]) -> Int {
+        let last = names.compactMap(number(ofFileName:)).max() ?? 0
+        return last < numbers.upperBound ? last + 1 : numbers.lowerBound
+    }
+
+    /// The oldest of them, to be deleted before another is written, so that the folder never holds
+    /// more than `kept`.
+    public static func outdated(inDirectoryListing names: [String]) -> [String] {
+        let all = Self.names(inDirectoryListing: names)
+        return Array(all.prefix(max(0, all.count - (kept - 1))))
+    }
+
+    // MARK: Writing and Reading
+
+    private static let limits = (count: 0...9_999, milliseconds: 0...86_400_000)
+
+    /// As it is written: one JSON object, never more than `maximumBytes`.
+    public var data: Data? {
+        let count = Self.limits.count, milliseconds = Self.limits.milliseconds
+        let object: [String: Any] = [
+            "v": 1,
+            "phase": phase.rawValue,
+            "read": read.rawValue,
+            "reads": reads.clamped(to: count),
+            "readMs": readMilliseconds.clamped(to: milliseconds),
+            "camera": camera.rawValue,
+            "cameraMs": cameraMilliseconds.clamped(to: milliseconds),
+            "access": access.rawValue,
+            "scene": scene.rawValue,
+            "leaves": leaves.clamped(to: count),
+            "stalls": stalls.clamped(to: count),
+            "upMs": upMilliseconds.clamped(to: milliseconds)
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
+              data.count <= Self.maximumBytes else { return nil }
+        return data
+    }
+
+    /// Reads what `data` wrote. `nil` for anything too large, anything that is not such an
+    /// object, and one without a phase from the list. A word that is not on its list reads as the
+    /// one that says nothing, and a number outside its bounds as the nearest inside them.
+    public init?(data: Data) {
+        guard data.count <= Self.maximumBytes,
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let phase = (object["phase"] as? String).flatMap(YapLockedCameraGate.Phase.init(rawValue:)) else { return nil }
+        func word<Word: RawRepresentable>(_ key: String, _ none: Word) -> Word where Word.RawValue == String {
+            (object[key] as? String).flatMap(Word.init(rawValue:)) ?? none
+        }
+        func number(_ key: String, _ range: ClosedRange<Int>) -> Int {
+            // Not a `Bool`, which Foundation would also hand over as a number.
+            guard let value = object[key] as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID(),
+                  let whole = Int(exactly: value.doubleValue.rounded()) else { return 0 }
+            return whole.clamped(to: range)
+        }
+        self.phase = phase
+        read = word("read", .pending)
+        reads = number("reads", Self.limits.count)
+        readMilliseconds = number("readMs", Self.limits.milliseconds)
+        camera = word("camera", .idle)
+        cameraMilliseconds = number("cameraMs", Self.limits.milliseconds)
+        access = word("access", .other)
+        scene = word("scene", .unseen)
+        leaves = number("leaves", Self.limits.count)
+        stalls = number("stalls", Self.limits.count)
+        upMilliseconds = number("upMs", Self.limits.milliseconds)
+    }
+
+    /// Reads one from the disk, and never more of a file than one may be.
+    public init?(contentsOf url: URL) {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: Self.maximumBytes + 1) else { return nil }
+        self.init(data: data)
+    }
+}
+
+private extension Int {
+    func clamped(to range: ClosedRange<Int>) -> Int {
+        Swift.min(Swift.max(self, range.lowerBound), range.upperBound)
     }
 }

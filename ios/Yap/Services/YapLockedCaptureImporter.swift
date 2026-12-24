@@ -108,6 +108,7 @@ final class YapLockedCaptureImporter {
     /// Takes in what is waiting, now: the locked camera handed over to Yap ("Open Yap"), or Privacy
     /// Lock, under which nothing comes in, is off again.
     func importPending() async {
+        await reportLaunches()
         guard !YapVisualCaptureService.shared.isLockedNow() else { return }
         for url in LockedCameraCaptureManager.shared.sessionContentURLs {
             await importSession(at: url)
@@ -115,7 +116,54 @@ final class YapLockedCaptureImporter {
     }
 
     private func importSession(at directory: URL) async {
+        await reportLaunches(in: directory)
         guard !YapVisualCaptureService.shared.isLockedNow() else { return }
         await intake.importSession(at: directory)
+    }
+
+    // MARK: - How the Locked Camera's Launches Went
+
+    /// Every folder's, whatever Privacy Lock says.
+    private func reportLaunches() async {
+        for url in LockedCameraCaptureManager.shared.sessionContentURLs {
+            await reportLaunches(in: url)
+        }
+    }
+
+    /// The locked camera cannot write to Yap's log. It leaves a breadcrumb in its session folder for
+    /// each time it was opened (`YapLockedCameraBreadcrumb`), and those are reported here and deleted.
+    /// Under Privacy Lock too, before anything asks for the lock: one is words from a fixed list and
+    /// numbers, with nothing of the user's in it, and only those are read out of the file. No photo
+    /// or clip is opened, moved or counted by this.
+    private func reportLaunches(in directory: URL) async {
+        let read = await Task.detached(priority: .utility) { Self.takeBreadcrumbs(in: directory) }.value
+        for crumb in read.crumbs {
+            yapLog(.app, "locked_camera.launch", [
+                "phase": crumb.phase.rawValue, "read": crumb.read.rawValue, "reads": crumb.reads, "read_ms": crumb.readMilliseconds,
+                "camera": crumb.camera.rawValue, "camera_ms": crumb.cameraMilliseconds, "access": crumb.access.rawValue,
+                "scene": crumb.scene.rawValue, "leaves": crumb.leaves, "stalls": crumb.stalls, "up_ms": crumb.upMilliseconds
+            ])
+        }
+        if read.unreadable > 0 {
+            yapLog(.app, "locked_camera.launch", ["unreadable": read.unreadable])
+        }
+    }
+
+    /// Reads the breadcrumbs of one folder, oldest first, and deletes each. One that cannot be read
+    /// is deleted all the same, and only counted.
+    private nonisolated static func takeBreadcrumbs(in directory: URL) -> (crumbs: [YapLockedCameraBreadcrumb], unreadable: Int) {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        var crumbs: [YapLockedCameraBreadcrumb] = []
+        var unreadable = 0
+        for name in YapLockedCameraBreadcrumb.names(inDirectoryListing: names) {
+            let url = directory.appendingPathComponent(name)
+            if let crumb = YapLockedCameraBreadcrumb(contentsOf: url) {
+                crumbs.append(crumb)
+            } else {
+                unreadable += 1
+            }
+            try? FileManager.default.removeItem(at: url)
+        }
+        return (crumbs, unreadable)
     }
 }

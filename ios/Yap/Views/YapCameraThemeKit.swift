@@ -845,3 +845,93 @@ struct YapCameraIslandHUD: View {
         .accessibilityHidden(true)
     }
 }
+
+// MARK: - Notice
+
+/// Why there is no picture, and what to do about it: Privacy Lock, no leave to use the camera, a
+/// camera that will not start. White on the viewfinder's black, and the same in Yap's own camera
+/// and in the locked one.
+struct YapCameraNotice: View {
+    /// One thing to do about it.
+    struct Action {
+        let title: String
+        let identifier: String
+        var isDisabled = false
+        let perform: () -> Void
+    }
+
+    let symbol: String
+    let title: String
+    let detail: String
+    var primary: Action?
+    var secondary: Action?
+    var identifier = "camera_notice"
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Image(systemName: symbol)
+                .font(.system(size: 30, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 72, height: 72)
+                .background(Color.white.opacity(0.16), in: Circle())
+                .accessibilityHidden(true)
+            VStack(spacing: 8) {
+                Text(title)
+                    .font(.title2.weight(.bold))
+                    .foregroundStyle(.white)
+                    .accessibilityAddTraits(.isHeader)
+                Text(detail)
+                    .font(.body)
+                    .foregroundStyle(.white.opacity(0.82))
+            }
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.top, 20)
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier(identifier)
+            if primary != nil || secondary != nil {
+                VStack(spacing: 10) {
+                    if let primary { button(primary, isProminent: true) }
+                    if let secondary { button(secondary, isProminent: false) }
+                }
+                .frame(maxWidth: 280)
+                .padding(.top, 28)
+            }
+        }
+        .frame(maxWidth: 340)
+        .padding(.horizontal, 32)
+    }
+
+    private func button(_ action: Action, isProminent: Bool) -> some View {
+        Button(action: action.perform) {
+            Text(action.title)
+                .font(.headline)
+                .foregroundStyle(isProminent ? Color.black : Color.white)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 12)
+                .frame(maxWidth: .infinity, minHeight: 50)
+                .background(isProminent ? Color.white : Color.white.opacity(0.18), in: Capsule())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(YapDeckPressStyle())
+        .disabled(action.isDisabled)
+        .accessibilityIdentifier(action.identifier)
+    }
+}
+
+/// The camera is on its way, and has been for long enough to say so.
+struct YapCameraWaiting: View {
+    var body: some View {
+        VStack(spacing: 14) {
+            ProgressView()
+                .controlSize(.large)
+                .tint(.white)
+            Text("Starting Camera…")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.white)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("camera_starting")
+    }
+}
