@@ -154,8 +154,10 @@ enum YapFollowUpEngine {
         func offer(_ tallies: [UInt64: Tally], base: Double, source: YapFollowUp.Source, _ isLikely: (Tally) -> Bool) {
             let all = Double(max(tallies.values.reduce(0) { $0 + max($1.net, 0) }, 1))
             for (id, tally) in tallies where found[id] == nil && isLikely(tally) && Double(tally.net) / all >= minimumShare {
+                // Below nothing where an old habit was taken back out lately: that weighs more by now.
+                let weight = max(tally.weight, 0)
                 // Never as much as the step to the next, more certain list.
-                let habit = tally.weight / (tally.weight + 4)
+                let habit = weight / (weight + 4)
                 found[id] = YapFollowUp(text: tally.text, source: source, score: base + 0.9 * habit)
             }
         }

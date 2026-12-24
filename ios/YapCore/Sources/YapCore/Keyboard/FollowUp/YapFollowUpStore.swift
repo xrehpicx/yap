@@ -38,11 +38,11 @@ public final class YapFollowUpStore: @unchecked Sendable {
     private var wasWipedByLock = false
     /// The file was taken in, and nothing was wiped since.
     private var isLoaded = false
+    /// A reset that is not written yet. Until it is, the file is neither read nor added to.
+    private var resetIsPending = false
 
     // Guarded by `diskLock`.
     private var resetID: UUID?
-    /// A reset that could not be written. Until it is, the file is neither read nor added to.
-    private var resetIsPending = false
 
     /// How long to wait for another process that is using the file. Set before this is shared.
     var fileLockTimeout: TimeInterval = 2
@@ -199,23 +199,29 @@ public final class YapFollowUpStore: @unchecked Sendable {
         if storageURL != nil, !lock.withLock({ isLoaded }) { refresh() }
     }
 
-    /// Writes what has changed, together with what another process wrote in the meantime.
+    /// Writes what has changed, together with what another process wrote in the meantime. A reset that
+    /// could not be written before is written first, under Privacy Lock too.
+    ///
+    /// It holds a lock on the file meanwhile: in an extension, call it in an activity that iOS lets
+    /// finish.
     ///
     /// - Returns: whether anything was written.
     @discardableResult
     public func flush() throws -> Bool {
         diskLock.lock()
         defer { diskLock.unlock() }
-        guard lock.withLock({ hasUnsavedChanges }), confirmsUnlocked() else { return false }
+        let hasReset = lock.withLock { resetIsPending }
+        if hasReset { try withFile { url in try reset(url) } }
+        guard lock.withLock({ hasUnsavedChanges }), confirmsUnlocked() else { return hasReset }
         return try withFile { url in
             try catchUp(url)
-            guard confirmsUnlocked() else { return false }
+            guard confirmsUnlocked() else { return hasReset }
             let snapshot: [YapFollowUpPair]? = lock.withLock {
                 guard hasUnsavedChanges, !privacyLocked, !wasWipedByLock else { return nil }
                 hasUnsavedChanges = false
                 return Array(pairs.values)
             }
-            guard let snapshot else { return false }
+            guard let snapshot else { return hasReset }
             do {
                 try save(File(resetID: resetID, pairs: snapshot.map(Self.entry).sorted {
                     ($0.lastUsed, $0.text, $0.after) > ($1.lastUsed, $1.text, $1.after)
@@ -225,21 +231,7 @@ public final class YapFollowUpStore: @unchecked Sendable {
                 throw error
             }
             return true
-        } ?? false
-    }
-
-    /// Saves off the calling thread, for when the keyboard goes away.
-    public func flushInBackground() {
-        guard storageURL != nil, lock.withLock({ hasUnsavedChanges }) else { return }
-        #if os(iOS)
-        // An extension is suspended moments after its keyboard goes away.
-        ProcessInfo.processInfo.performExpiringActivity(withReason: "Saving follow-ups") { [weak self] expired in
-            guard !expired else { return }
-            _ = try? self?.flush()
-        }
-        #else
-        DispatchQueue.global(qos: .utility).async { [weak self] in _ = try? self?.flush() }
-        #endif
+        } ?? hasReset
     }
 
     /// Forgets everything, in memory and on disk, whatever the privacy settings are. The file that
@@ -252,13 +244,19 @@ public final class YapFollowUpStore: @unchecked Sendable {
     public func resetAllLearnedData() -> Bool {
         diskLock.lock()
         defer { diskLock.unlock() }
+        forgetForReset()
+        guard storageURL != nil else { return true }
+        return (try? withFile { url in try reset(url) }) != nil
+    }
+
+    /// Forgets everything in memory at once, and has the next that uses the file reset it first. Safe
+    /// on the main thread. `resetAllLearnedData` may get no time to run, and is made up for then.
+    func forgetForReset() {
         lock.withLock {
             pairs = [:]
             hasUnsavedChanges = false
+            resetIsPending = storageURL != nil
         }
-        guard storageURL != nil else { return true }
-        resetIsPending = true
-        return (try? withFile { url in try reset(url) }) != nil
     }
 
     /// Runs `work` while nothing else uses the file. Call with `diskLock` held.
@@ -273,12 +271,12 @@ public final class YapFollowUpStore: @unchecked Sendable {
         let id = UUID()
         try save(File(resetID: id), to: url)
         resetID = id
-        resetIsPending = false
+        lock.withLock { resetIsPending = false }
     }
 
     /// Call inside `withFile`.
     private func catchUp(_ url: URL) throws {
-        if resetIsPending { try reset(url) }
+        if lock.withLock({ resetIsPending }) { try reset(url) }
         // Under Privacy Lock what was saved stays on the disk.
         guard confirmsUnlocked() else { return }
         let file = try read(url)
@@ -288,7 +286,8 @@ public final class YapFollowUpStore: @unchecked Sendable {
         // The lock may have gone on while the file was being read.
         guard confirmsUnlocked() else { return }
         lock.withLock {
-            guard !privacyLocked else { return }
+            // As may a reset have been asked for: what was read is from before it.
+            guard !privacyLocked, !resetIsPending else { return }
             if isAfterAnotherReset {
                 pairs = [:]
                 hasUnsavedChanges = false

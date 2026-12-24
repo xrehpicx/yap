@@ -2228,7 +2228,8 @@ final class KeyboardViewController: UIInputViewController {
             drawers: YapKeyboardDrawerModel(store: store, worker: Self.keptRunning(on: "app.yap.keyboard.drawers")),
             macDraft: YapContinueFromMacModel(store: store, worker: Self.keptRunning(on: "app.yap.keyboard.mac")),
             incoming: makeIncomingChips(),
-            keepsakes: store
+            keepsakes: store,
+            followUpWorker: Self.keptRunningFromTheCall(on: "app.yap.keyboard.followups")
         )
         // From here on every change to them reaches the session as it is made.
         viewModel.onKeyboardPreferencesChanged = { [weak self] previous in
@@ -2246,6 +2247,7 @@ final class KeyboardViewController: UIInputViewController {
             typing?.silent.gateMayHaveChanged()
             typing?.macDraft.refresh()
             typing?.incoming.refresh()
+            typing?.followUps.storeWasUpdated()
         }
         connectNotes(typing)
         viewModel.onOwnCopy = { [weak typing] in typing?.incoming.noteOwnCopy() }
@@ -2353,7 +2355,7 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
-    /// The words of a dictation, in the field while it is taken.
+    /// The chips after a message, to the field they are for and to Undo.
     private func connectFollowUps(_ typing: YapKeyboardTypingSession) {
         // The dictation was sent: there is nothing left in the field to undo.
         typing.followUps.onOffer = { [weak self] in self?.viewModel.userTyped() }
@@ -2364,6 +2366,7 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
+    /// The words of a dictation, in the field while it is taken.
     private func connectInk(_ typing: YapKeyboardTypingSession) {
         viewModel.stageInk = { [weak typing] text in typing?.stageInk(text) ?? false }
         viewModel.inkState = { [weak typing] in
@@ -2573,6 +2576,15 @@ final class KeyboardViewController: UIInputViewController {
                 done.wait()
             }
         }
+    }
+
+    /// The same, with iOS asked before the call returns, and not once the queue has got to the job.
+    /// For what is saved as the keyboard goes.
+    nonisolated private static func keptRunningFromTheCall(on label: String) -> YapFollowUpModel.Worker {
+        let work = YapExpiringWork(label: label) { block in
+            ProcessInfo.processInfo.performExpiringActivity(withReason: "Keyboard follow-ups", using: block)
+        }
+        return { job in work.run(job) }
     }
 
     // MARK: - Field And Lexicons

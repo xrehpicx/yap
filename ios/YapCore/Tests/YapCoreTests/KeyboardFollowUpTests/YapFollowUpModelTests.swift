@@ -214,6 +214,42 @@ final class YapFollowUpModelTests: XCTestCase {
         XCTAssertNil(model.take(slot: 1), "once")
     }
 
+    /// A finger that slid off a chip, and then a tap that no finger made: VoiceOver's.
+    func testAPressThatWasCalledOffSaysNothingOfTheNextTap() async {
+        type("On my way")
+        await send()
+        // Too soon: it set out for a word.
+        now += 0.05
+        model.pressed(true)
+        now += 0.1
+        model.pressed(false)
+        now += YapFollowUpModel.tapDelay + 0.05
+        XCTAssertEqual(model.take(slot: 0)?.text, "See you soon!")
+    }
+
+    func testAPressIsUsedUpByTheTapThatWasRefused() async {
+        type("On my way")
+        await send()
+        now += 0.05
+        model.pressed(true)
+        now += 0.1
+        model.pressed(false)
+        XCTAssertNil(model.take(slot: 0), "told of right after the finger was gone")
+        XCTAssertFalse(shown.isEmpty)
+        XCTAssertEqual(model.take(slot: 0)?.text, "See you soon!", "the next has no finger to go by")
+    }
+
+    /// Kept, it would have had the chips not out of date for as long as they are up.
+    func testAnOldPressDoesNotKeepAChipThatIsOutOfDate() async {
+        type("On my way")
+        await send()
+        now += 1
+        model.pressed(true)
+        model.pressed(false)
+        now += YapFollowUpModel.lifetime
+        XCTAssertNil(model.take(slot: 0))
+    }
+
     func testTheChipsDoNotChangeWhileTheyAreUp() async {
         type("On my way")
         await send()
@@ -293,6 +329,117 @@ final class YapFollowUpModelTests: XCTestCase {
         world.isUnlocked = false
         XCTAssertNil(model.take(slot: 0), "read again right before anything goes in")
         XCTAssertEqual(shown, [])
+    }
+
+    /// The settings the keyboard has read say that it is off, and another saved copy that it is on.
+    func testChipsGoOnceWhatIsSavedIsNoLongerSaidToBeUnlocked() async {
+        for _ in 0..<2 {
+            type("The blue one")
+            await send()
+            type("In a medium")
+            await send()
+            model.forget()
+            look()
+        }
+        type("On my way")
+        await send()
+        model.storeWasUpdated()
+        XCTAssertFalse(shown.isEmpty, "something else was saved")
+
+        world.isUnlocked = false
+        model.storeWasUpdated()
+        XCTAssertEqual(shown, [], "with no tap, and no word from the keyboard")
+        XCTAssertEqual(store.learnedCount, 0)
+        type("On my way")
+        world.isUnlocked = true
+        await send()
+        XCTAssertEqual(shown, [], "nothing was watched meanwhile")
+
+        model.storeWasUpdated()
+        look()
+        type("On my way")
+        await send()
+        XCTAssertFalse(shown.isEmpty, "off again")
+    }
+
+    // MARK: Going away
+
+    /// What was sent last is still being counted when the keyboard goes: it is saved after that, by
+    /// one job that was handed over before `end` returned.
+    func testGoingAwaySavesWhatIsStillBeingCounted() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("followups-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = YapFollowUpStore.storageURL(inContainer: folder)
+        store = YapFollowUpStore(storageURL: file) { [world] in world!.isUnlocked }
+        var jobs: [@Sendable () -> Void] = []
+        model = YapFollowUpModel(store: store, worker: { jobs.append($0) }, clock: { [unowned self] in self.now })
+        model.isOpen = true
+        model.setPrivacyLocked(false)
+        look()
+        type("The blue one")
+        await send()
+        type("In a medium")
+        await send()
+        let before = jobs.count
+        model.end()
+        XCTAssertEqual(jobs.count, before + 1)
+        jobs.forEach { $0() }
+        XCTAssertTrue(try String(contentsOf: file, encoding: .utf8).contains("In a medium"))
+    }
+
+    func testAResetThatWaitsIsWrittenAsTheLockedKeyboardGoes() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("followups-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = YapFollowUpStore.storageURL(inContainer: folder)
+        store = YapFollowUpStore(storageURL: file) { [world] in world!.isUnlocked }
+        store.fileLockTimeout = 0.05
+        let first = try XCTUnwrap(YapFollowUpMessage("ok")), next = try XCTUnwrap(YapFollowUpMessage("In a medium"))
+        store.record(next, after: first)
+        try store.flush()
+        model = YapFollowUpModel(store: store, worker: { $0() }, clock: { [unowned self] in self.now })
+        try YapLearningFileLock.withLock(for: file, and: [], timeout: 2, setUpFolder: { _ in }) { model.forgetLearned() }
+        XCTAssertTrue(try String(contentsOf: file, encoding: .utf8).contains("medium"))
+        world.isUnlocked = false
+        model.setPrivacyLocked(true)
+        model.end()
+        XCTAssertFalse(try String(contentsOf: file, encoding: .utf8).contains("medium"))
+    }
+
+    /// iOS gave the keyboard no time for the reset itself.
+    func testAResetThatNeverRanIsMadeUpFor() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("followups-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = YapFollowUpStore.storageURL(inContainer: folder)
+        store = YapFollowUpStore(storageURL: file) { [world] in world!.isUnlocked }
+        store.record(try XCTUnwrap(YapFollowUpMessage("In a medium")), after: try XCTUnwrap(YapFollowUpMessage("ok")))
+        try store.flush()
+        var refuses = true
+        model = YapFollowUpModel(store: store, worker: { if !refuses { $0() } }, clock: { [unowned self] in self.now })
+        model.forgetLearned()
+        XCTAssertEqual(store.learnedCount, 0, "in memory at once")
+        XCTAssertTrue(try String(contentsOf: file, encoding: .utf8).contains("medium"))
+        refuses = false
+        model.end()
+        XCTAssertFalse(try String(contentsOf: file, encoding: .utf8).contains("medium"))
+    }
+
+    /// In the extension: the disk is only used in an activity, and chips go with a lock in any copy.
+    func testTheKeyboardIsConnected() throws {
+        var ios = URL(fileURLWithPath: #filePath)
+        for _ in 0..<5 { ios.deleteLastPathComponent() }
+        func text(_ path: String) throws -> String { try String(contentsOf: ios.appendingPathComponent(path), encoding: .utf8) }
+        let keyboard = try text("YapKeyboard/KeyboardViewController.swift")
+        XCTAssertTrue(keyboard.contains(#"followUpWorker: Self.keptRunningFromTheCall(on: "app.yap.keyboard.followups")"#))
+        let update = try XCTUnwrap(keyboard.components(separatedBy: "viewModel.onStoreUpdated = {").last?.components(separatedBy: "\n        }").first)
+        XCTAssertTrue(update.contains("typing?.followUps.storeWasUpdated()"))
+        XCTAssertTrue(try text("Shared/Keyboard/YapKeyboardTypingSession.swift").contains("worker: followUpWorker, clock: Self.now"))
+        // One activity for each job, and none in it.
+        for name in ["YapFollowUpModel", "YapFollowUpStore"] {
+            XCTAssertFalse(try text("YapCore/Sources/YapCore/Keyboard/FollowUp/\(name).swift").contains("performExpiringActivity"))
+        }
     }
 
     func testLearningOffHasOnlyYapsOwn() async {

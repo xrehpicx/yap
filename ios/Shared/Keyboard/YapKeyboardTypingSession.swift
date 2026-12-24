@@ -404,6 +404,8 @@ public final class YapKeyboardTypingSession: ObservableObject {
     ///   - incoming: what was copied or sent from Yap. Left out, there is never anything.
     ///   - keepsakes: where Reed's touch model, the keys' wear, the sentences and what is
     ///     remembered of kinds of field are kept. Left out, they last as long as the session.
+    ///   - followUpWorker: runs what follow-ups do on the disk. An extension with `keepsakes` needs
+    ///     one that iOS lets finish.
     ///   - sandboxStore: for the keyboard drawn in Yap, which keeps none of those: where Silent &
     ///     Fast Typing finds out about Privacy Lock, and has the Pocket and the user's stubs from.
     public init(
@@ -416,6 +418,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
         macDraft: YapContinueFromMacModel? = nil,
         incoming: YapIncomingChipModel? = nil,
         keepsakes: YapSharedStore? = nil,
+        followUpWorker: YapFollowUpModel.Worker? = nil,
         sandboxStore: YapSharedStore? = nil
     ) {
         self.drawers = drawers ?? YapKeyboardDrawerModel(store: nil)
@@ -430,7 +433,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
             store: keepsakes?.makeFollowUpStore() ?? YapFollowUpStore(storageURL: nil) {
                 sandboxStore?.isPrivacyLockConfirmedOff() == true
             },
-            clock: Self.now
+            worker: followUpWorker, clock: Self.now
         )
         self.followUps = followUps
         let followUpBridge = YapFollowUpBridge(bridge, model: followUps)

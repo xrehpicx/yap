@@ -13,12 +13,16 @@ import Foundation
 /// offers is soon out of date.
 @MainActor
 public final class YapFollowUpModel: ObservableObject {
-    /// Runs what touches the disk, one after another and off the main thread.
+    /// Runs what touches the disk, one after another and off the main thread. In an extension it has
+    /// to have iOS let each finish, and to have asked for that by the time it returns: `end` is the
+    /// last that is heard of a keyboard before it may be suspended. Nothing here asks once more.
     public typealias Worker = (@escaping @Sendable () -> Void) -> Void
 
     public nonisolated static let lifetime: TimeInterval = 90
     /// Two messages further apart than this have nothing to do with each other.
     public nonisolated static let pairInterval: TimeInterval = 300
+    /// How long after a finger is gone its tap may still be told of.
+    nonisolated static let tapDelay: TimeInterval = 0.25
     private nonisolated static let recentLimit = 6
     private nonisolated static let reloadInterval: TimeInterval = 30
 
@@ -72,6 +76,8 @@ public final class YapFollowUpModel: ObservableObject {
     private let clock: () -> TimeInterval
     private var detector = YapMessageSendDetector()
     private var isPrivacyLocked = true
+    /// What is saved did not say that the lock is off when it was last updated, whatever was told.
+    private var isLockedInStore = false
     private var thread: Thread?
     /// The chip that was tapped, while Backspace would take it back out, and what it followed.
     private var picked: (next: YapFollowUpMessage, first: YapFollowUpMessage)?
@@ -82,6 +88,7 @@ public final class YapFollowUpModel: ObservableObject {
     private var expiry: Task<Void, Never>?
     private var recheck: Task<Void, Never>?
     private var pressedAt: TimeInterval?
+    private var liftedAt: TimeInterval?
     private var isPressed = false
     private var loadedAt = -TimeInterval.infinity
 
@@ -116,7 +123,7 @@ public final class YapFollowUpModel: ObservableObject {
 
     // MARK: - Privacy
 
-    private var isWatching: Bool { isOpen && !isPrivacyLocked }
+    private var isWatching: Bool { isOpen && !isPrivacyLocked && !isLockedInStore }
 
     /// - Parameter isKnown: `false` while nobody has read yet whether it is on. Nothing is watched or
     ///   offered then either, but what is still being saved is not lost for it.
@@ -124,6 +131,8 @@ public final class YapFollowUpModel: ObservableObject {
         if isKnown { store.isPrivacyLocked = isLocked }
         let changes = isPrivacyLocked != isLocked
         isPrivacyLocked = isLocked
+        // Said anew. What is saved is still asked before anything is learned or offered.
+        isLockedInStore = false
         if isLocked { forget() } else if changes, isKnown { load() }
     }
 
@@ -141,13 +150,23 @@ public final class YapFollowUpModel: ObservableObject {
     /// "Reset Keyboard Dictionary".
     public func forgetLearned() {
         forget()
+        store.forgetForReset()
         work { [store] in store.resetAllLearnedData() }
     }
 
     /// The keyboard goes away: nothing is held, and what was learned is saved.
     public func end() {
         forget()
-        work { [store] in store.flushInBackground() }
+        work { [store] in _ = try? store.flush() }
+    }
+
+    /// Yap saved something. The lock may be on in one saved copy only, or be unreadable, and then
+    /// nobody calls `setPrivacyLocked`: what is on the bar goes all the same, and nothing is watched
+    /// until what is saved says that it is off.
+    public func storeWasUpdated() {
+        let wasLocked = isLockedInStore
+        isLockedInStore = !store.confirmsUnlocked()
+        if isLockedInStore { forget() } else if wasLocked { load() }
     }
 
     /// The keyboard is up.
@@ -301,8 +320,9 @@ public final class YapFollowUpModel: ObservableObject {
     /// A finger came down on a chip, or was lifted or taken away again.
     public func pressed(_ isDown: Bool) {
         isPressed = isDown
-        // Kept once it is lifted: the tap itself may be told of after that.
+        // Kept for `tapDelay` once it is lifted: the tap itself may be told of after that.
         if isDown { pressedAt = clock() }
+        liftedAt = isDown ? nil : clock()
     }
 
     /// The chip that was tapped, once. `nil` where the bar changed under the thumb, the chips are out
@@ -311,7 +331,11 @@ public final class YapFollowUpModel: ObservableObject {
     /// - Parameter touchDownAt: when the finger came down. Without it, when `pressed` was told.
     public func take(slot: Int, touchDownAt: TimeInterval? = nil) -> YapFollowUp? {
         let now = clock()
-        let touchDown = touchDownAt ?? pressedAt ?? now
+        // One finger, one tap. A finger that slid off the chip a while ago has nothing to do with this
+        // one, which may be VoiceOver's and have had none.
+        let isPressOver = liftedAt.map { now - $0 > Self.tapDelay } ?? false
+        let touchDown = touchDownAt ?? (isPressOver ? nil : pressedAt) ?? now
+        pressedAt = nil
         guard isWatching, !chips.isEmpty, touchDown < expiresAt,
               case .chip(let chip)? = gate.resolveTap(slot: slot, touchDownTimestamp: touchDown)?.suggestion, chips.contains(chip)
         else { return nil }
@@ -342,6 +366,7 @@ public final class YapFollowUpModel: ObservableObject {
         expiry?.cancel()
         expiry = nil
         pressedAt = nil
+        liftedAt = nil
         isPressed = false
         chips = []
         gate.reset()

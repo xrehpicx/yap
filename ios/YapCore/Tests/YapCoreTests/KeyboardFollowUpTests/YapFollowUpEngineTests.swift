@@ -144,6 +144,36 @@ final class YapFollowUpEngineTests: XCTestCase {
         XCTAssertEqual(try texts(store, after: "The blue one"), ["In a medium"])
     }
 
+    /// An old habit counts for next to nothing by now, and one that was just taken back out for a lot:
+    /// together they come to less than nothing, though it was sent far more often than not.
+    func testAnOldHabitThatWasJustTakenBackOutKeepsItsPlace() throws {
+        let now = 800_000_000.0
+        let sent = try message("On my way"), next = try message("Bring the dog"), certain = try message("Need a lift?")
+        func pair(_ first: String, _ next: YapFollowUpMessage, uses: Int, rejects: Int = 0, daysAgo: Double) throws -> YapFollowUpPair {
+            YapFollowUpPair(
+                key: .init(first: try message(first).id, next: next.id), kind: .onMyWay, text: next.text,
+                uses: [uses, 0, 0, 0], rejects: rejects, lastUsed: now - daysAgo * 86_400
+            )
+        }
+        // Weights of about -1, exactly -4 (nothing at all is left of the old one), -5 and -40.
+        for (rejects, uses) in [(1, 20), (2, 20), (3, 20), (20, 100)] {
+            for daysAgo in [300.0, 1e7] {
+                let found = YapFollowUpEngine.followUps(
+                    to: sent, pairs: [
+                        try pair("omw", next, uses: uses, daysAgo: daysAgo),
+                        try pair("Heading over", next, uses: 0, rejects: rejects, daysAgo: 0),
+                        try pair("On my way", certain, uses: uses, daysAgo: 0)
+                    ], hour: 12, now: now
+                )
+                let what = "\(rejects) taken back, \(daysAgo) days"
+                XCTAssertEqual(found.prefix(2).map(\.text), ["Need a lift?", "Bring the dog"], what)
+                let score = try XCTUnwrap(found.first { $0.text == next.text }?.score, what)
+                XCTAssertTrue((2..<2.9).contains(score), "\(what): \(score)")
+                XCTAssertTrue(found.allSatisfy { $0.score.isFinite }, what)
+            }
+        }
+    }
+
     func testNothingThatMayBeASecretIsKeptOrAnswered() throws {
         for text in ["my password is hunter2", "The code is 482913", "write to sam@example.com", "https://example.com/a?b=c", "4242 4242 4242 4242"] {
             XCTAssertNil(YapFollowUpMessage(text), text)
@@ -258,6 +288,49 @@ final class YapFollowUpEngineTests: XCTestCase {
         store.isPrivacyLocked = true
         XCTAssertTrue(store.resetAllLearnedData())
         XCTAssertFalse(try String(contentsOf: file, encoding: .utf8).contains("medium"))
+    }
+
+    /// "Reset Keyboard Dictionary" while the file could not be written, and Privacy Lock on by the time
+    /// it can: what is on the disk goes all the same.
+    func testAResetThatCouldNotBeWrittenIsMadeUpForByTheNextFlush() throws {
+        for isLocked in [false, true] {
+            world.isUnlocked = true
+            let store = makeStore(saved: true)
+            store.fileLockTimeout = 0.05
+            // The file is from the reset of the last time round.
+            store.refresh()
+            for _ in 0..<2 { store.record(try message("In a medium"), after: try message("ok")) }
+            XCTAssertTrue(try store.flush())
+
+            try YapLearningFileLock.withLock(for: file, and: [], timeout: 2, setUpFolder: { _ in }) {
+                XCTAssertFalse(store.resetAllLearnedData(), "another process has the file")
+                XCTAssertThrowsError(try store.flush(), "and has it still")
+            }
+            XCTAssertTrue(try String(contentsOf: file, encoding: .utf8).contains("medium"))
+            if isLocked {
+                world.isUnlocked = false
+                store.isPrivacyLocked = true
+            }
+            XCTAssertTrue(try store.flush(), "with nothing else to save, locked: \(isLocked)")
+            XCTAssertFalse(try String(contentsOf: file, encoding: .utf8).contains("medium"), "locked: \(isLocked)")
+            XCTAssertFalse(try store.flush(), "once")
+        }
+    }
+
+    /// What was learned after the reset is not lost with it.
+    func testWhatIsLearnedAfterAResetThatWaitsIsKept() throws {
+        let store = makeStore(saved: true)
+        store.fileLockTimeout = 0.05
+        for _ in 0..<2 { store.record(try message("In a medium"), after: try message("ok")) }
+        try store.flush()
+        try YapLearningFileLock.withLock(for: file, and: [], timeout: 2, setUpFolder: { _ in }) {
+            XCTAssertFalse(store.resetAllLearnedData())
+        }
+        for _ in 0..<2 { store.record(try message("With a bow"), after: try message("ok")) }
+        XCTAssertTrue(try store.flush())
+        let saved = try String(contentsOf: file, encoding: .utf8)
+        XCTAssertTrue(saved.contains("With a bow"))
+        XCTAssertFalse(saved.contains("medium"))
     }
 
     func testADamagedOrLaterFile() throws {
