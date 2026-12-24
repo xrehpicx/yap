@@ -10,6 +10,10 @@ import Foundation
 //   2  what is in it is sealed once more, HPKE in its authenticated mode, from the lasting key of one
 //      device to that of the other, as pairing v2 proved them. The pairing's token does not open it
 //   3  a person says yes on both devices, with the same four digits in front of them
+//
+// One case needs no second yes (`Operation.automatic`): one of the two is somebody and the other is
+// nobody. Pairing them was the yes, with four digits compared on both, and nothing is replaced. 1 and 2
+// hold for it all the same. Two that are different people are never brought together by themselves.
 
 public enum YapperHandoff {
     public static let path = "/v1/sync/yapper-id"
@@ -35,6 +39,28 @@ public enum YapperHandoff {
         /// We are the same person already: here are my contacts, give me yours. The one thing that
         /// nobody is asked about, since it takes the seed that somebody has said yes to.
         case merge
+        /// Bring the two in step, with nobody asked. With an envelope: here is who I am, for a Mac that is
+        /// the same person or nobody. Without one: I am nobody, who are you? The Mac refuses when it is
+        /// somebody else (409) and when its owner deleted their ID there (410). Only for a Mac that has
+        /// answered `status` with a `Standing`: one from before this cannot read it.
+        case automatic = "auto"
+    }
+
+    /// What an iPhone that keeps the two in step says of itself, with `status`. Its public card, which the
+    /// Mac needs to tell its owner that the two are different people.
+    struct Phone: Codable, Equatable, Sendable {
+        /// Nil when it is nobody.
+        var card: YapperCard?
+    }
+
+    /// What the Mac says of itself to such an iPhone.
+    struct Standing: Codable, Equatable, Sendable {
+        /// `YapperVault.Standing.digest`: the same on both when there is nothing to bring over.
+        var digest: Data?
+        /// The ID that was here was deleted by its owner. It does not come back by itself.
+        var wasErased: Bool
+        /// The ID whose seed an earlier install left there. No other one is taken with nobody asked.
+        var forgottenID: String?
     }
 
     struct Envelope: Codable, Equatable, Sendable {
@@ -47,12 +73,16 @@ public enum YapperHandoff {
         /// New for every request. The four digits come from it.
         var nonce: Data
         var envelope: Envelope?
+        /// Nil from an iPhone from before `automatic`, and when somebody asks by hand.
+        var phone: Phone?
     }
 
     struct Answer: Codable, Equatable, Sendable {
         /// The Mac's own card, so that the iPhone can say whose ID it is.
         var card: YapperCard?
         var envelope: Envelope?
+        /// Nil from a Mac from before `automatic`.
+        var standing: Standing?
     }
 
     /// Bound into the envelope: which way it goes, between which two devices, and for which request.

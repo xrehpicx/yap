@@ -235,6 +235,8 @@ struct YapYapperHandoffView: View {
     @ObservedObject var yapper: YapperModel
     let macs: [YapPairedMac]
     let isLocked: YapYapperLock
+    /// The two are the same person now.
+    let onSettled: (YapPairedMac) -> Void
     @Environment(\.dismiss) private var dismiss
 
     private enum Step {
@@ -371,6 +373,8 @@ struct YapYapperHandoffView: View {
         task?.cancel()
         task = Task {
             let done: Void? = await yapper.attemptSlowly { _ in try await work(client, mac) }
+            // Also when the page was closed meanwhile: it was done.
+            if done != nil { onSettled(mac) }
             guard !Task.isCancelled else { return }
             step = done == nil ? .choosing : .done
         }

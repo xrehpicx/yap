@@ -891,6 +891,12 @@ final class YapSyncManagerPairingTests: XCTestCase {
         tokens.deleteToken(for: macID)
         let (manager, _) = launch()
         XCTAssertFalse(manager.isPaired)
+        // Whether the pairing could carry an ID, each time one is due.
+        var due: [Bool] = []
+        manager.onYapperIDDue = { [unowned manager] in
+            XCTAssertTrue(!due.isEmpty || !self.mac.requests.contains { $0.path == "/v1/sync" })
+            due.append(manager.pairedMacs.first.map { YapperHandoffClient.canHandOff(to: $0) && !$0.token.isEmpty } ?? false)
+        }
 
         for same in [false, true] {
             let pairing = Task { try await manager.pair(with: nearby, pin: "731904") }
@@ -912,6 +918,7 @@ final class YapSyncManagerPairingTests: XCTestCase {
             let id = try result.get()
             XCTAssertEqual(tokens.loadToken(for: id), token)
         }
+        XCTAssertEqual(due.first, true, "the ID does not wait for the sync")
         let kept = try XCTUnwrap(store.loadSyncState().primaryMac)
         XCTAssertTrue(kept.e2eeRequired)
         XCTAssertNotNil(kept.macE2EEPubKey)
@@ -930,6 +937,29 @@ final class YapSyncManagerPairingTests: XCTestCase {
             XCTAssertNotEqual(request.path, "/v1/pair")
             XCTAssertFalse(request.headers["Authorization"]?.hasPrefix("Bearer") == true, request.path)
         }
+    }
+
+    /// A Mac that was paired before pairings were encrypted from the start, paired once more: still the same
+    /// Mac, still the primary, and now one that an ID may go to, without opening anything else.
+    func testAnOldPairingMadeAgainCanCarryAnIDAtOnce() async throws {
+        let (manager, _) = launch()
+        let old = try XCTUnwrap(manager.pairedMacs.first)
+        XCTAssertFalse(YapperHandoffClient.canHandOff(to: old))
+        mac.grantMacName = "Mac Studio"
+        var due: [Bool] = []
+        manager.onYapperIDDue = { [unowned manager] in
+            due.append(manager.pairedMacs.first.map(YapperHandoffClient.canHandOff) ?? false)
+        }
+        let pairing = Task { try await manager.pair(with: self.endpoint, pin: "731904") }
+        await settle { manager.pairingMatchCode != nil }
+        XCTAssertEqual(due, [], "not before the numbers are the same")
+        manager.answerPairingMatch(true)
+        let id = try await pairing.value
+        XCTAssertEqual(id, macID)
+        XCTAssertEqual(manager.pairedMacs.map(\.id), [macID])
+        XCTAssertEqual(manager.primaryMac?.id, macID)
+        XCTAssertEqual(due.first, true)
+        XCTAssertFalse(due.contains(false))
     }
 
     // MARK: - Reach

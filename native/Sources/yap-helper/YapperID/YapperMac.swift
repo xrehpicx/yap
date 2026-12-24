@@ -12,6 +12,9 @@ import UniformTypeIdentifiers
 final class YapperDesk: ObservableObject {
     let model: YapperModel
     @Published private(set) var handoff: YapperHandoffQuestion?
+    /// The paired iPhones that keep in step with this Mac, as they last described themselves, by device.
+    /// Nothing is known of one until it has asked since Yap was opened, or since the lock was last on.
+    @Published private(set) var phones: [String: YapperPhone] = [:]
     /// The page is to open in People.
     @Published var wantsPage = false
 
@@ -27,9 +30,20 @@ final class YapperDesk: ObservableObject {
     private let isShut = PhoneSyncLiveFlag(true)
     private let approvals = PhoneSyncApprovals<YapperHandoffQuestion>()
     private var publicEnds: Timer?
+    private var afterBusy: Timer?
+    private let stamp = YapperStamp()
+    private let savedVault: @Sendable () -> Bool?
 
-    init(gate: PeoplePrivacyGate, vault: ((@escaping @Sendable () -> Bool) -> YapperVault)? = nil) {
+    /// - Parameter savedVault: whether the Ambient Vault is on in the settings as they are saved. Nil when
+    ///   that cannot be told, which counts as locked.
+    init(
+        gate: PeoplePrivacyGate, vault: ((@escaping @Sendable () -> Bool) -> YapperVault)? = nil,
+        savedVault: @escaping @Sendable () -> Bool? = {
+            TestDataGuard.isRunningUnderXCTest ? false : YapperDesk.isVaultOn(savedIn: Paths.config)
+        }
+    ) {
         self.gate = gate
+        self.savedVault = savedVault
         let isShut = isShut
         let locked: @Sendable () -> Bool = { isShut.isOn }
         // A test must never read or change who the user of this Mac is.
@@ -37,9 +51,15 @@ final class YapperDesk: ObservableObject {
             secrets: TestDataGuard.isRunningUnderXCTest ? YapperMemorySecrets() : YapperKeychain() as YapperSecretStoring,
             file: YapperFile(), kind: .mac, isLocked: locked))
         model.onChanged = { [weak self] in self?.presenceChanged() }
+        model.onEdited = { [weak self] in self?.ask() }
         approvals.onChange = { [weak self] in DispatchQueue.main.async { self?.questionChanged() } }
         gate.watch { [weak self] in self?.apply(isShut: $0) }
         apply(isShut: gate.isShut)
+    }
+
+    deinit {
+        afterBusy?.invalidate()
+        publicEnds?.invalidate()
     }
 
     private func apply(isShut shut: Bool) {
@@ -48,8 +68,37 @@ final class YapperDesk: ObservableObject {
             approvals.answer(false)
             // Now, and not when the main thread gets round to it: it says whose ID is asked about.
             handoff = nil
+            phones = [:]
+            // The iPhones are asked back when it opens.
+            afterBusy?.invalidate()
+            afterBusy = nil
         }
         model.setLocked(shut)
+        // One that asked meanwhile was sent away.
+        if !shut { ask() }
+    }
+
+    /// The vault as the settings file has it. Nil when that cannot be told: a file that cannot be read, that
+    /// says it twice, or that says anything but yes or no. Off when no settings were ever saved, or when they
+    /// are from before there was a vault: nobody switched it on.
+    static func isVaultOn(savedIn url: URL) -> Bool? {
+        struct Saved: Decodable {
+            let isOn: Bool
+            private enum CodingKeys: String, CodingKey { case ambientEncryptWithSecureEnclave }
+            init(from decoder: Decoder) throws {
+                let saved = try decoder.container(keyedBy: CodingKeys.self), key = CodingKeys.ambientEncryptWithSecureEnclave
+                // `null` is there, and says nothing.
+                isOn = saved.contains(key) ? try saved.decode(Bool.self, forKey: key) : false
+            }
+        }
+        let data: Data
+        do { data = try Data(contentsOf: url) } catch CocoaError.fileReadNoSuchFile {
+            // A link that leads nowhere is not the same as no settings.
+            var info = stat()
+            return lstat(url.path, &info) != 0 && errno == ENOENT ? false : nil
+        } catch { return nil }
+        guard StrictJSON.hasOneReading(data) else { return nil }
+        return try? JSONDecoder().decode(Saved.self, from: data).isOn
     }
 
     /// Reads who this Mac is, when it is anybody: the beacon has to know. Opens no Keychain otherwise.
@@ -59,7 +108,10 @@ final class YapperDesk: ObservableObject {
     }
 
     private func refresh() {
+        let before = model.snapshot
         model.reload()
+        // One iPhone brought it, and another may be paired. The first finds that there is nothing new.
+        if before.share != model.snapshot.share || before.book != model.snapshot.book { ask() }
         presenceChanged()
     }
 
@@ -69,8 +121,50 @@ final class YapperDesk: ObservableObject {
     var host: YapperHandoffHost {
         YapperHandoffHost(
             vault: model.vault, approve: { [approvals] in await approvals.ask($0) },
-            isBusy: { [weak self] in await MainActor.run { [weak self] in self?.isBusy() ?? true } },
-            onCompleted: { [weak self] in DispatchQueue.main.async { self?.refresh() } })
+            isBusy: { [weak self] in await MainActor.run { [weak self] in self?.isBusyForNow() ?? true } },
+            onCompleted: { [weak self] in DispatchQueue.main.async { self?.refresh() } },
+            isLockedOnDisk: { [savedVault, vaultSwitch = gate.vaultSwitch] in
+                guard let isOn = savedVault() else { return true }
+                // On in the file, and Yap has not heard of it. When it has, the gate says who may look.
+                return isOn && !vaultSwitch.isOn
+            },
+            onPhone: { [weak self] phone in DispatchQueue.main.async { self?.heard(from: phone) } },
+            stamp: { [stamp] in stamp.value })
+    }
+
+    private func heard(from phone: YapperPhone) {
+        guard !isShut.isOn, phones[phone.deviceID] != phone else { return }
+        phones[phone.deviceID] = phone
+    }
+
+    /// Has the paired iPhones ask, at once when Yap is open on one.
+    func ask() { stamp.next() }
+
+    /// Whoever was sent away because of it is told when it is over.
+    private func isBusyForNow() -> Bool {
+        guard isBusy() else { return false }
+        if afterBusy == nil, !isShut.isOn {
+            afterBusy = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] timer in
+                guard let self else { return timer.invalidate() }
+                guard !self.isBusy() else { return }
+                timer.invalidate()
+                self.afterBusy = nil
+                self.ask()
+            }
+        }
+        return true
+    }
+
+    /// The owner deleted their ID here, and wants the one of their iPhone after all.
+    func useThePhones() {
+        guard model.attempt({ try $0.takeBackErasure() }) != nil else { return }
+        ask()
+    }
+
+    /// A paired iPhone that is somebody else than this Mac.
+    func other(among devices: [PhoneSyncDevice]) -> YapperPhone? {
+        guard let mine = model.snapshot.card else { return nil }
+        return devices.lazy.compactMap { self.phones[$0.deviceId] }.first { $0.card.map { $0.identityKey != mine.identityKey } ?? false }
     }
 
     func answer(_ approved: Bool) {
@@ -138,6 +232,60 @@ final class YapperDesk: ObservableObject {
             }
         }
         onPresenceChanged()
+    }
+}
+
+/// A number that says "ask again" by being another one. It starts somewhere else each time Yap is opened.
+final class YapperStamp: @unchecked Sendable {
+    private let lock = NSLock()
+    private var number = Int(Date().timeIntervalSince1970)
+    var value: Int { lock.withLock { number } }
+    func next() { lock.withLock { number += 1 } }
+}
+
+/// What the page says about the paired iPhone while this Mac is nobody.
+enum YapperPhoneNote: Equatable {
+    /// Its pairing is from before Yap could hand an identity over it.
+    case pairAgain(String)
+    /// It has one, and it is on its way.
+    case coming(String)
+    /// It has not asked since Yap was opened.
+    case waiting(String)
+    case nobodyEither(String)
+    /// It was deleted here, so nothing comes by itself. Whether the iPhone has one that could: nil when it
+    /// has not said since Yap was opened.
+    case deleted(String, phoneHasOne: Bool?)
+    /// The seed of an earlier ID is still here, and the iPhone is somebody else.
+    case another(String)
+
+    /// Nil without a paired iPhone, or with iPhone Sync off.
+    static func of(
+        _ devices: [PhoneSyncDevice], isRunning: Bool, phones: [String: YapperPhone], snapshot: YapperSnapshot
+    ) -> Self? {
+        guard isRunning, !devices.isEmpty else { return nil }
+        let able = devices.filter(\.canCarryYapperID)
+        guard let device = able.first(where: { phones[$0.deviceId]?.card != nil })
+            ?? able.first(where: { phones[$0.deviceId] != nil }) ?? able.max(by: { ($0.lastSyncedAt ?? 0) < ($1.lastSyncedAt ?? 0) })
+        else { return .pairAgain(devices[0].deviceName) }
+        if snapshot.wasErased { return .deleted(device.deviceName, phoneHasOne: phones[device.deviceId].map { $0.card != nil }) }
+        guard let phone = phones[device.deviceId] else { return .waiting(device.deviceName) }
+        guard let card = phone.card else { return .nobodyEither(device.deviceName) }
+        if let kept = snapshot.forgottenID, kept != card.yapperID { return .another(device.deviceName) }
+        return .coming(device.deviceName)
+    }
+
+    var text: String {
+        switch self {
+        case .pairAgain(let name):
+            return "Pair \(name) again once, and your Yapper ID syncs by itself. This pairing is from before Yap could do that encrypted."
+        case .coming(let name): return "Syncing from \(name)…"
+        case .waiting(let name): return "Have one on \(name)? Open Yap there and it comes here by itself."
+        case .nobodyEither(let name): return "\(name) has none yet either. Make one here or there, and it’s on both."
+        case .deleted(let name, false): return "You deleted your ID on this Mac, and \(name) has none either."
+        case .deleted(let name, _): return "You deleted your ID on this Mac, so it doesn’t come back from \(name) by itself."
+        case .another(let name):
+            return "\(name) has another ID than the one this Mac still has. To use it here, open Settings → My Yapper ID → Use on My Mac there."
+        }
     }
 }
 

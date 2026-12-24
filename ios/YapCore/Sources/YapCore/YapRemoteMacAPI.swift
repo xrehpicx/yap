@@ -443,6 +443,8 @@ public struct YapRemoteMacPollResult: Equatable, Sendable {
     public var idleMacIDs: [UUID]
     /// Macs that did not give an answer, and why.
     public var failures: [UUID: YapComputeFailure]
+    /// `YapRemoteMacStatus.yapperStamp` of the Macs that just answered with one.
+    public var yapperStamps: [UUID: Int] = [:]
     /// The preference as it stands after this round: a dismissal is dropped once its
     /// session is over. Save it when `preferenceChanged`.
     public var preference: YapRemoteLiveMirrorPreference
@@ -636,6 +638,7 @@ public actor YapRemoteMacSessionPoller {
         let pruned = preference.prune(to: macs)
         var result = YapRemoteMacSessionSelector.select(observations, preference: preference)
         result.preferenceChanged = result.preferenceChanged || pruned
+        result.yapperStamps = answers.compactMapValues { try? $0.get().yapperStamp }
         return result
     }
 

@@ -16,7 +16,8 @@ final class YapYapperLock: @unchecked Sendable {
 
     init(store: YapSharedStore) { self.store = store }
 
-    var isLocked: Bool { lock.withLock { said } || store.loadPrivacyLockEnabled() }
+    /// The third also has it on when the saved copies do not agree, or cannot be read.
+    var isLocked: Bool { lock.withLock { said } || store.loadPrivacyLockEnabled() || store.isPrivacyLockOnOrUnknown }
     func say(_ locked: Bool) { lock.withLock { said = locked } }
 }
 
@@ -31,7 +32,37 @@ extension YapperModel {
     }
 }
 
+extension YapperAutoSync {
+    static func app(_ yapper: YapperModel, lock: YapYapperLock) -> YapperAutoSync {
+        YapperAutoSync(
+            model: yapper, client: YapperHandoffClient(vault: yapper.vault, isPrivacyLocked: { lock.isLocked }))
+    }
+}
+
 extension YapAppModel {
+    /// Every paired Mac, the primary first. One whose pairing cannot carry an ID is passed over there.
+    func setupYapperSync() {
+        yapperSync.isEnabled = { [weak self] in self?.settings.autoSyncEnabled ?? false }
+        yapperSync.isBusy = { [weak self] in
+            guard let self else { return true }
+            return self.isDictating || self.isPolishingDictation || self.activeMeeting != nil
+        }
+        yapperSync.macs = { [weak self] in
+            guard let sync = self?.sync else { return [] }
+            let macs = sync.pairedMacs.filter { !$0.token.isEmpty }
+            // The primary is held back while one of the two needs an update.
+            return macs.filter { $0.isPrimarySync && sync.peerUpdateRequirement == nil } + macs.filter { !$0.isPrimarySync }
+        }
+        sync.onYapperIDDue = { [weak self] in
+            guard let self else { return }
+            // Shut because the saved lock could not be read for a moment, which no switch will undo: asked again.
+            if self.yapper.isLocked, !self.settings.privacyLockEnabled { self.setYapperLocked(false) }
+            self.yapperSync.request(always: true)
+        }
+        sync.onYapperMacsUnpaired = { [weak self] in self?.yapperSync.forget($0) }
+        remoteMac.onYapperStamps = { [weak self] in self?.yapperSync.note(stamps: $0) }
+    }
+
     /// A `yap://id` or `https://yap.raj.how/id` link, or a `.yapper` file. Whether it was one of them.
     ///
     /// With Privacy Lock on it waits in memory, and the page says no more than that.
@@ -67,10 +98,12 @@ extension YapAppModel {
     /// The page and the lock change together. A card that waited is shown where it can be answered.
     func setYapperLocked(_ locked: Bool) {
         yapperLock.say(locked)
+        // What is saved counts as well: an unlock that could not be saved yet opens nothing.
+        let isShut = yapperLock.isLocked
         // Before the page lets go: nobody is written to or heard from while it does.
-        mesh?.setLocked(yapperLock.isLocked)
+        mesh?.setLocked(isShut)
         let wasHolding = yapper.isHolding
-        yapper.setLocked(locked)
+        yapper.setLocked(isShut)
         if wasHolding, !yapper.isLocked, !yapper.isHolding { openSettings(.yapperID) }
     }
 }

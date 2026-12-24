@@ -29,6 +29,9 @@ public final class YapperModel: ObservableObject, @unchecked Sendable {
     private let inbox: YapperInbox
     /// What is to be shown changed: the visibility, or whether there is an ID at all.
     public var onChanged: () -> Void = {}
+    /// The card, a contact or a team was changed here, by the person in front of it. The owner's other device
+    /// does not know yet.
+    public var onEdited: () -> Void = {}
 
     public init(vault: YapperVault) {
         self.vault = vault
@@ -72,13 +75,19 @@ public final class YapperModel: ObservableObject, @unchecked Sendable {
         _ = run { try vault.snapshot() }.map { if $0 != snapshot { snapshot = $0 } }
     }
 
+    private func reloadAfterChange() {
+        let before = snapshot
+        reload()
+        if before.share != snapshot.share || before.book != snapshot.book { onEdited() }
+    }
+
     /// Runs a change, reads again, and says so when it could not be made.
     @discardableResult
     public func attempt<T>(_ body: (YapperVault) throws -> T) -> T? {
         guard !isLocked else { return nil }
         problem = nil
         guard let value = run({ try body(vault) }) else { return nil }
-        reload()
+        reloadAfterChange()
         onChanged()
         return value
     }
@@ -97,7 +106,7 @@ public final class YapperModel: ObservableObject, @unchecked Sendable {
         let result = await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
         if Task.isCancelled, case .failure(let error) = result, error as? YapperVault.Failure != .locked { return nil }
         guard !isLocked, let value = run({ try result.get() }) else { return nil }
-        reload()
+        reloadAfterChange()
         onChanged()
         return value
     }
@@ -157,7 +166,7 @@ public final class YapperModel: ObservableObject, @unchecked Sendable {
         case .asks(let card, let trust, let namesakes): question = Question(card: card, trust: trust, namesakes: namesakes)
         case .done(let outcome):
             notice = Self.text(for: outcome)
-            reload()
+            reloadAfterChange()
         case .refused(let failure): problem = Self.text(for: failure)
         case .failed: problem = Self.text(for: YapperVault.Failure.unreadable)
         }
@@ -192,6 +201,7 @@ public final class YapperModel: ObservableObject, @unchecked Sendable {
         case is YapperRecovery.Failure: return "That isn’t a recovery kit."
         case YapperVault.Failure.unreadable: return "Your Yapper ID can’t be read right now. Nothing was changed."
         case YapperVault.Failure.noIdentity: return "Make your Yapper ID first."
+        case YapperVault.Failure.erased: return "You deleted your Yapper ID here, so it doesn’t come back by itself."
         default: return (error as? LocalizedError)?.errorDescription ?? "That couldn’t be saved. Try again."
         }
     }

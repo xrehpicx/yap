@@ -773,7 +773,9 @@ struct MacDiscoverySections: View {
                 }
             } else {
                 ForEach(sync.discovered) { mac in
-                    let isPaired = isAlreadyPaired(mac)
+                    let known = pairing(with: mac)
+                    // One from before pairings were encrypted from the start is worth making again.
+                    let isPaired = known.map(YapperHandoffClient.canHandOff) ?? false
                     Button {
                         connect(to: mac.endpoint)
                     } label: {
@@ -792,7 +794,7 @@ struct MacDiscoverySections: View {
                             }
                             .foregroundStyle(YapTheme.textPrimary)
                             Spacer()
-                            Text(isPaired ? "Paired" : "Pair")
+                            Text(isPaired ? "Paired" : known == nil ? "Pair" : "Pair Again")
                                 .fontWeight(isPaired ? .regular : .medium)
                                 .foregroundStyle(isPaired ? YapTheme.textSecondary : YapTheme.textPrimary)
                         }
@@ -842,8 +844,8 @@ struct MacDiscoverySections: View {
         }
     }
 
-    private func isAlreadyPaired(_ mac: YapDiscoveredMac) -> Bool {
-        sync.state.macs.contains { $0.bonjourServiceName?.caseInsensitiveCompare(mac.name) == .orderedSame }
+    private func pairing(with mac: YapDiscoveredMac) -> YapPairedMac? {
+        sync.state.macs.first { $0.bonjourServiceName?.caseInsensitiveCompare(mac.name) == .orderedSame }
     }
 
     private func connectManually() {
