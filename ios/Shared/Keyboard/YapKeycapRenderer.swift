@@ -110,6 +110,8 @@ final class YapKeycapRenderer {
         /// The size the face is really set at: a monospaced legend is a little smaller.
         let pointSize: CGFloat
         let lineHeight: CGFloat
+        /// `YapKeyboardSurfacePalette.legendDrop`.
+        let drop: CGFloat
     }
 
     private final class Slot {
@@ -246,7 +248,7 @@ final class YapKeycapRenderer {
 
     /// Draws every cap and symbol the deck can come to show before a key asks for one.
     /// On for a deck that is typed on. A swatch in the theme picker only ever shows what
-    /// it is first drawn with, and a page of sixteen has no use for the rest.
+    /// it is first drawn with, and a page of thirty-six has no use for the rest.
     var prewarms = true
     /// The caps of the palette that is up, all of them held by the sculptor.
     private(set) var warmedCaps: [YapKeycapImageSpec] = []
@@ -455,7 +457,8 @@ final class YapKeycapRenderer {
         if let existing = fontCache[key] { return existing }
         let uiFont = palette.legendFont(ofSize: pointSize, weight: weight)
         let entry = CachedFont(
-            uiFont: uiFont, ctFont: uiFont as CTFont, pointSize: uiFont.pointSize, lineHeight: ceil(uiFont.lineHeight)
+            uiFont: uiFont, ctFont: uiFont as CTFont, pointSize: uiFont.pointSize, lineHeight: ceil(uiFont.lineHeight),
+            drop: YapKeyboardSurfacePalette.legendDrop(of: uiFont)
         )
         fontCache[key] = entry
         return entry
@@ -492,12 +495,17 @@ final class YapKeycapRenderer {
     /// The image a cap of these two fills is drawn from, at rest and pressed. The one
     /// place a spec is made, so that what is warmed is exactly what a key asks for.
     static func capSpecs(
-        fill: UIColor, pressedFill: UIColor, palette: YapKeyboardSurfacePalette, displayScale: CGFloat
+        fill: UIColor, pressedFill: UIColor, palette: YapKeyboardSurfacePalette, displayScale: CGFloat,
+        stroke: UIColor? = nil, strokeWidth: CGFloat = 0
     ) -> (rest: YapKeycapImageSpec, pressed: YapKeycapImageSpec) {
         let rest = YapKeycapImageSpec(
             style: palette.surfaceStyle,
             fill: YapThemeColor(fill),
-            stroke: palette.keyStroke.map { YapThemeColor($0) },
+            stroke: (stroke ?? palette.keyStroke).map { YapThemeColor($0) },
+            strokeWidth: strokeWidth,
+            // With Increase Contrast on, the line is there to show where the key is.
+            strokesTopOnly: palette.surfaceStyle == .glassPane && stroke == nil && !palette.accessibility.increaseContrast,
+            plate: palette.theme.plate,
             cornerRadius: palette.cornerRadius,
             isPressed: false,
             onDarkTray: palette.theme.trayIsDark,
@@ -511,14 +519,18 @@ final class YapKeycapRenderer {
 
     /// Every keycap image `palette` can put on a key while the keyboard is up: each kind
     /// of cap at rest and pressed (letters, modifiers, Return as the accent and as a
-    /// plain key, Space, Delete, Shift while it is on or locked) and the microphone while
-    /// it is live. Kinds that share a color share an image. None for a flat theme.
+    /// plain key, Space, Delete, Shift while it is on or locked), the microphone while it is
+    /// live, and the function keys that have a cap of their own. Kinds that share a color share
+    /// an image. None for a flat theme.
     static func reachableCapSpecs(
         palette: YapKeyboardSurfacePalette, displayScale: CGFloat
     ) -> [YapKeycapImageSpec] {
         guard palette.surfaceStyle.isSculpted else { return [] }
+        // Return, Space and Delete are the only keys of their kind: with a cap of its own, the
+        // kind's is never seen.
+        let hidden = [YapFunctionKey.returnKey, .space, .delete].filter { palette.keycaps[$0] != nil }.map(\.role)
         var fills = YapKeycapRoleStyle.allCases.map { role -> (UIColor, UIColor) in
-            let finish = palette.finish(role)
+            let finish = palette.finish(hidden.contains(role) ? .alpha : role)
             return (finish.fill, finish.pressedFill)
         }
         fills.append((YapKeyboardVoiceAccent.fill, YapKeyboardVoiceAccent.pressedFill))
@@ -527,6 +539,16 @@ final class YapKeycapRenderer {
             let pair = capSpecs(fill: fill, pressedFill: pressedFill, palette: palette, displayScale: displayScale)
             for spec in [pair.rest, pair.pressed] where !specs.contains(spec) {
                 specs.append(spec)
+            }
+        }
+        for key in YapFunctionKey.allCases {
+            guard let own = palette.keycaps[key] else { continue }
+            for finish in [own.rest, own.active].compactMap({ $0 }) {
+                let pair = capSpecs(
+                    fill: finish.fill, pressedFill: finish.pressedFill, palette: palette, displayScale: displayScale,
+                    stroke: own.stroke, strokeWidth: own.strokeWidth
+                )
+                for spec in [pair.rest, pair.pressed] where !specs.contains(spec) { specs.append(spec) }
             }
         }
         return specs
@@ -632,6 +654,8 @@ final class YapKeycapRenderer {
         )
         let mic: YapMicKeyAppearance? = key.role == .mic ? state.voicePhase.micKey : nil
         let role = Self.roleStyle(for: key, isAction: isAction, isShiftOn: isShiftOn || (key.action == .control && state.isControlOn))
+        // A cap of the key's own: the theme's, or the one the user styled.
+        var own = YapFunctionKey(role: key.role, action: key.action).flatMap { palette.keycaps[$0] }
         var glyphColor: UIColor
         switch key.role {
         case .mic where mic?.isAccentFilled == true:
@@ -639,8 +663,9 @@ final class YapKeycapRenderer {
             slot.fill = YapKeyboardVoiceAccent.fill
             slot.pressedFill = YapKeyboardVoiceAccent.pressedFill
             glyphColor = YapKeyboardVoiceAccent.glyph
+            own = nil
         default:
-            let finish = palette.finish(role)
+            let finish = own.map { isShiftOn ? $0.active ?? $0.rest : $0.rest } ?? palette.finish(role)
             slot.fill = finish.fill
             slot.pressedFill = finish.pressedFill
             glyphColor = finish.label
@@ -656,7 +681,7 @@ final class YapKeycapRenderer {
         let cap = slot.cap
         let alignedFrame = frame.pixelAligned(toScale: state.displayScale)
         let sculpted = palette.surfaceStyle.isSculpted
-            ? sculptedCap(fill: slot.fill, pressedFill: slot.pressedFill, state: state)
+            ? sculptedCap(fill: slot.fill, pressedFill: slot.pressedFill, own: own, state: state)
             : nil
         if let sculpted {
             // One image, drawn once for every key of this kind, stretched by its middle.
@@ -722,11 +747,10 @@ final class YapKeycapRenderer {
                 slot.capAppliedColor = targetColor
                 cap.backgroundColor = targetColor.cgColor
             }
-            if let stroke = palette.keyStroke {
-                if !slot.capHasStroke {
-                    slot.capHasStroke = true
-                    cap.borderWidth = palette.keyStrokeWidth
-                }
+            if let stroke = own?.stroke ?? palette.keyStroke {
+                slot.capHasStroke = true
+                let width = own.map { $0.strokeWidth > 0 ? $0.strokeWidth : palette.keyStrokeWidth } ?? palette.keyStrokeWidth
+                if cap.borderWidth != width { cap.borderWidth = width }
                 if slot.capStrokeColor !== stroke && slot.capStrokeColor != stroke {
                     slot.capStrokeColor = stroke
                     cap.borderColor = stroke.cgColor
@@ -796,7 +820,8 @@ final class YapKeycapRenderer {
         // Blank whispers the symbols on its function keys, at no less than 3 to 1 on the
         // cap. A key that is saying something right now (Shift on, a named Return, the
         // live microphone) says it out loud.
-        if role == .modifier || role == .delete, mic?.isAccentFilled != true {
+        // One the user gave a color of its own is not whispered either.
+        if role == .modifier || role == .delete, mic?.isAccentFilled != true, own?.isCustom != true {
             opacity *= palette.functionLegendOpacity
         }
         let symbol = key.action.flatMap(YapKeycapTypography.symbolName(for:)) ?? YapKeycapTypography.symbolName(
@@ -892,7 +917,7 @@ final class YapKeycapRenderer {
         let cached = cachedFont(pointSize: style.pointSize, weight: resolvedWeight, palette: state.palette)
         let targetFrame = CGRect(
             x: frame.minX,
-            y: (frame.midY - cached.lineHeight / 2 + style.baselineOffset).rounded(toScale: state.displayScale),
+            y: (frame.midY - cached.lineHeight / 2 + cached.drop + style.baselineOffset).rounded(toScale: state.displayScale),
             width: frame.width,
             height: cached.lineHeight
         )
@@ -1029,10 +1054,11 @@ final class YapKeycapRenderer {
     /// The images for a cap of these two fills, from the sculptor's cache. Nil when one
     /// could not be drawn, and the key falls back to a flat fill.
     private func sculptedCap(
-        fill: UIColor, pressedFill: UIColor, state: YapKeycapRenderState
+        fill: UIColor, pressedFill: UIColor, own: YapKeyboardSurfacePalette.Keycap?, state: YapKeycapRenderState
     ) -> (rest: YapKeycapImage, pressed: YapKeycapImage)? {
         let specs = Self.capSpecs(
-            fill: fill, pressedFill: pressedFill, palette: state.palette, displayScale: state.displayScale
+            fill: fill, pressedFill: pressedFill, palette: state.palette, displayScale: state.displayScale,
+            stroke: own?.stroke, strokeWidth: own?.strokeWidth ?? 0
         )
         guard let rest = YapKeycapSculptor.shared.image(for: specs.rest),
               let pressed = YapKeycapSculptor.shared.image(for: specs.pressed) else { return nil }

@@ -694,7 +694,10 @@ final class YapKeyboardStudioHostedTests: XCTestCase {
         crafts.append(("everything", YapKeycapCraftConfig(
             legendFont: .rounded, subLegends: .always, caseBehavior: .smallCaps, rowSculpt: .cherry,
             artisans: YapArtisanKeys(return: .knurledBrass, space: .resin, mic: .shutterButton),
-            accents: YapEditionAccents(action: YapAccentTint(0xE5342B), delete: YapAccentTint(0x1F82F2)),
+            functionKeys: YapFunctionKeyCustomization([
+                .returnKey: YapFunctionKeyStyle(color: .custom(hex: 0xE5342B)),
+                .delete: YapFunctionKeyStyle(color: .custom(hex: 0x1F82F2))
+            ]),
             reactiveInk: .lampAfterglow, underglow: YapUnderglow(isEnabled: true), seams: YapSeamTuning(keyGap: 3, cornerRadius: 12),
             spacebar: YapEngravedSpacebar(mode: .customText, text: "yap"), callout: .nixie, patinaEnabled: true
         )))

@@ -28,7 +28,8 @@ final class YapMinimalTrailAndBlankCanvasTests: XCTestCase {
     func testTheShapesThatWereThereKeepTheirNamesAndLooks() throws {
         XCTAssertEqual(
             YapGlideTrailShape.allCases.map(\.rawValue),
-            ["ribbon", "ink", "laser", "bead", "spark", "hairline", "mist", "whisperDots", "keyWake", "graphite"]
+            ["ribbon", "ink", "laser", "bead", "spark", "hairline", "mist", "whisperDots", "keyWake", "graphite",
+             "nib", "stitch", "comet", "mercury", "neon", "pixel", "chalk", "pulse"]
         )
         XCTAssertEqual(YapGlideTrailShape.allCases.filter(\.isMinimal), quiet)
         // A style saved before there were physics is drawn as it always was.
@@ -37,7 +38,7 @@ final class YapMinimalTrailAndBlankCanvasTests: XCTestCase {
         XCTAssertEqual(style, YapGlideTrailStyle(shape: .ink, color: .ocean, width: .bold))
         XCTAssertEqual(style.renderedOpacity, 1)
         XCTAssertEqual(style.lifetime, YapGlideTrailGeometry.defaultLifetime)
-        for shape in YapGlideTrailShape.allCases where !shape.isMinimal {
+        for shape in [YapGlideTrailShape.ribbon, .ink, .laser, .bead, .spark] {
             for width in YapGlideTrailWidth.allCases {
                 XCTAssertEqual(YapGlideTrailStyle(shape: shape, width: width).headHalfWidth, width.headHalfWidth)
             }
@@ -278,5 +279,178 @@ final class YapMinimalTrailAndBlankCanvasTests: XCTestCase {
         XCTAssertNil(YapBlankCanvasWash.colors(from: snapshot("2026-12-21", palette), now: now))
         XCTAssertNil(YapBlankCanvasWash.colors(from: snapshot("2026-12-22", nil), now: now))
         XCTAssertNil(YapBlankCanvasWash.colors(from: nil, now: now))
+    }
+}
+
+/// The eight shapes and the eight colors that came with the twenty themes, and whose trail a
+/// keyboard draws: the theme's or the user's.
+final class YapGlideTrailSignatureTests: XCTestCase {
+    private let new: [YapGlideTrailShape] = [.nib, .stitch, .comet, .mercury, .neon, .pixel, .chalk, .pulse]
+
+    private func geometry(_ shape: YapGlideTrailShape, still: Bool = false, width: YapGlideTrailWidth = .medium) -> YapGlideTrailGeometry {
+        let geometry = YapGlideTrailGeometry(lifetime: 0.24)
+        geometry.reducesMotion = still
+        for index in 0..<30 {
+            let x = CGFloat(index) * 9
+            geometry.append(CGPoint(x: 20 + x, y: 90 + 34 * sin(x / 36)), at: Double(index) / 120)
+        }
+        geometry.update(style: YapGlideTrailStyle(shape: shape, width: width), now: 29.0 / 120)
+        return geometry
+    }
+
+    func testTheNewShapesAreLoudOnesWithWidthsOfTheirOwn() {
+        for shape in new {
+            XCTAssertNil(shape.opacityRange, shape.rawValue)
+            XCTAssertEqual(shape.edgeSoftness, 0, shape.rawValue)
+            XCTAssertEqual(shape.decayScale, 1, shape.rawValue)
+            let widths = YapGlideTrailWidth.allCases.map { YapGlideTrailStyle(shape: shape, width: $0).headHalfWidth }
+            XCTAssertEqual(widths, widths.sorted(), shape.rawValue)
+            XCTAssertEqual(Set(widths).count, 3, shape.rawValue)
+        }
+        XCTAssertEqual(Set(YapGlideTrailShape.allCases.map(\.title)).count, 18)
+        XCTAssertEqual(YapGlideTrailShape.allCases.filter { $0.coreKind == .highlight }, [.mercury, .neon])
+        XCTAssertEqual(YapGlideTrailShape.allCases.filter { $0.coreKind == .line }, [.laser])
+    }
+
+    func testPixelsLieOnAGridAndGoOutInFourSteps() throws {
+        for width in YapGlideTrailWidth.allCases {
+            let trail = geometry(.pixel, width: width)
+            let grid = 2 * YapGlideTrailStyle(shape: .pixel, width: width).headHalfWidth + 1
+            XCTAssertGreaterThan(trail.marks.count, 8)
+            for mark in trail.marks {
+                XCTAssertEqual(mark.start, mark.end)
+                for place in [mark.start.x / grid, mark.start.y / grid] {
+                    XCTAssertEqual(place, place.rounded(), accuracy: 1e-6)
+                }
+                XCTAssertTrue([0.125, 0.375, 0.625, 0.875].contains(mark.alpha), "\(mark.alpha)")
+                XCTAssertLessThan(mark.halfWidth * 2, grid, "a gap between squares")
+            }
+            XCTAssertEqual(try XCTUnwrap(trail.marks.last).alpha, 0.875, "whole under the finger")
+            for (a, b) in zip(trail.marks, trail.marks.dropFirst()) {
+                XCTAssertNotEqual(a.start, b.start, "one square to a cell")
+                XCTAssertLessThanOrEqual(a.alpha, b.alpha)
+            }
+        }
+    }
+
+    func testStitchesLieStillAndDoNotPulse() {
+        func alphas(_ shape: YapGlideTrailShape, after wait: TimeInterval) -> [CGFloat] {
+            let trail = geometry(shape)
+            // As if held for a while: what changes is the time and not the path.
+            trail.lifetime = 5
+            trail.update(style: YapGlideTrailStyle(shape: shape), now: 29.0 / 120 + wait)
+            return trail.marks.map(\.alpha)
+        }
+        // A spark's dashes brighten and dim between two frames; the age of a point only dims.
+        let (stitch, later) = (alphas(.stitch, after: 0), alphas(.stitch, after: 0.2))
+        XCTAssertGreaterThan(stitch.count, 4)
+        XCTAssertEqual(stitch.count, later.count)
+        for (now, then) in zip(stitch, later) { XCTAssertLessThanOrEqual(then, now) }
+        XCTAssertTrue(zip(alphas(.spark, after: 0), alphas(.spark, after: 0.2)).contains { $1 > $0 }, "the spark does pulse")
+        // Slanted across the path, and evenly apart.
+        for mark in geometry(.stitch).marks.dropLast() { XCTAssertNotEqual(mark.start, mark.end) }
+    }
+
+    func testAPulseTravelsTowardTheFingerUnlessMotionIsReduced() throws {
+        func line(_ still: Bool, _ now: TimeInterval) -> [CGPoint] {
+            let trail = geometry(.pulse, still: still)
+            trail.lifetime = 5
+            trail.update(style: YapGlideTrailStyle(shape: .pulse), now: now)
+            return trail.nodes.map(\.center)
+        }
+        // Two moments a whole number of nothing apart: only the wave is different.
+        func farthest(_ a: [CGPoint], _ b: [CGPoint]) -> CGFloat {
+            zip(a, b).map { hypot($0.x - $1.x, $0.y - $1.y) }.max() ?? 0
+        }
+        XCTAssertGreaterThan(farthest(line(false, 1.00), line(false, 1.16)), 2)
+        XCTAssertLessThan(farthest(line(true, 1.00), line(true, 1.16)), 1.5, "it settles as it ages, and does not run")
+        // The finger is on the line's end, whatever the wave does.
+        for now in stride(from: 1.0, to: 1.42, by: 0.05) {
+            let end = try XCTUnwrap(line(false, now).last)
+            XCTAssertEqual(end.x, 20 + 29 * 9, accuracy: 0.01)
+        }
+    }
+
+    func testTheLightOnMercuryAndInNeonIsInsideTheTrail() {
+        for shape in [YapGlideTrailShape.mercury, .neon] {
+            let trail = geometry(shape)
+            XCTAssertFalse(trail.core.isEmpty, shape.rawValue)
+            XCTAssertLessThanOrEqual(trail.core.count, trail.outline.count, shape.rawValue)
+            for point in trail.core { XCTAssertTrue(trail.bounds.contains(point), shape.rawValue) }
+            XCTAssertNotNil(shape.highlight(over: YapThemeColor(0x3366CC), onLightCaps: true))
+        }
+        XCTAssertNil(YapGlideTrailShape.ribbon.highlight(over: .black, onLightCaps: true))
+    }
+
+    func testANibIsBroadAcrossItsEdgeAndFineAlongIt() throws {
+        func width(_ dx: CGFloat, _ dy: CGFloat) throws -> CGFloat {
+            let geometry = YapGlideTrailGeometry()
+            for index in 0..<12 {
+                geometry.append(CGPoint(x: 200 + CGFloat(index) * dx * 6, y: 200 + CGFloat(index) * dy * 6), at: Double(index) / 120)
+            }
+            geometry.update(style: YapGlideTrailStyle(shape: .nib), now: 11.0 / 120)
+            return try XCTUnwrap(geometry.nodes.last).halfWidth
+        }
+        // The nib's edge is 40° up from level: along it a hair, and square to it all of it.
+        XCTAssertGreaterThan(try width(0.643, 0.766), 5 * (try width(0.766, -0.643)))
+    }
+
+    func testEveryNewColorIsStoredByNameAndFourteenAreListed() throws {
+        XCTAssertEqual(YapGlideTrailColor.presets.map(\.storageValue), [
+            "themeAccent", "monochrome", "ocean", "ember", "aurora", "prism",
+            "matcha", "goldLeaf", "vermilion", "sakura", "phosphor", "glacier", "ultraviolet", "paperInk"
+        ])
+        XCTAssertEqual(Set(YapGlideTrailColor.presets.map(\.title)).count, 14)
+        for color in YapGlideTrailColor.presets {
+            XCTAssertEqual(YapGlideTrailColor(storageValue: color.storageValue), color)
+        }
+        XCTAssertEqual(YapGlideTrailColor(storageValue: "plasma"), .themeAccent)
+    }
+
+    // MARK: Whose Trail
+
+    func testTheOlderThemesKeepTheRibbonAndEveryNewShapeIsAThemes() {
+        let signatures = YapKeyboardThemeID.allCases.map { YapKeyboardTheme.signatureTrail(for: $0) }
+        XCTAssertEqual(Set(signatures.prefix(16)), [.default])
+        XCTAssertEqual(Set(signatures.dropFirst(16).map(\.shape)).intersection(new), Set(new))
+        for signature in signatures { XCTAssertEqual(signature.physics.opacity, 1) }
+        XCTAssertEqual(
+            YapKeyboardTheme.signatureTrail(for: .chalkboard),
+            YapGlideTrailStyle(shape: .chalk, width: .bold, physics: YapGlideTrailPhysics(decaySeconds: 0.30, taper: 0.4))
+        )
+    }
+
+    func testAThemesTrailIsOnlyForSomeoneWhoNeverChoseOne() {
+        let ink = YapGlideTrailStyle(shape: .ink, width: .bold)
+        let theirs = YapKeyboardTheme.trail(chosen: ink, followsTheme: false, on: .pocketConsole, color: .themeAccent)
+        XCTAssertEqual(theirs.style, ink)
+        XCTAssertEqual(theirs.color, .themeAccent)
+        let followed = YapKeyboardTheme.trail(chosen: .default, followsTheme: true, on: .pocketConsole, color: .themeAccent)
+        XCTAssertEqual(followed.style, YapKeyboardTheme.signatureTrail(for: .pocketConsole))
+        XCTAssertEqual(followed.color, .phosphor)
+        // A color of the user's own stands on the theme's shape.
+        let mixed = YapKeyboardTheme.trail(chosen: .default, followsTheme: true, on: .pocketConsole, color: .ocean)
+        XCTAssertEqual(mixed.style.shape, .pixel)
+        XCTAssertEqual(mixed.color, .ocean)
+        // Nothing changes for anyone on a theme that was there before.
+        let old = YapKeyboardTheme.trail(chosen: .default, followsTheme: true, on: .nordicSlate, color: .themeAccent)
+        XCTAssertEqual(old.style, .default)
+        XCTAssertEqual(old.color, .themeAccent)
+    }
+
+    func testWhoeverChoseATrailBeforeThisKeepsIt() throws {
+        func read(_ text: String) throws -> YapKeyboardPowerPackPreferences {
+            try JSONDecoder().decode(YapKeyboardPowerPackPreferences.self, from: Data(text.utf8))
+        }
+        XCTAssertTrue(try read("{}").trailFollowsTheme)
+        XCTAssertTrue(YapKeyboardPowerPackPreferences.default.trailFollowsTheme)
+        XCTAssertTrue(try read(#"{"glideTrail":{"shape":"ribbon","color":"ocean","width":"medium"}}"#).trailFollowsTheme)
+        XCTAssertFalse(try read(#"{"glideTrail":{"shape":"ink"}}"#).trailFollowsTheme)
+        XCTAssertFalse(try read(#"{"glideTrail":{"shape":"ribbon","width":"bold"}}"#).trailFollowsTheme)
+        XCTAssertFalse(try read(#"{"glideTrail":{"physics":{"taper":0.9}}}"#).trailFollowsTheme)
+        // What is stored goes before what the trail looks like.
+        XCTAssertFalse(try read(#"{"trailFollowsTheme":false}"#).trailFollowsTheme)
+        let kept = YapKeyboardPowerPackPreferences(trailFollowsTheme: false)
+        XCTAssertEqual(try read(String(decoding: JSONEncoder().encode(kept), as: UTF8.self)), kept)
     }
 }

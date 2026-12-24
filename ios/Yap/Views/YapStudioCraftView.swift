@@ -149,6 +149,8 @@ private struct YapStudioCraftPage: View {
         case .sculptedBevel: what = "raised keys with sloped edges"
         case .pbtDish: what = "thick plastic keys with a hollow top and a front wall"
         case .hairline: what = "flat keys with a thin outline"
+        case .machinedMetal: what = "milled metal with a bright cut edge"
+        case .lacquerGloss: what = "a dome under deep gloss, with light on top"
         }
         return "The shape of every key: \(what)."
     }
@@ -271,14 +273,14 @@ private struct YapStudioCraftPage: View {
             artisan(.space)
             artisan(.mic)
 
-            accent("Action Key", \.action, now: variant.action.fill)
+            accent("Action Key", .returnKey)
                 .yapSettingRow("studio_accents")
-            accent("Space Bar", \.space, now: variant.space.fill)
-            accent("Delete Key", \.delete, now: variant.delete.fill)
+            accent("Space Bar", .space)
+            accent("Delete Key", .delete)
         } header: {
             Text("Artisans & Accents")
         } footer: {
-            Text("An artisan turns one key into brass, resin or a camera’s steel shutter button. An accent changes the color of one key and leaves the rest of the theme alone.")
+            Text("An artisan turns one key into brass, resin or a camera’s steel shutter button. An accent changes the color of one key and leaves the rest of the theme alone. All seven function keys can be styled under Theme.")
         }
     }
 
@@ -289,20 +291,21 @@ private struct YapStudioCraftPage: View {
         ), name: \.studioTitle)
     }
 
-    private func accent(
-        _ title: String, _ key: WritableKeyPath<YapEditionAccents, YapAccentTint?>, now: YapThemeColor
-    ) -> some View {
-        HStack {
+    /// One of the function keys, which are kept in one place and all listed under Theme.
+    private func accent(_ title: String, _ key: YapFunctionKey) -> some View {
+        let style = craft.functionKeys[key]
+        let now = variant.keycap(key, style: style, increaseContrast: false)?.fill ?? variant.finish(for: key).fill
+        return HStack {
             ColorPicker(title, selection: Binding(
                 get: { Color(uiColor: UIColor(now.opacity(1))) },
                 set: { picked in
                     guard let tint = YapAccentTint(picked) else { return }
-                    session.change(isContinuous: true) { $0.craft.accents[keyPath: key] = tint }
+                    session.change(isContinuous: true) { $0.craft.functionKeys[key].color = .custom(hex: tint.hex) }
                 }
             ), supportsOpacity: false)
-            if craft.accents[keyPath: key] != nil {
+            if !style.isMatchTheme {
                 Button {
-                    session.change { $0.craft.accents[keyPath: key] = nil }
+                    session.change { $0.craft.functionKeys.reset(key) }
                 } label: {
                     Image(systemName: "arrow.uturn.backward.circle.fill")
                         .foregroundStyle(.secondary)
@@ -468,9 +471,24 @@ private struct YapStudioCanvasPage: View {
 
     private var trailSection: some View {
         Section {
+            Button {
+                YapHaptics.light()
+                session.matchTrailToTheme()
+            } label: {
+                HStack {
+                    YapStudioLabel(title: "Match Theme", note: "Uses the shape and color made for \(look.theme.displayName)")
+                    Spacer()
+                    if matchesTheme {
+                        Image(systemName: "checkmark").foregroundStyle(YapTheme.accent)
+                    }
+                }
+            }
+            .accessibilityAddTraits(matchesTheme ? .isSelected : [])
+            .accessibilityIdentifier("studio_trail_match_theme")
+
             YapStudioStrip(
                 title: "Swipe Trail Style", note: "The ribbon that follows your finger when you swipe to type", options: Self.shapes,
-                selection: Binding(get: { session.trail.shape }, set: { shape in session.changeTrail { $0.shape = shape } }),
+                selection: Binding(get: { session.drawnTrail.shape }, set: { shape in session.changeTrail { $0.shape = shape } }),
                 tile: CGSize(width: 84, height: 56), name: \.title
             ) { shape in
                 YapStudioTrailTile(look: {
@@ -503,7 +521,8 @@ private struct YapStudioCanvasPage: View {
 
             SwipeTrailColorRow(
                 color: Binding(get: { model.keyboardPreferences.glideTrailColor }, set: { session.setTrailColor($0) }),
-                variant: YapKeyboardTheme.variant(look.theme, isDark: look.isDark), isGlideOn: model.keyboardPreferences.glideTyping
+                variant: YapKeyboardTheme.variant(look.theme, isDark: look.isDark), isGlideOn: model.keyboardPreferences.glideTyping,
+                themeColor: session.trailFollowsTheme ? YapKeyboardTheme.signatureTrail(for: look.theme).color : .themeAccent
             )
         } header: {
             Text("Swipe Trail")
@@ -515,9 +534,13 @@ private struct YapStudioCanvasPage: View {
     /// The quiet ones first.
     private static let shapes = YapGlideTrailShape.allCases.filter(\.isMinimal) + YapGlideTrailShape.allCases.filter { !$0.isMinimal }
 
+    private var matchesTheme: Bool {
+        session.trailFollowsTheme && model.keyboardPreferences.glideTrailColor == .themeAccent
+    }
+
     private var isSubtle: Bool {
-        session.trail.shape == YapGlideTrailStyle.subtle.shape && session.trail.physics == .subtle
-            && session.trail.width == YapGlideTrailStyle.subtle.width
+        let trail = session.drawnTrail, subtle = YapGlideTrailStyle.subtle
+        return trail.shape == subtle.shape && trail.physics == subtle.physics && trail.width == subtle.width
     }
 
     // MARK: Physics
@@ -525,7 +548,7 @@ private struct YapStudioCanvasPage: View {
     private var physicsSection: some View {
         Section {
             Picker("Trail Width", selection: Binding(
-                get: { session.trail.width }, set: { width in session.changeTrail { $0.width = width } }
+                get: { session.drawnTrail.width }, set: { width in session.changeTrail { $0.width = width } }
             )) {
                 ForEach(YapGlideTrailWidth.allCases) { Text($0.title).tag($0) }
             }
@@ -547,9 +570,9 @@ private struct YapStudioCanvasPage: View {
         text: (Double) -> String
     ) -> some View {
         YapStudioSlider(
-            title: title, note: note, value: text(session.trail.physics[keyPath: value]),
+            title: title, note: note, value: text(session.drawnTrail.physics[keyPath: value]),
             position: Binding(
-                get: { session.trail.physics[keyPath: value] },
+                get: { session.drawnTrail.physics[keyPath: value] },
                 set: { position in session.changeTrail(isContinuous: true) { $0.physics[keyPath: value] = position } }
             ),
             range: range, onEnd: session.flush

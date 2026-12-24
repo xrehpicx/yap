@@ -66,6 +66,19 @@ public struct YapKeycapTone: Equatable {
     public var label: Color
     /// A word on the cap, such as "space": quieter than the symbol where that still reads.
     public var caption: Color
+    /// A line round the cap, on a key the user styled as an outline, and its width.
+    public var stroke: Color?
+    public var strokeWidth: CGFloat = 0
+
+    /// One of the function keys in a cap of its own.
+    public init(_ cap: YapResolvedKeycap, increaseContrast: Bool) {
+        self.init(
+            YapKeycapFinish(fill: cap.fill, pressedFill: cap.pressedFill, legend: cap.legend),
+            increaseContrast: increaseContrast
+        )
+        stroke = cap.stroke.map { Color(uiColor: UIColor($0)) }
+        strokeWidth = CGFloat(cap.strokeWidth)
+    }
 
     /// - Parameter increaseContrast: the legend is black or white, whichever is further
     ///   from the cap, and the caption is as strong as the legend.
@@ -101,6 +114,9 @@ public struct YapKeyboardPalette {
     public var spaceTone: YapKeycapTone? = nil
     public var deleteTone: YapKeycapTone? = nil
     public var returnTone: YapKeycapTone? = nil
+    /// The microphone at rest, where the theme or the user set it apart. Live, it is Yap's
+    /// orange whatever this says.
+    public var micTone: YapKeycapTone? = nil
     public var divider: Color
     /// A QuickType candidate. A step quieter than a key's label, as the system's are.
     public var candidateLabel: Color
@@ -254,6 +270,27 @@ public struct YapKeyboardPalette {
     }
 }
 
+extension YapKeyboardPalette {
+    /// Puts the Studio's choices for single keys on the bar and the voice keyboard, as the
+    /// letter deck has them: the same colors, from the same place.
+    mutating func dress(in craft: YapKeycapCraftConfig, on variant: YapKeyboardThemeVariant, increaseContrast: Bool) {
+        // The glass themes take their caps from the system, so an accent goes on them here.
+        let accents = craft.accents
+        if accents.space != nil { spaceTone = YapKeycapTone(variant.space, increaseContrast: increaseContrast) }
+        if accents.delete != nil { deleteTone = YapKeycapTone(variant.delete, increaseContrast: increaseContrast) }
+        if accents.action != nil { returnTone = YapKeycapTone(variant.action, increaseContrast: increaseContrast) }
+        func tone(_ key: YapFunctionKey) -> YapKeycapTone? {
+            variant.keycap(key, style: craft.functionKeys[key], increaseContrast: increaseContrast)
+                .map { YapKeycapTone($0, increaseContrast: increaseContrast) }
+        }
+        if let space = tone(.space) { spaceTone = space }
+        if let delete = tone(.delete) { deleteTone = delete }
+        if let action = tone(.returnKey) { returnTone = action }
+        micTone = tone(.mic)
+        if let radius = craft.seams.cornerRadius { cornerRadius = CGFloat(radius) }
+    }
+}
+
 public struct YapKeyboardActions {
     /// Quick tap on the voice key: start or finish hands-free listening.
     public var onVoiceTap: () -> Void
@@ -378,8 +415,12 @@ struct YapKeycapShape: View {
     }
 
     var body: some View {
-        RoundedRectangle(cornerRadius: cornerRadius ?? palette.cornerRadius, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: cornerRadius ?? palette.cornerRadius, style: .continuous)
+        shape
             .fill(fill)
+            .overlay {
+                if let stroke = tone?.stroke { shape.strokeBorder(stroke, lineWidth: tone?.strokeWidth ?? 1) }
+            }
             .shadow(color: palette.keyShadow, radius: 0, x: 0, y: 1)
     }
 }
@@ -740,12 +781,7 @@ public struct YapKeyboardView: View {
             increaseContrast: colorSchemeContrast == .increased,
             translucent: sitsOnSystemGlass
         )
-        // The glass themes take their caps from the system, so an accent goes on them here.
-        let accents = customization.craft.accents, contrast = colorSchemeContrast == .increased
-        if accents.space != nil { palette.spaceTone = YapKeycapTone(variant.space, increaseContrast: contrast) }
-        if accents.delete != nil { palette.deleteTone = YapKeycapTone(variant.delete, increaseContrast: contrast) }
-        if accents.action != nil { palette.returnTone = YapKeycapTone(variant.action, increaseContrast: contrast) }
-        if let radius = customization.craft.seams.cornerRadius { palette.cornerRadius = CGFloat(radius) }
+        palette.dress(in: customization.craft, on: variant, increaseContrast: colorSchemeContrast == .increased)
         return palette
     }
 
@@ -1583,7 +1619,8 @@ public struct YapKeyboardView: View {
             .font(.system(size: 16, weight: .medium))
             .foregroundStyle(
                 mic.isAccentFilled ? Color.white
-                    : artisan != .none ? Color(uiColor: YapArtisanKeycap.legend(on: artisan)) : palette.functionKeyLabel
+                    : artisan != .none ? Color(uiColor: YapArtisanKeycap.legend(on: artisan))
+                    : palette.micTone?.label ?? palette.functionKeyLabel
             )
             .opacity(hidesGlyph ? 0 : mic.emphasis == .dimmed || isShutterClosed ? 0.4 : 1)
             .frame(width: size + 6, height: size)
@@ -1595,8 +1632,13 @@ public struct YapKeyboardView: View {
                     Image(decorative: image, scale: displayScale)
                 } else if cap == nil || mic.isAccentFilled && cap == .warmthLampRing {
                     Capsule().fill(
-                        mic.isAccentFilled ? YapTheme.accent : (isVoiceDown ? palette.functionKeyPressed : palette.functionKey)
+                        mic.isAccentFilled ? YapTheme.accent : (isVoiceDown
+                            ? palette.micTone?.pressedFill ?? palette.functionKeyPressed
+                            : palette.micTone?.fill ?? palette.functionKey)
                     )
+                    if !mic.isAccentFilled, let tone = palette.micTone, let line = tone.stroke {
+                        Capsule().strokeBorder(line, lineWidth: tone.strokeWidth)
+                    }
                 }
             }
             .background {

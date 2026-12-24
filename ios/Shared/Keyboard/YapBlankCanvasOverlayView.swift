@@ -324,6 +324,8 @@ public final class YapBlankCanvasOverlayView: UIView {
 final class YapKeyboardLookLoader {
     struct Choices: Equatable, Sendable {
         var trail = YapGlideTrailStyle.default
+        /// The trail is the theme's own, and `trail` is not drawn.
+        var trailFollowsTheme = true
         var canvas = YapBlankCanvasMode.clean
         /// Today's colors. Only read for the wash, and `nil` on a day without any.
         var wash: [YapThemeColor]?
@@ -379,7 +381,9 @@ final class YapKeyboardLookLoader {
         let asked = generation
         queue.async { [weak self] in
             var loaded = Choices()
-            loaded.trail = store.loadKeyboardPowerPackPreferences().glideTrail
+            let powerPack = store.loadKeyboardPowerPackPreferences()
+            loaded.trail = powerPack.glideTrail
+            loaded.trailFollowsTheme = powerPack.trailFollowsTheme
             loaded.canvas = store.loadBlankCanvasStyle().mode
             if loaded.canvas == .vibesWash {
                 loaded.wash = YapBlankCanvasWash.colors(from: store.loadVibesSnapshot())

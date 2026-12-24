@@ -25,6 +25,22 @@ public enum YapGlideTrailShape: String, CaseIterable, Codable, Identifiable, Sen
     case keyWake
     /// A matte pencil stroke, never quite the same width twice.
     case graphite
+    /// A broad pen held at 40°: thick across the nib, a hair along it.
+    case nib
+    /// Slanted thread, evenly spaced, that lies still.
+    case stitch
+    /// A round head, a tail that thins fast, and sparks that fall away from it.
+    case comet
+    /// Beads of liquid metal joined by necks, with a highlight.
+    case mercury
+    /// A glass tube of even width with a white-hot middle and a glow.
+    case neon
+    /// Squares on a grid, going out in four steps.
+    case pixel
+    /// A broad dry stroke with a ragged edge, and dust beside it.
+    case chalk
+    /// A thin line with a wave running along it toward the finger.
+    case pulse
 
     public var id: String { rawValue }
 
@@ -40,14 +56,66 @@ public enum YapGlideTrailShape: String, CaseIterable, Codable, Identifiable, Sen
         case .whisperDots: return "Whisper Dots"
         case .keyWake: return "Key Wake"
         case .graphite: return "Graphite"
+        case .nib: return "Nib"
+        case .stitch: return "Stitch"
+        case .comet: return "Comet"
+        case .mercury: return "Mercury"
+        case .neon: return "Neon"
+        case .pixel: return "Pixel"
+        case .chalk: return "Chalk"
+        case .pulse: return "Pulse"
         }
     }
 
     /// Drawn as one filled outline. The others are drawn mark by mark.
     public var isContinuous: Bool {
         switch self {
-        case .ribbon, .ink, .laser, .hairline, .mist, .keyWake, .graphite: return true
-        case .bead, .spark, .whisperDots: return false
+        case .ribbon, .ink, .laser, .hairline, .mist, .keyWake, .graphite, .nib, .comet, .mercury, .neon, .chalk, .pulse:
+            return true
+        case .bead, .spark, .whisperDots, .stitch, .pixel: return false
+        }
+    }
+
+    /// Dots, dashes or squares are drawn as well as an outline, or instead of one.
+    public var hasMarks: Bool {
+        switch self {
+        case .bead, .spark, .whisperDots, .stitch, .comet, .pixel, .chalk: return true
+        default: return false
+        }
+    }
+
+    /// What `YapGlideTrailGeometry.core` holds for a shape.
+    public enum CoreKind: Sendable {
+        case none
+        /// The crisp line that is drawn in place of the outline, whose glow is around it.
+        case line
+        /// Light laid over the outline.
+        case highlight
+    }
+
+    public var coreKind: CoreKind {
+        switch self {
+        case .laser: return .line
+        case .mercury, .neon: return .highlight
+        default: return .none
+        }
+    }
+
+    /// Its marks are squares.
+    public var marksAreSquare: Bool { self == .pixel }
+
+    /// Its marks go out one after the other, each in a few steps of strength.
+    public var fadesMarkByMark: Bool { self == .whisperDots || self == .pixel }
+
+    /// The light laid over a trail with a highlight: white on metal, and on a tube its own
+    /// color, white-hot. `nil` for a shape without one.
+    ///
+    /// - Parameter ink: the trail's color under the finger.
+    public func highlight(over ink: YapThemeColor, onLightCaps: Bool) -> YapThemeColor? {
+        switch self {
+        case .mercury: return YapThemeColor.white.opacity(onLightCaps ? 0.62 : 0.50)
+        case .neon: return ink.lightened(0.78).opacity(0.95)
+        default: return nil
         }
     }
 
@@ -59,7 +127,8 @@ public enum YapGlideTrailShape: String, CaseIterable, Codable, Identifiable, Sen
     /// the other shapes, which are drawn at the opacity they are given.
     public var opacityRange: ClosedRange<Double>? {
         switch self {
-        case .ribbon, .ink, .laser, .bead, .spark: return nil
+        case .ribbon, .ink, .laser, .bead, .spark, .nib, .stitch, .comet, .mercury, .neon, .pixel, .chalk, .pulse:
+            return nil
         case .hairline: return 0.32...0.45
         case .mist: return 0.14...0.22
         case .whisperDots: return 0.30...0.48
@@ -123,11 +192,30 @@ public enum YapGlideTrailColor: Hashable, Sendable {
     case aurora
     /// Pale colors that change along the path, as on a soap bubble.
     case prism
+    /// Deep leaf at the tail, whisked froth under the finger.
+    case matcha
+    /// Leaf that catches the light every 180 points.
+    case goldLeaf
+    /// One red, from dried lacquer to wet.
+    case vermilion
+    /// Deep blossom while the finger is slow, a pale petal when it is fast.
+    case sakura
+    /// A green tube: hot under the finger, afterglow behind.
+    case phosphor
+    /// Deep ice while the finger is slow, white when it is fast.
+    case glacier
+    /// Indigo while the finger is slow, a UV lilac when it is fast.
+    case ultraviolet
+    /// Iron-gall ink: blue-black where it is wet, sepia where it has dried.
+    case paperInk
     /// `0xRRGGBB`.
     case custom(hex: UInt32)
 
     /// The ones to list. `custom` is a color well beside them.
-    public static let presets: [YapGlideTrailColor] = [.themeAccent, .monochrome, .ocean, .ember, .aurora, .prism]
+    public static let presets: [YapGlideTrailColor] = [
+        .themeAccent, .monochrome, .ocean, .ember, .aurora, .prism,
+        .matcha, .goldLeaf, .vermilion, .sakura, .phosphor, .glacier, .ultraviolet, .paperInk
+    ]
 
     public var title: String {
         switch self {
@@ -137,6 +225,14 @@ public enum YapGlideTrailColor: Hashable, Sendable {
         case .ember: return "Ember"
         case .aurora: return "Aurora"
         case .prism: return "Prism"
+        case .matcha: return "Matcha"
+        case .goldLeaf: return "Gold Leaf"
+        case .vermilion: return "Vermilion"
+        case .sakura: return "Sakura"
+        case .phosphor: return "Phosphor"
+        case .glacier: return "Glacier"
+        case .ultraviolet: return "Ultraviolet"
+        case .paperInk: return "Paper Ink"
         case .custom: return "Custom"
         }
     }
@@ -155,9 +251,9 @@ public enum YapGlideTrailColor: Hashable, Sendable {
     public var variation: Variation {
         switch self {
         case .themeAccent, .monochrome, .custom: return .none
-        case .ocean, .ember: return .progress
-        case .aurora: return .speed
-        case .prism: return .distance
+        case .ocean, .ember, .matcha, .vermilion, .phosphor, .paperInk: return .progress
+        case .aurora, .sakura, .glacier, .ultraviolet: return .speed
+        case .prism, .goldLeaf: return .distance
         }
     }
 
@@ -175,6 +271,19 @@ public enum YapGlideTrailColor: Hashable, Sendable {
                 YapThemeColor(0x7FA8E8), YapThemeColor(0xB59AE6), YapThemeColor(0xE59AC0),
                 YapThemeColor(0xE8BE8A), YapThemeColor(0x8FD0B0), YapThemeColor(0x7FA8E8)
             ]
+        case .matcha: return [YapThemeColor(0x2F5D34), YapThemeColor(0x6FA04B), YapThemeColor(0xB9D27A)]
+        case .goldLeaf:
+            // Round it goes as well, from shade to shade.
+            return [
+                YapThemeColor(0x8A6A1E), YapThemeColor(0xD9B25C), YapThemeColor(0xF6E3A1), YapThemeColor(0xC89B3C),
+                YapThemeColor(0x8A6A1E)
+            ]
+        case .vermilion: return [YapThemeColor(0x7A1710), YapThemeColor(0xC4301C), YapThemeColor(0xF0553A)]
+        case .sakura: return [YapThemeColor(0xC2577A), YapThemeColor(0xF08CAE), YapThemeColor(0xF9D3DF)]
+        case .phosphor: return [YapThemeColor(0x0F5A2A), YapThemeColor(0x33D45B), YapThemeColor(0xB6FFC4)]
+        case .glacier: return [YapThemeColor(0x1C8FB5), YapThemeColor(0x7FD6EA), YapThemeColor(0xE6FAFF)]
+        case .ultraviolet: return [YapThemeColor(0x3A0CA3), YapThemeColor(0x7209B7), YapThemeColor(0xD0A6FF)]
+        case .paperInk: return [YapThemeColor(0x8A6238), YapThemeColor(0x4A3F5C), YapThemeColor(0x1C2B5E)]
         case .custom(let hex): return [YapThemeColor(hex & 0xFF_FFFF)]
         }
     }
@@ -199,6 +308,14 @@ extension YapGlideTrailColor: Codable {
         case .ember: return "ember"
         case .aurora: return "aurora"
         case .prism: return "prism"
+        case .matcha: return "matcha"
+        case .goldLeaf: return "goldLeaf"
+        case .vermilion: return "vermilion"
+        case .sakura: return "sakura"
+        case .phosphor: return "phosphor"
+        case .glacier: return "glacier"
+        case .ultraviolet: return "ultraviolet"
+        case .paperInk: return "paperInk"
         case .custom(let hex): return "#" + String(format: "%06X", hex & 0xFF_FFFF)
         }
     }
@@ -310,6 +427,14 @@ public struct YapGlideTrailStyle: Codable, Hashable, Sendable {
         case .whisperDots: return pick(1, 1.25, 1.5)
         case .keyWake: return pick(8, 9.5, 11)
         case .graphite: return pick(1, 1.4, 2)
+        case .nib: return pick(3.2, 4.6, 6.4)
+        case .stitch: return pick(0.9, 1.15, 1.5)
+        case .comet: return pick(3.4, 4.8, 6.6)
+        case .mercury: return pick(3.6, 5.2, 7)
+        case .neon: return pick(2.6, 3.6, 5)
+        case .pixel: return pick(2.5, 3.5, 4.5)
+        case .chalk: return pick(4.2, 5.6, 7.4)
+        case .pulse: return pick(0.9, 1.2, 1.6)
         }
     }
 
@@ -346,19 +471,10 @@ public struct YapGlideTrailPalette: Equatable, Sendable {
             let place = count > 1 ? Double(step) / Double(count - 1) * Double(stops.count - 1) : 0
             let lower = min(Int(place), stops.count - 1)
             let upper = min(lower + 1, stops.count - 1)
-            return Self.legible(stops[lower].mixed(with: stops[upper], place - Double(lower)), on: ground)
+            return YapKeycapInk.legible(
+                stops[lower].mixed(with: stops[upper], place - Double(lower)), on: ground, ratio: YapKeyboardLegibility.symbol
+            )
         }
-    }
-
-    private static func legible(_ color: YapThemeColor, on cap: YapThemeColor) -> YapThemeColor {
-        let away = YapThemeColor.strongest(on: cap)
-        var step = 0
-        var ink = color
-        while ink.contrast(against: cap) < YapKeyboardLegibility.symbol, step < 50 {
-            step += 1
-            ink = color.mixed(with: away, Double(step) / 50)
-        }
-        return ink
     }
 
     /// Which color of `ramp` a node has.
@@ -385,5 +501,62 @@ public struct YapGlideTrailPalette: Equatable, Sendable {
 
     public func color(for node: YapGlideTrailNode) -> YapThemeColor {
         ramp[index(for: node)]
+    }
+}
+
+// MARK: - A Theme's Own Trail
+
+public extension YapKeyboardTheme {
+    /// The trail that goes with `themeID`. The sixteen older themes have `.default`.
+    static func signatureTrail(for themeID: YapKeyboardThemeID) -> YapGlideTrailStyle {
+        func trail(
+            _ shape: YapGlideTrailShape, _ color: YapGlideTrailColor, _ width: YapGlideTrailWidth = .medium,
+            decay: Double = YapGlideTrailGeometry.defaultLifetime, taper: Double = 0.5
+        ) -> YapGlideTrailStyle {
+            YapGlideTrailStyle(
+                shape: shape, color: color, width: width, physics: YapGlideTrailPhysics(decaySeconds: decay, taper: taper)
+            )
+        }
+        switch themeID {
+        case .systemGlass, .glassBlank, .phantomGlass, .porcelainSculpt, .bramsOrange, .blank, .atelierBraun, .hhkbClassic,
+             .leicaNoctilux, .editorialPaper, .matchaBotanical, .nordicSlate, .kyotoClay, .draftsmanMono, .graphiteBrass,
+             .swissGrid:
+            return .default
+        case .fieldSynth: return trail(.pulse, .themeAccent, decay: 0.22)
+        case .drumMachine: return trail(.pixel, .ember, decay: 0.28)
+        case .cassetteBlue: return trail(.ribbon, .ocean)
+        case .instantFilm: return trail(.ribbon, .prism)
+        case .yellowBox: return trail(.comet, .ember, decay: 0.22, taper: 0.7)
+        case .pocketConsole: return trail(.pixel, .phosphor, decay: 0.28)
+        case .amberCRT: return trail(.neon, .themeAccent, .thin, decay: 0.20)
+        case .ePaper: return trail(.nib, .paperInk, .thin, decay: 0.26)
+        case .valentine: return trail(.spark, .vermilion)
+        case .seafoam: return trail(.ink, .themeAccent)
+        case .titanium: return trail(.mercury, .monochrome, decay: 0.24)
+        case .espressoLeather: return trail(.stitch, .themeAccent, decay: 0.30)
+        case .risoPrint: return trail(.chalk, .sakura, decay: 0.24)
+        case .urushi: return trail(.nib, .goldLeaf, decay: 0.26)
+        case .chalkboard: return trail(.chalk, .themeAccent, .bold, decay: 0.30, taper: 0.4)
+        case .bauhaus: return trail(.bead, .themeAccent)
+        case .smokedSapphire: return trail(.mercury, .ocean, decay: 0.24)
+        case .glacier: return trail(.comet, .glacier, decay: 0.22, taper: 0.7)
+        case .atomicViolet: return trail(.neon, .ultraviolet, decay: 0.20)
+        case .apothecary: return trail(.hairline, .goldLeaf)
+        }
+    }
+
+    /// The trail as it is drawn on `theme`: its shape, width and physics, and its color.
+    ///
+    /// - Parameters:
+    ///   - chosen: the user's own trail.
+    ///   - followsTheme: the user has never changed it, or has put it back.
+    ///   - color: "Swipe Trail Color". Its "Theme" means the theme's trail color, and any other
+    ///     pick stands on whatever shape is drawn.
+    static func trail(
+        chosen: YapGlideTrailStyle, followsTheme: Bool, on theme: YapKeyboardThemeID, color: YapGlideTrailColor
+    ) -> (style: YapGlideTrailStyle, color: YapGlideTrailColor) {
+        guard followsTheme else { return (chosen, color) }
+        let signature = signatureTrail(for: theme)
+        return (signature, color == .themeAccent ? signature.color : color)
     }
 }

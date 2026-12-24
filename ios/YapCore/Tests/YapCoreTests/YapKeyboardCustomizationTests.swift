@@ -1275,7 +1275,10 @@ final class YapKeyboardCustomizationTests: XCTestCase {
                 colorway: .blank, profile: .pbtDish, legendStyle: .graduatedBlank, legendFont: .condensedDIN,
                 subLegends: .onHold, caseBehavior: .smallCaps, rowSculpt: .cherry,
                 artisans: YapArtisanKeys(return: .resin, space: .knurledBrass, mic: .shutterButton),
-                accents: YapEditionAccents(action: YapAccentTint(0x00FF7F)), reactiveInk: .phosphorDecay,
+                functionKeys: YapFunctionKeyCustomization([
+                    .delete: YapFunctionKeyStyle(color: .swatch(.vermilion), finish: .outline),
+                    .returnKey: YapFunctionKeyStyle(color: .custom(hex: 0x00FF7F))
+                ]), reactiveInk: .phosphorDecay,
                 underglow: YapUnderglow(isEnabled: true, intensity: 0.3), seams: YapSeamTuning(keyGap: 2, cornerRadius: 4, frostTint: 0.5),
                 spacebar: YapEngravedSpacebar(mode: .customText, text: "yap"), callout: .nixie, suggestionDress: .underlines,
                 patinaEnabled: true, hapticHoming: true, glideTrailNodes: true),
@@ -1333,8 +1336,9 @@ final class YapKeyboardCustomizationTests: XCTestCase {
         XCTAssertFalse(read.autoCorrection)
         XCTAssertNil(studio.craft.profile)
         XCTAssertEqual(studio.craft.legendStyle, .sidePrint)
-        XCTAssertNil(studio.craft.accents.space)
-        XCTAssertEqual(studio.craft.accents.delete, YapAccentTint(0x112233))
+        XCTAssertTrue(studio.craft.functionKeys[.space].isMatchTheme)
+        XCTAssertEqual(studio.craft.functionKeys[.delete], YapFunctionKeyStyle(color: .custom(hex: 0x112233)))
+        XCTAssertEqual(studio.craft.accents, YapEditionAccents(), "an accent is one of the function keys now")
         XCTAssertNil(studio.craft.seams.keyGap)
         XCTAssertEqual(studio.craft.seams.cornerRadius, 14)
         XCTAssertEqual(studio.layout.alphaLayout, .qwerty)

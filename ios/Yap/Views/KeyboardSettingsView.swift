@@ -32,6 +32,8 @@ struct KeyboardSettingsView: View {
     @State private var isConfirmingSettingsReset = false
     /// The trail's shape and the canvas, in words: they are kept beside the preferences.
     @State private var canvasAndTrail = ""
+    /// The trail is the theme's own, and so is the color its "Theme" stands for.
+    @State private var trailFollowsTheme = true
 
     private var prefs: YapKeyboardPreferences {
         model.keyboardPreferences
@@ -64,8 +66,13 @@ struct KeyboardSettingsView: View {
         .animation(motion.curve(for: .haptics).map(Animation.init), value: prefs.hapticFeedbackEnabled)
         .onAppear {
             model.refreshKeyboardSetup()
-            let trail = model.store.loadKeyboardPowerPackPreferences().glideTrail.shape.title
-            canvasAndTrail = "\(model.store.blankCanvasMode.title) · \(trail)"
+            let powerPack = model.store.loadKeyboardPowerPackPreferences()
+            trailFollowsTheme = powerPack.trailFollowsTheme
+            let trail = YapKeyboardTheme.trail(
+                chosen: powerPack.glideTrail, followsTheme: powerPack.trailFollowsTheme, on: prefs.themeID,
+                color: prefs.glideTrailColor
+            )
+            canvasAndTrail = "\(model.store.blankCanvasMode.title) · \(trail.style.shape.title)"
         }
         .onChange(of: scenePhase) { _, phase in
             // Back from the Settings app: it may be set up now.
@@ -270,7 +277,8 @@ struct KeyboardSettingsView: View {
                 variant: YapKeyboardTheme.variant(
                     prefs.themeID, appearance: prefs.themeAppearance, fallbackIsDark: colorScheme == .dark
                 ),
-                isGlideOn: prefs.glideTyping
+                isGlideOn: prefs.glideTyping,
+                themeColor: trailFollowsTheme ? YapKeyboardTheme.signatureTrail(for: prefs.themeID).color : .themeAccent
             )
             .yapSettingRow("keyboard_pref_trail_color")
 
@@ -295,7 +303,7 @@ struct KeyboardSettingsView: View {
                 \.blendWithBottomDock, id: "blend_dock"
             )
         } footer: {
-            Text("A theme changes the color and shape of the keys. There are sixteen, each with a Light, a Dark and a feel of its own. \(themeAppearanceNote)")
+            Text("A theme changes the color and shape of the keys. There are thirty-six, each with a Light, a Dark and a feel of its own. \(themeAppearanceNote)")
         }
     }
 
@@ -607,6 +615,10 @@ struct SwipeTrailColorRow: View {
     @Binding var color: YapGlideTrailColor
     let variant: YapKeyboardThemeVariant
     let isGlideOn: Bool
+    /// What "Theme" is drawn in: the theme's trail has a color of its own while it is followed.
+    var themeColor = YapGlideTrailColor.themeAccent
+
+    private func drawn(_ color: YapGlideTrailColor) -> YapGlideTrailColor { color == .themeAccent ? themeColor : color }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -623,7 +635,7 @@ struct SwipeTrailColorRow: View {
                     YapSettingsBadge(systemImage: "scribble.variable")
                 }
                 Spacer(minLength: 8)
-                SwipeTrailPreview(color: color, variant: variant)
+                SwipeTrailPreview(color: drawn(color), variant: variant)
                     .frame(width: 104, height: 34)
             }
 
@@ -640,6 +652,7 @@ struct SwipeTrailColorRow: View {
                 .padding(.horizontal, 3)
                 .padding(.vertical, 3)
             }
+            .yapWithoutScrollEdgeEffect()
         }
         .padding(.vertical, 4)
         .accessibilityElement(children: .contain)
@@ -654,7 +667,7 @@ struct SwipeTrailColorRow: View {
         } label: {
             Circle()
                 .fill(LinearGradient(
-                    colors: SwipeTrailPreview.colors(of: preset, on: variant), startPoint: .leading, endPoint: .trailing
+                    colors: SwipeTrailPreview.colors(of: drawn(preset), on: variant), startPoint: .leading, endPoint: .trailing
                 ))
                 .frame(width: 28, height: 28)
                 .overlay(Circle().strokeBorder(Color(uiColor: .separator), lineWidth: 0.5))
@@ -674,7 +687,7 @@ struct SwipeTrailColorRow: View {
     /// The color well: what is chosen now, and any color picked in it as a custom one.
     private var customColor: Binding<Color> {
         Binding(
-            get: { SwipeTrailPreview.colors(of: color, on: variant).last ?? .orange },
+            get: { SwipeTrailPreview.colors(of: drawn(color), on: variant).last ?? .orange },
             set: { picked in
                 var red: CGFloat = 0, green: CGFloat = 0, blue: CGFloat = 0
                 guard UIColor(picked).getRed(&red, green: &green, blue: &blue, alpha: nil) else { return }
@@ -686,10 +699,12 @@ struct SwipeTrailColorRow: View {
 }
 
 /// A stroke of the trail over the theme's own letter caps, in the colors the keyboard draws
-/// it in: thin where the swipe began and broad under the finger.
+/// it in: thin where the swipe began and broad under the finger, or in a shape of its own.
 struct SwipeTrailPreview: View {
     let color: YapGlideTrailColor
     let variant: YapKeyboardThemeVariant
+    /// The trail's shape, width and taper. `nil` is only about the color.
+    var style: YapGlideTrailStyle?
 
     static func colors(of color: YapGlideTrailColor, on variant: YapKeyboardThemeVariant) -> [Color] {
         let accent = variant.glideTrail(increaseContrast: false)
@@ -711,6 +726,21 @@ struct SwipeTrailPreview: View {
                     x: gap + CGFloat(key) * (width + gap), y: gap, width: width, height: size.height - 2 * gap
                 )
                 context.fill(Path(roundedRect: frame, cornerRadius: 6, style: .continuous), with: .color(cap))
+            }
+            if let style {
+                // Smaller than on the keys, and all of it: chalk's grain and mercury's beads need a
+                // longer path than fits here at their real size.
+                let scale: CGFloat = 0.6
+                context.scaleBy(x: scale, y: scale)
+                YapTrailPainter.draw(
+                    YapTrailPainter.sample(style, in: CGSize(width: size.width / scale, height: size.height / scale)), style: style,
+                    palette: YapGlideTrailPalette(
+                        color: color, accent: variant.glideTrail(increaseContrast: false),
+                        cap: variant.legendBackdrop(.alpha, increaseContrast: false), isDark: variant.isDark
+                    ),
+                    onLightCaps: variant.alpha.fill.luminance > 0.4, in: &context
+                ) { Color(uiColor: UIColor($0)) }
+                return
             }
             let steps = 160
             func point(_ step: Int) -> CGPoint {

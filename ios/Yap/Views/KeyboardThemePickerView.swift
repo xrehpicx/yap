@@ -6,9 +6,11 @@ import YapCore
 ///
 ///   Preview       the keys themselves, at their real size, to press
 ///   Canvas        what the open space shows, under a theme that prints no letters
+///   Keys          the seven function keys: tap one to give it a color and a finish of its own
 ///   Appearance    Auto, Light or Dark: follow the field, or hold the theme to one
-///   Haptics       whether the keys feel like the theme, and the way to change how they feel
-///   Themes        all of them, two to a row, each drawn as its own keycaps, with its feel
+///   Feel          whether the keys feel like the theme, and whether the swipe trail is its own
+///   Collections   which themes are listed: all of them, or one of five groups
+///   Themes        two to a row, by collection, each drawn as its own keycaps
 ///
 /// Nothing here is a picture of a keyboard. The preview and every swatch are drawn by the
 /// keyboard's own `YapKeycapRenderer` from its own `YapKeyboardSurfacePalette`, so a theme
@@ -20,7 +22,15 @@ import YapCore
 struct KeyboardThemePickerView: View {
     @EnvironmentObject private var model: YapAppModel
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var canvas = YapBlankCanvasMode.clean
+    /// The function key that is being styled. `nil` while the editor is closed.
+    @State private var styledKey: YapFunctionKey?
+    /// The themes that are listed. `nil` is all of them, which is how the page always opens.
+    @State private var collection: YapKeyboardThemeCollection?
+    /// The trail and whose it is: kept beside the preferences.
+    @State private var trail = YapGlideTrailStyle.default
+    @State private var trailFollowsTheme = true
     @StateObject private var bench = KeyboardHapticBench()
 
     private var prefs: YapKeyboardPreferences {
@@ -32,10 +42,27 @@ struct KeyboardThemePickerView: View {
         prefs.themeAppearance.isDark(field: .default, fallbackIsDark: colorScheme == .dark)
     }
 
-    private let columns = [
+    private static let twoColumns = [
         GridItem(.flexible(), spacing: 12),
         GridItem(.flexible(), spacing: 12)
     ]
+    /// Two cards to a row, and one where the type is too large for a name on half a screen.
+    private var columns: [GridItem] {
+        isLargeType ? [GridItem(.flexible())] : Self.twoColumns
+    }
+
+    private var isLargeType: Bool { dynamicTypeSize.isAccessibilitySize }
+
+    /// Side by side, or under one another where the type is too large for that.
+    private func line<Content: View>(
+        spacing: CGFloat, alignment: VerticalAlignment = .center, @ViewBuilder _ content: () -> Content
+    ) -> some View {
+        let layout = isLargeType
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: spacing))
+            : AnyLayout(HStackLayout(alignment: alignment, spacing: spacing))
+        return layout { content() }
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
 
     var body: some View {
         ScrollView {
@@ -44,14 +71,17 @@ struct KeyboardThemePickerView: View {
                 if YapKeyboardTheme.variant(prefs.themeID, isDark: showsDark).hidesLetterLegends {
                     canvasPicker
                 }
-                appearancePicker
-                hapticsCard
-                LazyVGrid(columns: columns, spacing: 12) {
-                    ForEach(YapKeyboardThemeID.allCases) { theme in
-                        card(theme)
-                    }
+                KeyboardFunctionKeysCard(
+                    variant: YapKeyboardTheme.variant(prefs.themeID, isDark: showsDark),
+                    keys: prefs.customization.craft.functionKeys, selected: $styledKey
+                ) { change in
+                    model.updateKeyboardPreferences { change(&$0.customization.craft.functionKeys) }
                 }
-                Text("Tap a theme to use it right away. It colors both Native Keyboard and Voice-Only. Auto follows Light and Dark with the app you are typing in; Light and Dark keep the theme there. Glass Blank, Phantom and Blank print no letters, for typing by touch; 123 still shows every number and symbol.")
+                appearancePicker
+                feelCard
+                collectionPills
+                themes
+                Text("Tap a theme to use it right away. It colors both Native Keyboard and Voice-Only. Auto follows Light and Dark with the app you are typing in; Light and Dark keep the theme there. Glass Blank, Phantom and Blank print no letters, for typing by touch; 123 still shows every number and symbol. On an iPhone without a Home button, Globe and the microphone under the keyboard are the system’s and keep its look.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -67,6 +97,7 @@ struct KeyboardThemePickerView: View {
         .toolbar(.hidden, for: .tabBar)
         .onAppear {
             canvas = model.store.blankCanvasMode
+            readTrail()
             bench.show(prefs.haptics, in: prefs, strength: model.settingsState.hapticStrength)
         }
         .onDisappear { bench.feedback.rest() }
@@ -102,6 +133,7 @@ struct KeyboardThemePickerView: View {
                     feedback.settings = .felt(prefs)
                     if isDown { feedback.keyDown(kind) } else { feedback.keyReleased(kind) }
                 }
+                .styling(prefs.customization.craft.functionKeys, selected: styledKey) { key in styledKey = key }
                 .frame(height: KeyboardThemeDeckView.keyboardHeight)
                 .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                 .overlay {
@@ -112,7 +144,7 @@ struct KeyboardThemePickerView: View {
                 .accessibilityLabel("\(prefs.themeID.displayName) keyboard preview, \(showsDark ? "dark" : "light")")
                 .accessibilityIdentifier("keyboard_theme_preview")
 
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
+            line(spacing: 8, alignment: .firstTextBaseline) {
                 Text(prefs.themeID.displayName)
                     .font(.headline)
                     .foregroundStyle(YapTheme.textPrimary)
@@ -122,11 +154,11 @@ struct KeyboardThemePickerView: View {
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2)
                     .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
-                Spacer(minLength: 0)
+                if !isLargeType { Spacer(minLength: 0) }
                 Text(prefs.themeID.summary)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    .lineLimit(isLargeType ? nil : 1)
                     .minimumScaleFactor(0.8)
             }
             .padding(.horizontal, 4)
@@ -147,10 +179,69 @@ struct KeyboardThemePickerView: View {
         .accessibilityIdentifier("keyboard_theme_appearance")
     }
 
-    // MARK: - Haptics
+    // MARK: - Feel
+
+    /// What a theme brings along beside its looks: its haptics and its swipe trail.
+    private var feelCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            hapticsPart
+            Divider()
+            trailPart
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(YapTheme.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+
+    private func readTrail() {
+        let powerPack = model.store.loadKeyboardPowerPackPreferences()
+        trail = powerPack.glideTrail
+        trailFollowsTheme = powerPack.trailFollowsTheme
+    }
+
+    /// The trail as the keyboard draws it, and whose it is.
+    private var trailPart: some View {
+        let drawn = YapKeyboardTheme.trail(
+            chosen: trail, followsTheme: trailFollowsTheme, on: prefs.themeID, color: prefs.glideTrailColor
+        )
+        return VStack(alignment: .leading, spacing: 10) {
+            line(spacing: 10) {
+                Text(trailFollowsTheme
+                    ? "Swipe trail: \(drawn.style.shape.title) · \(drawn.color.title)"
+                    : "Your own swipe trail: \(drawn.style.shape.title)")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(YapTheme.textPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if !isLargeType { Spacer(minLength: 0) }
+                SwipeTrailPreview(
+                    color: drawn.color, variant: YapKeyboardTheme.variant(prefs.themeID, isDark: showsDark), style: drawn.style
+                )
+                .frame(width: 116, height: 38)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("keyboard_theme_trail")
+            HStack(spacing: 8) {
+                NavigationLink("Customize Trail") { YapStudioCanvasView() }
+                    .accessibilityIdentifier("keyboard_theme_customize_trail")
+                if !trailFollowsTheme {
+                    Button("Match Theme") {
+                        guard (try? model.store.updateKeyboardPowerPackPreferences {
+                            $0.glideTrail = .default
+                            $0.trailFollowsTheme = true
+                        }) != nil else { return }
+                        model.updateKeyboardPreferences { $0.glideTrailColor = .themeAccent }
+                        readTrail()
+                    }
+                    .accessibilityIdentifier("keyboard_theme_match_trail")
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+    }
 
     /// Whether a theme brings its feel along, and the way to Keyboard Haptics.
-    private var hapticsCard: some View {
+    private var hapticsPart: some View {
         let matches = prefs.haptics.followTheme
         let isOn = prefs.hapticFeedbackEnabled
         return VStack(alignment: .leading, spacing: 10) {
@@ -187,12 +278,74 @@ struct KeyboardThemePickerView: View {
             .buttonStyle(.bordered)
             .controlSize(.small)
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(YapTheme.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+
+    // MARK: - Collections
+
+    /// All, and the five groups. A choice of what to look at, and not a setting: it is not saved.
+    private var collectionPills: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                pill("All", nil)
+                ForEach(YapKeyboardThemeCollection.allCases) { pill($0.title, $0) }
+            }
+            .padding(.vertical, 1)
+        }
+        .scrollClipDisabled()
+        .yapWithoutScrollEdgeEffect()
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Theme collections")
+    }
+
+    private func pill(_ title: String, _ shown: YapKeyboardThemeCollection?) -> some View {
+        let isOn = collection == shown
+        return Button {
+            guard !isOn else { return }
+            YapHaptics.light()
+            collection = shown
+        } label: {
+            Text(title)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(isOn ? YapTheme.background : YapTheme.textPrimary)
+                .padding(.horizontal, 14)
+                .frame(minHeight: 34)
+                .background(isOn ? YapTheme.textPrimary : YapTheme.surface, in: Capsule())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isOn ? [.isButton, .isSelected] : .isButton)
+        .accessibilityIdentifier("keyboard_theme_collection_\(shown?.rawValue ?? "all")")
     }
 
     // MARK: - Themes
+
+    private var themes: some View {
+        LazyVGrid(columns: columns, spacing: 12) {
+            if let collection {
+                ForEach(collection.themes) { theme in card(theme) }
+            } else {
+                ForEach(YapKeyboardThemeCollection.allCases) { collection in
+                    Section {
+                        ForEach(collection.themes) { theme in card(theme) }
+                    } header: {
+                        line(spacing: 8, alignment: .firstTextBaseline) {
+                            Text(collection.title)
+                                .font(.headline)
+                                .foregroundStyle(YapTheme.textPrimary)
+                            Text(collection.caption)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 4)
+                        .padding(.top, collection == .glass ? 0 : 10)
+                        .accessibilityElement(children: .combine)
+                        .accessibilityAddTraits(.isHeader)
+                    }
+                }
+            }
+        }
+    }
 
     private func card(_ theme: YapKeyboardThemeID) -> some View {
         let isOn = prefs.themeID == theme
@@ -218,7 +371,7 @@ struct KeyboardThemePickerView: View {
                         Text(theme.displayName)
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(YapTheme.textPrimary)
-                            .lineLimit(1)
+                            .lineLimit(isLargeType ? nil : 1)
                             .minimumScaleFactor(0.85)
                         Spacer(minLength: 0)
                         Image(systemName: isOn ? "checkmark.circle.fill" : "circle")
@@ -230,15 +383,8 @@ struct KeyboardThemePickerView: View {
                     Text(theme.summary)
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        .lineLimit(isLargeType ? nil : 1)
                         .minimumScaleFactor(0.85)
-                    Text("\(Image(systemName: "hand.tap")) \(texture)")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        // Two lines for all, so the cards beside each other are as tall.
-                        .lineLimit(2, reservesSpace: true)
-                        .minimumScaleFactor(0.85)
-                        .padding(.top, 2)
                 }
                 .padding(.horizontal, 3)
             }
@@ -256,6 +402,335 @@ struct KeyboardThemePickerView: View {
         .accessibilityValue("Haptics: \(texture)")
         .accessibilityAddTraits(isOn ? [.isButton, .isSelected] : .isButton)
         .accessibilityIdentifier("keyboard_theme_\(theme.rawValue)")
+    }
+}
+
+// MARK: - The Function Keys
+
+/// How a function key looks away from the keyboard: a small keycap in Settings.
+struct KeyboardKeycapLook: Equatable {
+    var fill: YapThemeColor
+    var legend: YapThemeColor
+    var stroke: YapThemeColor?
+    var strokeWidth = 1.0
+
+    /// `key` as the keyboard draws it on `variant`.
+    init(_ key: YapFunctionKey, style: YapFunctionKeyStyle, on variant: YapKeyboardThemeVariant, increaseContrast: Bool) {
+        if let own = variant.keycap(key, style: style, increaseContrast: increaseContrast) {
+            (fill, legend, stroke, strokeWidth) = (own.fill, own.legend, own.stroke, own.strokeWidth)
+        } else {
+            // A plain Return is one more function key where the theme does not accent it.
+            let plain = key == .returnKey && !variant.accentsPlainReturn
+            let cap = plain ? variant.modifier : variant.finish(for: key)
+            (fill, legend) = (cap.fill, cap.legend(increaseContrast: increaseContrast))
+        }
+    }
+}
+
+struct KeyboardKeycapChip: View {
+    let key: YapFunctionKey
+    let look: KeyboardKeycapLook
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        Group {
+            if let symbol = key.symbolName {
+                Image(systemName: symbol).font(.system(size: 14, weight: .medium))
+            } else {
+                Text(key.title).font(.system(size: 13, weight: .medium))
+            }
+        }
+        .foregroundStyle(Color(uiColor: UIColor(look.legend)))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(uiColor: UIColor(look.fill)), in: shape)
+        .overlay {
+            // A pale cap on a pale card still has an edge.
+            shape.strokeBorder(Color(uiColor: .separator).opacity(0.7), lineWidth: 0.5)
+            if let stroke = look.stroke {
+                shape.strokeBorder(Color(uiColor: UIColor(stroke)), lineWidth: look.strokeWidth)
+            }
+        }
+    }
+}
+
+/// The seven function keys, and under them, while one is chosen, what it is made of: a color,
+/// another theme's key, a finish. Closed until a key is tapped. Every pick is saved at once and
+/// is on the preview above in the same pass.
+private struct KeyboardFunctionKeysCard: View {
+    let variant: YapKeyboardThemeVariant
+    let keys: YapFunctionKeyCustomization
+    @Binding var selected: YapFunctionKey?
+    let change: ((inout YapFunctionKeyCustomization) -> Void) -> Void
+
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    private var increaseContrast: Bool { contrast == .increased }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if dynamicTypeSize.isAccessibilitySize {
+                chips
+                if !keys.isDefault { resetAll }
+            } else {
+                HStack(spacing: 10) {
+                    chips
+                    if !keys.isDefault { resetAll }
+                }
+            }
+            if let selected {
+                editor(selected)
+            } else {
+                Text(note)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(YapTheme.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("keyboard_theme_keys")
+    }
+
+    private var note: String {
+        let names = keys.customizedKeys.map(\.title)
+        guard !names.isEmpty else { return "Tap a key to give it a color of its own." }
+        return "\(names.formatted(.list(type: .and))) \(names.count == 1 ? "is" : "are") your own."
+    }
+
+    private var resetAll: some View {
+        Button("Reset") {
+            YapHaptics.light()
+            change { $0.resetAll() }
+        }
+        .font(.subheadline)
+        .buttonStyle(.borderless)
+        .fixedSize()
+        .accessibilityLabel("Reset all keys to the theme")
+        .accessibilityIdentifier("keyboard_theme_keys_reset_all")
+    }
+
+    // MARK: The seven
+
+    private var chips: some View {
+        HStack(spacing: 6) {
+            ForEach(YapFunctionKey.allCases) { key in chip(key) }
+        }
+    }
+
+    private func chip(_ key: YapFunctionKey) -> some View {
+        let style = keys[key]
+        let isOpen = selected == key
+        return Button {
+            YapHaptics.light()
+            selected = isOpen ? nil : key
+        } label: {
+            KeyboardKeycapChip(
+                key: key, look: KeyboardKeycapLook(key, style: style, on: variant, increaseContrast: increaseContrast)
+            )
+            .frame(height: 34)
+            .overlay(alignment: .topTrailing) {
+                // The ring of the open one runs where its dot would be, and the editor under it says more.
+                if !style.isMatchTheme, !isOpen {
+                    Circle()
+                        .fill(YapTheme.accent)
+                        .frame(width: 5, height: 5)
+                        .padding(1.5)
+                        .background(YapTheme.surface, in: Circle())
+                        .offset(x: 3, y: -3)
+                }
+            }
+            .padding(3)
+            .overlay {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(isOpen ? YapTheme.textPrimary : Color.clear, lineWidth: 1.5)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .frame(maxWidth: 48)
+        .accessibilityLabel("\(key.title) key")
+        .accessibilityValue(Self.spoken(style))
+        .accessibilityAddTraits(isOpen ? [.isButton, .isSelected] : .isButton)
+        .accessibilityIdentifier("keyboard_theme_key_\(key.rawValue)")
+    }
+
+    private static func spoken(_ style: YapFunctionKeyStyle) -> String {
+        guard !style.isMatchTheme else { return "Matches the theme" }
+        let color: String
+        switch style.color {
+        case .theme: color = "Theme color"
+        case .borrowed(let theme): color = "From \(theme.displayName)"
+        case .swatch(let swatch): color = swatch.title
+        case .custom: color = "Custom color"
+        }
+        return "\(color), \(style.finish.title)"
+    }
+
+    // MARK: The editor
+
+    private func editor(_ key: YapFunctionKey) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Divider()
+            Text(key.title)
+                .font(.headline)
+                .foregroundStyle(YapTheme.textPrimary)
+                .accessibilityAddTraits(.isHeader)
+            colorRow(key)
+            borrowRow(key)
+            Picker("Finish", selection: Binding(
+                get: { keys[key].finish },
+                set: { finish in change { $0[key].finish = finish } }
+            )) {
+                ForEach(YapFunctionKeyFinish.allCases) { Text($0.title).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .accessibilityIdentifier("keyboard_theme_key_finish")
+            if !keys[key].isMatchTheme {
+                HStack {
+                    Spacer(minLength: 0)
+                    Button("Reset Key") {
+                        YapHaptics.light()
+                        change { $0.reset(key) }
+                    }
+                    .font(.subheadline)
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Reset \(key.title) to the theme")
+                    .accessibilityIdentifier("keyboard_theme_key_reset")
+                }
+            }
+        }
+    }
+
+    private func strip<Row: View>(@ViewBuilder _ row: () -> Row) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8, content: row)
+                .padding(.vertical, 1)
+                .padding(.horizontal, 12)
+        }
+        // From edge to edge of the card: what runs on is seen to run on.
+        .padding(.horizontal, -12)
+        .yapWithoutScrollEdgeEffect()
+    }
+
+    private func colorRow(_ key: YapFunctionKey) -> some View {
+        let style = keys[key]
+        return strip {
+            Button {
+                YapHaptics.light()
+                change { $0[key].color = .theme }
+            } label: {
+                Text("Theme")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(YapTheme.textPrimary)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 34)
+                    .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
+                    .overlay {
+                        Capsule().strokeBorder(YapTheme.textPrimary, lineWidth: style.color == .theme ? 2 : 0)
+                    }
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Match the theme")
+            .accessibilityAddTraits(style.color == .theme ? [.isButton, .isSelected] : .isButton)
+            .accessibilityIdentifier("keyboard_theme_key_color_theme")
+
+            ForEach(YapKeycapSwatch.allCases) { swatch in
+                let isOn = style.color == .swatch(swatch)
+                Button {
+                    YapHaptics.light()
+                    change { $0[key] = $0[key].picking(swatch) }
+                } label: {
+                    Circle()
+                        .fill(Color(uiColor: UIColor(swatch.color(isDark: variant.isDark))))
+                        .frame(width: 28, height: 28)
+                        .overlay(Circle().strokeBorder(Color(uiColor: .separator), lineWidth: 0.5))
+                        .padding(3)
+                        .overlay { Circle().strokeBorder(YapTheme.textPrimary, lineWidth: isOn ? 2 : 0) }
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(swatch.title)
+                .accessibilityAddTraits(isOn ? [.isButton, .isSelected] : .isButton)
+                .accessibilityIdentifier("keyboard_theme_key_color_\(swatch.rawValue)")
+            }
+
+            ColorPicker("Custom key color", selection: Binding(
+                get: { Color(uiColor: UIColor(customColor(of: key).opacity(1))) },
+                set: { picked in
+                    guard let tint = YapAccentTint(picked) else { return }
+                    change { $0[key].color = .custom(hex: tint.hex) }
+                }
+            ), supportsOpacity: false)
+            .labelsHidden()
+            .frame(width: 34, height: 34)
+            .accessibilityIdentifier("keyboard_theme_key_color_custom")
+        }
+    }
+
+    /// Where the color well starts: the color that was picked, and not the cap made of it.
+    private func customColor(of key: YapFunctionKey) -> YapThemeColor {
+        switch keys[key].color {
+        case .custom(let hex): return YapThemeColor(hex)
+        case .swatch(let swatch): return swatch.color(isDark: variant.isDark)
+        case .borrowed(let theme): return YapKeyboardTheme.variant(theme, isDark: variant.isDark).finish(for: key).fill
+        case .theme: return variant.finish(for: key).fill
+        }
+    }
+
+    private func borrowRow(_ key: YapFunctionKey) -> some View {
+        let lender: YapKeyboardThemeID? = if case .borrowed(let theme) = keys[key].color { theme } else { nil }
+        return VStack(alignment: .leading, spacing: 5) {
+            strip {
+                ForEach(lenders(of: key, keeping: lender)) { theme in
+                    let isOn = lender == theme
+                    Button {
+                        YapHaptics.light()
+                        change { $0[key].color = .borrowed(theme) }
+                    } label: {
+                        KeyboardKeycapChip(key: key, look: KeyboardKeycapLook(
+                            key, style: YapFunctionKeyStyle(color: .borrowed(theme)), on: variant, increaseContrast: increaseContrast
+                        ))
+                        .frame(width: 34, height: 30)
+                        .padding(3)
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(YapTheme.textPrimary, lineWidth: isOn ? 2 : 0)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("From \(theme.displayName)")
+                    .accessibilityAddTraits(isOn ? [.isButton, .isSelected] : .isButton)
+                    .accessibilityIdentifier("keyboard_theme_key_borrow_\(theme.rawValue)")
+                }
+            }
+            Text(lender.map { "From \($0.displayName)" } ?? "Take this key from another theme.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    /// The themes with something to lend: not a cap that is this theme's own already, and one of
+    /// any two that are the same.
+    private func lenders(of key: YapFunctionKey, keeping chosen: YapKeyboardThemeID?) -> [YapKeyboardThemeID] {
+        struct Cap: Hashable {
+            var fill: YapThemeColor
+            var legend: YapThemeColor
+        }
+        func cap(_ variant: YapKeyboardThemeVariant) -> Cap {
+            let finish = variant.finish(for: key)
+            return Cap(fill: finish.fill, legend: finish.legend)
+        }
+        var seen: Set<Cap> = [cap(variant)]
+        if let chosen { seen.insert(cap(YapKeyboardTheme.variant(chosen, isDark: variant.isDark))) }
+        return YapKeyboardThemeCollection.allCases.flatMap(\.themes).filter { theme in
+            guard theme != variant.themeID else { return false }
+            return theme == chosen || seen.insert(cap(YapKeyboardTheme.variant(theme, isDark: variant.isDark))).inserted
+        }
     }
 }
 
@@ -317,6 +792,13 @@ struct KeyboardThemeDeck: UIViewRepresentable {
     /// Off, the tray behind the keys is the theme's whole color and not a tint of it.
     var blendsWithDock: Bool
     var style: Style
+    /// The function keys the user styled. A swatch has none: a theme's card always shows the
+    /// theme as it comes, so that they can be compared.
+    var functionKeys = YapFunctionKeyCustomization.default
+    /// The one that is being styled: it has a ring round it, and all seven are there to see.
+    var selectedKey: YapFunctionKey?
+    /// A function key was tapped while one is being styled.
+    private var onSelect: ((YapFunctionKey) -> Void)?
     /// A key of the full preview went down, or came up.
     private var onKey: ((YapKeyFeedbackKind, _ isDown: Bool) -> Void)?
 
@@ -333,13 +815,26 @@ struct KeyboardThemeDeck: UIViewRepresentable {
         return deck
     }
 
+    func styling(
+        _ functionKeys: YapFunctionKeyCustomization, selected: YapFunctionKey?, onSelect: @escaping (YapFunctionKey) -> Void
+    ) -> KeyboardThemeDeck {
+        var deck = self
+        deck.functionKeys = functionKeys
+        deck.selectedKey = selected
+        deck.onSelect = onSelect
+        return deck
+    }
+
     func makeUIView(context: Context) -> KeyboardThemeDeckView {
         KeyboardThemeDeckView(theme: theme, isDark: isDark, blendsWithDock: blendsWithDock, style: style)
     }
 
     func updateUIView(_ view: KeyboardThemeDeckView, context: Context) {
         view.onKey = onKey
-        view.show(theme: theme, isDark: isDark, blendsWithDock: blendsWithDock)
+        view.onSelect = onSelect
+        view.show(
+            theme: theme, isDark: isDark, blendsWithDock: blendsWithDock, functionKeys: functionKeys, selectedKey: selectedKey
+        )
     }
 }
 
@@ -373,7 +868,13 @@ final class KeyboardThemeDeckView: UIView {
     /// A key went down, or came up. For the full preview.
     var onKey: ((YapKeyFeedbackKind, _ isDown: Bool) -> Void)?
 
+    /// A function key was tapped while one is being styled. For the full preview.
+    var onSelect: ((YapFunctionKey) -> Void)?
+
     // The full preview only.
+    private var functionKeys = YapFunctionKeyCustomization.default
+    private var selectedKey: YapFunctionKey?
+    private var ring: CAShapeLayer?
     private var shift = YapShiftState.off
     private var shownLayer: YapKeyboardLayer?
     private var pressed: [ObjectIdentifier: YapKeyID] = [:]
@@ -399,7 +900,11 @@ final class KeyboardThemeDeckView: UIView {
         }
         for name in [
             UIAccessibility.darkerSystemColorsStatusDidChangeNotification,
-            UIAccessibility.boldTextStatusDidChangeNotification
+            UIAccessibility.boldTextStatusDidChangeNotification,
+            UIAccessibility.reduceTransparencyStatusDidChangeNotification,
+            UIAccessibility.reduceMotionStatusDidChangeNotification,
+            // An animation that runs for ever is gone when the app comes back.
+            UIApplication.willEnterForegroundNotification
         ] {
             NotificationCenter.default.addObserver(self, selector: #selector(accessibilityChanged), name: name, object: nil)
         }
@@ -410,8 +915,14 @@ final class KeyboardThemeDeckView: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func show(theme: YapKeyboardThemeID, isDark: Bool, blendsWithDock: Bool) {
-        guard theme != self.theme || isDark != self.isDark || blendsWithDock != self.blendsWithDock else { return }
+    func show(
+        theme: YapKeyboardThemeID, isDark: Bool, blendsWithDock: Bool,
+        functionKeys: YapFunctionKeyCustomization = .default, selectedKey: YapFunctionKey? = nil
+    ) {
+        guard theme != self.theme || isDark != self.isDark || blendsWithDock != self.blendsWithDock
+            || functionKeys != self.functionKeys || selectedKey != self.selectedKey else { return }
+        self.functionKeys = functionKeys
+        self.selectedKey = selectedKey
         self.theme = theme
         self.isDark = isDark
         self.blendsWithDock = blendsWithDock
@@ -439,7 +950,8 @@ final class KeyboardThemeDeckView: UIView {
             accessibility: .current,
             theme: theme,
             themeAppearance: isDark ? .dark : .light,
-            blendsWithDock: blendsWithDock
+            blendsWithDock: blendsWithDock,
+            craft: YapKeycapCraftConfig(functionKeys: functionKeys)
         )
     }
 
@@ -453,7 +965,11 @@ final class KeyboardThemeDeckView: UIView {
         switch style {
         case .keyboard:
             snapshot = YapKeyLayoutEngine.layout(
-                YapKeyLayoutRequest(availableWidth: bounds.width, layer: shownLayer)
+                YapKeyLayoutRequest(
+                    availableWidth: bounds.width, layer: shownLayer,
+                    // The two keys that are the system's on most iPhones are there to be styled.
+                    showsGlobe: selectedKey != nil, showsMic: selectedKey != nil
+                )
             )
             // The bar is not part of the preview: the keys start just under its top edge.
             stage.setAffineTransform(.identity)
@@ -475,6 +991,42 @@ final class KeyboardThemeDeckView: UIView {
             displayScale: max(traitCollection.displayScale, 1),
             voicePhase: .ready
         ))
+        showRing(on: snapshot)
+    }
+
+    /// A ring round the key that is being styled, breathing slowly unless motion is reduced.
+    private func showRing(on snapshot: YapKeyLayoutSnapshot) {
+        guard let selectedKey,
+              let key = snapshot.keys.first(where: { YapFunctionKey(role: $0.role, action: $0.action) == selectedKey }) else {
+            ring?.removeFromSuperlayer()
+            ring = nil
+            return
+        }
+        let ring = self.ring ?? {
+            let made = CAShapeLayer()
+            made.fillColor = nil
+            made.lineWidth = 2
+            made.actions = ["path": NSNull(), "strokeColor": NSNull()]
+            stage.addSublayer(made)
+            self.ring = made
+            return made
+        }()
+        ring.strokeColor = UIColor(YapTheme.accent).resolvedColor(with: traitCollection).cgColor
+        ring.path = UIBezierPath(
+            roundedRect: key.visualFrame.insetBy(dx: -2, dy: -2), cornerRadius: palette.cornerRadius + 2
+        ).cgPath
+        if UIAccessibility.isReduceMotionEnabled {
+            ring.removeAnimation(forKey: "yap.breath")
+        } else if ring.animation(forKey: "yap.breath") == nil {
+            let breath = CABasicAnimation(keyPath: "opacity")
+            breath.fromValue = 1
+            breath.toValue = 0.55
+            breath.duration = 0.8
+            breath.autoreverses = true
+            breath.repeatCount = .infinity
+            breath.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            ring.add(breath, forKey: "yap.breath")
+        }
     }
 
     /// Fourteen keys that between them show every kind a theme draws: letters with the
@@ -570,6 +1122,9 @@ final class KeyboardThemeDeckView: UIView {
             }
             guard acts, let key = snapshot?.key(id) else { continue }
             if let kind = KeyboardHapticPadView.kind(of: key.role) { onKey?(kind, false) }
+            if selectedKey != nil, let tapped = YapFunctionKey(role: key.role, action: key.action), tapped != selectedKey {
+                onSelect?(tapped)
+            }
             switch key.role {
             case .shift:
                 // Off, one capital, Caps Lock, and round again: every state Shift is drawn in.

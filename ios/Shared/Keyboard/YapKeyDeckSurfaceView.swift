@@ -412,6 +412,11 @@ public final class YapKeyDeckSurfaceView: UIView {
             // The safelight may be for a dark keyboard only.
             session.resolveFieldProfile()
         }
+        let craft = session.settings.customization.craft
+        let trail = YapKeyboardTheme.trail(
+            chosen: look.choices.trail, followsTheme: look.choices.trailFollowsTheme,
+            on: craft.colorway ?? session.settings.themeID, color: session.settings.glideTrailColor
+        )
         let resolved = YapKeyboardSurfacePalette.resolve(
             appearance: session.field.appearance,
             fallbackIsDark: traitCollection.userInterfaceStyle == .dark,
@@ -420,9 +425,9 @@ public final class YapKeyDeckSurfaceView: UIView {
             theme: session.settings.themeID,
             themeAppearance: session.settings.themeAppearance,
             blendsWithDock: session.settings.blendWithBottomDock,
-            glideTrailColor: session.settings.glideTrailColor,
-            glideTrailStyle: look.choices.trail,
-            craft: session.settings.customization.craft,
+            glideTrailColor: trail.color,
+            glideTrailStyle: trail.style,
+            craft: craft,
             isSafelit: session.studio.profile?.isSafelit ?? false
         )
         guard resolved != palette else { return }

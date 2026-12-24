@@ -204,6 +204,22 @@ public struct YapKeyboardSurfacePalette: Equatable {
     /// a cap are drawn from here.
     public var craft = YapKeycapCraftConfig.default
 
+    /// The function keys that are not drawn as their role: a theme's own finishes and the
+    /// user's. Empty for a theme without any on a keyboard nobody styled.
+    public var keycaps: [YapFunctionKey: Keycap] = [:]
+
+    /// One function key in a cap of its own.
+    public struct Keycap: Equatable {
+        public var rest: Finish
+        /// While it is on. Shift only.
+        public var active: Finish?
+        /// In place of `keyStroke`, and its width. Zero is as wide as that one.
+        public var stroke: UIColor?
+        public var strokeWidth: CGFloat
+        /// The user's own: printed at full strength.
+        public var isCustom: Bool
+    }
+
     public struct GlideTrailGradient: Equatable {
         public var palette: YapGlideTrailPalette
         /// `palette.ramp`, ready to fill with.
@@ -235,8 +251,9 @@ public struct YapKeyboardSurfacePalette: Equatable {
         }
     }
 
-    /// The font a legend is set in: the system's, or its monospaced face on Blueprint,
-    /// a little smaller because every glyph there is as wide as an `m`.
+    /// The font a legend is set in: the system's, or the face the theme asks for. Monospaced
+    /// is a little smaller, because every glyph there is as wide as an `m`, and so is the
+    /// typewriter's, which is drawn wide.
     public func legendFont(ofSize pointSize: CGFloat, weight: UIFont.Weight? = nil) -> UIFont {
         if let pack = craft.legendFont, let font = Self.font(of: pack, size: pointSize, weight: weight ?? fontWeight) { return font }
         switch theme.legendDesign {
@@ -244,7 +261,35 @@ public struct YapKeyboardSurfacePalette: Equatable {
             return UIFont.systemFont(ofSize: pointSize, weight: weight ?? fontWeight)
         case .monospaced:
             return UIFont.monospacedSystemFont(ofSize: (pointSize * 0.86 * 2).rounded() / 2, weight: weight ?? fontWeight)
+        case .rounded, .serif, .condensed, .typewriter:
+            let weight = weight ?? fontWeight
+            return Self.font(of: theme.legendDesign, size: pointSize, weight: weight)
+                ?? UIFont.systemFont(ofSize: pointSize, weight: weight)
         }
+    }
+
+    /// The faces a theme can ask for beside the system's plain and monospaced ones. All of them
+    /// are on every iPhone.
+    private static func font(of design: YapKeycapLegendDesign, size: CGFloat, weight: UIFont.Weight) -> UIFont? {
+        switch design {
+        case .system, .monospaced: return nil
+        case .rounded: return font(of: YapLegendFontPack.rounded, size: size, weight: weight)
+        case .serif: return font(of: YapLegendFontPack.serif, size: size, weight: weight)
+        case .condensed: return font(of: YapLegendFontPack.condensedDIN, size: size, weight: weight)
+        case .typewriter:
+            let isHeavy = weight.rawValue >= UIFont.Weight.medium.rawValue
+            return UIFont(
+                name: isHeavy ? "AmericanTypewriter-Semibold" : "AmericanTypewriter", size: (size * 0.92 * 2).rounded() / 2
+            )
+        }
+    }
+
+    /// How far a legend in `font` is moved down to sit in the middle of its key. DIN Condensed
+    /// is all capitals and hangs from the top of its line box: centred by that box, it is 4 pt
+    /// too high on a letter key. The others sit where they measure.
+    static func legendDrop(of font: UIFont) -> CGFloat {
+        guard font.fontName.hasPrefix("DINCondensed") else { return 0 }
+        return font.lineHeight / 2 - (font.ascender - font.capHeight / 2)
     }
 
     /// The faces the Studio offers. `nil` for the two that are a theme's own to set.
@@ -311,9 +356,36 @@ public struct YapKeyboardSurfacePalette: Equatable {
         palette.dress(
             in: craft, hostIsDark: appearance.isDark(fallbackIsDark: fallbackIsDark), blendsWithDock: blendsWithDock
         )
+        palette.capFunctionKeys(craft.functionKeys)
         palette.glideTrailStyle = glideTrailStyle
         palette.colorTrail(glideTrailColor)
         return isSafelit ? palette.safelit : palette
+    }
+
+    /// Works out the function keys that have a cap of their own. A key the user styled is
+    /// opaque on every theme: its legend was measured on the color as it is drawn, with
+    /// nothing showing through.
+    private mutating func capFunctionKeys(_ functionKeys: YapFunctionKeyCustomization) {
+        let contrast = accessibility.increaseContrast
+        for key in YapFunctionKey.allCases {
+            let style = functionKeys[key]
+            guard let cap = theme.keycap(key, style: style, increaseContrast: contrast) else { continue }
+            let isOutline = cap.strokeWidth > 1
+            // With Increase Contrast on there is a stronger line round every cap already.
+            let line = contrast && !isOutline ? nil : cap.stroke
+            keycaps[key] = Keycap(
+                rest: Finish(
+                    fill: UIColor(cap.fill), pressedFill: UIColor(cap.pressedFill), label: UIColor(cap.legend)
+                ),
+                active: key == .shift
+                    ? Finish(
+                        fill: UIColor(cap.active.fill), pressedFill: UIColor(cap.active.pressedFill),
+                        label: UIColor(cap.active.legend)
+                    ) : nil,
+                stroke: line.map { UIColor($0) }, strokeWidth: isOutline ? CGFloat(cap.strokeWidth) : 0,
+                isCustom: !style.isMatchTheme
+            )
+        }
     }
 
     /// Gives the trail the color the user picked, moved toward black or white only as far
@@ -490,6 +562,11 @@ public struct YapKeyboardSurfacePalette: Equatable {
         let space = cap(.space)
         let delete = cap(.delete)
         let activeModifier = cap(.activeModifier)
+        // A pane of glass is let through, but for someone who has asked for less of that.
+        let isPane = variant.surface == .glassPane && !solid
+        func fill(_ color: YapThemeColor) -> UIColor {
+            UIColor(isPane ? color.opacity(YapKeycapGlassPane.opacity) : color)
+        }
         var palette = system
         palette.theme = variant
         palette.isDark = variant.isDark
@@ -497,22 +574,22 @@ public struct YapKeyboardSurfacePalette: Equatable {
         palette.sandboxBackdrop = UIColor(variant.seenBackdrop(hostIsDark: hostIsDark, solid: solid, blendsWithDock: blendsWithDock))
         palette.tray = variant.trayTreatment(hostIsDark: hostIsDark, solid: solid, blendsWithDock: blendsWithDock)
 
-        palette.keyFill = UIColor(alpha.fill)
-        palette.keyPressedFill = UIColor(alpha.pressedFill)
+        palette.keyFill = fill(alpha.fill)
+        palette.keyPressedFill = fill(alpha.pressedFill)
         palette.label = legend(alpha)
         palette.secondaryLabel = palette.label.withAlphaComponent(contrast ? 1 : 0.62)
-        palette.functionFill = UIColor(modifier.fill)
-        palette.functionPressedFill = UIColor(modifier.pressedFill)
+        palette.functionFill = fill(modifier.fill)
+        palette.functionPressedFill = fill(modifier.pressedFill)
         palette.functionLabel = legend(modifier)
-        palette.activeModifierFill = UIColor(activeModifier.fill)
+        palette.activeModifierFill = fill(activeModifier.fill)
         palette.activeModifierGlyph = legend(activeModifier)
-        palette.actionFill = UIColor(action.fill)
-        palette.actionPressedFill = UIColor(action.pressedFill)
+        palette.actionFill = fill(action.fill)
+        palette.actionPressedFill = fill(action.pressedFill)
         palette.actionLabel = legend(action)
-        palette.spaceFill = UIColor(space.fill)
-        palette.spacePressedFill = UIColor(space.pressedFill)
-        palette.deleteFill = UIColor(delete.fill)
-        palette.deletePressedFill = UIColor(delete.pressedFill)
+        palette.spaceFill = fill(space.fill)
+        palette.spacePressedFill = fill(space.pressedFill)
+        palette.deleteFill = fill(delete.fill)
+        palette.deletePressedFill = fill(delete.pressedFill)
         palette.deleteLabel = legend(delete)
         palette.accentsPlainReturn = variant.accentsPlainReturn
         palette.functionLegendOpacity = Float(variant.functionLegendOpacity(increaseContrast: contrast))

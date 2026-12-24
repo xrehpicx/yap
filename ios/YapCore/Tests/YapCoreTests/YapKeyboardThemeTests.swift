@@ -70,21 +70,27 @@ final class YapKeyboardThemeTests: XCTestCase {
         ]
     }
 
-    // MARK: - The Sixteen
+    // MARK: - The Thirty-Six
 
-    func testThereAreSixteenThemesInTheOrderSettingsListsThem() {
+    func testThereAreThirtySixThemesTheOlderSixteenFirst() {
         XCTAssertEqual(YapKeyboardThemeID.allCases, [
             .systemGlass, .glassBlank, .phantomGlass, .porcelainSculpt, .bramsOrange, .blank, .atelierBraun, .hhkbClassic, .leicaNoctilux,
-            .editorialPaper, .matchaBotanical, .nordicSlate, .kyotoClay, .draftsmanMono, .graphiteBrass, .swissGrid
+            .editorialPaper, .matchaBotanical, .nordicSlate, .kyotoClay, .draftsmanMono, .graphiteBrass, .swissGrid,
+            .fieldSynth, .drumMachine, .cassetteBlue, .instantFilm, .yellowBox, .pocketConsole, .amberCRT, .ePaper,
+            .valentine, .seafoam, .titanium, .espressoLeather, .risoPrint, .urushi, .chalkboard, .bauhaus,
+            .smokedSapphire, .glacier, .atomicViolet, .apothecary
         ])
-        XCTAssertEqual(YapKeyboardThemeID.allCases.count, 16)
+        XCTAssertEqual(YapKeyboardThemeID.allCases.count, 36)
         XCTAssertEqual(YapKeyboardThemeID.defaultTheme, .systemGlass)
         XCTAssertEqual(YapKeyboardThemeID.allCases.first, .systemGlass, "the default leads the list")
 
         // The raw values are what is saved: none may change.
         XCTAssertEqual(YapKeyboardThemeID.allCases.map(\.rawValue), [
             "systemGlass", "glassBlank", "phantomGlass", "porcelainSculpt", "bramsOrange", "blank", "atelierBraun", "hhkbClassic", "leicaNoctilux",
-            "editorialPaper", "matchaBotanical", "nordicSlate", "kyotoClay", "draftsmanMono", "graphiteBrass", "swissGrid"
+            "editorialPaper", "matchaBotanical", "nordicSlate", "kyotoClay", "draftsmanMono", "graphiteBrass", "swissGrid",
+            "fieldSynth", "drumMachine", "cassetteBlue", "instantFilm", "yellowBox", "pocketConsole", "amberCRT",
+            "ePaper", "valentine", "seafoam", "titanium", "espressoLeather", "risoPrint", "urushi",
+            "chalkboard", "bauhaus", "smokedSapphire", "glacier", "atomicViolet", "apothecary"
         ])
         for theme in YapKeyboardThemeID.allCases {
             XCTAssertEqual(theme.id, theme.rawValue)
@@ -94,10 +100,13 @@ final class YapKeyboardThemeTests: XCTestCase {
     func testEveryThemeIsNamedForThePicker() {
         XCTAssertEqual(YapKeyboardThemeID.allCases.map(\.displayName), [
             "System Glass", "Glass Blank", "Phantom", "Porcelain", "Analog Orange", "Blank", "Atelier", "Classic Topre", "Noctilux",
-            "Editorial Paper", "Botanical", "Nordic Slate", "Kyoto Clay", "Blueprint", "Obsidian Brass", "Swiss Grid"
+            "Editorial Paper", "Botanical", "Nordic Slate", "Kyoto Clay", "Blueprint", "Obsidian Brass", "Swiss Grid",
+            "Field Synth", "Drum Machine", "Cassette", "Instant Film", "Yellow Box", "Pocket Console", "Amber Terminal",
+            "E-Paper", "Valentine", "Seafoam", "Titanium", "Espresso Leather", "Riso Print", "Urushi",
+            "Chalkboard", "Bauhaus", "Smoked Sapphire", "Glacier", "Atomic Violet", "Apothecary"
         ])
-        XCTAssertEqual(Set(YapKeyboardThemeID.allCases.map(\.displayName)).count, 16)
-        XCTAssertEqual(Set(YapKeyboardThemeID.allCases.map(\.summary)).count, 16)
+        XCTAssertEqual(Set(YapKeyboardThemeID.allCases.map(\.displayName)).count, 36)
+        XCTAssertEqual(Set(YapKeyboardThemeID.allCases.map(\.summary)).count, 36)
         for theme in YapKeyboardThemeID.allCases {
             XCTAssertFalse(theme.summary.isEmpty, theme.rawValue)
             // One line under the name on a card half a phone wide.
@@ -147,17 +156,17 @@ final class YapKeyboardThemeTests: XCTestCase {
     func testNoTwoThemesShareAPalette() {
         for isDark in [false, true] {
             let signatures = YapKeyboardThemeID.allCases.map { signature(Theme.variant($0, isDark: isDark)) }
-            XCTAssertEqual(Set(signatures).count, 16, isDark ? "dark" : "light")
+            XCTAssertEqual(Set(signatures).count, 36, isDark ? "dark" : "light")
             // Not even the letter cap and its tray together.
             let pairs = YapKeyboardThemeID.allCases.map { theme -> [YapThemeColor?] in
                 let variant = Theme.variant(theme, isDark: isDark)
                 return [variant.alpha.fill, variant.tray]
             }
-            XCTAssertEqual(Set(pairs).count, 16, isDark ? "dark" : "light")
+            XCTAssertEqual(Set(pairs).count, 36, isDark ? "dark" : "light")
         }
-        // Thirty-two variants, thirty-two palettes.
-        XCTAssertEqual(Set(everyVariant.map { signature($0) }).count, 32)
-        XCTAssertEqual(Set(everyVariant).count, 32)
+        // Seventy-two variants, seventy-two palettes.
+        XCTAssertEqual(Set(everyVariant.map { signature($0) }).count, 72)
+        XCTAssertEqual(Set(everyVariant).count, 72)
     }
 
     func testEveryLegendIsLegibleOnItsCap() {
@@ -592,16 +601,37 @@ final class YapKeyboardThemeTests: XCTestCase {
             XCTAssertNotNil(Theme.variant(theme, isDark: false).stroke, theme.rawValue)
             XCTAssertNotNil(Theme.variant(theme, isDark: true).stroke, theme.rawValue)
         }
-        XCTAssertEqual(Set(YapKeycapSurfaceStyle.allCases.filter(\.isSculpted)), [.sculptedBevel, .pbtDish, .hairline])
-
-        // Blueprint alone is set in the monospaced face.
-        for theme in YapKeyboardThemeID.allCases {
-            XCTAssertEqual(
-                Theme.variant(theme, isDark: true).legendDesign,
-                theme == .draftsmanMono ? .monospaced : .system,
-                theme.rawValue
-            )
+        XCTAssertEqual(
+            Set(YapKeycapSurfaceStyle.allCases.filter(\.isSculpted)),
+            [.sculptedBevel, .pbtDish, .hairline, .machinedMetal, .lacquerGloss, .glassPane]
+        )
+        // Of the twenty, each on the kind of key it was drawn for.
+        let made: [YapKeycapSurfaceStyle: [YapKeyboardThemeID]] = [
+            .machinedMetal: [.fieldSynth, .cassetteBlue, .titanium],
+            .lacquerGloss: [.yellowBox, .valentine, .urushi],
+            .glassPane: [.smokedSapphire, .glacier, .atomicViolet, .apothecary],
+            .pbtDish: [.drumMachine, .seafoam],
+            .sculptedBevel: [.instantFilm, .pocketConsole, .espressoLeather],
+            .hairline: [.amberCRT, .ePaper, .risoPrint, .chalkboard, .bauhaus]
+        ]
+        XCTAssertEqual(made.values.map(\.count).reduce(0, +), 20)
+        for (style, themes) in made {
+            for theme in themes { XCTAssertEqual(surface(theme), style, theme.rawValue) }
         }
+
+        // The face each is set in. Blueprint and Amber Terminal alone are monospaced.
+        let faces: [YapKeyboardThemeID: YapKeycapLegendDesign] = [
+            .draftsmanMono: .monospaced, .amberCRT: .monospaced,
+            .pocketConsole: .rounded, .seafoam: .rounded, .chalkboard: .rounded, .atomicViolet: .rounded,
+            .ePaper: .serif, .espressoLeather: .serif, .urushi: .serif, .apothecary: .serif,
+            .drumMachine: .condensed, .titanium: .condensed, .valentine: .typewriter
+        ]
+        for theme in YapKeyboardThemeID.allCases {
+            XCTAssertEqual(Theme.variant(theme, isDark: true).legendDesign, faces[theme] ?? .system, theme.rawValue)
+        }
+        // A second ink on one theme alone, and a lamp on Shift on two.
+        XCTAssertEqual(Set(everyVariant.filter { $0.plate != nil }.map(\.themeID)), [.risoPrint])
+        XCTAssertEqual(Set(everyVariant.filter(\.showsShiftLamp).map(\.themeID)), [.bramsOrange, .drumMachine])
 
         // Porcelain: white caps on a silver tray, a blue Return on every field.
         let porcelain = Theme.variant(.porcelainSculpt, isDark: false)
@@ -930,7 +960,8 @@ final class YapKeyboardThemeTests: XCTestCase {
         for variant in everyVariant where variant.themeID != .bramsOrange {
             XCTAssertFalse(variant.showsTopRowNumerals, variant.themeID.rawValue)
             XCTAssertNil(variant.cornerNumeral(forOutput: "q"), variant.themeID.rawValue)
-            XCTAssertFalse(variant.showsShiftLamp, variant.themeID.rawValue)
+            // The drum machine's Shift is a step button, and has its lamp.
+            XCTAssertEqual(variant.showsShiftLamp, variant.themeID == .drumMachine, variant.themeID.rawValue)
         }
     }
 
@@ -992,8 +1023,12 @@ final class YapKeyboardThemeTests: XCTestCase {
             XCTAssertEqual(variant.seenBackdrop(hostIsDark: !variant.trayIsDark, solid: false), tray, name)
         }
         // The tray decides how the bar over it is drawn, not the variant's name.
-        for variant in everyVariant where !variant.themeID.isGlass && variant.themeID != .bramsOrange {
-            XCTAssertEqual(variant.trayIsDark, variant.isDark, variant.themeID.rawValue)
+        // Three bodies are dark in Light too: a black chassis, blue steel and a red shell.
+        let darkBodies: Set<YapKeyboardThemeID> = [.bramsOrange, .cassetteBlue, .valentine]
+        for variant in everyVariant where !variant.themeID.isGlass {
+            XCTAssertEqual(
+                variant.trayIsDark, variant.isDark || darkBodies.contains(variant.themeID), variant.themeID.rawValue
+            )
         }
     }
 
@@ -1275,6 +1310,78 @@ final class YapKeyboardThemeTests: XCTestCase {
         XCTAssertGreaterThan(darkCap.pressedFill.luminance, darkCap.fill.luminance)
     }
 
+    // MARK: - What the Twenty Brought
+
+    func testEveryThemeIsInExactlyOneCollection() {
+        let lists = YapKeyboardThemeCollection.allCases.map(\.themes)
+        XCTAssertEqual(YapKeyboardThemeCollection.allCases.map(\.title), ["Glass", "Keycaps", "Studio", "Print", "Craft"])
+        XCTAssertEqual(lists, [
+            [.systemGlass, .glassBlank, .phantomGlass, .smokedSapphire, .glacier, .atomicViolet, .apothecary],
+            [.porcelainSculpt, .bramsOrange, .blank, .atelierBraun, .hhkbClassic, .valentine, .seafoam],
+            [.leicaNoctilux, .fieldSynth, .drumMachine, .cassetteBlue, .instantFilm, .yellowBox, .pocketConsole, .amberCRT],
+            [.editorialPaper, .draftsmanMono, .swissGrid, .ePaper, .risoPrint, .chalkboard, .bauhaus],
+            [.matchaBotanical, .nordicSlate, .kyotoClay, .graphiteBrass, .titanium, .espressoLeather, .urushi]
+        ])
+        let listed = lists.flatMap { $0 }
+        XCTAssertEqual(listed.count, 36)
+        XCTAssertEqual(Set(listed), Set(YapKeyboardThemeID.allCases))
+        for collection in YapKeyboardThemeCollection.allCases {
+            for theme in collection.themes { XCTAssertEqual(theme.collection, collection, theme.rawValue) }
+            XCTAssertFalse(collection.caption.isEmpty || collection.caption.hasSuffix("."))
+        }
+    }
+
+    /// A pane is read against its color with what is behind it showing through.
+    func testAGlassPaneReadsAsItIsSeen() {
+        let panes = everyVariant.filter { $0.surface == .glassPane }
+        XCTAssertEqual(Set(panes.map(\.themeID)), [.smokedSapphire, .glacier, .atomicViolet, .apothecary])
+        XCTAssertEqual(YapKeycapGlassPane.opacity, 0.84)
+        for variant in panes {
+            for hostIsDark in [false, true] {
+                let name = "\(variant.themeID.rawValue) \(variant.isDark ? "dark" : "light") on \(hostIsDark ? "dark" : "light")"
+                let behind = variant.seenBackdrop(hostIsDark: hostIsDark, solid: false)
+                for role in [YapKeycapRoleStyle.alpha, .modifier, .space, .action, .delete] {
+                    let finish = variant.finish(role)
+                    let seen = variant.seenCap(role, hostIsDark: hostIsDark, solid: false)
+                    let ratio = role == .action || role == .delete ? YapKeyboardLegibility.symbol : YapKeyboardLegibility.text
+                    XCTAssertEqual(seen.alpha, 1, name)
+                    XCTAssertNotEqual(seen, finish.fill, "\(name) \(role.rawValue): something shows through")
+                    XCTAssertGreaterThanOrEqual(finish.legend.contrast(against: seen), ratio, "\(name) \(role.rawValue)")
+                    let pressed = finish.pressedFill.opacity(YapKeycapGlassPane.opacity).composited(over: behind)
+                    XCTAssertGreaterThanOrEqual(finish.legend.contrast(against: pressed), 3, "\(name) \(role.rawValue) pressed")
+                    XCTAssertEqual(variant.seenCap(role, hostIsDark: hostIsDark, solid: true), finish.fill, name)
+                }
+            }
+        }
+    }
+
+    /// A key a theme sets apart is held to what every function key is held to.
+    func testAKeysOwnFinishReadsAndIsOnlyOnTheFourSmallKeys() {
+        let apart = everyVariant.filter { !$0.keyFinishes.isEmpty }
+        XCTAssertEqual(Set(apart.map(\.themeID)), [.fieldSynth, .drumMachine])
+        for variant in apart {
+            let name = "\(variant.themeID.rawValue) \(variant.isDark ? "dark" : "light")"
+            XCTAssertTrue(Set(variant.keyFinishes.keys).isSubset(of: [.shift, .mode, .globe, .mic]), name)
+            XCTAssertEqual(
+                Set(variant.keyFinishes.keys),
+                Set(Theme.variant(variant.themeID, isDark: !variant.isDark).keyFinishes.keys), "the same keys in both"
+            )
+            for (key, finish) in variant.keyFinishes {
+                XCTAssertEqual(variant.finish(for: key), finish)
+                XCTAssertGreaterThanOrEqual(finish.legend.contrast(against: finish.fill), 4.5, "\(name) \(key)")
+                for face in faces(of: finish) {
+                    XCTAssertGreaterThanOrEqual(finish.legend.contrast(against: face), 3, "\(name) \(key)")
+                }
+            }
+            if let shift = variant.keyFinishes[.shift] {
+                XCTAssertGreaterThanOrEqual(variant.activeModifier.fill.contrast(against: shift.fill), 1.9, name)
+            }
+            for key in YapFunctionKey.allCases where variant.keyFinishes[key] == nil {
+                XCTAssertEqual(variant.finish(for: key), variant.finish(key.role), name)
+            }
+        }
+    }
+
     // MARK: - The Deck Draws It
 
     func testThePaletteIsResolvedForTheThemeAndItsAppearance() throws {
@@ -1471,7 +1578,10 @@ final class YapKeyboardThemeTests: XCTestCase {
         let sculptor = code(try source("Shared/Keyboard/YapKeycapSculptor.swift"))
         // One image per kind of cap, pressed or not, whatever key asks for it.
         XCTAssertTrue(sculptor.contains("struct YapKeycapImageSpec: Hashable {"))
-        for field in ["var style: YapKeycapSurfaceStyle", "var fill: YapThemeColor", "var isPressed: Bool", "var scale: CGFloat"] {
+        for field in [
+            "var style: YapKeycapSurfaceStyle", "var fill: YapThemeColor", "var plate: YapThemeColor?", "var isPressed: Bool",
+            "var scale: CGFloat"
+        ] {
             XCTAssertTrue(sculptor.contains(field), field)
         }
         XCTAssertTrue(sculptor.contains("if let cached = images[spec] { return cached }"))
@@ -1548,8 +1658,17 @@ final class YapKeyboardThemeTests: XCTestCase {
         XCTAssertTrue(picker.contains("Picker(\"Appearance\", selection: model.keyboardBinding(\\.themeAppearance)) {"))
         XCTAssertTrue(picker.contains("ForEach(YapKeyboardThemeAppearance.allCases) { appearance in"))
         XCTAssertTrue(picker.contains(".pickerStyle(.segmented)"))
-        // Every theme, two to a row.
-        XCTAssertTrue(picker.contains("ForEach(YapKeyboardThemeID.allCases) { theme in"))
+        // Every theme, two to a row, by collection: all five, or the one that was picked.
+        XCTAssertTrue(picker.contains("ForEach(YapKeyboardThemeCollection.allCases) { collection in"))
+        XCTAssertEqual(count(of: "ForEach(collection.themes) { theme in card(theme) }", in: picker), 2)
+        XCTAssertTrue(picker.contains(".accessibilityIdentifier(\"keyboard_theme_collection_\\(shown?.rawValue ?? \"all\")\")"))
+        // A card always shows the theme as it comes; only the preview wears the user's keys.
+        XCTAssertEqual(count(of: ".styling(prefs.customization.craft.functionKeys", in: picker), 1)
+        XCTAssertTrue(picker.contains("model.updateKeyboardPreferences { change(&$0.customization.craft.functionKeys) }"))
+        // The strips that go sideways are not smudged at their ends.
+        XCTAssertEqual(
+            count(of: "ScrollView(.horizontal", in: picker), count(of: ".yapWithoutScrollEdgeEffect()", in: picker)
+        )
         XCTAssertEqual(count(of: "GridItem(.flexible(), spacing: 12)", in: picker), 2)
         // A tap saves to the shared store through the model, which tells the keyboard.
         XCTAssertTrue(picker.contains("model.updateKeyboardPreferences { $0.themeID = theme }"))
@@ -1560,6 +1679,8 @@ final class YapKeyboardThemeTests: XCTestCase {
         XCTAssertTrue(picker.contains("renderer.render(snapshot, state: YapKeycapRenderState("))
         XCTAssertTrue(picker.contains("KeyboardThemeDeck(theme: prefs.themeID, isDark: showsDark, blendsWithDock: prefs.blendWithBottomDock, style: .keyboard)"))
         XCTAssertTrue(picker.contains("KeyboardThemeDeck(theme: theme, isDark: showsDark, blendsWithDock: prefs.blendWithBottomDock, style: .swatch)"))
+        XCTAssertTrue(picker.contains(".accessibilityValue(\"Haptics: \\(texture)\")"))
+        XCTAssertTrue(settings.contains("There are thirty-six, each"))
         // The swatch shows the home keys (Blank's marks) and the top row (the numerals).
         XCTAssertTrue(picker.contains("letters(\"qwerty\", in: 0, from: 0)"))
         XCTAssertTrue(picker.contains("letters(\"fghj\", in: 1, from: 1)"))

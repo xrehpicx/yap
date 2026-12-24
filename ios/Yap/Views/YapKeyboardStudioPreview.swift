@@ -409,11 +409,7 @@ struct YapStudioPainter {
         var palette = YapKeyboardPalette.resolve(
             seated, increaseContrast: contrast, translucent: !solid && variant.isDark == look.hostIsDark
         )
-        let craft = look.customization.craft
-        if craft.accents.space != nil { palette.spaceTone = YapKeycapTone(variant.space, increaseContrast: contrast) }
-        if craft.accents.delete != nil { palette.deleteTone = YapKeycapTone(variant.delete, increaseContrast: contrast) }
-        if craft.accents.action != nil { palette.returnTone = YapKeycapTone(variant.action, increaseContrast: contrast) }
-        if let radius = craft.seams.cornerRadius { palette.cornerRadius = CGFloat(radius) }
+        palette.dress(in: look.customization.craft, on: variant, increaseContrast: contrast)
         return palette
     }
 
@@ -684,11 +680,14 @@ struct YapStudioPainter {
         } else if personality == nil || (isLive && personality == .warmthLampRing) {
             let shape = Path(roundedRect: well, cornerRadius: well.height / 2)
             context.fill(shape.offsetBy(dx: 0, dy: 1), with: .color(bar.keyShadow))
-            context.fill(shape, with: .color(isLive ? YapTheme.accent : bar.functionKey))
+            context.fill(shape, with: .color(isLive ? YapTheme.accent : bar.micTone?.fill ?? bar.functionKey))
+            if !isLive, let tone = bar.micTone, let line = tone.stroke {
+                context.stroke(shape, with: .color(line), lineWidth: tone.strokeWidth)
+            }
         }
         // A record button and a shutter release say what they do by themselves.
         guard personality == nil || personality == .warmthLampRing else { return }
-        let ink = isLive ? Color.white : micArtisan?.ink ?? bar.functionKeyLabel
+        let ink = isLive ? Color.white : micArtisan?.ink ?? bar.micTone?.label ?? bar.functionKeyLabel
         symbol("mic.fill", at: well, size: 16 * enlarged, weight: .medium, ink: ink, context: &context)
     }
 
@@ -907,45 +906,12 @@ struct YapStudioPainter {
             color: style.color, accent: variant.glideTrail(increaseContrast: false),
             cap: variant.legendBackdrop(.alpha, increaseContrast: false), isDark: variant.isDark
         )
-        func polygon(_ points: [CGPoint]) -> Path {
-            var path = Path()
-            path.addLines(points)
-            path.closeSubpath()
-            return path
-        }
         context.drawLayer { layer in
-            layer.opacity = style.renderedOpacity
             // On open glass there are no keys for it to stand out from.
             if self.palette.glideTrailGlows { layer.addFilter(.shadow(color: Color(uiColor: self.palette.glideTrailFill), radius: 6)) }
-            if style.shape.edgeSoftness > 0 { layer.addFilter(.blur(radius: style.shape.edgeSoftness)) }
-            if style.shape.isContinuous {
-                let isLaser = style.shape == .laser
-                if palette.ramp.count == 1 {
-                    let ink = color(palette.ramp[0])
-                    layer.fill(polygon(geometry.outline), with: .color(isLaser ? ink.opacity(YapGlideTrailGeometry.laserGlowAlpha) : ink))
-                    if isLaser { layer.fill(polygon(geometry.core), with: .color(ink)) }
-                } else {
-                    let nodes = geometry.nodes
-                    for index in nodes.indices.dropFirst() {
-                        var step = Path()
-                        step.move(to: nodes[index - 1].center)
-                        step.addLine(to: nodes[index].center)
-                        let ink = color(palette.color(for: nodes[index]))
-                        layer.stroke(step, with: .color(ink), style: StrokeStyle(
-                            lineWidth: max(nodes[index].halfWidth * (isLaser ? 0.8 : 2), 0.5), lineCap: .round
-                        ))
-                    }
-                }
-            } else {
-                for mark in geometry.marks {
-                    var line = Path()
-                    line.move(to: mark.start)
-                    line.addLine(to: CGPoint(x: mark.end.x + 0.01, y: mark.end.y))
-                    layer.stroke(line, with: .color(color(palette.color(for: mark.node)).opacity(mark.alpha)), style: StrokeStyle(
-                        lineWidth: 2 * mark.halfWidth, lineCap: .round
-                    ))
-                }
-            }
+            YapTrailPainter.draw(
+                geometry, style: style, palette: palette, onLightCaps: variant.alpha.fill.luminance > 0.4, in: &layer, color: color
+            )
         }
     }
 
@@ -1321,6 +1287,87 @@ private struct YapStudioFit: Layout {
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         subviews.first?.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
+    }
+}
+
+/// Draws a trail in a SwiftUI canvas as `YapGlideTrailLayer` does over the keys: the Studio's
+/// preview and tiles, and the small ones in Settings.
+enum YapTrailPainter {
+    /// - Parameter color: what a color of the palette is drawn as.
+    static func draw(
+        _ geometry: YapGlideTrailGeometry, style: YapGlideTrailStyle, palette: YapGlideTrailPalette, onLightCaps: Bool,
+        in context: inout GraphicsContext, color: @escaping (YapThemeColor) -> Color
+    ) {
+        let shape = style.shape
+        guard let last = palette.ramp.last else { return }
+        func polygon(_ points: [CGPoint]) -> Path {
+            var path = Path()
+            path.addLines(points)
+            path.closeSubpath()
+            return path
+        }
+        context.drawLayer { layer in
+            layer.opacity = style.renderedOpacity
+            if shape.edgeSoftness > 0 { layer.addFilter(.blur(radius: shape.edgeSoftness)) }
+            if shape == .neon { layer.addFilter(.shadow(color: color(last).opacity(0.85), radius: 6)) }
+            let isLine = shape.coreKind == .line
+            if shape.isContinuous, palette.ramp.count == 1 {
+                let ink = color(last)
+                layer.fill(
+                    polygon(geometry.outline), with: .color(isLine ? ink.opacity(YapGlideTrailGeometry.laserGlowAlpha) : ink)
+                )
+                if isLine { layer.fill(polygon(geometry.core), with: .color(ink)) }
+            } else if shape.isContinuous {
+                layer.drawLayer { band in
+                    // A shape with an edge of its own keeps it: the colors are cut to it.
+                    if !isLine { band.clip(to: polygon(geometry.outline)) }
+                    let nodes = geometry.nodes
+                    for index in nodes.indices.dropFirst() {
+                        var step = Path()
+                        step.move(to: nodes[index - 1].center)
+                        step.addLine(to: nodes[index].center)
+                        band.stroke(step, with: .color(color(palette.color(for: nodes[index]))), style: StrokeStyle(
+                            lineWidth: max(nodes[index].halfWidth * (isLine ? 0.8 : 2.6), 0.5), lineCap: .round
+                        ))
+                    }
+                }
+            }
+            for mark in geometry.marks {
+                if shape.marksAreSquare {
+                    let half = mark.halfWidth
+                    layer.fill(
+                        Path(CGRect(x: mark.start.x - half, y: mark.start.y - half, width: 2 * half, height: 2 * half)),
+                        with: .color(color(palette.color(for: mark.node)).opacity(mark.alpha + 0.125))
+                    )
+                    continue
+                }
+                var line = Path()
+                line.move(to: mark.start)
+                line.addLine(to: CGPoint(x: mark.end.x + 0.01, y: mark.end.y))
+                // Beside an outline they are filled with it.
+                let ink = shape.isContinuous ? color(last) : color(palette.color(for: mark.node)).opacity(mark.alpha)
+                layer.stroke(line, with: .color(ink), style: StrokeStyle(lineWidth: 2 * mark.halfWidth, lineCap: .round))
+            }
+            if shape.coreKind == .highlight, let light = shape.highlight(over: last, onLightCaps: onLightCaps) {
+                layer.fill(polygon(geometry.core), with: .color(color(light)))
+            }
+        }
+    }
+
+    /// The trail in an S across `size`, all of it as it is just as the finger arrives.
+    static func sample(_ style: YapGlideTrailStyle, in size: CGSize, sway height: Double = 0.2) -> YapGlideTrailGeometry {
+        let geometry = YapGlideTrailGeometry(lifetime: style.lifetime)
+        geometry.reducesMotion = true
+        let steps = 40
+        for step in 0...steps {
+            let share: Double = Double(step) / Double(steps)
+            let sway: Double = sin(share * 2 * Double.pi)
+            let x: CGFloat = size.width * CGFloat(0.16 + 0.68 * share)
+            let y: CGFloat = size.height * CGFloat(0.5 + height * sway)
+            geometry.append(CGPoint(x: x, y: y), at: share * geometry.lifetime * 0.96)
+        }
+        geometry.update(style: style, now: geometry.lifetime * 0.96)
+        return geometry
     }
 }
 

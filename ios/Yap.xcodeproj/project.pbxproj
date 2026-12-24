@@ -335,6 +335,7 @@
 		DB11A2000000000000000006 /* YapGestureTypingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB11A1000000000000000006 /* YapGestureTypingTests.swift */; };
 		DB11A2000000000000000007 /* YapKeyboardGesturePreferencesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB11A1000000000000000007 /* YapKeyboardGesturePreferencesTests.swift */; };
 		DBCA7A500000000000000005 /* YapMinimalTrailAndBlankCanvasTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DBCA7A500000000000000004 /* YapMinimalTrailAndBlankCanvasTests.swift */; };
+		F5D20A200000000000000002 /* YapFunctionKeyCustomizationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F5D20A200000000000000001 /* YapFunctionKeyCustomizationTests.swift */; };
 		DBB100000000000000000014 /* YapKeyboardThemeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DBB100000000000000000003 /* YapKeyboardThemeTests.swift */; };
 		DBC200000000000000000011 /* YapKeyboardUnifiedTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DBC200000000000000000001 /* YapKeyboardUnifiedTests.swift */; };
 		D9A100000000000000000015 /* YapLockedCameraCaptureExtension.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9A100000000000000000005 /* YapLockedCameraCaptureExtension.swift */; };
@@ -752,6 +753,7 @@
 		DB11A1000000000000000006 /* YapGestureTypingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapGestureTypingTests.swift"; path = "YapCore/Tests/YapCoreTests/KeyboardGestureTests/YapGestureTypingTests.swift"; sourceTree = "<group>"; };
 		DB11A1000000000000000007 /* YapKeyboardGesturePreferencesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapKeyboardGesturePreferencesTests.swift"; path = "YapCore/Tests/YapCoreTests/KeyboardGestureTests/YapKeyboardGesturePreferencesTests.swift"; sourceTree = "<group>"; };
 		DBCA7A500000000000000004 /* YapMinimalTrailAndBlankCanvasTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMinimalTrailAndBlankCanvasTests.swift"; path = "YapCore/Tests/YapCoreTests/YapMinimalTrailAndBlankCanvasTests.swift"; sourceTree = "<group>"; };
+		F5D20A200000000000000001 /* YapFunctionKeyCustomizationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapFunctionKeyCustomizationTests.swift"; path = "YapCore/Tests/YapCoreTests/YapFunctionKeyCustomizationTests.swift"; sourceTree = "<group>"; };
 		DBB100000000000000000003 /* YapKeyboardThemeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapKeyboardThemeTests.swift"; path = "YapCore/Tests/YapCoreTests/YapKeyboardThemeTests.swift"; sourceTree = "<group>"; };
 		DBC200000000000000000001 /* YapKeyboardUnifiedTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapKeyboardUnifiedTests.swift"; path = "YapCore/Tests/YapCoreTests/YapKeyboardUnifiedTests.swift"; sourceTree = "<group>"; };
 		D9A100000000000000000005 /* YapLockedCameraCaptureExtension.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapLockedCameraCaptureExtension.swift"; path = "YapLockedCameraCapture/YapLockedCameraCaptureExtension.swift"; sourceTree = "<group>"; };
@@ -1268,6 +1270,7 @@
 				DB11A1000000000000000007 /* YapKeyboardGesturePreferencesTests.swift */,
 				DBB100000000000000000003 /* YapKeyboardThemeTests.swift */,
 				DBCA7A500000000000000004 /* YapMinimalTrailAndBlankCanvasTests.swift */,
+				F5D20A200000000000000001 /* YapFunctionKeyCustomizationTests.swift */,
 				DBC200000000000000000001 /* YapKeyboardUnifiedTests.swift */,
 				D8A0A100000000000000000E /* YapWidgetsCaptureSuiteTests.swift */,
 				D8A0A100000000000000000F /* YapWidgetsVibesRhythmTests.swift */,
@@ -1894,6 +1897,7 @@
 				DB11A2000000000000000007 /* YapKeyboardGesturePreferencesTests.swift in Sources */,
 				DBB100000000000000000014 /* YapKeyboardThemeTests.swift in Sources */,
 				DBCA7A500000000000000005 /* YapMinimalTrailAndBlankCanvasTests.swift in Sources */,
+				F5D20A200000000000000002 /* YapFunctionKeyCustomizationTests.swift in Sources */,
 				DBC200000000000000000011 /* YapKeyboardUnifiedTests.swift in Sources */,
 				AE002E1C94C3B3B3426D856A /* YapBuild8IntegrationTests.swift in Sources */,
 				D9B1A2000000000000000008 /* YapBuild9MeetingsAmbientTests.swift in Sources */,

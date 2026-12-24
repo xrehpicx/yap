@@ -11,6 +11,9 @@ public enum YapKeycapProfile: String, CaseIterable, Codable, Identifiable, Senda
     case sculptedBevel
     case pbtDish
     case hairline
+    // A glass pane is not here: one is only proven legible in the colors made for it.
+    case machinedMetal
+    case lacquerGloss
 
     public var id: String { rawValue }
 
@@ -21,6 +24,8 @@ public enum YapKeycapProfile: String, CaseIterable, Codable, Identifiable, Senda
         case .sculptedBevel: return .sculptedBevel
         case .pbtDish: return .pbtDish
         case .hairline: return .hairline
+        case .machinedMetal: return .machinedMetal
+        case .lacquerGloss: return .lacquerGloss
         }
     }
 
@@ -241,7 +246,8 @@ public struct YapArtisanKeys: Codable, Equatable, Hashable, Sendable {
     }
 }
 
-/// Three keys in colors of their own, whatever the colorway.
+/// Three keys in colors of their own, whatever the colorway. What an older Yap kept: read from
+/// its data and turned into `YapFunctionKeyCustomization`, and no longer written.
 public struct YapEditionAccents: Codable, Equatable, Hashable, Sendable {
     public var action: YapAccentTint?
     public var space: YapAccentTint?
@@ -520,6 +526,8 @@ public struct YapKeycapCraftConfig: Codable, Equatable, Sendable {
     public var rowSculpt: YapRowSculpt
     public var artisans: YapArtisanKeys
     public var accents: YapEditionAccents
+    /// A look of its own for each of the seven function keys. Goes before `accents`.
+    public var functionKeys: YapFunctionKeyCustomization
     public var reactiveInk: YapReactiveInk
     public var underglow: YapUnderglow
     public var seams: YapSeamTuning
@@ -543,6 +551,7 @@ public struct YapKeycapCraftConfig: Codable, Equatable, Sendable {
         rowSculpt: YapRowSculpt = .flat,
         artisans: YapArtisanKeys = YapArtisanKeys(),
         accents: YapEditionAccents = YapEditionAccents(),
+        functionKeys: YapFunctionKeyCustomization = .default,
         reactiveInk: YapReactiveInk = .none,
         underglow: YapUnderglow = YapUnderglow(),
         seams: YapSeamTuning = YapSeamTuning(),
@@ -562,6 +571,7 @@ public struct YapKeycapCraftConfig: Codable, Equatable, Sendable {
         self.rowSculpt = rowSculpt
         self.artisans = artisans
         self.accents = accents
+        self.functionKeys = functionKeys
         self.reactiveInk = reactiveInk
         self.underglow = underglow
         self.seams = seams
@@ -576,12 +586,21 @@ public struct YapKeycapCraftConfig: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case colorway, profile, legendStyle, legendFont, subLegends, caseBehavior, rowSculpt, artisans, accents
         case reactiveInk, underglow, seams, spacebar, callout, suggestionDress, patinaEnabled, hapticHoming
-        case glideTrailNodes
+        case glideTrailNodes, functionKeys
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = Self.default
+        var accents = c.value(.accents, or: d.accents)
+        var functionKeys = c.value(.functionKeys, or: d.functionKeys)
+        if !c.contains(.functionKeys) {
+            // Saved before there were seven of them: the three accents move over.
+            for (key, tint) in [(YapFunctionKey.returnKey, accents.action), (.space, accents.space), (.delete, accents.delete)] {
+                if let tint { functionKeys[key] = YapFunctionKeyStyle(color: .custom(hex: tint.hex)) }
+            }
+            accents = YapEditionAccents()
+        }
         self.init(
             colorway: c.value(.colorway, or: d.colorway),
             profile: c.value(.profile, or: d.profile),
@@ -591,7 +610,8 @@ public struct YapKeycapCraftConfig: Codable, Equatable, Sendable {
             caseBehavior: c.value(.caseBehavior, or: d.caseBehavior),
             rowSculpt: c.value(.rowSculpt, or: d.rowSculpt),
             artisans: c.value(.artisans, or: d.artisans),
-            accents: c.value(.accents, or: d.accents),
+            accents: accents,
+            functionKeys: functionKeys,
             reactiveInk: c.value(.reactiveInk, or: d.reactiveInk),
             underglow: c.value(.underglow, or: d.underglow),
             seams: c.value(.seams, or: d.seams),
@@ -602,6 +622,31 @@ public struct YapKeycapCraftConfig: Codable, Equatable, Sendable {
             hapticHoming: c.value(.hapticHoming, or: d.hapticHoming),
             glideTrailNodes: c.value(.glideTrailNodes, or: d.glideTrailNodes)
         )
+    }
+
+    /// As it always was, but that the function keys are only there where one is styled: a
+    /// keyboard nobody touched saves what it always did.
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(colorway, forKey: .colorway)
+        try c.encodeIfPresent(profile, forKey: .profile)
+        try c.encodeIfPresent(legendStyle, forKey: .legendStyle)
+        try c.encodeIfPresent(legendFont, forKey: .legendFont)
+        try c.encodeIfPresent(subLegends, forKey: .subLegends)
+        try c.encodeIfPresent(caseBehavior, forKey: .caseBehavior)
+        try c.encode(rowSculpt, forKey: .rowSculpt)
+        try c.encode(artisans, forKey: .artisans)
+        try c.encode(accents, forKey: .accents)
+        try c.encode(reactiveInk, forKey: .reactiveInk)
+        try c.encode(underglow, forKey: .underglow)
+        try c.encode(seams, forKey: .seams)
+        try c.encode(spacebar, forKey: .spacebar)
+        try c.encode(callout, forKey: .callout)
+        try c.encode(suggestionDress, forKey: .suggestionDress)
+        try c.encode(patinaEnabled, forKey: .patinaEnabled)
+        try c.encode(hapticHoming, forKey: .hapticHoming)
+        try c.encode(glideTrailNodes, forKey: .glideTrailNodes)
+        if !functionKeys.isDefault { try c.encode(functionKeys, forKey: .functionKeys) }
     }
 
     /// The theme as the keyboard draws it with these choices.

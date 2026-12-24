@@ -119,7 +119,7 @@ private struct YapStudioFrontPage: View {
         ].compactMap { $0 }.joined(separator: " · ")
     }
 
-    private var canvas: String { "\(session.canvas.title) · \(session.trail.shape.title)" }
+    private var canvas: String { "\(session.canvas.title) · \(session.drawnTrail.shape.title)" }
 
     private var layout: String {
         let layout = session.customization.layout
@@ -231,6 +231,7 @@ struct YapKeyboardStudioHero: View {
 /// row, the open space, the wear of the keys, and today's Vibes colors.
 struct YapStudioKeptLook: Equatable {
     var trail = YapGlideTrailStyle.default
+    var trailFollowsTheme = true
     var showsNumberRow = false
     var canvas = YapBlankCanvasMode.clean
     var wear = YapKeycapWear()
@@ -241,6 +242,7 @@ struct YapStudioKeptLook: Equatable {
     init(store: YapSharedStore) {
         let powerPack = store.loadKeyboardPowerPackPreferences()
         trail = powerPack.glideTrail
+        trailFollowsTheme = powerPack.trailFollowsTheme
         showsNumberRow = powerPack.ergonomics.showsNumberRow
         canvas = store.loadBlankCanvasStyle().mode
         wear = store.loadKeycapWear()
@@ -248,14 +250,23 @@ struct YapStudioKeptLook: Equatable {
     }
 
     func dress(_ look: inout YapStudioLook) {
-        // The trail's color is one of the preferences.
-        let color = look.trail.color
-        look.trail = trail
-        look.trail.color = color
+        look.wearTrail(trail, followsTheme: trailFollowsTheme)
         look.showsNumberRow = showsNumberRow
         look.canvas = canvas
         look.wear = wear
         look.wash = wash
+    }
+}
+
+extension YapStudioLook {
+    /// The trail as the keyboard draws it: the theme's own, or `trail`. The color it has now is
+    /// "Swipe Trail Color", which is one of the preferences.
+    mutating func wearTrail(_ trail: YapGlideTrailStyle, followsTheme: Bool) {
+        let drawn = YapKeyboardTheme.trail(
+            chosen: trail, followsTheme: followsTheme, on: customization.craft.colorway ?? theme, color: self.trail.color
+        )
+        self.trail = drawn.style
+        self.trail.color = drawn.color
     }
 }
 
@@ -276,7 +287,9 @@ extension YapKeyboardPreferences {
 @MainActor
 final class YapStudioSession: ObservableObject {
     @Published private(set) var customization: YapKeyboardCustomization
+    /// The user's own trail. What is drawn is `drawnTrail`.
     @Published private(set) var trail: YapGlideTrailStyle
+    @Published private(set) var trailFollowsTheme: Bool
     @Published private(set) var showsNumberRow: Bool
     @Published private(set) var savedEmail: String
     @Published private(set) var canvas: YapBlankCanvasMode
@@ -300,6 +313,7 @@ final class YapStudioSession: ObservableObject {
         let powerPack = store.loadKeyboardPowerPackPreferences()
         customization = model.keyboardPreferences.customization
         trail = powerPack.glideTrail
+        trailFollowsTheme = powerPack.trailFollowsTheme
         showsNumberRow = powerPack.ergonomics.showsNumberRow
         savedEmail = powerPack.savedEmail ?? ""
         canvas = store.loadBlankCanvasStyle().mode
@@ -316,6 +330,7 @@ final class YapStudioSession: ObservableObject {
         if powerPackSave == nil {
             let powerPack = store.loadKeyboardPowerPackPreferences()
             trail = powerPack.glideTrail
+            trailFollowsTheme = powerPack.trailFollowsTheme
             showsNumberRow = powerPack.ergonomics.showsNumberRow
             savedEmail = powerPack.savedEmail ?? ""
         }
@@ -373,12 +388,41 @@ final class YapStudioSession: ObservableObject {
 
     // MARK: Trail and number row
 
+    /// The trail the keyboard draws, in the color it is drawn in: the theme's own, or `trail`.
+    var drawnTrail: YapGlideTrailStyle {
+        let prefs = model.keyboardPreferences
+        var drawn = YapKeyboardTheme.trail(
+            chosen: trail, followsTheme: trailFollowsTheme, on: customization.craft.colorway ?? prefs.themeID,
+            color: prefs.glideTrailColor
+        )
+        drawn.style.color = drawn.color
+        return drawn.style
+    }
+
+    /// Starts from the trail as it is drawn, and makes it the user's own.
     func changeTrail(isContinuous: Bool = false, _ edit: (inout YapGlideTrailStyle) -> Void) {
-        var next = trail
+        let drawn = drawnTrail
+        var next = drawn
         edit(&next)
-        guard next != trail else { return }
+        guard next != drawn else { return }
         trail = next
+        if trailFollowsTheme {
+            trailFollowsTheme = false
+            // The color it had from the theme goes along with it.
+            if model.keyboardPreferences.glideTrailColor != next.color {
+                model.updateKeyboardPreferences { $0.glideTrailColor = next.color }
+            }
+        }
         savePowerPack(isContinuous: isContinuous)
+    }
+
+    /// "Match Theme": the trail and its color are the theme's again.
+    func matchTrailToTheme() {
+        guard !trailFollowsTheme || model.keyboardPreferences.glideTrailColor != .themeAccent else { return }
+        trailFollowsTheme = true
+        trail = .default
+        model.updateKeyboardPreferences { $0.glideTrailColor = .themeAccent }
+        savePowerPack(isContinuous: false)
     }
 
     func setNumberRow(_ isOn: Bool) {
@@ -409,11 +453,12 @@ final class YapStudioSession: ObservableObject {
     private func writePowerPack() {
         powerPackSave?.cancel()
         powerPackSave = nil
-        let trail = trail, showsNumberRow = showsNumberRow
+        let trail = trail, trailFollowsTheme = trailFollowsTheme, showsNumberRow = showsNumberRow
         let email = savedEmail.trimmingCharacters(in: .whitespacesAndNewlines)
         attempt {
             try store.updateKeyboardPowerPackPreferences {
                 $0.glideTrail = trail
+                $0.trailFollowsTheme = trailFollowsTheme
                 $0.ergonomics.showsNumberRow = showsNumberRow
                 $0.savedEmail = email.isEmpty ? nil : email
             }
@@ -421,10 +466,13 @@ final class YapStudioSession: ObservableObject {
     }
 
     /// The trail's color is the keyboard's own setting, and the same one as in Settings →
-    /// Keyboard. The copy in the trail's style moves with it.
+    /// Keyboard. A color picked by itself leaves the shape with the theme.
     func setTrailColor(_ color: YapGlideTrailColor) {
         model.updateKeyboardPreferences { $0.glideTrailColor = color }
-        changeTrail { $0.color = color }
+        guard !trailFollowsTheme, trail.color != color else { return }
+        // The copy in the trail's style moves with it.
+        trail.color = color
+        savePowerPack(isContinuous: false)
     }
 
     /// Everything that waits is saved: the page is going away.
@@ -487,7 +535,7 @@ final class YapStudioSession: ObservableObject {
     // MARK: Reset
 
     var isUntouched: Bool {
-        customization.isStudioUntouched && trail == .default && canvas == .clean && !showsNumberRow
+        customization.isStudioUntouched && trailFollowsTheme && model.keyboardPreferences.glideTrailColor == .themeAccent && canvas == .clean && !showsNumberRow
             && model.keyboardPreferences.holdSpaceLens && model.keyboardPreferences.dragAnimationStyle == nil
     }
 
@@ -495,6 +543,7 @@ final class YapStudioSession: ObservableObject {
         customization = customization.resettingStudio
         saveCustomization()
         trail = .default
+        trailFollowsTheme = true
         showsNumberRow = false
         writePowerPack()
         model.updateKeyboardPreferences {
@@ -611,9 +660,7 @@ extension YapStudioSession {
     func look(model: YapAppModel, isSystemDark: Bool, followsBlend: Bool = false) -> YapStudioLook {
         var look = YapStudioLook(model.keyboardPreferences, isSystemDark: isSystemDark)
         look.customization = customization
-        let color = look.trail.color
-        look.trail = trail
-        look.trail.color = color
+        look.wearTrail(trail, followsTheme: trailFollowsTheme)
         look.canvas = canvas
         look.showsNumberRow = showsNumberRow
         look.wear = wear
@@ -764,6 +811,7 @@ struct YapStudioStrip<Option: Hashable, Sample: View>: View {
                     }
                     .padding(2)
                 }
+                .yapWithoutScrollEdgeEffect()
                 .onAppear { proxy.scrollTo(selection, anchor: .center) }
             }
         }
@@ -930,18 +978,10 @@ extension YapStudioPainter {
         if !palette.hidesKeycaps {
             drawPlainCap(in: cap, fill: Color(uiColor: palette.keyFill), context: &context)
         }
-        let geometry = YapGlideTrailGeometry(lifetime: look.trail.lifetime)
-        geometry.reducesMotion = true
-        let steps = 40
-        for step in 0...steps {
-            let share: Double = Double(step) / Double(steps)
-            let sway: Double = sin(share * 2 * Double.pi)
-            let x: CGFloat = size.width * CGFloat(0.16 + 0.68 * share)
-            let y: CGFloat = size.height * CGFloat(0.5 + 0.2 * sway)
-            geometry.append(CGPoint(x: x, y: y), at: share * geometry.lifetime * 0.96)
-        }
-        geometry.update(style: look.trail, now: geometry.lifetime * 0.96)
-        draw(geometry, in: &context)
+        // Smaller than on the keys: a trail with a grain or beads needs a longer path than a tile has.
+        let scale: CGFloat = 0.65
+        context.scaleBy(x: scale, y: scale)
+        draw(YapTrailPainter.sample(look.trail, in: CGSize(width: size.width / scale, height: size.height / scale)), in: &context)
     }
 }
 
@@ -959,6 +999,8 @@ extension YapKeycapProfile {
         case .sculptedBevel: return "Sculpted Bevel"
         case .pbtDish: return "PBT Dish"
         case .hairline: return "Hairline"
+        case .machinedMetal: return "Machined Metal"
+        case .lacquerGloss: return "Lacquer Gloss"
         }
     }
 }

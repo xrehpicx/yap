@@ -152,7 +152,9 @@ final class YapGlideTrailLayer: CAShapeLayer {
             guard trailStyle != oldValue else { return }
             geometry.lifetime = trailStyle.lifetime
             colorFill()
-            shadowRadius = trailStyle.shape.edgeSoftness > 0 ? trailStyle.shape.edgeSoftness : 7
+            colorHighlight()
+            let shape = trailStyle.shape
+            shadowRadius = shape.edgeSoftness > 0 ? shape.edgeSoftness : shape == .neon ? 9 : 7
             guard isLive else { return }
             opacity = Float(trailStyle.renderedOpacity)
             rebuild(now: CACurrentMediaTime())
@@ -165,6 +167,7 @@ final class YapGlideTrailLayer: CAShapeLayer {
         didSet {
             guard tint != oldValue else { return }
             colorFill()
+            colorHighlight()
             shadowColor = tint.cgColor
         }
     }
@@ -196,6 +199,16 @@ final class YapGlideTrailLayer: CAShapeLayer {
     /// strength, one layer each. Made the first time such a trail is drawn.
     private var fades: [CAShapeLayer] = []
     static let fadeSteps = 4
+    /// The light on mercury and the hot middle of a neon tube, over the rest. Made the first
+    /// time one of them is drawn.
+    private(set) var highlight: CAShapeLayer?
+    /// The letter caps under the trail are light ones: metal catches more light over them.
+    var isOverLightCaps = false {
+        didSet {
+            guard isOverLightCaps != oldValue else { return }
+            colorHighlight()
+        }
+    }
     /// Reduce Motion: the trail still follows the finger, and nothing in it moves by itself.
     var reducesMotion: Bool {
         get { geometry.reducesMotion }
@@ -306,6 +319,7 @@ final class YapGlideTrailLayer: CAShapeLayer {
         shadowPath = nil
         bands.forEach { $0.path = nil }
         fades.forEach { $0.path = nil }
+        highlight?.path = nil
         isHidden = true
     }
 
@@ -330,18 +344,46 @@ final class YapGlideTrailLayer: CAShapeLayer {
         geometry.update(style: trailStyle, now: now)
         path = Self.path(of: geometry)
         castLight()
-        if let gradient {
+        let fadesByMark = trailStyle.shape.fadesMarkByMark
+        if let gradient, trailStyle.shape != .pixel {
             paint(gradient)
-        } else if trailStyle.shape == .whisperDots {
+        } else if fadesByMark {
             paintFading()
         }
-        if gradient != nil || trailStyle.shape != .whisperDots { fades.forEach { $0.path = nil } }
+        if !fadesByMark || gradient != nil && trailStyle.shape != .pixel { fades.forEach { $0.path = nil } }
+        if trailStyle.shape == .pixel { bands.forEach { $0.path = nil } }
+        light()
+    }
+
+    /// Lays the light over a shape that has one.
+    private func light() {
+        guard trailStyle.shape.coreKind == .highlight, !geometry.core.isEmpty else {
+            highlight?.path = nil
+            return
+        }
+        let layer = highlight ?? {
+            let made = CAShapeLayer()
+            made.actions = ["path": NSNull(), "fillColor": NSNull(), "hidden": NSNull()]
+            addSublayer(made)
+            highlight = made
+            colorHighlight()
+            return made
+        }()
+        let path = CGMutablePath()
+        YapGlideTrailGeometry.add(geometry.core, to: path)
+        layer.path = path
+    }
+
+    private func colorHighlight() {
+        highlight?.fillColor = trailStyle.shape
+            .highlight(over: YapThemeColor(tint), onLightCaps: isOverLightCaps)
+            .map { UIColor($0).cgColor }
     }
 
     /// What the whole path is filled with: nothing when it is filled in pieces. A quiet
     /// shape has all of its transparency from the layer's `opacity`, and none of the color's.
     private func colorFill() {
-        if gradient != nil || trailStyle.shape == .whisperDots {
+        if gradient != nil || trailStyle.shape.fadesMarkByMark {
             fillColor = nil
         } else {
             fillColor = (trailStyle.shape.isMinimal ? tint.withAlphaComponent(1) : tint).cgColor
@@ -356,13 +398,14 @@ final class YapGlideTrailLayer: CAShapeLayer {
         if shape.isMinimal {
             strength = shape.edgeSoftness > 0 ? 0.7 : 0
         } else {
-            strength = glows || shape == .laser ? 0.6 : 0
+            strength = shape == .neon ? 0.85 : glows || shape == .laser ? 0.6 : 0
         }
         if shadowOpacity != strength { shadowOpacity = strength }
         shadowPath = strength > 0 ? path : nil
     }
 
-    /// Fills the dots by how much of their time is left.
+    /// Fills the marks by how much of their time is left. On a trail of several colors, the
+    /// squares of one strength share the color of the youngest of them.
     private func paintFading() {
         let ink = tint.withAlphaComponent(1).cgColor
         while fades.count < Self.fadeSteps {
@@ -373,11 +416,17 @@ final class YapGlideTrailLayer: CAShapeLayer {
         }
         for (step, fade) in fades.enumerated() {
             let path = CGMutablePath()
+            var youngest: YapGlideTrailMark?
             for mark in geometry.marks where min(Int(mark.alpha * CGFloat(Self.fadeSteps)), Self.fadeSteps - 1) == step {
-                Self.add(mark, to: path)
+                Self.add(mark, to: path, isSquare: trailStyle.shape.marksAreSquare)
+                youngest = mark
             }
             fade.path = path.isEmpty ? nil : path
-            fade.fillColor = ink
+            if trailStyle.shape == .pixel, let gradient, let youngest {
+                fade.fillColor = gradient.fills[gradient.palette.index(for: youngest.node)].cgColor
+            } else {
+                fade.fillColor = ink
+            }
             fade.opacity = Float(step + 1) / Float(Self.fadeSteps)
         }
     }
@@ -387,18 +436,17 @@ final class YapGlideTrailLayer: CAShapeLayer {
         guard !geometry.nodes.isEmpty else { return nil }
         let path = CGMutablePath()
         // A laser is its crisp line, and the layer's shadow is the glow around it.
-        YapGlideTrailGeometry.add(geometry.core.isEmpty ? geometry.outline : geometry.core, to: path)
-        for mark in geometry.marks { add(mark, to: path) }
+        YapGlideTrailGeometry.add(geometry.shape.coreKind == .line ? geometry.core : geometry.outline, to: path)
+        for mark in geometry.marks { add(mark, to: path, isSquare: geometry.shape.marksAreSquare) }
         return path
     }
 
-    /// Adds a dot, or a dash with round ends.
-    private static func add(_ mark: YapGlideTrailMark, to path: CGMutablePath) {
+    /// Adds a dot, a square, or a dash with round ends.
+    private static func add(_ mark: YapGlideTrailMark, to path: CGMutablePath, isSquare: Bool = false) {
         let half = mark.halfWidth
         guard mark.start != mark.end else {
-            path.addEllipse(in: CGRect(
-                x: mark.start.x - half, y: mark.start.y - half, width: 2 * half, height: 2 * half
-            ))
+            let box = CGRect(x: mark.start.x - half, y: mark.start.y - half, width: 2 * half, height: 2 * half)
+            if isSquare { path.addRect(box) } else { path.addEllipse(in: box) }
             return
         }
         let line = CGMutablePath()
@@ -421,7 +469,8 @@ final class YapGlideTrailLayer: CAShapeLayer {
             if used == bands.count {
                 let band = CAShapeLayer()
                 band.actions = ["path": NSNull(), "fillColor": NSNull(), "hidden": NSNull()]
-                addSublayer(band)
+                // Under the light on the trail, whichever of them is made first.
+                if let highlight { insertSublayer(band, below: highlight) } else { addSublayer(band) }
                 bands.append(band)
             }
             bands[used].path = path
@@ -429,7 +478,7 @@ final class YapGlideTrailLayer: CAShapeLayer {
             used += 1
         }
         let nodes = geometry.nodes
-        if !geometry.marks.isEmpty {
+        if !geometry.marks.isEmpty, !trailStyle.shape.isContinuous {
             for mark in geometry.marks { fill(Self.path(of: mark), gradient.palette.index(for: mark.node)) }
         } else if nodes.count == 1 {
             fill(path, gradient.palette.index(for: nodes[0]))
@@ -456,6 +505,12 @@ final class YapGlideTrailLayer: CAShapeLayer {
                 ), transform: nil), shade)
                 start = end
             }
+        }
+        if !geometry.marks.isEmpty, trailStyle.shape.isContinuous {
+            // Sparks and dust beside the outline: all of them in one piece, not a layer each.
+            let flecks = CGMutablePath()
+            for mark in geometry.marks { Self.add(mark, to: flecks) }
+            fill(flecks, gradient.fills.count - 1)
         }
         for band in bands.dropFirst(used) { band.path = nil }
     }
@@ -529,6 +584,7 @@ public final class YapCalloutOverlayView: UIView {
         /// The size the face is really set at: a monospaced legend is a little smaller.
         let pointSize: CGFloat
         let lineHeight: CGFloat
+        let drop: CGFloat
     }
 
     @MainActor
@@ -746,6 +802,7 @@ public final class YapCalloutOverlayView: UIView {
         trail.tint = palette.glideTrailFill
         trail.gradient = palette.glideTrailGradient
         trail.glows = palette.glideTrailGlows
+        trail.isOverLightCaps = palette.theme.alpha.fill.luminance > 0.4
     }
 
     public func extendTrail(to point: CGPoint, at time: TimeInterval = CACurrentMediaTime()) {
@@ -1033,7 +1090,10 @@ public final class YapCalloutOverlayView: UIView {
         let key = FontKey(pointSize: pointSize, weight: weight, design: palette.theme.legendDesign)
         if let existing = fontCache[key] { return existing }
         let font = palette.legendFont(ofSize: pointSize, weight: weight)
-        let entry = CachedFont(ctFont: font as CTFont, pointSize: font.pointSize, lineHeight: ceil(font.lineHeight))
+        let entry = CachedFont(
+            ctFont: font as CTFont, pointSize: font.pointSize, lineHeight: ceil(font.lineHeight),
+            drop: YapKeyboardSurfacePalette.legendDrop(of: font)
+        )
         fontCache[key] = entry
         return entry
     }
@@ -1052,7 +1112,7 @@ public final class YapCalloutOverlayView: UIView {
         let font = cachedFont(pointSize: style.pointSize, weight: weight)
         let targetFrame = CGRect(
             x: frame.minX,
-            y: (frame.midY - font.lineHeight / 2 + style.baselineOffset).rounded(toScale: scale),
+            y: (frame.midY - font.lineHeight / 2 + font.drop + style.baselineOffset).rounded(toScale: scale),
             width: frame.width,
             height: font.lineHeight
         )

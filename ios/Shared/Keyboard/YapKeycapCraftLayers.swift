@@ -110,6 +110,8 @@ extension YapKeyboardSurfacePalette {
         }
         lit.keyStroke = keyStroke.map(red)
         lit.glideTrailGradient = nil
+        // A color of one key's own is lost by red light: each is drawn as its kind.
+        lit.keycaps = [:]
         lit.usesGlassPlates = false
         // The system's glass is not Yap's to turn red, so there is a dark red plate over it.
         lit.tray = .plate(Self.safelightTray, foot: YapKeyboardTrayTreatment.bottomFeather)

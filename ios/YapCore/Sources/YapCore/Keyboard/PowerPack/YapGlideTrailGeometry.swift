@@ -69,10 +69,14 @@ public final class YapGlideTrailGeometry {
     /// A closed polygon around the trail, round at the finger, to be filled with the
     /// nonzero rule. For `laser` it is the glow. Empty for a shape drawn in marks.
     public private(set) var outline: [CGPoint] = []
-    /// `laser`: the crisp line inside the glow. Empty for every other shape.
+    /// `laser`: the crisp line inside the glow. `mercury` and `neon`: the light over the
+    /// outline. Empty for every other shape (`YapGlideTrailShape.coreKind`).
     public private(set) var core: [CGPoint] = []
-    /// `bead`, `spark` and `whisperDots`: the dots or dashes, from the tail to the finger.
+    /// The dots, dashes or squares of a shape that has them, from the tail to the finger. For
+    /// `comet` and `chalk` they lie beside the outline and are filled with it.
     public private(set) var marks: [YapGlideTrailMark] = []
+    /// The shape the last `update` was for.
+    public private(set) var shape = YapGlideTrailShape.ribbon
     /// Everything drawn is inside this. Null when nothing is.
     public private(set) var bounds: CGRect = .null
 
@@ -88,8 +92,12 @@ public final class YapGlideTrailGeometry {
     public var reducesMotion = false
 
     private var samples: [Sample] = []
+    /// How young each of `nodes` is: 0 where it is about to go out, 1 under the finger.
+    private var youths: [CGFloat] = []
     /// `YapGlideTrailPhysics.taper` of the style being drawn.
     private var taper: CGFloat = 0.5
+    /// How far the nib is turned across the path at the node before.
+    private var nibTurn: CGFloat?
 
     /// - Parameter lifetime: seconds a point stays part of the trail. Anything that is not
     ///   a sensible number of them is the default.
@@ -97,6 +105,7 @@ public final class YapGlideTrailGeometry {
         self.lifetime = Self.sensible(lifetime)
         samples.reserveCapacity(Self.maximumSamples + 1)
         nodes.reserveCapacity(Self.maximumNodes + 2)
+        youths.reserveCapacity(Self.maximumNodes + 2)
         outline.reserveCapacity(2 * (Self.maximumNodes + 2) + 2 * Self.capSteps)
         core.reserveCapacity(2 * (Self.maximumNodes + 2) + 2 * Self.capSteps)
         marks.reserveCapacity(Self.maximumMarks)
@@ -108,7 +117,7 @@ public final class YapGlideTrailGeometry {
 
     /// Room in each buffer, for the test that none is ever made again.
     var capacities: [Int] {
-        [samples.capacity, nodes.capacity, outline.capacity, core.capacity, marks.capacity]
+        [samples.capacity, nodes.capacity, youths.capacity, outline.capacity, core.capacity, marks.capacity]
     }
 
     public var isEmpty: Bool { samples.isEmpty }
@@ -150,6 +159,7 @@ public final class YapGlideTrailGeometry {
     /// tail keeps catching up with it, down to a dot.
     public func update(style: YapGlideTrailStyle, now: TimeInterval) {
         clearOutput()
+        shape = style.shape
         guard let newest = samples.last else { return }
         let now = now.isFinite ? max(now, newest.time) : newest.time
         dropExpired(now: now)
@@ -161,11 +171,13 @@ public final class YapGlideTrailGeometry {
                 center: newest.point, direction: CGVector(dx: 1, dy: 0), halfWidth: half,
                 alpha: 1, speed: 0, progress: 1, distance: newest.distance
             ))
+            youths.append(1)
             buildDot(style.shape, half: half)
             measure()
             return
         }
 
+        nibTurn = nil
         sampleNodes(shape: style.shape, half: half, now: now)
         switch style.shape {
         case .ribbon, .ink, .hairline, .mist, .keyWake, .graphite:
@@ -179,6 +191,31 @@ public final class YapGlideTrailGeometry {
             placeMarks(shape: .spark, pitch: half * 4.4, length: half * 2.2, half: half, now: now)
         case .whisperDots:
             placeMarks(shape: .whisperDots, pitch: half * 8, length: 0, half: half, now: now)
+        case .nib:
+            Self.trace(nodes, scale: 1, into: &outline)
+        case .stitch:
+            placeMarks(shape: .stitch, pitch: half * 10.5, length: half * 6.5, half: half, now: now)
+            slant(by: half * 0.8)
+        case .comet:
+            Self.trace(nodes, scale: 1, into: &outline)
+            scatter(every: 9, half: half, now: now, spark)
+        case .mercury:
+            Self.trace(nodes, scale: 1, into: &outline)
+            Self.trace(
+                nodes, scale: Self.highlightScale, shift: Self.highlightShift,
+                from: youths.firstIndex { $0 > 0.2 } ?? nodes.count - 1, into: &core
+            )
+        case .neon:
+            Self.trace(nodes, scale: 1, into: &outline)
+            Self.trace(nodes, scale: Self.hotScale, into: &core)
+        case .pixel:
+            placePixels(half: half)
+        case .chalk:
+            Self.trace(nodes, scale: 1, ragged: 0.22, into: &outline)
+            scatter(every: 7, half: half, now: now, dust)
+        case .pulse:
+            wave(half: half, now: now)
+            Self.trace(nodes, scale: 1, into: &outline)
         }
         measure()
     }
@@ -194,6 +231,7 @@ public final class YapGlideTrailGeometry {
 
     private func clearOutput() {
         nodes.removeAll(keepingCapacity: true)
+        youths.removeAll(keepingCapacity: true)
         outline.removeAll(keepingCapacity: true)
         core.removeAll(keepingCapacity: true)
         marks.removeAll(keepingCapacity: true)
@@ -282,9 +320,12 @@ public final class YapGlideTrailGeometry {
             var node = place(at: distance, segment: segment, now: now)
             let youth = distance >= last ? 1 : node.progress
             if distance >= last { node.alpha = 1 }
-            node.halfWidth = halfWidth(shape, head: half, youth: youth, speed: node.speed, distance: node.distance)
+            node.halfWidth = halfWidth(
+                shape, head: half, youth: youth, speed: node.speed, distance: node.distance, direction: node.direction
+            )
             node.progress = total > 0 ? (distance - first) / total : 1
             nodes.append(node)
+            youths.append(youth)
             guard distance < last else { return }
             let next = step * spacing
             step += 1
@@ -293,8 +334,12 @@ public final class YapGlideTrailGeometry {
         }
     }
 
+    /// The edge of the nib: a line 40° up from level.
+    private static let nibEdge = CGVector(dx: 0.766, dy: -0.643)
+
     private func halfWidth(
-        _ shape: YapGlideTrailShape, head: CGFloat, youth: CGFloat, speed: CGFloat, distance: CGFloat
+        _ shape: YapGlideTrailShape, head: CGFloat, youth: CGFloat, speed: CGFloat, distance: CGFloat,
+        direction: CGVector
     ) -> CGFloat {
         let taper = self.taper == 0.5 ? youth.squareRoot() : pow(youth, self.taper)
         switch shape {
@@ -311,16 +356,74 @@ public final class YapGlideTrailGeometry {
         case .laser: return head * taper * 1.25
         case .bead: return head * (0.35 + 0.45 * taper)
         case .spark: return head * (0.25 + 0.3 * taper)
+        case .nib:
+            // 0 along the nib and 1 across it, and eased along the path: a turn swells and
+            // does not jump.
+            let across = abs(direction.dx * Self.nibEdge.dy - direction.dy * Self.nibEdge.dx)
+            let turn = nibTurn.map { $0 + (across - $0) * 0.6 } ?? across
+            nibTurn = turn
+            return head * taper * (0.14 + 0.86 * turn) * (1.08 - 0.18 * speed)
+        case .stitch: return head * (0.7 + 0.3 * taper)
+        case .comet: return head * 1.15 * pow(youth, 1.6 + 1.2 * self.taper)
+        case .mercury:
+            let bead = 0.5 + 0.5 * sin(2 * CGFloat.pi * distance / 26)
+            // The necks between the beads thin out toward the tail.
+            let neck = 0.30 + 0.70 * Self.ease(youth, 0.10, 0.45)
+            return head * 1.2 * taper.squareRoot() * (neck + (1.12 - neck) * bead * bead)
+        case .neon: return head * 0.9 * Self.ease(youth, 0, 0.14) * (1 - 0.35 * self.taper * (1 - youth))
+        case .pixel: return head * (0.5 + 0.5 * taper)
+        case .chalk:
+            // Here and there the stick skips, and never under the finger.
+            let skips = youth < 0.9 && Self.scatterA((distance / 5).rounded(.down)) > 0.82
+            return head * pow(taper, 0.4) * (1.05 - 0.15 * speed) * (skips ? 0.6 : 1)
+        case .pulse: return head * (0.4 + 0.6 * taper)
         }
     }
 
+    private static func ease(_ value: CGFloat, _ start: Double, _ end: Double) -> CGFloat {
+        CGFloat(YapBounds.smoothstep(Double(value), from: start, to: end))
+    }
+
+    /// Two numbers from 0 to 1 that look like chance and go by a place on the path alone, so
+    /// what is scattered by them lies still.
+    private static func scatterA(_ place: CGFloat) -> CGFloat { fraction(sin(place * 12.9898) * 43_758.5453) }
+    private static func scatterB(_ place: CGFloat) -> CGFloat { fraction(sin(place * 78.233 + 1.7) * 12_543.853) }
+    private static func fraction(_ value: CGFloat) -> CGFloat { value - value.rounded(.down) }
+
     // MARK: Outlines
 
+    /// The light on mercury: how wide it is, and where it falls from, both in half widths.
+    private static let highlightScale: CGFloat = 0.24
+    private static let highlightShift = CGVector(dx: -0.18, dy: -0.31)
+    /// The white-hot middle of a neon tube.
+    private static let hotScale: CGFloat = 0.36
+
     /// Up one side of the nodes, round the finger, and down the other.
-    private static func trace(_ nodes: [YapGlideTrailNode], scale: CGFloat, into polygon: inout [CGPoint]) {
-        guard let head = nodes.last else { return }
-        for index in nodes.indices { polygon.append(side(nodes[index], scale)) }
+    ///
+    /// - Parameters:
+    ///   - shift: how far each center is moved, in half widths of its node.
+    ///   - from: the node to begin at.
+    ///   - ragged: how much each side is moved in or out by itself, as chalk's. Not under the
+    ///     finger.
+    private static func trace(
+        _ nodes: [YapGlideTrailNode], scale: CGFloat, shift: CGVector = .zero, from: Int = 0, ragged: CGFloat = 0,
+        into polygon: inout [CGPoint]
+    ) {
+        guard var head = nodes.last else { return }
+        let fingertip = head.distance
+        func edge(_ node: YapGlideTrailNode, _ scale: CGFloat) -> CGPoint {
+            var reach = scale
+            if ragged > 0, node.distance < fingertip {
+                let place = (node.distance / 2.2).rounded(.down)
+                reach *= 1 + ragged * (2 * (scale > 0 ? scatterA(place) : scatterB(place)) - 1)
+            }
+            let point = side(node, reach)
+            return CGPoint(x: point.x + shift.dx * node.halfWidth, y: point.y + shift.dy * node.halfWidth)
+        }
+        for index in from..<nodes.count { polygon.append(edge(nodes[index], scale)) }
         let radius = head.halfWidth * scale
+        head.center.x += shift.dx * head.halfWidth
+        head.center.y += shift.dy * head.halfWidth
         for step in 1..<capSteps {
             // From the left of the finger's direction, over its front, to the right.
             let angle = CGFloat.pi / 2 - CGFloat.pi * CGFloat(step) / CGFloat(capSteps)
@@ -331,7 +434,7 @@ public final class YapGlideTrailGeometry {
                 y: head.center.y + head.direction.dy * along + head.direction.dx * across
             ))
         }
-        for index in nodes.indices.reversed() { polygon.append(side(nodes[index], -scale)) }
+        for index in (from..<nodes.count).reversed() { polygon.append(edge(nodes[index], -scale)) }
     }
 
     private static func side(_ node: YapGlideTrailNode, _ scale: CGFloat) -> CGPoint {
@@ -343,14 +446,31 @@ public final class YapGlideTrailGeometry {
 
     /// A finger at rest still shows where it is.
     private func buildDot(_ shape: YapGlideTrailShape, half: CGFloat) {
-        nodes[0].halfWidth = halfWidth(shape, head: half, youth: 1, speed: 0, distance: nodes[0].distance)
+        nibTurn = nil
+        nodes[0].halfWidth = halfWidth(
+            shape, head: half, youth: 1, speed: 0, distance: nodes[0].distance, direction: nodes[0].direction
+        )
         let node = nodes[0]
         guard shape.isContinuous else {
+            guard shape != .pixel else {
+                placePixels(half: half)
+                return
+            }
             marks.append(YapGlideTrailMark(start: node.center, end: node.center, node: node))
             return
         }
         Self.circle(at: node.center, radius: node.halfWidth, into: &outline)
-        if shape == .laser { Self.circle(at: node.center, radius: node.halfWidth * 0.3, into: &core) }
+        switch shape {
+        case .laser: Self.circle(at: node.center, radius: node.halfWidth * 0.3, into: &core)
+        case .neon: Self.circle(at: node.center, radius: node.halfWidth * Self.hotScale, into: &core)
+        case .mercury:
+            let light = CGPoint(
+                x: node.center.x + Self.highlightShift.dx * node.halfWidth,
+                y: node.center.y + Self.highlightShift.dy * node.halfWidth
+            )
+            Self.circle(at: light, radius: node.halfWidth * Self.highlightScale, into: &core)
+        default: break
+        }
     }
 
     private static func circle(at center: CGPoint, radius: CGFloat, into polygon: inout [CGPoint]) {
@@ -388,11 +508,13 @@ public final class YapGlideTrailGeometry {
             var node = marks[index].node
             let isHead = index == marks.count - 1
             let youth = isHead ? 1 : node.progress
-            node.halfWidth = halfWidth(shape, head: half, youth: youth, speed: node.speed, distance: node.distance)
+            node.halfWidth = halfWidth(
+                shape, head: half, youth: youth, speed: node.speed, distance: node.distance, direction: node.direction
+            )
             node.progress = Self.unit((node.distance - first) / max(last - first, 0.001))
             if isHead {
                 node.alpha = 1
-            } else if length > 0, !reducesMotion {
+            } else if shape == .spark, !reducesMotion {
                 node.alpha = Self.unit(node.alpha * Self.pulse(distance: node.distance, now: now))
             }
             marks[index].node = node
@@ -416,6 +538,128 @@ public final class YapGlideTrailGeometry {
         find(end)
         let to = place(at: end, segment: segment, now: now)
         marks.append(YapGlideTrailMark(start: from.center, end: to.center, node: middle))
+    }
+
+    /// Saddle stitches: each dash is slanted across the path, `reach` to either side.
+    private func slant(by reach: CGFloat) {
+        for index in marks.indices where marks[index].start != marks[index].end {
+            let way = marks[index].node.direction
+            marks[index].start.x += way.dy * reach
+            marks[index].start.y -= way.dx * reach
+            marks[index].end.x -= way.dy * reach
+            marks[index].end.y += way.dx * reach
+        }
+    }
+
+    /// One of the marks beside an outline: how far to the side of the path it is, its half
+    /// width and its alpha.
+    private typealias Fleck = (offset: CGFloat, half: CGFloat, alpha: CGFloat)
+
+    /// A spark off a comet's tail. They fall away as they age, and hold still for Reduce Motion.
+    private func spark(_ place: CGFloat, head: CGFloat, youth: CGFloat, half: CGFloat) -> Fleck {
+        let drift = reducesMotion ? 2 : 1.5 + 7 * (1 - youth)
+        return (
+            drift * (0.4 + 0.6 * Self.scatterA(place)),
+            head * (0.10 + 0.16 * Self.scatterB(place)) * youth.squareRoot(),
+            youth * (0.55 + 0.45 * Self.scatterB(place))
+        )
+    }
+
+    /// The dust beside a stroke of chalk.
+    private func dust(_ place: CGFloat, head: CGFloat, youth: CGFloat, half: CGFloat) -> Fleck {
+        (half + 1.5 + 3 * Self.scatterA(place), 0.5 + 0.4 * Self.scatterB(place), 0.5 * youth)
+    }
+
+    /// Marks on either side of the outline in turn, every `pitch` points from where the finger
+    /// came down. None at the very tail, and none right behind the finger.
+    private func scatter(
+        every pitch: CGFloat, half: CGFloat, now: TimeInterval,
+        _ fleck: (_ place: CGFloat, _ head: CGFloat, _ youth: CGFloat, _ half: CGFloat) -> Fleck
+    ) {
+        guard let head = nodes.last else { return }
+        let first = nodes[0].distance
+        var pitch = pitch
+        while (head.distance - first) / pitch > CGFloat(Self.maximumMarks - 3) { pitch *= 2 }
+        var node = 0
+        var step = (first / pitch).rounded(.up)
+        while step * pitch < head.distance {
+            defer { step += 1 }
+            let distance = step * pitch
+            while node < nodes.count - 1, nodes[node + 1].distance <= distance { node += 1 }
+            var beside = nodes[node]
+            let youth = youths[node]
+            guard youth > 0.05, youth < 0.85 else { continue }
+            // Between two nodes, so that it lies still while they come and go.
+            let along = distance - beside.distance
+            let mark = fleck(step, half, youth, beside.halfWidth)
+            let side: CGFloat = step.truncatingRemainder(dividingBy: 2) == 0 ? -1 : 1
+            beside.center.x += beside.direction.dx * along - beside.direction.dy * side * mark.offset
+            beside.center.y += beside.direction.dy * along + beside.direction.dx * side * mark.offset
+            beside.halfWidth = mark.half
+            beside.alpha = mark.alpha
+            marks.append(YapGlideTrailMark(start: beside.center, end: beside.center, node: beside))
+        }
+    }
+
+    /// Squares on a grid that is fixed to the keyboard, each a quarter dimmer than the last as
+    /// it goes out.
+    private func placePixels(half: CGFloat) {
+        let grid = 2 * half + 1
+        // Where there are more cells than there is room for: every second node, then every fourth.
+        var stride = 1
+        let last = nodes.count - 1
+        while true {
+            marks.removeAll(keepingCapacity: true)
+            var fits = true
+            for index in nodes.indices where index % stride == 0 || index == last {
+                var node = nodes[index]
+                let cell = CGPoint(x: (node.center.x / grid).rounded() * grid, y: (node.center.y / grid).rounded() * grid)
+                let strength = index == last ? 1 : max((youths[index] * 4).rounded(.up) / 4, 0.25)
+                let side = (grid - 1) * (0.45 + 0.55 * strength)
+                node.center = cell
+                node.halfWidth = side / 2
+                node.alpha = strength - 0.125
+                let mark = YapGlideTrailMark(start: cell, end: cell, node: node)
+                if let before = marks.last, before.start == cell {
+                    // The cell of the mark before: it is as young as the youngest node in it.
+                    marks[marks.count - 1] = mark
+                    continue
+                }
+                guard marks.count < Self.maximumMarks - 3 || index == last else {
+                    fits = false
+                    break
+                }
+                marks.append(mark)
+            }
+            if fits { return }
+            stride *= 2
+        }
+    }
+
+    /// Moves the line's centers onto a wave that runs along it toward the finger. It is flat
+    /// at both ends: the head stays under the finger.
+    private func wave(half: CGFloat, now: TimeInterval) {
+        let period: TimeInterval = 0.42
+        let turn = reducesMotion ? 0 : CGFloat(now.truncatingRemainder(dividingBy: period) / period)
+        for index in nodes.indices {
+            let node = nodes[index]
+            let youth = youths[index]
+            let envelope = Self.ease(youth, 0, 0.25) * (1 - Self.ease(youth, 0.78, 1))
+            // A fast finger makes a taller wave.
+            let reach = half * 5 * (0.45 + 0.55 * node.speed) * envelope
+                * sin(2 * CGFloat.pi * (node.distance / 22 - turn))
+            nodes[index].center.x -= node.direction.dy * reach
+            nodes[index].center.y += node.direction.dx * reach
+        }
+        // Every center first, and then which way the line goes there.
+        for index in nodes.indices {
+            let before = nodes[max(index - 1, 0)].center
+            let after = nodes[min(index + 1, nodes.count - 1)].center
+            let (dx, dy) = (after.x - before.x, after.y - before.y)
+            let length = Self.length(dx, dy)
+            guard length > 0.001 else { continue }
+            nodes[index].direction = CGVector(dx: dx / length, dy: dy / length)
+        }
     }
 
     /// Seconds from one wave to the next.
