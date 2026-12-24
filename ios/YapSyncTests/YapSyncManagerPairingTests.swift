@@ -77,6 +77,16 @@ final class YapSyncManagerPairingTests: XCTestCase {
         private var _requests: [YapHTTPRequest] = []
         /// For pairing: the token it hands out, its own key, and the tries under way.
         private let token: String
+        private var _grantToken: String?
+        var grantToken: String? {
+            get { lock.withLock { _grantToken } }
+            set { lock.withLock { _grantToken = newValue } }
+        }
+        private var _grantMacName = "MacBook"
+        var grantMacName: String {
+            get { lock.withLock { _grantMacName } }
+            set { lock.withLock { _grantMacName = newValue } }
+        }
         private let lasting = YapPhoneSyncPairV2.PrivateKey()
         private var sessions: [YapPhoneSyncPairV2.MacSession] = []
         private var _codes: [String] = []
@@ -100,7 +110,8 @@ final class YapSyncManagerPairingTests: XCTestCase {
                 let phone = try XCTUnwrap(lock.withLock { sessions.popLast() }).verify(
                     JSONDecoder().decode(YapPhoneSyncPairV2.FinishRequest.self, from: request.body))
                 lock.withLock { _codes.append(phone.matchCode) }
-                var grant = YapSyncPairResponse(token: token, macName: "MacBook", host: "", port: 48391, macId: "mac-id")
+                let issued = grantToken ?? token
+                var grant = YapSyncPairResponse(token: issued, macName: grantMacName, host: "", port: 48391, macId: "mac-id")
                 grant.macE2EEPubKey = lasting.publicKey.rawRepresentation
                 return YapHTTPResponse(status: 200, body: try JSONEncoder().encode(phone.seal(JSONEncoder().encode(grant))))
             default:
@@ -123,8 +134,22 @@ final class YapSyncManagerPairingTests: XCTestCase {
                 return YapHTTPResponse(status: request.path == "/v1/ping" ? 200 : 401, headers: says)
             }
             var context = E2EE.Context(method: request.method, target: request.path)
-            let opened = try E2EE.open(
-                E2EE.Envelope(header: raw, body: request.body), direction: .toMac, context: context, keys: keys)
+            let activeKeys: E2EE.Keys
+            let opened: (header: E2EE.Header, frame: E2EE.Frame)
+            if let attempt = try? E2EE.open(
+                E2EE.Envelope(header: raw, body: request.body), direction: .toMac, context: context, keys: keys) {
+                activeKeys = keys
+                opened = attempt
+            } else if let granted = grantToken {
+                let replacementKeys = E2EE.Keys(token: granted)
+                activeKeys = replacementKeys
+                opened = try E2EE.open(
+                    E2EE.Envelope(header: raw, body: request.body), direction: .toMac, context: context, keys: replacementKeys)
+            } else {
+                activeKeys = keys
+                opened = try E2EE.open(
+                    E2EE.Envelope(header: raw, body: request.body), direction: .toMac, context: context, keys: keys)
+            }
             context.requestSalt = opened.header.salt
             var frame = E2EE.Frame(status: 200)
             await onRequest(request.path)
@@ -151,9 +176,9 @@ final class YapSyncManagerPairingTests: XCTestCase {
                 }
             }
             let header = E2EE.Header(
-                direction: .toPhone, kind: .message, keys: keys, instance: window.instance, sequence: 0,
+                direction: .toPhone, kind: .message, keys: activeKeys, instance: window.instance, sequence: 0,
                 timestamp: E2EE.milliseconds(Date()))
-            let sealed = try E2EE.seal(frame, header: header, context: context, keys: keys)
+            let sealed = try E2EE.seal(frame, header: header, context: context, keys: activeKeys)
             return YapHTTPResponse(status: 200, headers: says, body: sealed.header + sealed.body)
         }
     }
@@ -681,6 +706,64 @@ final class YapSyncManagerPairingTests: XCTestCase {
             XCTAssertNil(manager.peerUpdateRequirement, "\(status)")
             XCTAssertEqual(count("/v1/telemetry"), 0, "\(status)")
         }
+    }
+
+    /// Re-pairing the same primary Mac with a replacement token cancels and ignores an in-flight telemetry upload.
+    func testLateTelemetryFromReplacedPrimaryTokenChangesNothing() async throws {
+        mac.updates = [report(.idle, "0.1.90")]
+        mac.refusal = try JSONEncoder().encode(YapSyncUpdateRequired(error: "Update", peer: ahead))
+        mac.grantMacName = "Mac Studio"
+        var sampleTime = Date()
+        for status in [200, 401, 404, 426, 500] {
+            var state = store.loadSyncState()
+            var primary = YapPairedMac(id: macID, macName: "Mac Studio")
+            primary.notePairing(via: endpoint, reportedHost: endpoint.name, reportedPort: endpoint.port)
+            state.upsertPairedMac(primary, makePrimary: true)
+            store.saveSyncState(state)
+            tokens.saveToken(token, for: macID)
+
+            let manager = launchStrict()
+            sampleTime = sampleTime.addingTimeInterval(10)
+            XCTAssertTrue(manager.telemetryStore.append(
+                YapResourceSample(timestamp: sampleTime, memoryMB: 42, cpuPercent: 1.5, activity: .idle)))
+            let beforeSyncedAt = manager.telemetrySync.lastSyncedAt
+            let replacementToken = String(format: "%064x", status)
+            mac.grantToken = replacementToken
+            mac.extras = ["/v1/telemetry": status]
+            mac.onRequest = { [self] path in
+                guard path == "/v1/telemetry" else { return }
+                mac.onRequest = { _ in }
+                // Pause automatic post-sync telemetry during re-pair so only the old token's
+                // late response is exercised before we assert no stale state leaked through.
+                var settings = store.loadSettings()
+                settings.syncDiagnosticLogsToMac = false
+                store.saveSettings(settings)
+                let repair = Task { try? await manager.pair(with: endpoint, pin: "731904") }
+                await settle { manager.pairingMatchCode != nil }
+                manager.answerPairingMatch(true)
+                await settle { tokens.loadToken(for: macID) == replacementToken }
+                _ = await repair.value
+            }
+            let sent = await manager.flushResourceTelemetry(reason: .manual)
+            mac.onRequest = { _ in }
+            await letTheRestGo()
+            XCTAssertFalse(sent, "\(status)")
+            XCTAssertEqual(manager.primaryMac?.id, macID, "\(status)")
+            XCTAssertNil(manager.peerUpdateRequirement, "\(status)")
+            XCTAssertNil(manager.telemetrySync.lastFailure, "\(status)")
+            XCTAssertEqual(manager.telemetrySync.lastSyncedAt, beforeSyncedAt, "\(status)")
+            // Re-enable telemetry and confirm the new pairing has a clean slate (no stale 404
+            // unsupported pause, no stale 426 hold, and the sample was not falsely watermarked by 200).
+            var restoredSettings = store.loadSettings()
+            restoredSettings.syncDiagnosticLogsToMac = true
+            store.saveSettings(restoredSettings)
+            mac.extras = ["/v1/telemetry": 200]
+            let afterRepair = await manager.flushResourceTelemetry(reason: .afterSync)
+            XCTAssertTrue(afterRepair, "new pairing must flush cleanly after old token's \(status)")
+            XCTAssertNotNil(manager.telemetrySync.lastSyncedAt, "\(status)")
+        }
+        mac.grantToken = nil
+        mac.grantMacName = "MacBook"
     }
 
     /// Something else that went to the Mac failed while a sync asked it: that answer is from before.

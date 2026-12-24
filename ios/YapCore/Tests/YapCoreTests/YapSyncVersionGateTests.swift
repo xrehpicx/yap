@@ -406,6 +406,10 @@ final class YapSyncVersionGateTests: XCTestCase {
             XCTAssertGreaterThan(check.generation(for: "t"), before)
             XCTAssertNil(check.note(mac, from: address, token: "t", askedIn: before))
             XCTAssertFalse(check.isVerified(address, token: "t"))
+            // A stale mismatch from an earlier generation is also ignored rather than holding or forgetting again.
+            let afterForget = check.generation(for: "t")
+            XCTAssertNil(check.note(oldMac, from: address, token: "t", askedIn: before))
+            XCTAssertEqual(check.generation(for: "t"), afterForget)
             XCTAssertNil(check.note(mac, from: address, token: "t", askedIn: check.generation(for: "t")))
             XCTAssertTrue(check.isVerified(address, token: "t"))
         }

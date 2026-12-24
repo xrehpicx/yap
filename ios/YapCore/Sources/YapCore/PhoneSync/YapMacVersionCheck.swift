@@ -83,15 +83,17 @@ public final class YapMacVersionCheck: @unchecked Sendable {
     public func note(
         _ peer: YapSyncPeerInfo?, from endpoint: YapSyncEndpoint, token: String, askedIn generation: UInt64? = nil
     ) -> YapPeerUpdateRequirement? {
-        if let requirement = YapPeerUpdateRequirement(gate.evaluate(local: localPeer, peer: peer, peerRole: .mac)) {
-            forget(token: token)
-            return requirement
-        }
-        lock.withLock {
-            guard generation == nil || generation == currentGeneration(for: token) else { return }
+        let requirement = YapPeerUpdateRequirement(gate.evaluate(local: localPeer, peer: peer, peerRole: .mac))
+        return lock.withLock {
+            if let generation, generation != currentGeneration(for: token) { return nil }
+            if let requirement {
+                forgotten[token, default: 0] += 1
+                verified = verified.filter { $0.key.token != token }
+                return requirement
+            }
             verified[Key(token: token, endpoint: endpoint)] = now()
+            return nil
         }
-        return nil
     }
 
     /// The same for a Mac that refused something because of its version. One of the two is too old

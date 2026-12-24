@@ -98,7 +98,10 @@ final class YapSyncManager: ObservableObject {
     let telemetryStore: YapResourceTelemetryStore
     private let telemetryClient: YapResourceTelemetryClient
     /// The upload under way and the Mac it is going to. `nil` when none is.
-    private var telemetryUpload: (macID: UUID, task: Task<YapResourceTelemetryFlushResult, Never>)?
+    private var telemetryUpload: (macID: UUID, token: String, task: Task<YapResourceTelemetryFlushResult, Never>)?
+    /// The last committed primary Mac and token, so re-pairing the same Mac with a new token
+    /// resets version holds and telemetry state just like switching primaries.
+    private var lastCommittedPrimary = PrimaryPairing()
     /// Goes up each time an upload under way is called off. One that started before then
     /// has nothing to report when it comes back.
     private var telemetryUploadEpoch = 0
@@ -203,6 +206,10 @@ final class YapSyncManager: ObservableObject {
         }
         self.tokenCache = cache
         self.state = loaded
+        self.lastCommittedPrimary = PrimaryPairing(
+            macID: loaded.primaryMac?.id,
+            token: loaded.primaryMac.flatMap { cache[$0.id] }
+        )
         var preference = store.loadComputePreference()
         preference.prune(to: loaded.macs)
         self.computePreference = preference
@@ -1040,6 +1047,7 @@ final class YapSyncManager: ObservableObject {
         // The ticket is taken here, while this Mac is known to be paired. If it is unpaired
         // before the Mac answers, `commit` voids the ticket and calls the upload off: the
         // answer moves no watermark, no further request goes, and nothing below runs.
+        let pairing = PrimaryPairing(macID: mac.id, token: token)
         let ticket = telemetryStore.beginSync(forMacID: mac.id)
         let epoch = telemetryUploadEpoch
         let upload = Task {
@@ -1052,15 +1060,15 @@ final class YapSyncManager: ObservableObject {
                 timeout: timeout
             )
         }
-        telemetryUpload = (mac.id, upload)
+        telemetryUpload = (mac.id, token, upload)
         telemetrySync.isSyncing = true
         let result = await upload.value
-        // Called off while it was out: that Mac is unpaired or no longer the primary, and
-        // what the card says is already about the Mac there is now.
+        // Called off while it was out: that Mac is unpaired, re-paired with a new token, or no
+        // longer the primary, and what the card says is already about the Mac there is now.
         guard epoch == telemetryUploadEpoch else { return false }
         telemetryUpload = nil
         telemetrySync.isSyncing = false
-        guard !result.wasCancelled else { return false }
+        guard !result.wasCancelled, isPrimary(pairing) else { return false }
 
         if let failure = result.failure {
             // A Mac running a Yap from before this: it will not have it in a minute either.
@@ -1103,6 +1111,7 @@ final class YapSyncManager: ObservableObject {
     private func cancelTelemetryUpload() {
         guard let upload = telemetryUpload else { return }
         telemetryUploadEpoch += 1
+        telemetryStore.invalidateTickets(forMacID: upload.macID)
         upload.task.cancel()
         telemetryUpload = nil
         telemetrySync.isSyncing = false
@@ -1500,7 +1509,6 @@ final class YapSyncManager: ObservableObject {
         noteSavedAwayHost(in: &next)
         next.reconcilePairedMacs()
         store.saveSyncState(next)
-        let previousPrimary = state.primaryMac?.id
         let previousMacs = Set(state.macs.map(\.id))
         state = next
         // Every way a Mac stops being paired or stops being the primary comes through
@@ -1512,10 +1520,13 @@ final class YapSyncManager: ObservableObject {
             // an upload already on its way to it had to write one.
             telemetryStore.retainWatermarks(forMacIDs: pairedMacs)
         }
-        if let upload = telemetryUpload, !pairedMacs.contains(upload.macID) || next.primaryMac?.id != upload.macID {
+        if let upload = telemetryUpload,
+           !pairedMacs.contains(upload.macID) || next.primaryMac?.id != upload.macID || primaryToken != upload.token {
             cancelTelemetryUpload()
         }
-        if next.primaryMac?.id != previousPrimary {
+        let currentPrimary = PrimaryPairing(macID: next.primaryMac?.id, token: primaryToken)
+        if currentPrimary != lastCommittedPrimary {
+            lastCommittedPrimary = currentPrimary
             refreshTelemetrySyncStatus()
             forgetMacVersion()
         }
