@@ -12,6 +12,8 @@ public enum YapMomentScope: Equatable, Sendable {
     case day(String)
     case meeting(UUID)
     case all
+    /// Those taken with the iPhone locked.
+    case whileLocked
     case single(UUID)
 
     private func holds(_ moment: YapVisualMoment, calendar: Calendar) -> Bool {
@@ -19,6 +21,7 @@ public enum YapMomentScope: Equatable, Sendable {
         case .day(let key): return YapVibesDates.dayKey(for: moment.capturedAt, calendar: calendar) == key
         case .meeting(let id): return moment.meetingId == id
         case .all: return true
+        case .whileLocked: return moment.capturedWhileLocked
         case .single(let id): return moment.id == id
         }
     }

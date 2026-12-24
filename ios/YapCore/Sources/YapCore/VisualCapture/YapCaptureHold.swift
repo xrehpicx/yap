@@ -747,6 +747,14 @@ public struct YapClipSound: Equatable, Sendable {
 
     public static let meetingLabel = "Silent · meeting keeps recording"
 
+    /// The locked camera's, which has no microphone.
+    public static func lockedCamera(isMeetingActive: Bool) -> YapClipSound {
+        var sound = YapClipSound(wantsSound: false, isMeetingActive: isMeetingActive, isMicrophoneInUse: false, isMicrophoneDenied: false)
+        sound.canToggle = false
+        if !isMeetingActive { sound.label = "Clips are silent on a locked iPhone" }
+        return sound
+    }
+
     public var hasSound: Bool { track == .sound }
     public var title: String { hasSound ? "Sound" : "Silent" }
     public var symbolName: String { hasSound ? "mic.fill" : "mic.slash.fill" }

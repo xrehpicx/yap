@@ -53,6 +53,14 @@ public struct YapGlimpse: Codable, Equatable, Sendable {
     }
 }
 
+/// What is said of a photo or a clip from the locked camera, wherever it is said.
+public enum YapLockedCaptureCopy {
+    public static let badge = "Captured while locked"
+    public static let filter = "Taken while locked"
+    /// A phone with a lock on it.
+    public static let symbolName = "lock.iphone"
+}
+
 /// Who was talking as a photo was taken, and what about. Words: a lock seals them with the rest.
 public struct YapSnapContext: Codable, Equatable, Sendable {
     public var people: [String]

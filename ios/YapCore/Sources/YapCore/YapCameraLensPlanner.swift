@@ -99,6 +99,14 @@ public struct YapCameraZoomSetup: Equatable, Sendable {
             : YapCameraLensPlanner.displayFactor(forRawZoom: raw, wideRawFactor: wideRawFactor)
         return YapCameraLensPlanner.formattedZoom(display, isSelected: true)
     }
+
+    /// The zoom as the user counts it, for a readout: on a stop its own number, and between two what
+    /// it is by now. A camera with one lens is on 1×.
+    public func displayFactor(forRawZoom raw: Double) -> Double {
+        guard !options.isEmpty else { return 1 }
+        return options.first { abs(raw - $0.rawZoomFactor) <= $0.rawZoomFactor * 0.01 }?.displayFactor
+            ?? YapCameraLensPlanner.displayFactor(forRawZoom: raw, wideRawFactor: wideRawFactor)
+    }
 }
 
 public enum YapCameraLensPlanner {

@@ -78,7 +78,7 @@ struct YapCameraGlassDeck: View {
     private var words: some View {
         let width: CGFloat = 78
         let count = CGFloat(state.canScanPages ? 3 : 2)
-        let selected = CGFloat(YapCameraSurface.allCases.firstIndex(of: state.surface) ?? 0)
+        let selected = state.isOnPages ? count - 1 : CGFloat(YapCameraSurface.allCases.firstIndex(of: state.surface) ?? 0)
         return YapCameraSurfaceKeys(state: state, actions: actions, spacing: 0) { title, _, isSelected in
             Text(title.uppercased())
                 .font(.system(size: 13, weight: isSelected ? .bold : .medium))
@@ -92,7 +92,7 @@ struct YapCameraGlassDeck: View {
                 .padding(.vertical, -9)
         }
         .offset(x: ((count - 1) / 2 - selected) * width)
-        .animation(reduceMotion ? nil : .snappy(duration: 0.25), value: state.surface)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.25), value: selected)
         .opacity(state.isRecording ? 0 : 1)
     }
 

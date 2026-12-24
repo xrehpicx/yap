@@ -42,6 +42,8 @@ public final class YapSearchBoard: ObservableObject {
     }
 
     public var words: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+    /// There is something to look for: words, or a chip that lists what it is about without any.
+    public var isAsking: Bool { !words.isEmpty || scope.listsWithoutWords }
     /// There is an answer to what is in the field now.
     public var isAnswered: Bool { results.map { $0.request.text == words } ?? false }
 
@@ -60,7 +62,7 @@ public final class YapSearchBoard: ObservableObject {
 
     /// Looks for the same again: there is something new in the index, or another day is shown.
     public func refresh() {
-        if !words.isEmpty { start() }
+        if isAsking { start() }
     }
 
     /// One of the results was opened.
@@ -104,7 +106,7 @@ public final class YapSearchBoard: ObservableObject {
         guard !isLocked() else { return foundLock() }
         let ticket = engine.begin(channel)
         self.ticket = ticket
-        guard !words.isEmpty else {
+        guard isAsking else {
             if results != nil { results = nil }
             return
         }

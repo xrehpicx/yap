@@ -794,7 +794,7 @@ struct AmbientTabView: View {
                 YapAskTheTapeRow(question: timelineSearch.words)
                     .padding(.bottom, 8)
             }
-            if timelineSearch.words.isEmpty {
+            if !timelineSearch.isAsking {
                 YapSearchNote(
                     title: "Find Any Moment",
                     detail: "Everything Ambient heard, your meetings and photos, on every day this iPhone keeps.")
@@ -814,8 +814,8 @@ struct AmbientTabView: View {
             if results.isEmpty, related.isEmpty {
                 if timelineSearch.isAnswered {
                     YapSearchNote(
-                        title: "No Matches",
-                        detail: timelineSearch.scope == .thisDay
+                        title: timelineSearch.words.isEmpty ? "Nothing Yet" : "No Matches",
+                        detail: timelineSearch.words.isEmpty ? YapSearchNote.nothingWhileLocked : timelineSearch.scope == .thisDay
                             ? "Nothing on this day matches “\(timelineSearch.words)”."
                             : "Nothing heard or photographed matches “\(timelineSearch.words)”.")
                         .accessibilityIdentifier("ambient_search_empty")

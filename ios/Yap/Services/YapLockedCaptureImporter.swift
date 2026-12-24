@@ -29,13 +29,14 @@ final class YapLockedCaptureImporter {
             (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
         },
         take: { url, file in
-            let data = await Task.detached(priority: .utility) { try? Data(contentsOf: url) }.value
+            let data = await Task.detached(priority: .utility) { Self.read(url, file) }.value
             guard let data else { return false }
             // Through the same door as a photo from Yap's own camera, at the time it was
             // taken and for the meeting it was taken in: that meeting may have ended since.
             return await YapVisualCaptureService.shared.capture(
                 photoData: data, kind: file.kind, capturedAt: file.capturedAt, meetingId: file.meetingId,
-                look: file.shutterLook
+                flattensPage: file.setup.isDocument ? true : nil, subject: file.setup.isDocument ? .document : nil,
+                look: file.shutterLook, capturedWhileLocked: file.capturedWhileLocked
             ) != nil
         },
         remove: { url in
@@ -51,6 +52,17 @@ final class YapLockedCaptureImporter {
     )
 
     private init() {}
+
+    /// The photo as it was ordered: Natural and its shape are put into it here, as they are into one from
+    /// Yap's own camera. One that cannot be developed is the camera's own.
+    private nonisolated static func read(_ url: URL, _ file: YapLockedCaptureFile) -> Data? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        let order = YapFilmOrder(
+            isNatural: file.setup.isNatural && !YapFilmRecipe.isBypassed(kind: file.kind, hasPage: false),
+            ratio: file.setup.ratio, viewport: file.setup.viewport)
+        guard order.isAnything else { return data }
+        return autoreleasepool { YapFilmDeveloper.develop(data, order) } ?? data
+    }
 
     /// Starts following the system's list of session folders. Safe to call more than once.
     func start() {
@@ -75,11 +87,13 @@ final class YapLockedCaptureImporter {
     }
 
     /// Tells the locked camera what to open on the next time it is used, and whose its
-    /// photos are: a whiteboard for the meeting being recorded, a moment otherwise. Written
-    /// when a meeting starts or ends and as Yap leaves the screen, which is the last chance
-    /// before the phone is locked.
+    /// photos are: a whiteboard for the meeting being recorded, a moment otherwise. And how the
+    /// user's own camera is drawn and set, and whether Privacy Lock is on. Written when any of
+    /// that changes and as Yap leaves the screen, which is the last chance before the phone is
+    /// locked.
     func publishContext(meetingId: UUID?) {
-        let context = YapCameraCaptureContext(activeMeetingId: meetingId)
+        var context = YapCameraCaptureContext(activeMeetingId: meetingId)
+        YapVisualCaptureService.shared.describeCamera(in: &context)
         // One after the other: a meeting that ended must not be overwritten by the write
         // that said it had started.
         publishing = Task { [previous = publishing] in

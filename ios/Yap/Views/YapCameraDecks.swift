@@ -26,6 +26,33 @@ import YapCore
 
 // MARK: - State
 
+/// What a shutter's button tells the camera, whichever button it is.
+enum YapShutterEvent: Equatable {
+    case began
+    /// The finger is this many points above where it came down.
+    case moved(up: Double)
+    case ended
+    case cancelled
+}
+
+/// What a deck may show of it.
+struct YapCameraCraftState: Equatable {
+    var isNatural: Bool
+    var ratio: YapCameraAspectRatio
+    var hasRecipe: Bool
+    /// `nil` without a recipe, and under Privacy Lock.
+    var recipeName: String?
+
+    /// A photo taken now is not the camera's own.
+    var isAnythingOn: Bool { isNatural || hasRecipe || ratio != .native }
+}
+
+struct YapCameraCraftActions {
+    var toggleNatural: () -> Void
+    var setRatio: (YapCameraAspectRatio) -> Void
+    var openRecipes: () -> Void
+}
+
 /// Everything a camera deck shows. Made by the camera screen from the camera itself.
 struct YapCameraDeckState {
     var theme: YapCameraThemeID = .classic
@@ -69,6 +96,14 @@ struct YapCameraDeckState {
     var isPrivacyLocked = false
     /// Natural, the shape and the recipe, for a housing that has them. No name under Privacy Lock.
     var craft: YapCameraCraftState?
+    /// The locked camera's. Scan and Pages are photos there, which Yap reads once it has them, so the
+    /// housing and its shutter stay whatever the surface is.
+    var shootsOnEverySurface = false
+    /// Pages is the one in use, and not Scan.
+    var isOnPages = false
+    /// The user's library is there to import from at all.
+    var hasLibrary = true
+    var hapticsEnabled = true
     /// The deck's width, and the room under it the home indicator needs.
     var width: CGFloat
     var bottomInset: CGFloat
@@ -118,7 +153,7 @@ struct YapCameraDeck: View {
 
     var body: some View {
         Group {
-            if state.surface == .scan {
+            if state.surface == .scan, !state.shootsOnEverySurface {
                 YapCameraScanDeck(state: state, actions: actions)
             } else {
                 switch state.theme {
@@ -330,7 +365,7 @@ struct YapCameraSurfaceKeys<Key: View>: View {
             }
             if state.canScanPages {
                 YapCameraPagesKey(state: state, actions: actions) {
-                    key("Pages", "doc.viewfinder", false)
+                    key("Pages", "doc.viewfinder", state.isOnPages)
                 }
             }
         }
@@ -345,7 +380,7 @@ struct YapCameraSurfaceKey<Face: View>: View {
     @ViewBuilder var face: (Bool) -> Face
 
     var body: some View {
-        let isSelected = surface == state.surface
+        let isSelected = surface == state.surface && !state.isOnPages
         Button {
             actions.setSurface(surface)
         } label: {
@@ -354,9 +389,14 @@ struct YapCameraSurfaceKey<Face: View>: View {
         .buttonStyle(YapDeckPressStyle())
         .disabled(state.isRecording)
         .accessibilityLabel(surface.title)
-        .accessibilityHint(surface == .capture ? "Takes photos and clips" : "Reads text and codes, and keeps nothing")
+        .accessibilityHint(hint)
         .accessibilityAddTraits(isSelected ? [.isSelected] : [])
         .accessibilityIdentifier("camera_surface_\(surface.rawValue)")
+    }
+
+    private var hint: String {
+        guard surface == .scan else { return "Takes photos and clips" }
+        return state.shootsOnEverySurface ? "Takes a page that Yap reads once you unlock" : "Reads text and codes, and keeps nothing"
     }
 }
 
@@ -372,69 +412,8 @@ struct YapCameraPagesKey<Face: View>: View {
             .disabled(state.isRecording)
             .accessibilityLabel("Scan Pages")
             .accessibilityHint("Scans several pages of paper")
+            .accessibilityAddTraits(state.isOnPages ? [.isSelected] : [])
             .accessibilityIdentifier("camera_scan_pages")
-    }
-}
-
-/// The last photo or clip taken, as a button that opens it. Empty until there is one.
-struct YapCameraLastCapture<Shape: InsettableShape>: View {
-    let state: YapCameraDeckState
-    let action: () -> Void
-    let width: CGFloat
-    let height: CGFloat
-    let radius: CGFloat
-    let shape: Shape
-    /// How far past the picture a touch still counts, for one smaller than 44 points. It takes no
-    /// room, and the photo's page still grows out of the picture alone.
-    var touchOutset = EdgeInsets()
-
-    var body: some View {
-        if let last = state.last {
-            Button(action: action) {
-                ZStack {
-                    if last.isLocked {
-                        // Never the thumbnail, which would still have the photo it was decoded for.
-                        YapLockedMomentFace(moment: last, glyph: 13)
-                            .frame(width: width, height: height)
-                            .transition(.identity)
-                    } else {
-                        YapDeckVisualThumb(moment: last, width: width, height: height, radius: radius, showsDuration: false)
-                            // Another photo, or this one with blocks, is another thumbnail.
-                            .id(last.imageFilename)
-                            .transition(.identity)
-                    }
-                }
-                .clipShape(shape)
-                .yapMediaZoomSource(last.id, group: state.zoomGroup, cornerRadius: radius)
-                .contentShape(shape)
-                .padding(touchOutset)
-                .contentShape(touchOutset == EdgeInsets() ? AnyShape(shape) : AnyShape(Rectangle()))
-            }
-            .buttonStyle(YapDeckPressStyle())
-            .padding(EdgeInsets(
-                top: -touchOutset.top, leading: -touchOutset.leading, bottom: -touchOutset.bottom, trailing: -touchOutset.trailing))
-            .transition(.identity)
-            .accessibilityLabel(last.isVideo ? "Last Clip" : "Last Photo")
-            .accessibilityHint("Shows it, with its words, Redact, Lock and Delete")
-            .accessibilityIdentifier("camera_last_capture")
-        } else if let sample = state.sampleLast {
-            Image(uiImage: sample)
-                .resizable()
-                .scaledToFill()
-                .frame(width: width, height: height)
-                .clipShape(shape)
-                .accessibilityHidden(true)
-        } else {
-            shape
-                .fill(state.deck.dark ? Color.white.opacity(0.05) : Color.black.opacity(0.06))
-                .frame(width: width, height: height)
-                .overlay(
-                    Image(systemName: "photo")
-                        .font(.system(size: min(width, height) * 0.3, weight: .medium))
-                        .foregroundStyle(state.deck.engrave.opacity(0.7))
-                )
-                .accessibilityHidden(true)
-        }
     }
 }
 
@@ -544,7 +523,7 @@ private struct YapCameraMonolithDeck: View {
                         key: YapDeckKey(
                             id: "camera_flip_button", label: "", symbol: "arrow.triangle.2.circlepath",
                             tint: state.isBackCamera ? nil : YapDeckInk.orange,
-                            isEnabled: state.isOperable && !state.isRecording,
+                            isEnabled: state.isOperable && !state.isRecording, hasHaptics: state.hapticsEnabled,
                             accessibilityLabel: state.isBackCamera ? "Switch to Front Camera" : "Switch to Back Camera",
                             action: actions.flip
                         ),
@@ -756,7 +735,7 @@ private struct YapCameraLensDial: View {
                 guard next != previous else { return }
                 if dial.detent(from: previous, to: next) != nil {
                     // A lens went under the index.
-                    click.impactOccurred()
+                    if state.hapticsEnabled { click.impactOccurred() }
                     click.prepare()
                 }
                 turnedTo = next
@@ -786,7 +765,7 @@ private struct YapCameraLensDial: View {
 
     private func select(_ option: YapCameraLensOption) {
         guard state.isOperable else { return }
-        click.impactOccurred()
+        if state.hapticsEnabled { click.impactOccurred() }
         actions.selectLens(option)
     }
 
@@ -916,7 +895,7 @@ private struct YapCameraTEDeck: View {
                         ForEach(state.lenses[start..<min(start + perRow, state.lenses.count)]) { option in
                             let isActive = option.id == activeID
                             Button {
-                                YapHaptics.light()
+                                if state.hapticsEnabled { YapHaptics.light() }
                                 actions.selectLens(option)
                             } label: {
                                 smallKey(on: isActive) {
@@ -1115,7 +1094,7 @@ private struct YapCameraAlabasterDeck: View {
             ForEach(state.lenses) { option in
                 let isActive = option.id == activeID
                 Button {
-                    YapHaptics.light()
+                    if state.hapticsEnabled { YapHaptics.light() }
                     actions.selectLens(option)
                 } label: {
                     Text(isActive ? state.zoomLabel : option.label + "×")

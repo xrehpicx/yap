@@ -28,7 +28,8 @@ struct YapGlobalSearchSheet: View {
         VStack(spacing: 0) {
             if !search.isLocked, !model.settings.privacyLockEnabled {
                 YapEditorialSearchField(
-                    prompt: board.scope == .all ? "Search everything" : "Search \(board.scope.rawValue.lowercased())", text: query, isFocused: $isFocused,
+                    prompt: board.scope == .all ? "Search everything" : board.scope == .whileLocked
+                        ? "Search photos taken while locked" : "Search \(board.scope.rawValue.lowercased())", text: query, isFocused: $isFocused,
                     onCancel: { model.isShowingGlobalSearch = false }
                 )
                 .accessibilityIdentifier("global_search_field")
@@ -62,14 +63,17 @@ struct YapGlobalSearchSheet: View {
 
     @ViewBuilder
     private var content: some View {
-        if board.words.isEmpty {
+        if !board.isAsking {
             start
         } else if board.isUnavailable {
             YapSearchNote(title: "Search Isn’t Ready", detail: "Yap is still putting its index together. Try again in a moment.")
         } else if let results = board.results {
-            if results.isEmpty, search.related.isEmpty {
+            if results.isEmpty, relatedHits.isEmpty {
                 if board.isAnswered {
-                    YapSearchNote(title: "No Matches", detail: "Nothing in \(board.scope == .all ? "Yap" : board.scope.rawValue) matches “\(board.words)”.")
+                    YapSearchNote(
+                        title: board.words.isEmpty ? "Nothing Yet" : "No Matches",
+                        detail: board.words.isEmpty ? YapSearchNote.nothingWhileLocked
+                            : "Nothing \(board.scope == .whileLocked ? "taken while locked" : "in \(board.scope == .all ? "Yap" : board.scope.rawValue)") matches “\(board.words)”.")
                         .accessibilityIdentifier("global_search_empty")
                 }
             } else {
@@ -131,12 +135,16 @@ struct YapGlobalSearchSheet: View {
         }
     }
 
+    /// Of what the chip is about. A photo is only found by its words.
+    private var relatedHits: [YapSearchHit] {
+        search.related.filter { board.scope == .all || $0.kind.section == board.scope.section }
+    }
+
     @ViewBuilder
     private var related: some View {
-        let hits = search.related.filter { board.scope == .all || $0.kind.section == board.scope.section }
-        if !hits.isEmpty {
+        if !relatedHits.isEmpty {
             YapRelatedHeader()
-            rows(hits)
+            rows(relatedHits)
         }
     }
 
@@ -220,11 +228,18 @@ struct YapSearchScopeStrip: View {
     @ObservedObject var board: YapSearchBoard
     /// How far the first chip is from the edge the strip scrolls under.
     var inset = YapEditorialPalette.margin
+    @ObservedObject private var visual = YapVisualCaptureService.shared
+
+    /// Who has never used the locked camera has no chip for it.
+    private var shown: [YapSearchScope] {
+        let hasWhileLocked = visual.moments.contains { $0.capturedWhileLocked && !$0.isLocked }
+        return scopes.filter { $0 != .whileLocked || hasWhileLocked || board.scope == .whileLocked }
+    }
 
     var body: some View {
         ScrollView(.horizontal) {
             HStack(spacing: 6) {
-                ForEach(scopes) { scope in
+                ForEach(shown) { scope in
                     Button(scope.rawValue) { board.show(scope) }
                         .buttonStyle(YapChipButtonStyle(selected: board.scope == scope))
                         .frame(minHeight: 44)
@@ -256,6 +271,8 @@ struct YapSearchHeader: View {
 struct YapSearchNote: View {
     let title: String
     let detail: String
+
+    static let nothingWhileLocked = "Photos and clips you take with your iPhone locked are listed here."
 
     var body: some View {
         VStack(spacing: 6) {
@@ -371,6 +388,7 @@ struct YapSearchHitRow: View {
         }
         if !hit.speaker.isEmpty { parts.append(hit.speaker) }
         if !hit.context.isEmpty { parts.append(hit.context) }
+        if hit.capturedWhileLocked { parts.append(YapLockedCaptureCopy.badge) }
         if hit.isFromMac, hit.kind != .dictation { parts.append("From Mac") }
         return parts.joined(separator: " · ")
     }

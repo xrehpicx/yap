@@ -3,8 +3,9 @@ import Foundation
 // What Yap's app and its locked camera extension agree on. The extension runs while the
 // phone is locked: it cannot reach the shared container or the network, so everything it
 // has to say goes through two narrow channels. The capture intent's app context carries
-// what the camera should open on and which meeting is being recorded, and the names of the
-// files it leaves in its session folder carry what each photo is and whose it is.
+// what the camera should open on, how it is drawn, and which meeting is being recorded, and
+// the names of the files it leaves in its session folder carry what each photo is, whose it
+// is and what it is to become.
 
 /// What the camera opens on. Shared between the capture intent in the app and the locked
 /// camera extension: the app writes it, the extension reads it before it shows a frame.
@@ -18,15 +19,43 @@ public struct YapCameraCaptureContext: Codable, Equatable, Sendable {
     /// after the meeting has ended. `nil` with no meeting, or from a build that did not
     /// say.
     public var meetingId: UUID?
+    /// How the user's own camera is drawn and set. Nothing in it says who the user is.
+    public var selectedThemeID: YapCameraThemeID
+    /// The hardware deck, which is what `.classic` is drawn as.
+    public var deckStyle: YapHardwareDeckStyle
+    /// Natural is on.
+    public var opticsNatural: Bool
+    public var aspectRatio: YapCameraAspectRatio
+    /// The locked camera may tap back.
+    public var hapticsEnabled: Bool
+    /// The sharpest a clip is to be.
+    public var clipQuality: YapCameraReadout.VideoQuality
+    /// Privacy Lock is on, and the locked camera is off, as Yap's own is. One that is there and cannot
+    /// be read is on. A build from before it said nothing of a lock, and reads as off.
+    public var isPrivacyLocked: Bool
 
     public init(
         preferredKind: YapVisualMomentKind = .whiteboard,
         isMeetingActive: Bool = false,
-        meetingId: UUID? = nil
+        meetingId: UUID? = nil,
+        selectedThemeID: YapCameraThemeID = .default,
+        deckStyle: YapHardwareDeckStyle = .default,
+        opticsNatural: Bool = false,
+        aspectRatio: YapCameraAspectRatio = .native,
+        hapticsEnabled: Bool = true,
+        clipQuality: YapCameraReadout.VideoQuality = .hd1080,
+        isPrivacyLocked: Bool = false
     ) {
         self.preferredKind = preferredKind
         self.isMeetingActive = isMeetingActive
         self.meetingId = meetingId
+        self.selectedThemeID = selectedThemeID
+        self.deckStyle = deckStyle
+        self.opticsNatural = opticsNatural
+        self.aspectRatio = aspectRatio
+        self.hapticsEnabled = hapticsEnabled
+        self.clipQuality = clipQuality
+        self.isPrivacyLocked = isPrivacyLocked
     }
 
     /// What the app tells the locked camera: a whiteboard for the meeting being recorded,
@@ -47,6 +76,20 @@ public struct YapCameraCaptureContext: Codable, Equatable, Sendable {
         isMeetingActive = (try? container?.decodeIfPresent(Bool.self, forKey: .isMeetingActive)) ?? false
         // None written, by an older build, or not a UUID: no meeting to name.
         meetingId = try? container?.decodeIfPresent(UUID.self, forKey: .meetingId)
+        // Each by itself: one that is missing or from a newer build costs none of the others.
+        selectedThemeID = (try? container?.decodeIfPresent(YapCameraThemeID.self, forKey: .selectedThemeID)) ?? .default
+        deckStyle = (try? container?.decodeIfPresent(YapHardwareDeckStyle.self, forKey: .deckStyle)) ?? .default
+        opticsNatural = (try? container?.decodeIfPresent(Bool.self, forKey: .opticsNatural)) ?? false
+        aspectRatio = (try? container?.decodeIfPresent(YapCameraAspectRatio.self, forKey: .aspectRatio)) ?? .native
+        hapticsEnabled = (try? container?.decodeIfPresent(Bool.self, forKey: .hapticsEnabled)) ?? true
+        clipQuality = (try? container?.decodeIfPresent(YapCameraReadout.VideoQuality.self, forKey: .clipQuality)) ?? .hd1080
+        if let container {
+            isPrivacyLocked = container.contains(.isPrivacyLocked)
+                ? (try? container.decode(Bool.self, forKey: .isPrivacyLocked)) ?? true : false
+        } else {
+            // Not a context at all: there is no telling.
+            isPrivacyLocked = true
+        }
     }
 
     /// The kinds the locked camera offers. A day's cover is chosen in Yap, with the day in
@@ -65,6 +108,9 @@ public struct YapCameraCaptureContext: Codable, Equatable, Sendable {
 /// meeting was being recorded, `yap-snap_<kind>_<milliseconds>_<uuid>_<meeting uuid>.jpg`. A
 /// clip is the same with `.mov`. While it is being recorded it has another name
 /// (`unfinishedClipName`), which is not one of these: half a clip is never picked up.
+/// One that is to become anything but the camera's own photo ends in `_opt-…`, which says what
+/// (`YapLockedCaptureSetup`).
+///
 /// The name is all there is: the extension writes no index and no sidecar, so a session
 /// folder is read with a directory listing and nothing else, and a photo and the meeting
 /// it belongs to are written in one atomic step.
@@ -81,15 +127,23 @@ public struct YapLockedCaptureFile: Equatable, Sendable {
     public var meetingId: UUID?
     /// A clip, which never has sound: the locked camera has no microphone.
     public var isClip: Bool
+    /// What Yap does with the photo as it takes it in.
+    public var setup: YapLockedCaptureSetup
+
+    /// Taken with the iPhone locked. All of them are: nothing else writes a name like this. It stays
+    /// with the moment (`YapVisualMoment.capturedWhileLocked`).
+    public var capturedWhileLocked: Bool { true }
 
     public init(
         kind: YapVisualMomentKind,
         capturedAt: Date = Date(),
         id: UUID = UUID(),
         meetingId: UUID? = nil,
-        isClip: Bool = false
+        isClip: Bool = false,
+        setup: YapLockedCaptureSetup = YapLockedCaptureSetup()
     ) {
         self.isClip = isClip
+        self.setup = setup
         self.kind = kind
         self.capturedAt = capturedAt
         self.id = id
@@ -99,7 +153,8 @@ public struct YapLockedCaptureFile: Equatable, Sendable {
     public var fileName: String {
         let milliseconds = Int64((capturedAt.timeIntervalSince1970 * 1000).rounded())
         let meeting = meetingId.map { "_\($0.uuidString)" } ?? ""
-        return "\(Self.prefix)_\(kind.rawValue)_\(milliseconds)_\(id.uuidString)\(meeting).\(isClip ? Self.clipExtension : Self.fileExtension)"
+        let options = setup.namePart.map { "_\($0)" } ?? ""
+        return "\(Self.prefix)_\(kind.rawValue)_\(milliseconds)_\(id.uuidString)\(meeting)\(options).\(isClip ? Self.clipExtension : Self.fileExtension)"
     }
 
     /// What a clip is called until it is whole.
@@ -112,7 +167,13 @@ public struct YapLockedCaptureFile: Equatable, Sendable {
         let url = URL(fileURLWithPath: fileName)
         let ending = url.pathExtension.lowercased()
         guard ending == Self.fileExtension || ending == Self.clipExtension else { return nil }
-        let parts = url.deletingPathExtension().lastPathComponent.components(separatedBy: "_")
+        var parts = url.deletingPathExtension().lastPathComponent.components(separatedBy: "_")
+        // One that a newer build wrote and this one cannot read costs itself, and not the photo.
+        setup = YapLockedCaptureSetup()
+        if parts.count > 4, let last = parts.last, last.hasPrefix(YapLockedCaptureSetup.nameMark) {
+            setup = YapLockedCaptureSetup(namePart: last) ?? setup
+            parts.removeLast()
+        }
         guard parts.count == 4 || parts.count == 5, parts[0] == Self.prefix,
               let kind = YapVisualMomentKind(rawValue: parts[1]),
               let milliseconds = Int64(parts[2]), milliseconds > 0,
@@ -134,6 +195,66 @@ public struct YapLockedCaptureFile: Equatable, Sendable {
     public static func photos(inDirectoryListing names: [String]) -> [YapLockedCaptureFile] {
         names.compactMap(YapLockedCaptureFile.init(fileName:))
             .sorted { $0.capturedAt != $1.capturedAt ? $0.capturedAt < $1.capturedAt : $0.id.uuidString < $1.id.uuidString }
+    }
+}
+
+/// What the locked camera was set to as the shutter was pressed.
+///
+/// It has neither the reader nor the developer of Yap's own camera, so a photo is kept as the camera
+/// took it, and Yap reads it, lays it flat and cuts it to its shape as it takes it in: with the same
+/// code, and so the same way, as one of its own.
+public struct YapLockedCaptureSetup: Equatable, Sendable {
+    public enum Mode: String, CaseIterable, Sendable {
+        case snap
+        /// There to be read: laid flat, and its text read, once Yap has it.
+        case scan
+        /// One of several pages of paper.
+        case page
+    }
+
+    public var mode: Mode
+    public var isNatural: Bool
+    public var ratio: YapCameraAspectRatio
+    /// What the viewfinder showed, for the lines, in whole points. 0 when nobody said.
+    public var viewWidth: Int
+    public var viewHeight: Int
+
+    public init(
+        mode: Mode = .snap, isNatural: Bool = false, ratio: YapCameraAspectRatio = .native, viewWidth: Int = 0, viewHeight: Int = 0
+    ) {
+        self.mode = mode
+        // What is there to be read is taken as it is, all of it.
+        self.isNatural = isNatural && mode == .snap
+        let hasLines = mode == .snap && ratio != .native && viewWidth > 0 && viewHeight > 0
+        self.ratio = hasLines ? ratio : .native
+        self.viewWidth = hasLines ? viewWidth : 0
+        self.viewHeight = hasLines ? viewHeight : 0
+    }
+
+    public var viewport: YapFramelineViewport {
+        YapFramelineViewport(width: Double(viewWidth), height: Double(viewHeight), isLandscape: viewWidth > viewHeight)
+    }
+
+    /// A page is looked for in it, and laid flat.
+    public var isDocument: Bool { mode != .snap }
+
+    static let nameMark = "opt-"
+
+    /// `opt-snap-n-16x9-402x874`. `nil` for a photo that is only the camera's.
+    var namePart: String? {
+        guard self != YapLockedCaptureSetup() else { return nil }
+        let shape = ratio.label.replacingOccurrences(of: ":", with: "x")
+        return "\(Self.nameMark)\(mode.rawValue)-\(isNatural ? "n" : "s")-\(shape)-\(viewWidth)x\(viewHeight)"
+    }
+
+    init?(namePart: String) {
+        guard namePart.hasPrefix(Self.nameMark) else { return nil }
+        let parts = namePart.dropFirst(Self.nameMark.count).components(separatedBy: "-")
+        guard parts.count == 4, let mode = Mode(rawValue: parts[0]), ["n", "s"].contains(parts[1]),
+              let ratio = YapCameraAspectRatio(rawValue: parts[2].replacingOccurrences(of: "x", with: ":")) else { return nil }
+        let size = parts[3].components(separatedBy: "x").compactMap { Int($0) }
+        guard size.count == 2, size.allSatisfy({ (0...20_000).contains($0) }) else { return nil }
+        self.init(mode: mode, isNatural: parts[1] == "n", ratio: ratio, viewWidth: size[0], viewHeight: size[1])
     }
 }
 

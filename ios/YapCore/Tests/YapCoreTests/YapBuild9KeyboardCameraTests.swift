@@ -1222,12 +1222,13 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
         let proxy = try object("D9A100000000000000000025", in: project)
         XCTAssertTrue(proxy.contains("remoteGlobalIDString = D9A100000000000000000020;"))
 
-        // What it compiles and links: its own file, the capture intent, and YapCore.
+        // What it compiles and links: its own two files, the capture intent, what the user's camera is
+        // drawn with, which names nothing of the app's (`YapLockedCameraTests`), and YapCore alone.
         let sources = try object("D9A100000000000000000021", in: project)
         XCTAssertTrue(sources.contains("isa = PBXSourcesBuildPhase;"))
         XCTAssertTrue(sources.contains("YapLockedCameraCaptureExtension.swift in Sources */,"))
         XCTAssertTrue(sources.contains("YapCameraCaptureIntent.swift in Sources */,"))
-        XCTAssertEqual(count(of: " in Sources */,", in: sources), 2)
+        XCTAssertEqual(count(of: " in Sources */,", in: sources), 14)
         let frameworks = try object("D9A100000000000000000022", in: project)
         XCTAssertTrue(frameworks.contains("YapCore in Frameworks */,"))
         XCTAssertEqual(count(of: " in Frameworks */,", in: frameworks), 1)
@@ -1353,7 +1354,11 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
         // The camera's frameworks are the locked camera extension's alone among the four.
         let locked = try sourcePaths(ofTarget: "YapLockedCameraCapture")
         XCTAssertEqual(Set(locked), [
-            "YapLockedCameraCapture/YapLockedCameraCaptureExtension.swift", "Shared/YapCameraCaptureIntent.swift"
+            "YapLockedCameraCapture/YapLockedCameraCaptureExtension.swift", "YapLockedCameraCapture/YapLockedCameraPieces.swift",
+            "Shared/YapCameraCaptureIntent.swift", "Shared/YapTheme.swift", "Yap/Views/YapDeckKit.swift", "Yap/Views/YapCameraDecks.swift",
+            "Yap/Views/YapCameraThemeKit.swift", "Yap/Views/YapCameraPlateDeck.swift", "Yap/Views/YapCameraLightMeterDeck.swift",
+            "Yap/Views/YapCameraGridDeck.swift", "Yap/Views/YapCameraGlassDeck.swift", "Yap/Views/YapCameraDataBackDeck.swift",
+            "Yap/Views/YapFramelineMatte.swift", "Yap/Views/YapCameraCraftStrip.swift"
         ])
         // The intent it shares with the widget extension brings none of them along.
         let intent = code(try source("Shared/YapCameraCaptureIntent.swift"))
@@ -1656,10 +1661,10 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
         let locked = code(try source("YapLockedCameraCapture/YapLockedCameraCaptureExtension.swift"))
         let adopt = block(in: locked, from: "private func adoptAppContext() async {")
         XCTAssertTrue(adopt.contains("meetingId = context.meetingId"))
-        XCTAssertTrue(locked.contains("camera.capture(kind: kind, meetingId: meetingId)"))
-        XCTAssertTrue(locked.contains("self.remember(Shot(kind: kind, meetingId: meetingId), for: settings.uniqueID)"))
+        XCTAssertTrue(locked.contains("camera.capture(kind: kind, meetingId: meetingId, setup: setup)"))
+        XCTAssertTrue(locked.contains("self.remember(Shot(kind: kind, meetingId: meetingId, setup: setup), for: settings.uniqueID)"))
         let save = block(in: locked, from: "private func save(_ data: Data, shot: Shot) -> Bool {")
-        XCTAssertTrue(save.contains("YapLockedCaptureFile(kind: shot.kind, meetingId: shot.meetingId)"))
+        XCTAssertTrue(save.contains("YapLockedCaptureFile(kind: shot.kind, meetingId: shot.meetingId, setup: shot.setup)"))
         XCTAssertTrue(save.contains("contentURL.appendingPathComponent(file.fileName), options: .atomic"))
         XCTAssertFalse(locked.contains("YapLockedCaptureFile(kind: kind)"))
     }

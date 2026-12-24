@@ -113,6 +113,8 @@ public struct YapVisualMoment: Identifiable, Codable, Equatable, Sendable {
     public var glimpse: YapGlimpse?
     /// Who was talking, and what about.
     public var context: YapSnapContext?
+    /// Taken with the iPhone locked, in the locked camera. Off in a record from before it.
+    public var capturedWhileLocked: Bool
 
     public init(
         id: UUID = UUID(),
@@ -136,6 +138,7 @@ public struct YapVisualMoment: Identifiable, Codable, Equatable, Sendable {
         subject: YapVisualSubject? = nil,
         glimpse: YapGlimpse? = nil,
         context: YapSnapContext? = nil,
+        capturedWhileLocked: Bool = false,
         calendar: Calendar = .current
     ) {
         self.id = id
@@ -162,13 +165,14 @@ public struct YapVisualMoment: Identifiable, Codable, Equatable, Sendable {
         self.subject = subject
         self.glimpse = glimpse
         self.context = context
+        self.capturedWhileLocked = capturedWhileLocked
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, capturedAt, kind, imageFilename, dateKey, meetingId, caption, ocrText, useAsDayCover
         case dominantPalette, uploadId, syncedToMacAt, macReceipt, video
         case page, redaction, protection
-        case look, subject, glimpse, context
+        case look, subject, glimpse, context, capturedWhileLocked
     }
 
     /// A record with a field missing or unreadable keeps the rest.
@@ -212,6 +216,7 @@ public struct YapVisualMoment: Identifiable, Codable, Equatable, Sendable {
         let motion = try? c.decodeIfPresent(YapGlimpse.self, forKey: .glimpse)
         glimpse = motion.flatMap { YapGlimpse.isValidFilename($0.filename) ? $0 : nil }
         context = try? c.decodeIfPresent(YapSnapContext.self, forKey: .context)
+        capturedWhileLocked = c.yapBool(.capturedWhileLocked) ?? false
     }
 
     /// The two times are written as `YapMediaTimestamp` writes them, with their milliseconds,
@@ -241,6 +246,8 @@ public struct YapVisualMoment: Identifiable, Codable, Equatable, Sendable {
         try c.encodeIfPresent(subject, forKey: .subject)
         try c.encodeIfPresent(glimpse, forKey: .glimpse)
         try c.encodeIfPresent(context, forKey: .context)
+        // Only of one that was: every other record stays as it is.
+        if capturedWhileLocked { try c.encode(true, forKey: .capturedWhileLocked) }
     }
 
     /// A video clip, not a photo.

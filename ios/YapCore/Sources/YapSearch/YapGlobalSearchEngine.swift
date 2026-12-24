@@ -28,7 +28,7 @@ public final class YapGlobalSearchEngine: @unchecked Sendable {
     }
 
     /// `PRAGMA user_version`. A file with another one is thrown away and made again.
-    static let schemaVersion: Int64 = 1
+    static let schemaVersion: Int64 = 2
     /// How many rows are written before others get a turn.
     private static let rowsInOneGo = 250
 
@@ -292,14 +292,14 @@ public final class YapGlobalSearchEngine: @unchecked Sendable {
             try database.run(
                 """
                 INSERT INTO search_items(uid, kind, source_key, session_id, item_id, day_key, timestamp_epoch,
-                    offset_seconds, is_from_mac, speaker, title, subtitle, body, context, digest)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                    offset_seconds, is_from_mac, speaker, title, subtitle, body, context, digest, captured_while_locked)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
                 ON CONFLICT(uid) DO UPDATE SET kind = excluded.kind, source_key = excluded.source_key,
                     session_id = excluded.session_id, item_id = excluded.item_id, day_key = excluded.day_key,
                     timestamp_epoch = excluded.timestamp_epoch, offset_seconds = excluded.offset_seconds,
                     is_from_mac = excluded.is_from_mac, speaker = excluded.speaker, title = excluded.title,
                     subtitle = excluded.subtitle, body = excluded.body, context = excluded.context,
-                    digest = excluded.digest
+                    digest = excluded.digest, captured_while_locked = excluded.captured_while_locked
                 """,
                 [
                     .text(record.uid), .int(Int64(record.kind.rawValue)), .text(key),
@@ -307,7 +307,7 @@ public final class YapGlobalSearchEngine: @unchecked Sendable {
                     .real(record.date.timeIntervalSince1970), .real(record.offsetSeconds), .int(record.isFromMac ? 1 : 0),
                     .text(YapSearchText.indexed(record.speaker)), .text(YapSearchText.indexed(record.title)),
                     .text(YapSearchText.indexed(record.subtitle)), .text(YapSearchText.indexed(record.body)),
-                    .text(record.context), .int(digest),
+                    .text(record.context), .int(digest), .int(record.capturedWhileLocked ? 1 : 0),
                 ])
         }
         for uid in known.keys where !seen.contains(uid) {
@@ -572,12 +572,14 @@ public final class YapGlobalSearchEngine: @unchecked Sendable {
             subtitle TEXT NOT NULL DEFAULT '',
             body TEXT NOT NULL DEFAULT '',
             context TEXT NOT NULL DEFAULT '',
-            digest INTEGER NOT NULL DEFAULT 0
+            digest INTEGER NOT NULL DEFAULT 0,
+            captured_while_locked INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX idx_search_items_source ON search_items(source_key);
         CREATE INDEX idx_search_items_session ON search_items(session_id) WHERE session_id IS NOT NULL;
         CREATE INDEX idx_search_items_item ON search_items(item_id);
         CREATE INDEX idx_search_items_kind_ts ON search_items(kind, timestamp_epoch DESC);
+        CREATE INDEX idx_search_items_locked ON search_items(timestamp_epoch DESC) WHERE captured_while_locked = 1;
         CREATE INDEX idx_search_items_day ON search_items(day_key, timestamp_epoch DESC);
         CREATE VIRTUAL TABLE search_fts USING fts5(
             title, speaker, body, subtitle,
@@ -604,6 +606,6 @@ public final class YapGlobalSearchEngine: @unchecked Sendable {
             revision TEXT NOT NULL,
             updated_at REAL NOT NULL
         );
-        PRAGMA user_version = 1;
+        PRAGMA user_version = 2;
         """
 }

@@ -1607,20 +1607,6 @@ private struct YapCameraPreview: UIViewRepresentable {
     }
 }
 
-// MARK: - Frosted Glass
-
-extension View {
-    /// Liquid Glass where there is any, the thin material before that. Always monochrome.
-    @ViewBuilder
-    func yapCameraGlass<S: Shape>(in shape: S) -> some View {
-        if #available(iOS 26.0, *) {
-            glassEffect(.regular, in: shape)
-        } else {
-            background(.ultraThinMaterial, in: shape)
-        }
-    }
-}
-
 // MARK: - Camera Screen
 
 struct YapCameraCaptureView: View {
@@ -1879,6 +1865,9 @@ struct YapCameraCaptureView: View {
         .onChange(of: isViewfinderClear) { _, isClear in
             if !isClear { shutter(.cancelled) }
         }
+        // The locked camera opens as this one was left.
+        .onChange(of: craft.isNatural) { visual.cameraChanged() }
+        .onChange(of: craft.ratio) { visual.cameraChanged() }
         // `yap://camera/scan`, with the camera open already.
         .onChange(of: visual.requestedSurface) { _, wanted in
             show(surface: wanted)
@@ -3051,15 +3040,6 @@ struct YapCameraCaptureView: View {
         closesAfterClip = false
         dismiss()
     }
-}
-
-/// What a shutter's button tells the camera, whichever button it is.
-enum YapShutterEvent: Equatable {
-    case began
-    /// The finger is this many points above where it came down.
-    case moved(up: Double)
-    case ended
-    case cancelled
 }
 
 // MARK: - The Page's Edge

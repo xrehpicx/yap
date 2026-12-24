@@ -264,7 +264,7 @@ public enum YapCameraReadout {
     }
 
     /// What a clip is recorded as.
-    public enum VideoQuality: String, Sendable, CaseIterable {
+    public enum VideoQuality: String, Codable, Sendable, CaseIterable {
         case uhd4K = "4K"
         case hd1080 = "HD"
         case hd720 = "720P"

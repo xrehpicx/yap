@@ -213,6 +213,17 @@ final class YapVisualCaptureService: ObservableObject {
                 YapLockedCameraHandoff.publishContext(meetingId: meetingId)
             }
             .store(in: &subscriptions)
+        // And how the user's camera is drawn, and whether Privacy Lock is on: here, or as another
+        // process saved it.
+        app.$settings
+            .map { [AnyHashable($0.cameraTheme), AnyHashable($0.hardwareDeckStyle), AnyHashable($0.privacyLockEnabled)] }
+            .combineLatest($isPrivacyLocked)
+            .removeDuplicates { $0.0 == $1.0 && $0.1 == $1.1 }
+            .dropFirst()
+            // Both still hold their old value while they are being published.
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.cameraChanged() }
+            .store(in: &subscriptions)
         // The capture intent asks here. One that ran before this line is answered now.
         YapCameraLaunchRequests.shared.install { [weak self] in
             self?.openCamera(from: .intent, surface: YapCameraLaunchRequests.shared.requestedSurface)
@@ -310,6 +321,27 @@ final class YapVisualCaptureService: ObservableObject {
             // Catch-Up in the Live Activity is made of the photos too.
             app?.refreshLiveActivity()
         }
+    }
+
+    // MARK: - The Locked Camera
+
+    /// The user has changed how their camera looks or what it is set to: the locked camera is told.
+    func cameraChanged() {
+        YapLockedCameraHandoff.publishContext(meetingId: app?.activeMeeting?.id)
+    }
+
+    /// Puts into `context` how the user's own camera is drawn and set, for the locked camera. Nothing
+    /// that is theirs to keep: not a recipe's name, not a look, which is made from a day's Vibes.
+    func describeCamera(in context: inout YapCameraCaptureContext) {
+        let defaults = UserDefaults.standard
+        // Asked of the saved settings: with no telling, it is on.
+        context.isPrivacyLocked = isLockedNow()
+        context.selectedThemeID = app?.settings.cameraTheme ?? .default
+        context.deckStyle = app?.settings.hardwareDeckStyle ?? .default
+        context.opticsNatural = defaults.bool(forKey: YapCameraCraft.naturalKey)
+        context.aspectRatio = defaults.string(forKey: YapCameraCraft.ratioKey).flatMap(YapCameraAspectRatio.init(rawValue:)) ?? .native
+        // As Yap's own camera records: the sharpest there is.
+        context.clipQuality = .uhd4K
     }
 
     // MARK: - Opening the Camera
@@ -494,6 +526,7 @@ final class YapVisualCaptureService: ObservableObject {
     /// - Parameter subject: what it is of, when the caller knows.
     /// - Parameter shutterLook: its look, from the moment the shutter was pressed. `nil` is now, and
     ///   none for a photo that was not taken just now.
+    /// - Parameter capturedWhileLocked: it is from the locked camera, and says so for good.
     /// - Parameter isFromLibrary: it is in the user's photo library already (`importFromLibrary`),
     ///   and is never copied to it, whatever "Save Snaps to Photos" says.
     /// - Parameter undoFor: how long "Saved · Undo · Lock" will be up for it. The photo goes
@@ -508,6 +541,7 @@ final class YapVisualCaptureService: ObservableObject {
         flattensPage: Bool? = nil,
         subject knownSubject: YapVisualSubject? = nil,
         look shutterLook: YapCaptureLook? = nil,
+        capturedWhileLocked: Bool = false,
         isFromLibrary: Bool = false,
         undoFor: TimeInterval? = nil
     ) async -> YapVisualMoment? {
@@ -547,7 +581,8 @@ final class YapVisualCaptureService: ObservableObject {
             page: prepared.quad.map { YapVisualPage(quad: $0, otherFilename: YapVisualMoment.imageFilename(for: UUID())) },
             // Asked again here: Privacy Lock may have come on while the photo was being prepared.
             look: look.look(under: lookPermit()),
-            subject: subject
+            subject: subject,
+            capturedWhileLocked: capturedWhileLocked
         )
         // Before it is in the store, where a pass that is running would find it.
         if let undoFor { holdCapture(moment.id, for: undoFor) }
@@ -644,7 +679,8 @@ final class YapVisualCaptureService: ObservableObject {
         guard isCopied else { return false }
         return await capture(
             clip: YapRecordedClip(url: copy, startedAt: file.capturedAt, hasAudio: false),
-            kind: file.kind, meetingId: file.meetingId, look: file.shutterLook, permit: lookPermit()
+            kind: file.kind, meetingId: file.meetingId, look: file.shutterLook, capturedWhileLocked: file.capturedWhileLocked,
+            permit: lookPermit()
         ) != nil
     }
 
@@ -831,6 +867,7 @@ final class YapVisualCaptureService: ObservableObject {
         kind requestedKind: YapVisualMomentKind,
         meetingId recordedMeetingId: UUID? = nil,
         look shutterLook: YapCaptureLook? = nil,
+        capturedWhileLocked: Bool = false,
         permit: YapLookPermit?
     ) async -> YapVisualMoment? {
         let look = shutterLook ?? lookAtShutter()
@@ -882,7 +919,8 @@ final class YapVisualCaptureService: ObservableObject {
                 YapRoomLook.recipe($0, liveliness: YapLookStrip.liveliness(
                     turns: app?.turns ?? [], from: clip.startedAt, seconds: prepared.durationSeconds
                 ))
-            }
+            },
+            capturedWhileLocked: capturedWhileLocked
         )
         guard store.addVisualMoment(moment, posterJPEG: prepared.poster.jpegData, movieAt: clip.url) else {
             yapLog(.app, "camera.capture_failed", ["kind": kind.rawValue, "stage": "store", "video": true])

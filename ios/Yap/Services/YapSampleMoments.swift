@@ -5,7 +5,8 @@ import YapCore
 
 /// The Simulator has no camera. `-YapSampleMoments 1` fills the gallery once, through the same doors
 /// the camera uses: nine drawn photos and two clips over three days, three of them in a meeting, with
-/// something said around most of them. Debug builds on the Simulator only.
+/// something said around most of them. The last two photos are as from the locked camera. Debug builds
+/// on the Simulator only.
 @MainActor
 enum YapSampleMoments {
     static func addIfAsked(to app: YapAppModel) {
@@ -36,7 +37,7 @@ enum YapSampleMoments {
             let data = draw(size: photo.size, hue: photo.hue, text: photo.text).jpegData(compressionQuality: 0.95) ?? Data()
             _ = await visual.capture(
                 photoData: data, kind: photo.kind, useAsDayCover: place == 1, capturedAt: photo.at, meetingId: photo.meeting,
-                flattensPage: false
+                flattensPage: false, capturedWhileLocked: place >= 7
             )
             if place % 3 != 0 || photo.meeting != nil {
                 said += lines(around: photo.at, meeting: photo.meeting)
