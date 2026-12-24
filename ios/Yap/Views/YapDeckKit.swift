@@ -1224,7 +1224,7 @@ struct YapDeckVisualThumb: View {
             }
         }
         .accessibilityHidden(true)
-        .task(id: YapDecodedPicture.key(of: moment, looks.rules)) {
+        .task(id: YapDecodedPicture.key(of: moment, maxPixel: maxPixel, looks.rules)) {
             let loaded = await YapDecodedPicture.load(for: moment, maxPixel: maxPixel)
             guard !Task.isCancelled else { return }
             picture = loaded

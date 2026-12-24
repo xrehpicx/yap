@@ -25,6 +25,17 @@ final class YapAmbientJournalTests: XCTestCase {
         YapVisualMoment(capturedAt: at(minutes), kind: .ambientPhoto, useAsDayCover: cover, calendar: utc)
     }
 
+    private func meetingTurn(_ minutes: Double, _ session: UUID) -> YapTranscriptTurn {
+        YapTranscriptTurn(speaker: "Maya", text: "Hello.", timestamp: at(minutes), source: .meeting, sessionId: session)
+    }
+
+    private func calendar(_ zone: String, firstWeekday: Int = 2) -> Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: zone)!
+        calendar.firstWeekday = firstWeekday
+        return calendar
+    }
+
     private func gap(_ from: Double, _ to: Double, _ reason: YapRecordingPauseReason = .interruption) -> YapTimelineGapSpan {
         YapTimelineGapSpan(startDate: at(from), endDate: at(to), reason: reason)
     }
@@ -96,6 +107,16 @@ final class YapAmbientJournalTests: XCTestCase {
         XCTAssertEqual(YapPhotoCollage.tiles(count: 3, in: .zero), [])
     }
 
+    func testPhotosOutOfOrderAreStillOneGroupOldestFirst() {
+        // The clock was set back between two of them.
+        let photos = [photo(6), photo(0), photo(3)]
+        XCTAssertEqual(
+            groups(YapAmbientJournal.blocks(photos.map { .item(.visual($0)) })), [[photos[1].id, photos[2].id, photos[0].id]])
+        // Far apart is far apart whichever comes first.
+        let far = [photo(0), photo(60)]
+        XCTAssertEqual(groups(YapAmbientJournal.blocks(far.map { .item(.visual($0)) })), [[far[0].id], [far[1].id]])
+    }
+
     // MARK: - Silence
 
     func testUnderAnHourOfQuietIsOnlySpace() {
@@ -115,6 +136,41 @@ final class YapAmbientJournalTests: XCTestCase {
         XCTAssertEqual(interludes(snapshot(photos: photos, gaps: many).blocks(on: day)), ["On a call · 20 min · Paused · 5 min"])
         // Minutes two of them share are not counted twice.
         XCTAssertEqual(interludes(snapshot(photos: photos, gaps: [gap(10, 30), gap(20, 30)]).blocks(on: day)), ["On a call · 20 min"])
+    }
+
+    func testAPlaceComesBeforeTheReasonAndQuietIsLeftOut() {
+        func stay(_ from: Double, _ to: Double) -> YapTraceStay {
+            YapTraceStay(
+                id: "office", label: "Office", precision: .named, start: at(from).timeIntervalSince1970,
+                end: at(to).timeIntervalSince1970, devices: [], eventIds: [])
+        }
+        let quiet = YapAmbientTimelineRow.item(.quiet(YapAmbientQuietGap(start: at(0), end: at(200))))
+        let arrived = YapAmbientTimelineRow.trace(.arrived(stay(20, 100)))
+        let left = YapAmbientTimelineRow.trace(.left(stay(20, 100), at: at(100).timeIntervalSince1970))
+        func text(_ rows: [YapAmbientTimelineRow]) -> String? { YapAmbientInterlude(rows)?.text { _ in "T" } }
+        XCTAssertEqual(text([.gap(gap(30, 42)), arrived, quiet]), "Arrived at Office · T · On a call · 12 min")
+        XCTAssertEqual(text([arrived, quiet]), "Arrived at Office · T · 3 hr 20 min quiet")
+        XCTAssertEqual(text([left, .gap(gap(30, 42)), arrived]), "Arrived at Office · T · Left Office · T", "two parts at most")
+        XCTAssertNil(YapAmbientInterlude([]))
+    }
+
+    func testAGapThatEndsBeforeItBeginsSaysNothing() {
+        var backwards = gap(20, 30)
+        backwards.endDate = at(5)
+        XCTAssertNil(YapAmbientInterlude([.gap(backwards)]))
+        XCTAssertNil(YapAmbientInterlude([.gap(gap(20, 20))]))
+        // It takes nothing from the ones beside it, and does not hide that it was quiet.
+        XCTAssertEqual(YapAmbientInterlude([.gap(backwards), .gap(gap(0, 12))])?.text { _ in "" }, "On a call · 12 min")
+        let quiet = YapAmbientTimelineRow.item(.quiet(YapAmbientQuietGap(start: at(0), end: at(60))))
+        XCTAssertEqual(YapAmbientInterlude([.gap(backwards), quiet])?.text { _ in "" }, "1 hr quiet")
+    }
+
+    func testALengthThatIsNoLengthIsNone() {
+        XCTAssertEqual(YapAmbientJournal.spokenDuration(3 * 3_600 + 60), "3 hours 1 minute")
+        for wrong in [Double.nan, .infinity, -.infinity, -90, 0] {
+            XCTAssertEqual(YapAmbientJournal.spokenDuration(wrong), "0 minutes", "\(wrong)")
+            XCTAssertEqual(YapEditorialFormat.duration(wrong), "0 sec", "\(wrong)")
+        }
     }
 
     func testThereAreNoGapsUnderPrivacyLockAndOnlyMeetingsAreShown() {
@@ -172,6 +228,26 @@ final class YapAmbientJournalTests: XCTestCase {
         XCTAssertEqual(YapAmbientJournal.speakerRuns(of: []), [])
     }
 
+    func testSomebodyWhoGoesOnIsSeveralRuns() {
+        // Forty minutes of one person, a turn every half a minute.
+        let talk = (0..<80).map { turn(Double($0) / 2) }
+        let runs = YapAmbientJournal.speakerRuns(of: talk)
+        XCTAssertEqual(runs.flatMap(\.turns), talk)
+        XCTAssertEqual(runs.map(\.turns.count), Array(repeating: 10, count: 8))
+        XCTAssertEqual(runs.map(\.time), (0..<8).map { at(Double($0) * 5) }, "the time every five minutes")
+        XCTAssertEqual(runs.map(\.goesOn), [false] + Array(repeating: true, count: 7))
+        XCTAssertEqual(Set(runs.map(\.id)).count, 8)
+        // Many short turns are cut by how many they are, and are new paragraphs without a time.
+        let quick = YapAmbientJournal.speakerRuns(of: (0..<25).map { turn(Double($0) / 20) })
+        XCTAssertEqual(quick.map(\.turns.count), [10, 10, 5])
+        XCTAssertEqual(quick.map(\.time), [at(0), nil, nil])
+        XCTAssertEqual(quick.map(\.goesOn), [false, true, true])
+        // Few long ones by how long they take.
+        XCTAssertEqual(YapAmbientJournal.speakerRuns(of: [turn(0), turn(1.9), turn(3.8), turn(5.6)]).map(\.turns.count), [3, 1])
+        // After a pause it is not going on, it is a new start.
+        XCTAssertEqual(YapAmbientJournal.speakerRuns(of: [turn(0), turn(3)]).map(\.goesOn), [false, false])
+    }
+
     func testTheMetaLineNamesPeopleOrCountsAFewVoices() {
         func meta(_ speakers: [String]) -> String {
             YapAmbientTimeline.episode(of: speakers.enumerated().map { turn(Double($0) * 0.1, $1) }).journalMeta
@@ -199,6 +275,23 @@ final class YapAmbientJournalTests: XCTestCase {
         XCTAssertEqual(YapAmbientDay(key: day, items: []).journalSummary, [])
     }
 
+    func testTheSummaryPutsEveryKindInOneLine() {
+        let session = UUID()
+        func line(_ turns: [YapTranscriptTurn], photos: Int = 0, marks: Int = 0) -> String {
+            YapAmbientTimeline.days(
+                turns: turns, bookmarks: (0..<marks).map { YapMomentBookmark(timestamp: at(Double($0) * 20 + 300)) },
+                visualMoments: (0..<photos).map { photo(Double($0) + 100) }, calendar: utc)[0].journalSummaryText
+        }
+        let meeting = [meetingTurn(30, session), meetingTurn(31, session)]
+        XCTAssertEqual(line(meeting), "1 meeting")
+        XCTAssertEqual(line(meeting, photos: 1), "1 meeting and 1 photo")
+        XCTAssertEqual(line([turn(0, "Shyam")] + meeting, photos: 4), "1 moment with Shyam, 1 meeting and 4 photos")
+        XCTAssertEqual(line([turn(0, "Shyam"), turn(0.5, "Maya")] + meeting), "1 moment with Shyam and Maya, and 1 meeting")
+        // Marks are only worth saying when there is nothing else.
+        XCTAssertEqual(line([], marks: 2), "2 marks")
+        XCTAssertEqual(line([], photos: 1, marks: 2), "1 photo")
+    }
+
     // MARK: - Weeks & Months
 
     func testTheWeeksGoFromTheFirstDayToToday() {
@@ -217,6 +310,145 @@ final class YapAmbientJournalTests: XCTestCase {
         XCTAssertFalse(snapshot.canShow("2027-01-20", today: "2027-01-26"))
     }
 
+    func testWeeksAreSevenDaysAcrossClockChangesAndNewYear() {
+        // Clocks go forward or back at two, at three, and at midnight itself, west and east of UTC.
+        for (zone, today) in [
+            ("America/Los_Angeles", "2027-03-14"), ("America/Los_Angeles", "2027-11-07"), ("America/New_York", "2027-03-14"),
+            ("America/St_Johns", "2027-11-07"), ("Europe/London", "2027-03-28"), ("Africa/Cairo", "2027-04-30"),
+            ("America/Santiago", "2027-09-05"), ("Pacific/Kiritimati", "2027-01-01"), ("Pacific/Pago_Pago", "2027-01-01"),
+        ] {
+            for firstWeekday in [1, 2, 7] {
+                let calendar = calendar(zone, firstWeekday: firstWeekday)
+                var snapshot = YapAmbientTimelineSnapshot()
+                let first = calendar.date(byAdding: .day, value: -30, to: YapVibesDates.date(fromDayKey: today, calendar: calendar)!)!
+                snapshot.update(days: YapAmbientTimeline.days(
+                    turns: [YapTranscriptTurn(speaker: "Maya", text: "Hi.", timestamp: first, source: .ambient)], calendar: calendar))
+                let weeks = snapshot.weeks(today: today, calendar: calendar)
+                let days = weeks.flatMap(\.days)
+                XCTAssertEqual(days.count, weeks.count * 7, zone)
+                XCTAssertEqual(days, Set(days).sorted(), "\(zone): each day once, in order")
+                for (day, next) in zip(days, days.dropFirst()) {
+                    let date = YapVibesDates.date(fromDayKey: day, calendar: calendar)!
+                    XCTAssertEqual(YapVibesDates.dayKey(for: calendar.date(byAdding: .day, value: 1, to: date)!, calendar: calendar), next, zone)
+                }
+                XCTAssertTrue(days.contains(today) && days.contains(YapVibesDates.dayKey(for: first, calendar: calendar)), zone)
+                XCTAssertTrue(weeks.allSatisfy { $0.days.first == $0.id }, zone)
+                XCTAssertTrue(weeks.contains { $0.id == YapAmbientWeek.id(holding: today, calendar: calendar) }, zone)
+            }
+        }
+        XCTAssertEqual(YapAmbientWeek.id(holding: "2027-01-01", calendar: utc), "2026-12-28", "a week in two years")
+    }
+
+    func testAWrongClockOrAWrongKeyDoesNotMakeTheYearsLong() {
+        let today = "2027-01-15"
+        func snapshot(_ keys: [String]) -> YapAmbientTimelineSnapshot {
+            var snapshot = YapAmbientTimelineSnapshot()
+            snapshot.update(days: keys.map { YapAmbientDay(key: $0, items: [.bookmark(YapMomentBookmark(timestamp: start))]) })
+            return snapshot
+        }
+        let wrong = snapshot(["", "not-a-date", "1970-01-01", "2027-01-04", "2099-12-31", "10000-01-01"])
+        XCTAssertEqual(wrong.span(today: today, calendar: utc), YapAmbientDaySpan(first: "2027-01-04", last: today))
+        XCTAssertEqual(wrong.weeks(today: today, calendar: utc).map(\.id), ["2027-01-04", "2027-01-11"])
+        XCTAssertEqual(wrong.months(today: today, calendar: utc).map(\.id), ["2027-01"])
+        // It can still be shown, over today's week.
+        XCTAssertTrue(wrong.canShow("1970-01-01", today: today))
+        let span = wrong.span(today: today, calendar: utc)
+        XCTAssertEqual(span.week(showing: "1970-01-01", today: today, calendar: utc), "2027-01-11")
+        XCTAssertEqual(span.week(showing: "2027-01-05", today: today, calendar: utc), "2027-01-04")
+        // Ten years back and one ahead are real.
+        let long = snapshot(["2017-01-15", "2028-01-15"])
+        XCTAssertEqual(long.span(today: today, calendar: utc), YapAmbientDaySpan(first: "2017-01-15", last: "2028-01-15"))
+        XCTAssertEqual(long.months(today: today, calendar: utc).count, 133)
+        XCTAssertLessThan(long.weeks(today: today, calendar: utc).count, 580)
+        // No day, no weeks, and nothing to trip over.
+        for key in ["", "not-a-date", "2027-01"] {
+            XCTAssertNil(YapAmbientWeek.id(holding: key, calendar: utc), key)
+            XCTAssertEqual(snapshot([]).weeks(today: key, calendar: utc), [], key)
+        }
+        XCTAssertEqual(snapshot([]).months(today: "", calendar: utc), [])
+        XCTAssertEqual(snapshot([]).months(today: "not-a-date", calendar: utc), [])
+        // The last before the first.
+        let backwards = YapAmbientDaySpan(first: "2027-02-01", last: "2027-01-01")
+        XCTAssertEqual(YapAmbientWeek.weeks(in: backwards, calendar: utc).count, 1)
+        XCTAssertEqual(YapAmbientMonth.months(in: backwards, calendar: utc), [])
+    }
+
+    // MARK: - Days Under the Lock
+
+    /// Words on the 10th, a meeting on the 12th, a photo on the 14th, and today, the 15th, with words.
+    private func week() -> YapAmbientTimelineSnapshot {
+        let session = UUID()
+        return snapshot(
+            turns: [turn(-5 * 1_440), meetingTurn(-3 * 1_440, session), meetingTurn(-3 * 1_440 + 1, session), turn(0)], photos: [photo(-1_440)])
+    }
+
+    func testUnderTheLockOnlyTodayAndDaysWithAMeetingAreThere() {
+        var snapshot = week()
+        XCTAssertEqual(snapshot.dayKeys, ["2027-01-10", "2027-01-12", "2027-01-14", day])
+        XCTAssertEqual(snapshot.weeks(today: day, calendar: utc).map(\.id), ["2027-01-04", "2027-01-11"])
+
+        XCTAssertTrue(snapshot.update(isPrivacyLocked: true))
+        XCTAssertFalse(snapshot.update(isPrivacyLocked: true), "nothing different, nothing drawn again")
+        let shown = (1...31).map { String(format: "2027-01-%02d", $0) }.filter { snapshot.canShow($0, today: day) }
+        XCTAssertEqual(shown, ["2027-01-12", day])
+        XCTAssertEqual(snapshot.weeks(today: day, calendar: utc).map(\.id), ["2027-01-11"], "nor how far back the rest goes")
+        XCTAssertEqual(snapshot.months(today: day, calendar: utc).map(\.id), ["2027-01"])
+        XCTAssertEqual(snapshot.day(before: day, today: day), "2027-01-12")
+        XCTAssertNil(snapshot.day(before: "2027-01-12", today: day))
+        XCTAssertEqual(snapshot.day(after: "2027-01-12", today: day), day)
+        XCTAssertFalse(snapshot.dayKeys.contains { snapshot.hasSomething(on: $0) })
+
+        // Nothing but private days looks the same as nothing at all.
+        var quiet = self.snapshot(turns: [turn(-400 * 1_440)], photos: [photo(-1_440)])
+        var empty = YapAmbientTimelineSnapshot()
+        quiet.update(isPrivacyLocked: true)
+        empty.update(isPrivacyLocked: true)
+        XCTAssertEqual(quiet.weeks(today: day, calendar: utc), empty.weeks(today: day, calendar: utc))
+        XCTAssertNil(quiet.day(before: day, today: day))
+        XCTAssertEqual(quiet.dayKeys, empty.dayKeys)
+
+        snapshot.update(isPrivacyLocked: false)
+        XCTAssertEqual(snapshot, neverLocked(snapshot), "off again, it is all back")
+        XCTAssertEqual(snapshot.dayKeys.count, 4)
+    }
+
+    /// The same days in a timeline that was never locked.
+    private func neverLocked(_ snapshot: YapAmbientTimelineSnapshot) -> YapAmbientTimelineSnapshot {
+        var fresh = YapAmbientTimelineSnapshot()
+        fresh.update(days: snapshot.days)
+        return fresh
+    }
+
+    func testTheLockLetsGoOfAPickedDayUnlessItHasAMeeting() {
+        var snapshot = week()
+        snapshot.select("2027-01-14")
+        snapshot.update(isPrivacyLocked: true)
+        XCTAssertNil(snapshot.selectedDay, "back to today")
+        snapshot.select("2027-01-10")
+        XCTAssertNil(snapshot.selectedDay, "and it cannot be picked")
+        snapshot.update(isPrivacyLocked: false)
+        XCTAssertNil(snapshot.selectedDay, "nor does it come back by itself")
+
+        snapshot.select("2027-01-12")
+        snapshot.update(isPrivacyLocked: true)
+        XCTAssertEqual(snapshot.selectedDay, "2027-01-12", "the page has its meeting")
+        // The meeting is deleted while the lock is on, and the words of that day are not.
+        snapshot.update(days: YapAmbientTimeline.days(turns: [turn(-3 * 1_440), turn(0)], calendar: utc))
+        XCTAssertNil(snapshot.selectedDay)
+        XCTAssertEqual(snapshot.dayKeys, [])
+    }
+
+    func testWhatComesInUnderTheLockStaysHidden() {
+        var snapshot = YapAmbientTimelineSnapshot(isPrivacyLocked: true)
+        snapshot.update(days: YapAmbientTimeline.days(turns: [turn(-1_440), turn(0)], calendar: utc))
+        XCTAssertEqual(snapshot.dayKeys, [])
+        XCTAssertNil(snapshot.day(before: day, today: day))
+        let session = UUID()
+        snapshot.update(days: YapAmbientTimeline.days(
+            turns: [turn(-1_440), meetingTurn(-1_000, session), meetingTurn(-999, session), turn(0)], calendar: utc))
+        XCTAssertEqual(snapshot.dayKeys, ["2027-01-14"], "a meeting that ends then is there")
+    }
+
     func testAMonthHasEveryDayUnderItsWeekday() throws {
         let months = snapshot(photos: [photo(0)]).months(today: "2027-02-03", calendar: utc)
         XCTAssertEqual(months.map(\.id), ["2027-01", "2027-02"])
@@ -232,6 +464,21 @@ final class YapAmbientJournalTests: XCTestCase {
         let known = YapAmbientJournal.dayPhotos(photos, calendar: utc)
         XCTAssertEqual(known[day]?.id, photos[2].id)
         XCTAssertEqual(known["2027-01-14"]?.id, photos[4].id)
+    }
+
+    func testAClipOrALockedMomentIsNeverTheCoverOfItsDay() {
+        var clip = photo(0, cover: true)
+        clip.video = YapVisualVideo(filename: "clip.mov", durationSeconds: 4)
+        var locked = photo(1, cover: true)
+        locked.protection = YapVisualProtection(isLocked: true)
+        let plain = photo(9)
+        func known(_ moments: [YapVisualMoment]) -> UUID? { YapAmbientJournal.dayPhotos(moments, calendar: utc)[day]?.id }
+        XCTAssertEqual(known([clip, locked, plain]), plain.id)
+        XCTAssertEqual(known([plain, locked, clip]), plain.id)
+        XCTAssertEqual(known([locked, clip]), clip.id)
+        XCTAssertEqual(known([locked]), locked.id, "its colors and a lock")
+        let chosen = photo(20, cover: true)
+        XCTAssertEqual(known([clip, locked, plain, chosen]), chosen.id)
     }
 
     // MARK: - Sharp, and Gone With the Lock
@@ -288,6 +535,32 @@ final class YapAmbientJournalTests: XCTestCase {
         XCTAssertTrue(month.contains(".onReceive(visual.$isPrivacyLocked)"))
     }
 
+    func testWhatLeavesThePageAsksTheSavedLockFirst() throws {
+        let tab = try source("Yap/Views/AmbientTabView.swift")
+        XCTAssertTrue(tab.contains("onOpenVibes: isPrivacyLocked || vibesDay == nil ? nil : { openVibes(dayKey) }"))
+        XCTAssertTrue(tab.contains("vibesDay: isPrivacyLocked ? nil : vibesDay,"))
+        XCTAssertTrue(try block(tab, "private func openVibes(_ day: String) {").contains("guard !visual.isLockedNow() else { return visual.refreshPrivacyLock() }"))
+        XCTAssertTrue(tab.contains("isLive: dayKey == todayKey && model.isAmbientListening && !model.isAmbientPaused,"))
+        for path in ["Yap/Views/AmbientTimelineRows.swift", "Yap/Views/YapSavedMomentViews.swift"] {
+            let code = try source(path)
+            XCTAssertFalse(code.contains("copyToClipboard("), path)
+            XCTAssertTrue(code.contains("copyUnlessLocked("), path)
+        }
+        let copy = try block(source("Yap/Services/YapDictationBridge.swift"), "func copyUnlessLocked(_ text: String) -> Bool {")
+        XCTAssertTrue(copy.contains("guard !isPrivacyLockOnOrUnknown else {"))
+        let service = try source("Yap/Services/YapVisualCaptureService.swift")
+        XCTAssertTrue(try block(service, "func setDayCover(_ moment: YapVisualMoment, _ isCover: Bool) {")
+            .contains("guard !isCover || (!current.isLocked && !current.isVideo) else { return }"))
+        // The timeline is told of the lock by both the app and the saved settings, and starts locked.
+        let library = try source("Yap/Services/YapEditorialLibraryModel.swift")
+        XCTAssertTrue(library.contains("YapAmbientTimelineSnapshot(isPrivacyLocked: true)"))
+        XCTAssertTrue(library.contains("next.update(isPrivacyLocked: locks.app || locks.saved)"))
+        // A photo that gets a larger place is decoded again for it.
+        for path in ["Yap/Views/YapDeckKit.swift", "Yap/Views/YapVisualMomentViews.swift"] {
+            XCTAssertTrue(try source(path).contains(".task(id: YapDecodedPicture.key(of: moment, maxPixel: maxPixel, looks.rules))"), path)
+        }
+    }
+
     /// A photo in a group is no child of the lazy stack: scrolled to by its own id, the page stays put.
     func testEveryJumpAsksForTheBlock() throws {
         let tab = try source("Yap/Views/AmbientTabView.swift")
@@ -299,7 +572,9 @@ final class YapAmbientJournalTests: XCTestCase {
         let link = try block(tab, "private func open(photo id: UUID?, scroller: ScrollViewProxy) {")
         XCTAssertEqual(link.components(separatedBy: "land(on: ").count - 1, 2)
         let landing = try block(tab, "private func land(on moment: YapVisualMoment, isUnderViewer: Bool, scroller: ScrollViewProxy) {")
-        XCTAssertTrue(landing.contains("guard !isPrivacyLocked else { return }"))
+        for code in [link, landing] {
+            XCTAssertTrue(code.contains("guard !visual.isLockedNow() else {"), "the saved lock, before anything is shown")
+        }
         XCTAssertTrue(landing.contains("block(of: YapAmbientTimelineItem.visual(moment).id, on: day)"))
     }
 

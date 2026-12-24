@@ -6,8 +6,38 @@ import YapCore
 
 // MARK: - Week
 
+/// What the strip is drawn from, kept while it is the same. The page is drawn again many times a minute
+/// while Yap is listening, and neither the weeks nor the covers are different for that.
+@MainActor
+private final class AmbientWeekPages {
+    private var span: YapAmbientDaySpan?
+    private var calendar: Calendar?
+    private var weeks: [YapAmbientWeek] = []
+    private var days: [YapVibesDay] = []
+    private var accents: [String: Color] = [:]
+
+    func weeks(in span: YapAmbientDaySpan, calendar: Calendar) -> [YapAmbientWeek] {
+        if span != self.span || calendar != self.calendar {
+            self.span = span
+            self.calendar = calendar
+            weeks = YapAmbientWeek.weeks(in: span, calendar: calendar)
+        }
+        return weeks
+    }
+
+    /// The color of each day that has a cover.
+    func accents(of days: [YapVibesDay]) -> [String: Color] {
+        if days != self.days {
+            self.days = days
+            accents = Dictionary(days.compactMap { day in day.coverAccent.map { (day.date, $0) } }, uniquingKeysWith: { first, _ in first })
+        }
+        return accents
+    }
+}
+
 /// One week to a page, today's last. Swiping only looks; a tap picks the day. Under Privacy Lock no day
-/// says whether there is anything in it.
+/// says whether there is anything in it: only today and the days with a meeting, which the page shows
+/// then, can be picked, and the weeks go back no further than they do.
 struct AmbientWeekStrip: View {
     /// The timeline's days. It is only asked about the weeks that are on the screen.
     let timeline: YapAmbientTimelineSnapshot
@@ -19,6 +49,7 @@ struct AmbientWeekStrip: View {
     let onSelect: (String) -> Void
 
     @State private var shownWeek: String?
+    @State private var pages = AmbientWeekPages()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var typeSize
 
@@ -34,15 +65,17 @@ struct AmbientWeekStrip: View {
         self.vibesDays = vibesDays
         self.isPrivacyLocked = isPrivacyLocked
         self.onSelect = onSelect
-        _shownWeek = State(initialValue: YapAmbientWeek.id(holding: selected))
+        _shownWeek = State(initialValue: timeline.span(today: today).week(showing: selected, today: today))
     }
 
     var body: some View {
+        let span = timeline.span(today: today)
+        let accents = isPrivacyLocked ? [:] : pages.accents(of: vibesDays)
         ScrollView(.horizontal) {
             LazyHStack(spacing: 0) {
-                ForEach(timeline.weeks(today: today)) { week in
+                ForEach(pages.weeks(in: span, calendar: .current)) { week in
                     HStack(spacing: 0) {
-                        ForEach(week.days, id: \.self) { cell($0) }
+                        ForEach(week.days, id: \.self) { cell($0, accent: accents[$0]) }
                     }
                     .containerRelativeFrame(.horizontal)
                 }
@@ -54,16 +87,18 @@ struct AmbientWeekStrip: View {
         .scrollIndicators(.never)
         .frame(height: Self.height)
         .onChange(of: selected) { _, day in
-            let week = YapAmbientWeek.id(holding: day)
+            let week = span.week(showing: day, today: today)
             guard week != shownWeek else { return }
             withAnimation(reduceMotion ? nil : .snappy(duration: 0.28)) { shownWeek = week }
         }
+        // The week that was looked at may be one the lock takes away.
+        .onChange(of: isPrivacyLocked) { _, _ in shownWeek = span.week(showing: selected, today: today) }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Week")
         .accessibilityIdentifier("ambient_week_strip")
     }
 
-    private func cell(_ day: String) -> some View {
+    private func cell(_ day: String, accent: Color?) -> some View {
         let isSelected = day == selected
         let canShow = timeline.canShow(day, today: today)
         let date = YapVibesDates.date(fromDayKey: day, calendar: .current) ?? Date()
@@ -83,7 +118,7 @@ struct AmbientWeekStrip: View {
                     .foregroundStyle(isSelected ? YapEditorialPalette.canvas : YapEditorialPalette.ink)
                     .minimumScaleFactor(0.7)
                 Circle()
-                    .fill(dot(day, isSelected: isSelected, hasSomething: hasSomething))
+                    .fill(dot(day, isSelected: isSelected, hasSomething: hasSomething, accent: accent))
                     .frame(width: 4, height: 4)
             }
             .lineLimit(1)
@@ -106,12 +141,12 @@ struct AmbientWeekStrip: View {
         .accessibilityIdentifier("ambient_week_day_\(day)")
     }
 
-    private func dot(_ day: String, isSelected: Bool, hasSomething: Bool) -> Color {
+    private func dot(_ day: String, isSelected: Bool, hasSomething: Bool, accent: Color?) -> Color {
         guard !isPrivacyLocked else { return .clear }
         if isSelected { return hasSomething ? YapEditorialPalette.canvas : .clear }
         if day == today { return YapEditorialPalette.accent }
         guard hasSomething else { return .clear }
-        return vibesDays.first { $0.date == day }?.coverAccent ?? YapEditorialPalette.ink.opacity(0.5)
+        return accent ?? YapEditorialPalette.ink.opacity(0.5)
     }
 }
 
@@ -161,7 +196,9 @@ struct AmbientMonthSheet: View {
                             .padding(.horizontal, YapEditorialPalette.margin)
                             .padding(.bottom, 24)
                         }
-                        .onChange(of: months.count) { _, _ in
+                        // As it opens, and not when another month comes while it is open.
+                        .onChange(of: months.isEmpty) { _, isEmpty in
+                            guard !isEmpty else { return }
                             scroller.scrollTo(YapAmbientMonth.id(holding: selected), anchor: .top)
                         }
                     }
@@ -183,6 +220,8 @@ struct AmbientMonthSheet: View {
         }
         .presentationDetents([.medium, .large])
         .onAppear(perform: fill)
+        // What was heard while it is open may be the first of a new day, or month.
+        .onChange(of: timeline.span(today: today)) { _, _ in fill() }
         .onReceive(visual.$moments.dropFirst()) { _ in Task { @MainActor in fill() } }
         .onReceive(visual.$isPrivacyLocked) { if $0 { letGo() } }
         .accessibilityIdentifier("ambient_month_sheet")
@@ -191,7 +230,8 @@ struct AmbientMonthSheet: View {
     private func fill() {
         guard !visual.isLockedNow() else { return letGo() }
         photos = YapAmbientJournal.dayPhotos(visual.moments, calendar: .current)
-        if months.isEmpty { months = timeline.months(today: today) }
+        let next = timeline.months(today: today)
+        if next != months { months = next }
     }
 
     private func letGo() {

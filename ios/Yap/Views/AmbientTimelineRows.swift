@@ -262,8 +262,7 @@ struct AmbientRailRow: View {
             }
             if let text = card.copyText {
                 Button {
-                    model.copyToClipboard(text)
-                    onToast("Copied")
+                    if model.copyUnlessLocked(text) { onToast("Copied") }
                 } label: {
                     Label("Copy", systemImage: "doc.on.doc")
                 }
@@ -463,7 +462,8 @@ private struct AmbientPhotosCard: View {
 
     private var time: String {
         guard let first = moments.first?.capturedAt, let last = moments.last?.capturedAt else { return "" }
-        return first.journalTime == last.journalTime ? first.journalTime : (first..<last).formatted(date: .omitted, time: .shortened)
+        guard first < last, first.journalTime != last.journalTime else { return first.journalTime }
+        return (first..<last).formatted(date: .omitted, time: .shortened)
     }
 
     /// Only when it says more than the picture does, and is true of all of them.
@@ -565,26 +565,28 @@ private struct AmbientPhotoTile: View {
 
     @ViewBuilder
     private var menu: some View {
-        Button {
-            YapHaptics.light()
-            visual.setDayCover(moment, !moment.useAsDayCover)
-        } label: {
-            Label {
-                Text(moment.useAsDayCover ? "Remove as Vibes Cover" : "Set as Vibes Cover")
-                // The choice is kept, and Vibes does not show it while the switch is off.
-                if !model.settings.useRealPhotoDayCovers, !moment.useAsDayCover {
-                    Text(YapPhotoCoverCopy.offNote)
+        // A day's cover is a picture, and not one behind a lock.
+        if !moment.isLocked, !moment.isVideo {
+            Button {
+                YapHaptics.light()
+                visual.setDayCover(moment, !moment.useAsDayCover)
+            } label: {
+                Label {
+                    Text(moment.useAsDayCover ? "Remove as Vibes Cover" : "Set as Vibes Cover")
+                    // The choice is kept, and Vibes does not show it while the switch is off.
+                    if !model.settings.useRealPhotoDayCovers, !moment.useAsDayCover {
+                        Text(YapPhotoCoverCopy.offNote)
+                    }
+                } icon: {
+                    Image(systemName: moment.useAsDayCover ? "minus.circle" : "sparkles")
                 }
-            } icon: {
-                Image(systemName: moment.useAsDayCover ? "minus.circle" : "sparkles")
             }
+            .accessibilityIdentifier("ambient_visual_cover_action")
         }
-        .accessibilityIdentifier("ambient_visual_cover_action")
         let text = moment.isLocked ? "" : [moment.trimmedCaption, moment.trimmedOCRText].compactMap { $0 }.joined(separator: "\n\n")
         if !text.isEmpty {
             Button {
-                model.copyToClipboard(text)
-                onToast("Copied")
+                if model.copyUnlessLocked(text) { onToast("Copied") }
             } label: {
                 Label("Copy Text", systemImage: "doc.on.doc")
             }
@@ -767,8 +769,7 @@ struct AmbientMomentCard: View {
             Label(isMarked ? "Remove Bookmark" : "Bookmark", systemImage: isMarked ? "bookmark.slash" : "bookmark")
         }
         Button {
-            model.copyToClipboard(episode.shareableText)
-            onToast("Copied")
+            if model.copyUnlessLocked(episode.shareableText) { onToast("Copied") }
         } label: {
             Label("Copy", systemImage: "doc.on.doc")
         }
@@ -866,8 +867,7 @@ private struct AmbientMomentTranscript: View {
     private var actions: some View {
         HStack(spacing: 0) {
             Button {
-                model.copyToClipboard(episode.shareableText)
-                onToast("Copied")
+                if model.copyUnlessLocked(episode.shareableText) { onToast("Copied") }
             } label: {
                 action("Copy", "doc.on.doc")
             }
@@ -901,20 +901,23 @@ private struct AmbientMomentTranscript: View {
 
     private func speakerRun(_ run: YapAmbientSpeakerRun, tint: YapSpeakerTint) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(run.speaker)
-                    .font(YapJournalType.speaker)
-                    .foregroundStyle(nameColor(tint))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                if let time = run.time {
-                    Text(time.journalTime)
-                        .font(YapJournalType.whisper)
-                        .foregroundStyle(YapEditorialPalette.ink2)
-                        .fixedSize()
+            // Somebody who has gone on for ten turns is only a new paragraph, until there is a time to say.
+            if !run.goesOn || run.time != nil {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(run.speaker)
+                        .font(YapJournalType.speaker)
+                        .foregroundStyle(nameColor(tint))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if let time = run.time {
+                        Text(time.journalTime)
+                            .font(YapJournalType.whisper)
+                            .foregroundStyle(YapEditorialPalette.ink2)
+                            .fixedSize()
+                    }
                 }
+                .padding(.bottom, -3)
+                .accessibilityElement(children: .combine)
             }
-            .padding(.bottom, -3)
-            .accessibilityElement(children: .combine)
             ForEach(run.turns) { turnRow($0) }
         }
     }
@@ -962,8 +965,7 @@ private struct AmbientMomentTranscript: View {
         .accessibilityIdentifier("ambient_turn_row")
         .contextMenu {
             Button {
-                model.copyToClipboard(turn.text)
-                onToast("Copied")
+                if model.copyUnlessLocked(turn.text) { onToast("Copied") }
             } label: {
                 Label("Copy", systemImage: "doc.on.doc")
             }

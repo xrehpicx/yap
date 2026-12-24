@@ -1248,8 +1248,12 @@ final class YapVisualCaptureService: ObservableObject {
         app?.refreshCatchUp()
     }
 
+    /// A cover is a photo, and not one behind a lock. Whatever was made one can stop being it.
     func setDayCover(_ moment: YapVisualMoment, _ isCover: Bool) {
         guard !isLockedNow() else { return }
+        // As it is now: it may have been locked since the menu was opened.
+        let current = self.moment(moment.id) ?? moment
+        guard !isCover || (!current.isLocked && !current.isVideo) else { return }
         change(moment.id) { $0.useAsDayCover = isCover }
         yapLog(.app, "camera.cover", ["on": isCover, "kind": moment.kind.rawValue])
         mediaSync.uploadPendingSoon(reason: .afterEdit)

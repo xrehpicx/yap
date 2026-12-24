@@ -11,6 +11,9 @@ import Foundation
 /// a day that had nothing else is then not a day of the timeline at all. The day that was
 /// picked is kept here for that reason: it is let go of in the same change that takes the day
 /// away, so it stays gone when the lock is off again before anything was drawn.
+///
+/// Of the days that are left, only the ones with a meeting can be stepped to while the lock is on
+/// (`update(isPrivacyLocked:)`): that there is something on a day, or was years ago, is private too.
 public struct YapAmbientTimelineSnapshot: Equatable, Sendable {
     /// One day's rows, for each filter.
     private struct Rail: Equatable, Sendable {
@@ -24,6 +27,8 @@ public struct YapAmbientTimelineSnapshot: Equatable, Sendable {
         var blocks: [YapAmbientFilter: [YapAmbientJournalBlock]] = [:]
         /// The block of the whole day that each item is in.
         var places: [String: String] = [:]
+        /// There is something to show of the day under Privacy Lock.
+        var isShownUnderPrivacyLock = false
 
         init(key: String, items: [YapAmbientTimelineItem], gaps: [YapTimelineGapSpan], trace: YapAmbientTraceDay?) {
             all = YapAmbientTimeline.rows(items, gaps: gaps, filter: .all)
@@ -35,6 +40,7 @@ public struct YapAmbientTimelineSnapshot: Equatable, Sendable {
                     .visuals: YapAmbientJournal.blocks(visuals), .activity: YapAmbientJournal.blocks(activity),
                 ]
                 places = YapAmbientJournal.places(in: blocks[.all] ?? [])
+                isShownUnderPrivacyLock = blocks[.all]?.contains(where: \.isShownUnderPrivacyLock) ?? false
             }
             guard let trace else { return }
             if let start = YapVibesDates.date(fromDayKey: key, calendar: .current),
@@ -60,7 +66,10 @@ public struct YapAmbientTimelineSnapshot: Equatable, Sendable {
 
     /// The days something was kept from, newest first.
     public private(set) var days: [YapAmbientDay] = []
-    /// Every day there is something from, or a reason why there is not, oldest first.
+    /// Privacy Lock, as it was last told. It says which days are in `dayKeys`.
+    public private(set) var isPrivacyLocked: Bool
+    /// Every day there is something from, or a reason why there is not, oldest first. Under Privacy Lock
+    /// the days that have something to show then.
     public private(set) var dayKeys: [String] = []
     /// The day that was picked, always one of `dayKeys`. `nil` is today.
     public private(set) var selectedDay: String?
@@ -78,9 +87,21 @@ public struct YapAmbientTimelineSnapshot: Equatable, Sendable {
     private var tags: [String: [String]] = [:]
     private var rails: [String: Rail] = [:]
 
-    public init() {}
+    public init(isPrivacyLocked: Bool = false) {
+        self.isPrivacyLocked = isPrivacyLocked
+    }
 
     // MARK: - Changing It
+
+    /// Takes Privacy Lock as it is now. A day that was picked is let go of when the lock hides all there is
+    /// of it, for good: it does not come back with the lock off. Returns whether anything is different.
+    @discardableResult
+    public mutating func update(isPrivacyLocked next: Bool) -> Bool {
+        guard next != isPrivacyLocked else { return false }
+        isPrivacyLocked = next
+        listDays()
+        return true
+    }
 
     /// Takes the days as they are now, newest first. Returns the ones whose rows were worked
     /// out again: none when nothing is different.
@@ -133,7 +154,7 @@ public struct YapAmbientTimelineSnapshot: Equatable, Sendable {
 
     /// Picks the day to show: `nil`, or a day the timeline does not have, is today.
     public mutating func select(_ key: String?) {
-        selectedDay = key.flatMap { rails[$0] == nil ? nil : $0 }
+        selectedDay = key.flatMap { dayIndexByKey[$0] == nil ? nil : $0 }
     }
 
     /// Searches every day for `text`. After that only the days that change are searched again.
@@ -152,11 +173,18 @@ public struct YapAmbientTimelineSnapshot: Equatable, Sendable {
             let missing = gaps[key] ?? []
             let rail = kept.isEmpty && missing.isEmpty && trace[key] == nil
                 ? nil : Rail(key: key, items: kept, gaps: missing, trace: trace[key])
-            if (rail == nil) != (rails[key] == nil) { daysCameOrWent = true }
             rails[key] = rail
+            if isListed(key) != (dayIndexByKey[key] != nil) { daysCameOrWent = true }
         }
-        guard daysCameOrWent else { return }
-        dayKeys = rails.keys.sorted()
+        if daysCameOrWent { listDays() }
+    }
+
+    private func isListed(_ key: String) -> Bool {
+        rails[key].map { !isPrivacyLocked || $0.isShownUnderPrivacyLock } ?? false
+    }
+
+    private mutating func listDays() {
+        dayKeys = rails.keys.filter(isListed).sorted()
         dayIndexByKey = Dictionary(uniqueKeysWithValues: dayKeys.enumerated().map { ($1, $0) })
         select(selectedDay)
     }
@@ -220,20 +248,34 @@ public struct YapAmbientTimelineSnapshot: Equatable, Sendable {
     /// a page told to scroll to it would stay where it is: every jump to an item asks here first.
     public func blockID(ofItem id: String, on key: String) -> String? { rails[key]?.places[id] }
 
-    /// Something was kept from the day.
-    public func hasSomething(on key: String) -> Bool { !day(key).isEmpty }
+    /// Something was kept from the day. Never said under Privacy Lock.
+    public func hasSomething(on key: String) -> Bool { !isPrivacyLocked && !day(key).isEmpty }
 
-    /// Whether the day can be shown. Today always can.
-    public func canShow(_ key: String, today: String) -> Bool { key == today || rails[key] != nil }
+    /// Whether the day can be shown. Today always can, and under Privacy Lock only the days with a
+    /// meeting besides.
+    public func canShow(_ key: String, today: String) -> Bool { key == today || dayIndexByKey[key] != nil }
 
-    /// Every week from the first day there is something from to today, oldest first.
+    /// From the first day of the timeline to its last, with today in it. A clock that was wrong once does
+    /// not make it decades long: a day over ten years back, or over one ahead, is not counted.
+    public func span(today: String, calendar: Calendar = .current) -> YapAmbientDaySpan {
+        guard let date = YapVibesDates.date(fromDayKey: today, calendar: calendar),
+              let past = calendar.date(byAdding: .year, value: -YapAmbientDaySpan.yearsBack, to: date),
+              let ahead = calendar.date(byAdding: .year, value: 1, to: date) else { return YapAmbientDaySpan(first: today, last: today) }
+        let earliest = YapVibesDates.dayKey(for: past, calendar: calendar)
+        let latest = YapVibesDates.dayKey(for: ahead, calendar: calendar)
+        let first = dayKeys.first { $0 >= earliest } ?? today
+        let last = dayKeys.last { $0 <= latest } ?? today
+        return YapAmbientDaySpan(first: min(first, today), last: max(last, today))
+    }
+
+    /// Every week of `span`, oldest first.
     public func weeks(today: String, calendar: Calendar = .current) -> [YapAmbientWeek] {
-        YapAmbientWeek.weeks(from: min(dayKeys.first ?? today, today), to: max(dayKeys.last ?? today, today), calendar: calendar)
+        YapAmbientWeek.weeks(in: span(today: today, calendar: calendar), calendar: calendar)
     }
 
     /// The same as months.
     public func months(today: String, calendar: Calendar = .current) -> [YapAmbientMonth] {
-        YapAmbientMonth.months(from: min(dayKeys.first ?? today, today), to: max(dayKeys.last ?? today, today), calendar: calendar)
+        YapAmbientMonth.months(in: span(today: today, calendar: calendar), calendar: calendar)
     }
 
     /// There is something from Trace on some day, so its filter has something to show.

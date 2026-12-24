@@ -39,9 +39,10 @@ struct YapDecodedPicture {
         moment.drawnLook(YapLookSwitches.shared.rules)
     }
 
-    /// Changes whenever another picture is to be drawn.
-    static func key(of moment: YapVisualMoment, _ rules: YapLookRules) -> String {
-        "\(moment.imageFilename)|\(moment.drawnLook(rules)?.drawingKey ?? "")"
+    /// Changes whenever another picture is to be drawn, or the same one with other pixels: a photo that
+    /// gets a larger place in its group is decoded again for it.
+    static func key(of moment: YapVisualMoment, maxPixel: Int, _ rules: YapLookRules) -> String {
+        "\(moment.imageFilename)@\(maxPixel)|\(moment.drawnLook(rules)?.drawingKey ?? "")"
     }
 
     func shows(_ moment: YapVisualMoment) -> Bool {
@@ -129,7 +130,7 @@ struct YapVisualThumbnail: View {
             }
         }
         .accessibilityHidden(true)
-        .task(id: YapDecodedPicture.key(of: moment, looks.rules)) {
+        .task(id: YapDecodedPicture.key(of: moment, maxPixel: maxPixel, looks.rules)) {
             let loaded = await YapDecodedPicture.load(for: moment, maxPixel: maxPixel)
             guard !Task.isCancelled else { return }
             picture = loaded

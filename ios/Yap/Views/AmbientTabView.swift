@@ -220,6 +220,12 @@ struct AmbientTabView: View {
     /// Shows the photo a widget's link named, with the page under it on the group it is in. One that has
     /// been deleted since the widget was drawn, or none, brings the timeline to its newest photo.
     private func open(photo id: UUID?, scroller: ScrollViewProxy) {
+        // Read again from the saved settings: a link may come before a lock saved elsewhere is seen here.
+        // Not asked of the search, which opens a moment after Yap does and would lose a widget's link.
+        guard !visual.isLockedNow() else {
+            openedPhoto = nil
+            return visual.refreshPrivacyLock()
+        }
         if let moment = visual.moment(id) {
             openedPhoto = OpenedPhoto(id: moment.id)
             land(on: moment, isUnderViewer: true, scroller: scroller)
@@ -233,7 +239,7 @@ struct AmbientTabView: View {
 
     /// The day a photo was taken on, with nothing filtered away from it, at the block the photo is in.
     private func land(on moment: YapVisualMoment, isUnderViewer: Bool, scroller: ScrollViewProxy) {
-        guard !isPrivacyLocked else { return }
+        guard !visual.isLockedNow() else { return visual.refreshPrivacyLock() }
         endSearch()
         filter = .all
         let day = YapVibesDates.dayKey(for: moment.capturedAt, calendar: .current)
@@ -241,7 +247,7 @@ struct AmbientTabView: View {
         landedDay = day
         revealing = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(120))
-            guard !Task.isCancelled, canShowFound else { return }
+            guard !Task.isCancelled, !visual.isLockedNow() else { return }
             let place = block(of: YapAmbientTimelineItem.visual(moment).id, on: day)
             withAnimation(isUnderViewer ? nil : .default) { scroller.scrollTo(place, anchor: .top) }
         }
@@ -298,13 +304,13 @@ struct AmbientTabView: View {
                                 dayKey: dayKey,
                                 todayKey: todayKey,
                                 day: day,
-                                vibesDay: vibesDay,
+                                vibesDay: isPrivacyLocked ? nil : vibesDay,
                                 isPrivacyLocked: isPrivacyLocked,
                                 earlier: library.ambient.day(before: dayKey, today: todayKey),
                                 later: library.ambient.day(after: dayKey, today: todayKey),
                                 onSelect: turn(to:),
                                 onOpenMonth: openMonth,
-                                onOpenVibes: vibesDay == nil ? nil : { model.ambientNavigation.path.append(.day(dayKey)) }
+                                onOpenVibes: isPrivacyLocked || vibesDay == nil ? nil : { openVibes(dayKey) }
                             )
                             AmbientWeekStrip(
                                 timeline: library.ambient, selected: dayKey, today: todayKey, vibesDays: model.vibes.snapshot.days,
@@ -352,7 +358,7 @@ struct AmbientTabView: View {
                             AmbientDayScrubber(
                                 dayKey: dayKey,
                                 items: day.items,
-                                isLive: dayKey == todayKey && model.isAmbientListening,
+                                isLive: dayKey == todayKey && model.isAmbientListening && !model.isAmbientPaused,
                                 accent: scrubberAccent(vibesDay)
                             ) { id in
                                 withAnimation(.snappy(duration: 0.28)) {
@@ -481,6 +487,8 @@ struct AmbientTabView: View {
     }
 
     private func turn(to day: String) {
+        // A lock that was saved elsewhere takes the private days away before one of them is picked.
+        if visual.isLockedNow() { visual.refreshPrivacyLock() }
         // One day fades into the other. Nothing slides.
         withAnimation(.easeInOut(duration: 0.2)) {
             select(day: day)
@@ -493,6 +501,12 @@ struct AmbientTabView: View {
     private func openMonth() {
         guard !visual.isLockedNow() else { return visual.refreshPrivacyLock() }
         isShowingMonth = true
+    }
+
+    /// What Vibes has of the day is private too.
+    private func openVibes(_ day: String) {
+        guard !visual.isLockedNow() else { return visual.refreshPrivacyLock() }
+        model.ambientNavigation.path.append(.day(day))
     }
 
     /// The moments on the ribbon are the day's own accent when the day has a cover, and
@@ -1151,7 +1165,7 @@ private struct AmbientDayHeader: View {
     let later: String?
     let onSelect: (String) -> Void
     let onOpenMonth: () -> Void
-    /// The day's page in Vibes, when Vibes has the day.
+    /// The day's page in Vibes, when Vibes has the day. Never under Privacy Lock.
     let onOpenVibes: (() -> Void)?
 
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -1193,26 +1207,28 @@ private struct AmbientDayHeader: View {
             }
             .accessibilityIdentifier("ambient_day_header")
 
-            Button {
-                onOpenVibes?()
-            } label: {
-                YapEditorialCoverSleeve(
-                    seed: dayKey,
-                    reference: vibesDay?.artwork,
-                    palette: vibesDay?.displayPalette,
-                    localCoverFilename: vibesDay?.localCoverFilename,
-                    style: .ambientSmall,
-                    glyph: vibesDay?.glyph ?? "waveform",
-                    isLocked: vibesDay?.hidesCover == true || isPrivacyLocked
-                )
-                .contentShape(Rectangle())
+            // With nowhere to go it is a picture, and no button to VoiceOver either.
+            if let onOpenVibes {
+                Button(action: onOpenVibes) { cover.contentShape(Rectangle()) }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Show Day in Vibes")
+                    .accessibilityIdentifier("ambient_day_vibes")
+            } else {
+                cover.accessibilityHidden(true)
             }
-            .buttonStyle(.plain)
-            .allowsHitTesting(onOpenVibes != nil)
-            .accessibilityHidden(onOpenVibes == nil)
-            .accessibilityLabel("Show Day in Vibes")
-            .accessibilityIdentifier("ambient_day_vibes")
         }
+    }
+
+    private var cover: some View {
+        YapEditorialCoverSleeve(
+            seed: dayKey,
+            reference: vibesDay?.artwork,
+            palette: vibesDay?.displayPalette,
+            localCoverFilename: vibesDay?.localCoverFilename,
+            style: .ambientSmall,
+            glyph: vibesDay?.glyph ?? "waveform",
+            isLocked: vibesDay?.hidesCover == true || isPrivacyLocked
+        )
     }
 
     private var title: Text {

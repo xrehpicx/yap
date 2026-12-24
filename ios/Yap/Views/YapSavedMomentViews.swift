@@ -407,8 +407,7 @@ struct YapSavedMomentDetailView: View {
         }
         if let copy = card.copyText {
             Button(isCopied ? "Copied" : (card.text == nil ? "Copy Link" : "Copy Text"), systemImage: isCopied ? "checkmark" : "doc.on.doc") {
-                model.copyToClipboard(copy)
-                isCopied = true
+                if model.copyUnlessLocked(copy) { isCopied = true }
             }
             .buttonStyle(YapMatteButtonStyle())
         }

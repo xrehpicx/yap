@@ -2194,6 +2194,17 @@ final class YapAppModel: ObservableObject {
         YapHaptics.light()
     }
 
+    /// Copy, of something Privacy Lock hides. A menu that was opened before the lock came on is still
+    /// there after it, so the saved settings are read again. Returns whether it was copied.
+    func copyUnlessLocked(_ text: String) -> Bool {
+        guard !isPrivacyLockOnOrUnknown else {
+            YapVisualCaptureService.shared.refreshPrivacyLock()
+            return false
+        }
+        copyToClipboard(text)
+        return true
+    }
+
     /// A finished dictation, copied without anybody pressing Copy. It stays on this iPhone:
     /// a dictation here never replaces what was just copied on a Mac.
     private func copyAutomatically(_ text: String) {

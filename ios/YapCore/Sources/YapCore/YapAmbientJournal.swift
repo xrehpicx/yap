@@ -124,14 +124,15 @@ public struct YapAmbientInterlude: Identifiable, Equatable, Sendable {
             case .trace(.arrived(let stay)): places.append(.arrived(stay.label, at: Date(timeIntervalSince1970: stay.start)))
             case .trace(.left(let stay, let end)): places.append(.left(stay.label, at: Date(timeIntervalSince1970: end)))
             case .gap(let gap): gaps.append(gap)
-            case .item(.quiet(let gap)): quiet = max(quiet, gap.durationSeconds)
+            case .item(.quiet(let gap)): if gap.durationSeconds.isFinite { quiet = max(quiet, gap.durationSeconds) }
             case .item, .trace: break
             }
         }
         // The two latest places, in the order they were come to.
         var parts = Array(places.prefix(Self.partLimit).reversed())
-        parts += Self.reasons(gaps)
-        if gaps.isEmpty, quiet >= YapAmbientJournal.quietWorthALine { parts.append(.quiet(seconds: quiet)) }
+        let reasons = Self.reasons(gaps)
+        parts += reasons
+        if reasons.isEmpty, quiet >= YapAmbientJournal.quietWorthALine { parts.append(.quiet(seconds: quiet)) }
         guard !parts.isEmpty else { return nil }
         id = "interlude-" + first.id
         self.parts = Array(parts.prefix(Self.partLimit))
@@ -150,6 +151,8 @@ public struct YapAmbientInterlude: Identifiable, Equatable, Sendable {
             }
         }
         return seconds
+            // A gap that ends where it began, or before, has nothing to say.
+            .filter { $0.value > 0 }
             .sorted { $0.value != $1.value ? $0.value > $1.value : $0.key.rawValue < $1.key.rawValue }
             .map { .notRecorded($0.key, seconds: $0.value) }
     }
@@ -174,8 +177,10 @@ public enum YapAmbientJournal {
     public static let quietWorthALine: TimeInterval = 60 * 60
     /// The same person going on after a longer pause than this is named again.
     public static let runGap: TimeInterval = 2 * 60
-    /// How long the transcript goes on before it says again what time it is.
+    /// How long the transcript goes on before it says again what time it is. Nobody's run is longer.
     public static let runTimeGap: TimeInterval = 5 * 60
+    /// How many turns are one run at most, so that an hour of one person is not one row.
+    public static let runTurns = 10
 
     /// `rows` of one day as blocks, newest first as they are.
     public static func blocks(_ rows: [YapAmbientTimelineRow]) -> [YapAmbientJournalBlock] {
@@ -187,7 +192,8 @@ public enum YapAmbientJournal {
         // One line at most for everything between two things that were kept, and under it what was worked
         // on, when All has that. What was between two photos of a group comes after the group.
         func endStretch() {
-            if !photos.isEmpty { blocks.append(.photos(photos.reversed())) }
+            // In order also when the clock was set back between two of them.
+            if !photos.isEmpty { blocks.append(.photos(photos.reversed().sorted { $0.capturedAt < $1.capturedAt })) }
             if let interlude = YapAmbientInterlude(asides) { blocks.append(.interlude(interlude)) }
             for case .trace(let row) in asides where !row.isMove { blocks.append(.trace(row)) }
             photos = []
@@ -199,7 +205,7 @@ public enum YapAmbientJournal {
             case .gap, .item(.quiet), .trace:
                 asides.append(row)
             case .item(.visual(let moment)):
-                let goesOn = photos.last.map { $0.capturedAt.timeIntervalSince(moment.capturedAt) <= photoGap } ?? false
+                let goesOn = photos.last.map { abs($0.capturedAt.timeIntervalSince(moment.capturedAt)) <= photoGap } ?? false
                 if !goesOn { endStretch() }
                 photos.append(moment)
             case .item(let item):
@@ -231,8 +237,15 @@ public enum YapAmbientJournal {
     }
 
     /// The photo each day is known by, by `yyyy-MM-dd`: the one picked as its Vibes cover, or else the
-    /// first that was taken. Not to be asked for under Privacy Lock.
+    /// first photo that was taken. A clip stands for a day without photos, and a moment behind a lock of
+    /// its own only for a day without either: neither is ever a cover, whatever its record says. Not to be
+    /// asked for under Privacy Lock.
     public static func dayPhotos(_ moments: [YapVisualMoment], calendar: Calendar) -> [String: YapVisualMoment] {
+        func rank(_ moment: YapVisualMoment) -> Int {
+            if moment.isLocked { return 0 }
+            if moment.isVideo { return 1 }
+            return moment.useAsDayCover ? 3 : 2
+        }
         var photos: [String: YapVisualMoment] = [:]
         for moment in moments {
             let key = YapVibesDates.dayKey(for: moment.capturedAt, calendar: calendar)
@@ -240,8 +253,8 @@ public enum YapAmbientJournal {
                 photos[key] = moment
                 continue
             }
-            let isBetter = moment.useAsDayCover == known.useAsDayCover
-                ? moment.capturedAt < known.capturedAt : moment.useAsDayCover
+            let isBetter = rank(moment) == rank(known)
+                ? moment.capturedAt < known.capturedAt : rank(moment) > rank(known)
             if isBetter { photos[key] = moment }
         }
         return photos
@@ -261,20 +274,25 @@ public enum YapAmbientJournal {
     }
 
     /// The transcript as it is read: neighbouring turns of one person together, under their name once.
+    /// Somebody who goes on and on is several runs, each a few minutes long at most.
     public static func speakerRuns(of turns: [YapTranscriptTurn]) -> [YapAmbientSpeakerRun] {
         var runs: [YapAmbientSpeakerRun] = []
         var lastTime: Date?
         for turn in turns {
+            var goesOn = false
             if let run = runs.last, let last = run.turns.last,
                YapSpeakerPalette.normalized(run.speaker) == YapSpeakerPalette.normalized(turn.speaker),
                turn.timestamp.timeIntervalSince(last.timestamp) < runGap
             {
-                runs[runs.count - 1].turns.append(turn)
-                continue
+                if run.turns.count < runTurns, turn.timestamp.timeIntervalSince(run.turns[0].timestamp) < runTimeGap {
+                    runs[runs.count - 1].turns.append(turn)
+                    continue
+                }
+                goesOn = true
             }
             let saysTime = lastTime.map { turn.timestamp.timeIntervalSince($0) >= runTimeGap } ?? true
             if saysTime { lastTime = turn.timestamp }
-            runs.append(YapAmbientSpeakerRun(speaker: turn.speaker, turns: [turn], time: saysTime ? turn.timestamp : nil))
+            runs.append(YapAmbientSpeakerRun(speaker: turn.speaker, turns: [turn], time: saysTime ? turn.timestamp : nil, goesOn: goesOn))
         }
         return runs
     }
@@ -287,6 +305,9 @@ public struct YapAmbientSpeakerRun: Identifiable, Equatable, Sendable {
     public var turns: [YapTranscriptTurn]
     /// Beside the name, on the first run and then every five minutes or so.
     public var time: Date?
+    /// The same person is still speaking, without a pause: the run before is only long enough. The name
+    /// is said again when there is a time to go with it.
+    public var goesOn = false
 
     public var id: UUID { turns[0].id }
 }
@@ -424,6 +445,19 @@ public enum YapPhotoCollage {
 
 // MARK: - Weeks & Months
 
+/// The first and the last day there are weeks and months for, as `yyyy-MM-dd`.
+public struct YapAmbientDaySpan: Equatable, Sendable {
+    public let first: String
+    public let last: String
+
+    static let yearsBack = 10
+
+    /// The week the strip is on: the one `day` is in, or today's for a day the span does not reach.
+    public func week(showing day: String, today: String, calendar: Calendar = .current) -> String? {
+        YapAmbientWeek.id(holding: day >= first && day <= last ? day : today, calendar: calendar)
+    }
+}
+
 /// Seven days of the strip over the timeline.
 public struct YapAmbientWeek: Identifiable, Equatable, Sendable {
     /// Its first day, `yyyy-MM-dd`.
@@ -453,13 +487,13 @@ public struct YapAmbientWeek: Identifiable, Equatable, Sendable {
         YapVibesDates.date(fromDayKey: key, calendar: calendar).map { YapAmbientWeek(holding: $0, calendar: calendar).id }
     }
 
-    /// From the week of `first` to the week of `last`.
-    static func weeks(from first: String, to last: String, calendar: Calendar) -> [YapAmbientWeek] {
-        guard let from = YapVibesDates.date(fromDayKey: first, calendar: calendar),
-              let to = YapVibesDates.date(fromDayKey: last, calendar: calendar) else { return [] }
+    /// From the week of its first day to the week of its last. None when either is no day.
+    public static func weeks(in span: YapAmbientDaySpan, calendar: Calendar) -> [YapAmbientWeek] {
+        guard let from = YapVibesDates.date(fromDayKey: span.first, calendar: calendar),
+              let to = YapVibesDates.date(fromDayKey: span.last, calendar: calendar) else { return [] }
         var weeks = [YapAmbientWeek(holding: from, calendar: calendar)]
         let end = YapAmbientWeek(holding: to, calendar: calendar).id
-        while let week = weeks.last, week.id < end, weeks.count < 5_000,
+        while let week = weeks.last, week.id < end, weeks.count < 1_000,
               let next = calendar.date(byAdding: .day, value: 7, to: week.start)
         {
             weeks.append(YapAmbientWeek(start: next, calendar: calendar))
@@ -480,11 +514,11 @@ public struct YapAmbientMonth: Identifiable, Equatable, Sendable {
     /// The month a day is in.
     public static func id(holding key: String) -> String { String(key.prefix(7)) }
 
-    static func months(from first: String, to last: String, calendar: Calendar) -> [YapAmbientMonth] {
+    public static func months(in span: YapAmbientDaySpan, calendar: Calendar) -> [YapAmbientMonth] {
         var months: [YapAmbientMonth] = []
-        var next = YapVibesDates.date(fromDayKey: id(holding: first) + "-01", calendar: calendar)
-        let end = id(holding: last)
-        while let start = next, months.count < 1_200 {
+        var next = YapVibesDates.date(fromDayKey: id(holding: span.first) + "-01", calendar: calendar)
+        let end = id(holding: span.last)
+        while let start = next, months.count < 240 {
             let key = id(holding: YapVibesDates.dayKey(for: start, calendar: calendar))
             guard key <= end else { break }
             let blanks = (calendar.component(.weekday, from: start) - calendar.firstWeekday + 7) % 7
