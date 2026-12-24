@@ -47,6 +47,10 @@ struct MeetingsTabView: View {
                     LiveMeetingView(path: $model.meetingsNavigation.path)
                 case .meeting(let id):
                     MeetingDetailView(meetingID: id)
+                case .meetingTurn(let id, let turn):
+                    MeetingDetailView(meetingID: id, focusTurn: turn)
+                        // Another line of the same meeting is a page of its own.
+                        .id(turn)
                 case .notes:
                     NotesWallView(notes: model.notes, papers: notePapers) { id in
                         model.meetingsNavigation.path.append(.note(id))
@@ -188,6 +192,11 @@ private struct MeetingsLibraryView: View {
                 ToolbarItem(placement: .topBarLeading) { peopleButton }
             } else {
                 ToolbarItem(placement: .topBarLeading) { peopleButton }
+            }
+            if isDeckUnderBar {
+                ToolbarItem(placement: .topBarTrailing) { YapGlobalSearchButton() }
+            } else {
+                ToolbarItem(placement: .topBarTrailing) { YapGlobalSearchButton() }
             }
             #if DEBUG
             // Two items, for the bar to make a new button when it goes from the housing's to

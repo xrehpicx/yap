@@ -92,6 +92,8 @@ struct YapRootView: View {
         .modifier(YapCameraCaptureHost())
         // Silent Lip-Reading, from Dictation or asked for by Yap Keyboard.
         .modifier(YapLipReadingHost())
+        // The search of everything, from the top of a tab or Command-K.
+        .modifier(YapGlobalSearchHost())
     }
 }
 

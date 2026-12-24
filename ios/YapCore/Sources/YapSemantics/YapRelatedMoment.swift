@@ -12,12 +12,18 @@ public struct YapRelatedMoment: Identifiable, Equatable, Sendable {
     public let line: String
     public let saidAt: Date
     public let speaker: String?
+    /// The line, by its id.
+    public let turnID: String?
 
     /// The moments the hits name, the closest first: without those the search by words found,
     /// and only ones that are on the timeline as it is now.
-    public static func moments(for hits: [YapSemanticHit], in timeline: YapAmbientTimelineSnapshot) -> [YapRelatedMoment] {
+    ///
+    /// - Parameter found: the moments the search by words found. `nil` is what the timeline itself did.
+    public static func moments(
+        for hits: [YapSemanticHit], in timeline: YapAmbientTimelineSnapshot, besides found: [String]? = nil
+    ) -> [YapRelatedMoment] {
         guard !hits.isEmpty else { return [] }
-        let exact = (timeline.found ?? []).flatMap(\.rows).compactMap { row -> String? in
+        let exact = found ?? (timeline.found ?? []).flatMap(\.rows).compactMap { row -> String? in
             guard case .item(.episode(let episode)) = row else { return nil }
             return episode.id
         }
@@ -30,7 +36,8 @@ public struct YapRelatedMoment: Identifiable, Equatable, Sendable {
                 let turn = episode.turns.first { $0.id.uuidString == hit.passageID }
                 moments[episode.id] = YapRelatedMoment(
                     day: day.key, itemID: item.id, id: episode.id, line: hit.text,
-                    saidAt: turn?.timestamp ?? episode.start, speaker: turn?.speaker)
+                    saidAt: turn?.timestamp ?? episode.start, speaker: turn?.speaker,
+                    turnID: turn?.id.uuidString)
             }
         }
         return related.compactMap { moments[$0.documentID] }

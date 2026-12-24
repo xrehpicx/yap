@@ -17,9 +17,6 @@ final class YapEditorialLibraryModel: ObservableObject {
     /// What was shared into Yap, by its id, as the timeline shows it: under Privacy Lock the kind
     /// and the time, and nothing else.
     @Published private(set) var savedCards: [UUID: YapShareTimelineCard] = [:]
-    /// What the Ambient search found by its meaning, under what it found by its words. Worked
-    /// out when either is different, like the rows, and only read while the tab is drawn.
-    @Published private(set) var relatedMoments: [YapRelatedMoment] = []
     /// The covers composed for days that have no painted one and no photo, by `yyyy-MM-dd`.
     @Published private(set) var dayCovers: [String: YapMeetingCover] = [:]
 
@@ -56,9 +53,6 @@ final class YapEditorialLibraryModel: ObservableObject {
         NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)
             .merge(with: NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification))
             .sink { [semantics] _ in semantics.forgetVectors() }
-            .store(in: &subscriptions)
-        semantics.$found.map { $0[.ambient] }.removeDuplicates()
-            .sink { [weak self] in self?.relate($0) }
             .store(in: &subscriptions)
         let recording = app.$activeMeeting.map { $0?.id }.removeDuplicates()
         // Only the photos taken in a meeting can be its cover.
@@ -155,33 +149,13 @@ final class YapEditorialLibraryModel: ObservableObject {
         var next = ambient
         if !change(&next).isEmpty {
             ambient = next
-            relate(semantics.found[.ambient])
         }
-    }
-
-    private func relate(_ found: YapSemanticSearchModel.Found?) {
-        let next = found.map { YapRelatedMoment.moments(for: $0.hits, in: ambient) } ?? []
-        if next != relatedMoments {
-            relatedMoments = next
-        }
-    }
-
-    /// The search was opened: what it needs is made ready while the first word is typed.
-    func prepareAmbientSearch() {
-        semantics.warmUp(.ambient)
     }
 
     /// Picks the day the Ambient tab shows. `nil` is today.
     func selectAmbientDay(_ key: String?) {
         guard key != ambient.selectedDay else { return }
         ambient.select(key)
-    }
-
-    /// Searches the timeline once for each change of the words, not once for each redraw.
-    func searchAmbient(for query: String) {
-        guard query != ambient.query else { return }
-        ambient.search(for: query)
-        semantics.search(.ambient, for: query)
     }
 
     // MARK: - Covers

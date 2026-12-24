@@ -3,6 +3,18 @@ import YapCore
 
 // The Ambient timeline's pieces: the day scrubber, and the rows that hang on the rail.
 
+private struct YapFoundTurnKey: EnvironmentKey {
+    static let defaultValue: UUID? = nil
+}
+
+extension EnvironmentValues {
+    /// The line a search led to, while it is marked.
+    var yapFoundTurn: UUID? {
+        get { self[YapFoundTurnKey.self] }
+        set { self[YapFoundTurnKey.self] = newValue }
+    }
+}
+
 /// Where things sit across a row of the rail: the time, the hairline, then what happened.
 enum AmbientRailMetrics {
     /// The time gutter: "10:14a" in the monospaced face.
@@ -735,6 +747,7 @@ struct AmbientMomentDrawer: View {
 
     @EnvironmentObject private var model: YapAppModel
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.yapFoundTurn) private var foundTurn
 
     var body: some View {
         let tints = YapSpeakerPalette.tints(for: episode.speakers)
@@ -838,6 +851,14 @@ struct AmbientMomentDrawer: View {
             }
         }
         .padding(.vertical, 9)
+        .background {
+            // The line that was searched for, for a moment.
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(YapEditorialPalette.accent.opacity(foundTurn == turn.id ? 0.16 : 0))
+                .padding(.horizontal, -6)
+                .padding(.vertical, 2)
+        }
+        .id(turn.id)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("ambient_turn_row")

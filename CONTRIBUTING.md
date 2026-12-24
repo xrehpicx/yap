@@ -32,7 +32,7 @@ Before opening an issue or pull request, check how your idea fits these principl
 |---|---|
 | `native/` | macOS menu-bar & desktop Swift package (`yap-helper`, `YapObjCBridge`, `yap-helper-tests`) + macOS extensions (`native/Extensions/`, e.g. `YapQuickLook.appex`) |
 | `bin/yap.js`, `scripts/` | Node.js CLI (`yap start`, `yap logs`, `yap doctor`, `yap transcribe`) and macOS app build/packaging scripts |
-| `ios/YapCore/` | Cross-target iOS Swift Package (`YapCore`, `YapTelemetry`, `YapVision`, `YapSemantics`, `YapTrace`) and fast host-runnable `YapCoreTests` |
+| `ios/YapCore/` | Cross-target iOS Swift Package (`YapCore`, `YapTelemetry`, `YapVision`, `YapSemantics`, `YapTrace`, `YapSearch`) and fast host-runnable `YapCoreTests` |
 | `ios/Yap/` | iOS app views, services, camera, sync, meetings, ambient, and keyboard integration |
 | `ios/Shared/` | Code intentionally shared between the iOS app and extensions (e.g. `YapKeyboard`, `YapLiveActivity`, `YapShareExtension`) |
 | `ios/YapSyncTests/` | Simulator-hosted integration tests for `YapSyncManager`, pairing, version gates, and `YapArtworkCache` |
