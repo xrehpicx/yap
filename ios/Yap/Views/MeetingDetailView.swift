@@ -24,6 +24,8 @@ import YapCore
 /// the Mac sent with its Vibes: the summary, the highlights and the moods.
 struct MeetingDetailView: View {
     let meetingID: String
+    /// The line to open the transcript at, for one that was searched for.
+    var focusTurn: UUID?
 
     @EnvironmentObject private var model: YapAppModel
     @EnvironmentObject private var library: YapEditorialLibraryModel
@@ -62,6 +64,8 @@ struct MeetingDetailView: View {
     @State private var renamingSpeaker: String?
     @State private var speakerNameDraft = ""
     @State private var isShowingCover = false
+    /// The page has been at `focusTurn`. Coming back to it, it stays where it was left.
+    @State private var hasShownFocusTurn = false
     /// The Speaker Separation pack is on this iPhone. Looked up when the page appears.
     @State private var hasSpeakerModel = false
     /// Plays the conversation and keeps the playhead. Held, not observed: only the deck
@@ -198,6 +202,7 @@ struct MeetingDetailView: View {
             .onChange(of: model.tapeDestination, initial: true) { _, citation in
                 if citation?.documentID == entry.id { play(from: citation, of: entry, scroller: scroller) }
             }
+            .task { await showFocusTurn(of: entry, scroller: scroller) }
         }
         .background(alignment: .top) {
             ZStack(alignment: .top) {
@@ -1373,6 +1378,22 @@ struct MeetingDetailView: View {
             // Without audio the playhead is on the line all the same, and stands there.
             if playback.hasAudio { playback.play() }
         }
+    }
+
+    /// Opens the page at the line that was searched for.
+    private func showFocusTurn(of entry: YapMeetingLibraryEntry, scroller: ScrollViewProxy) async {
+        guard let turn = focusTurn, !hasShownFocusTurn, !isPrivacyLocked, entry.turns.contains(where: { $0.id == turn }) else { return }
+        hasShownFocusTurn = true
+        tab = .transcript
+        // The deck picks the line under its playhead as it comes up, and the page slides in.
+        try? await Task.sleep(for: .milliseconds(450))
+        guard !Task.isCancelled, !isPrivacyLocked else { return }
+        focusedTurn = turn
+        scroller.scrollTo(turn, anchor: .center)
+        // Rows further up are measured on the way there. Once more, from close by.
+        try? await Task.sleep(for: .milliseconds(150))
+        guard !Task.isCancelled, !isPrivacyLocked else { return }
+        withAnimation(.snappy(duration: 0.25)) { scroller.scrollTo(turn, anchor: .center) }
     }
 
     /// Opens the transcript on one turn: from a mark, or from a line of the brief.

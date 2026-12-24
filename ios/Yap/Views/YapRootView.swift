@@ -95,6 +95,8 @@ struct YapRootView: View {
         // "Keep this?", for a nod. Only with Nod to Keep on and AirPods in.
         .modifier(YapNodToKeepHost())
         .modifier(YapAskTheTapeHost())
+        // The search of everything, from the top of a tab or Command-K.
+        .modifier(YapGlobalSearchHost())
     }
 }
 

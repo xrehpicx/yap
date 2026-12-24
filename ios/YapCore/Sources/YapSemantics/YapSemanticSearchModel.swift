@@ -67,6 +67,9 @@ public final class YapSemanticSearchModel: ObservableObject {
         return found.hits
     }
 
+    /// What is being looked for now.
+    public func query(_ scope: Scope) -> String { queries[scope] ?? "" }
+
     // MARK: What May Be Searched
 
     /// Privacy Lock. When it engages every vector, every result and every document is gone

@@ -29,6 +29,8 @@ final class YapPeopleModel: ObservableObject {
     static let sentence = "Hi, it’s me. I’m reading this out loud so that Yap knows my voice, in a quiet room or in a noisy one."
 
     @Published private(set) var contents = YapPeopleContents()
+    /// `contents` is what the files say. Until then nobody in it does not mean that there is nobody.
+    @Published private(set) var isRead = false
     @Published private(set) var isLocked: Bool
     @Published private(set) var batch: YapQuickSortBatch<YapSortReceipt>?
     @Published private(set) var isReminding = false
@@ -111,6 +113,7 @@ final class YapPeopleModel: ObservableObject {
             cancelBoost()
             batch = nil
             deck = YapPeopleContents()
+            isRead = false
             contents = YapPeopleContents()
             syncs = []
             asking = nil
@@ -131,6 +134,7 @@ final class YapPeopleModel: ObservableObject {
         guard !isLocked else { return }
         let read = library.contents(recording: recordingMeeting())
         if read != contents { contents = read }
+        if !isRead { isRead = true }
     }
 
     /// Runs a change, and says so when it could not be made.

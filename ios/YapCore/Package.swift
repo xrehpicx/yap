@@ -36,6 +36,13 @@ let package = Package(
         .library(
             name: "YapTrace",
             targets: ["YapTrace"]
+        ),
+        // Search over every day of Ambient, the meetings, photos and people. Linked by the Yap app
+        // only: it imports SQLite3, and its index is in the app's own container, where no
+        // extension can read it.
+        .library(
+            name: "YapSearch",
+            targets: ["YapSearch"]
         )
     ],
     targets: [
@@ -63,9 +70,14 @@ let package = Package(
             dependencies: ["YapCore"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
+        .target(
+            name: "YapSearch",
+            dependencies: ["YapCore"],
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
         .testTarget(
             name: "YapCoreTests",
-            dependencies: ["YapCore", "YapVision", "YapTelemetry", "YapSemantics", "YapTrace"],
+            dependencies: ["YapCore", "YapVision", "YapTelemetry", "YapSemantics", "YapTrace", "YapSearch"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         )
     ]

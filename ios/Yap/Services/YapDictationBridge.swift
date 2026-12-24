@@ -5,6 +5,7 @@ import UIKit
 import UniformTypeIdentifiers
 import WidgetKit
 import YapCore
+import YapSearch
 import YapTelemetry
 
 /// The four tabs, in tab bar order: Meetings, Ambient, Vibes, Settings. Yap opens on
@@ -34,6 +35,8 @@ enum YapMeetingsRoute: Hashable {
     case notes
     /// One note, over the wall.
     case note(UUID)
+    /// One meeting, open at one line of its transcript.
+    case meetingTurn(String, UUID)
     /// People & Voices.
     case people
     /// One person, by their id there.
@@ -44,7 +47,7 @@ enum YapMeetingsRoute: Hashable {
     var isNotes: Bool {
         switch self {
         case .notes, .note: return true
-        case .live, .meeting, .people, .person, .syncHistory: return false
+        case .live, .meeting, .meetingTurn, .people, .person, .syncHistory: return false
         }
     }
 }
@@ -322,6 +325,16 @@ final class YapAppModel: ObservableObject {
     /// The place on the tape a line of an answer leads to, until the page that shows it has taken it.
     @Published var tapeDestination: YapTapeCitation? = nil
 
+    // Search
+    /// The search of everything is up.
+    @Published var isShowingGlobalSearch = false
+    /// Nothing may be searched: Privacy Lock is on, or there is no telling.
+    @Published private(set) var isSearchLocked = true
+    /// What the Ambient tab is to show, until it has taken it.
+    @Published var ambientReveal: YapAmbientReveal?
+    /// What was found and is shown once the search sheet is gone.
+    var pendingSearchHit: YapSearchHit?
+
     let store: YapSharedStore
     let formatter = YapTextFormatter()
     /// Catch-Up reads the text of recent whiteboard and slide photos along with the turns.
@@ -352,6 +365,8 @@ final class YapAppModel: ObservableObject {
     let vibes = YapVibesModel()
     /// What the Meetings and Ambient tabs list; follows this model and `vibes`.
     let library = YapEditorialLibraryModel()
+    /// Search over all of it; follows this model, `library`, `people` and `notes`.
+    let search: YapGlobalSearchModel
     /// The notes, for the pages under Dictation. On this iPhone only.
     let notes: YapNotesModel
     private let moodAnalyzer = YapMoodAnalyzer()
@@ -545,6 +560,7 @@ final class YapAppModel: ObservableObject {
         let yapperLock = YapYapperLock(store: store)
         self.yapperLock = yapperLock
         self.yapper = .app(lock: yapperLock)
+        self.search = YapGlobalSearchModel(store: store)
         let sync = YapSyncManager(store: store, versions: .standard)
         sync.journal = people.journal
         self.sync = sync
@@ -718,6 +734,16 @@ final class YapAppModel: ObservableObject {
         // there is too much of it.
         YapMeetingAudioRecorder.shared.prune(meetings: Set(meetings.map(\.id)))
         YapShareInboxCoordinator.shared.attach(to: self)
+        search.onLockChanged = { [weak self] locked in
+            guard let self else { return }
+            self.isSearchLocked = locked
+            guard locked else { return }
+            self.isShowingGlobalSearch = false
+            self.pendingSearchHit = nil
+            self.ambientReveal = nil
+        }
+        // Before the library, so that the index is closed before anything else hears of the lock.
+        search.attach(to: self)
         library.attach(to: self)
         YapShelfTaggerService.shared.attach(to: self)
         YapAskTheTapeService.shared.attach(to: self)
@@ -2070,6 +2096,7 @@ final class YapAppModel: ObservableObject {
 
     func deleteHistoryItem(_ item: YapDictationItem) {
         store.deleteDictation(id: item.id)
+        search.forget(YapSearchForgotten(items: [item.id.uuidString]))
         history = store.loadHistory()
         YapWidgetReloader.shared.note(.dictationsChanged)
     }
@@ -2085,6 +2112,7 @@ final class YapAppModel: ObservableObject {
             syncState.rememberDeletedDictation(id)
         }
         store.saveSyncState(syncState)
+        search.forget(YapSearchForgotten(items: Set(removed.map(\.uuidString))))
         history = []
         YapWidgetReloader.shared.note(.dictationsChanged)
         yapLog(.app, "history.cleared", ["count": removed.count])
@@ -2703,6 +2731,7 @@ final class YapAppModel: ObservableObject {
             cancelNoteDictation()
         }
         notes.remove(id)
+        search.forget(YapSearchForgotten(items: [id.uuidString]))
     }
 
     /// Stops the dictation into a note, wherever it has got to. Any other goes on. What was
@@ -3837,6 +3866,7 @@ final class YapAppModel: ObservableObject {
     /// meeting from the Mac is the Mac's to delete.
     func deleteMeeting(id: String) {
         guard let uuid = YapMeetingLibrary.sessionID(fromLocalID: id), activeMeeting?.id != uuid else { return }
+        search.forget(YapSearchForgotten(sessions: [id]))
         meetings.removeAll { $0.id == uuid }
         store.saveMeetings(meetings)
         // What its voices sounded like, if it was only just stopped: with this gone,
@@ -4227,6 +4257,8 @@ final class YapAppModel: ObservableObject {
 
     func clearAmbientTurns() {
         store.clearTurns()
+        // The photos, notes and dictations that stay are handed to it again.
+        search.forgetEverything()
         forgetAmbientVoices()
         people.timelineCleared()
         store.clearBookmarks()
@@ -4253,6 +4285,7 @@ final class YapAppModel: ObservableObject {
         gone.forEach { ambientSpeakers.remove(turnID: $0) }
         YapOfflineTranslationService.shared.forget(turns: gone)
         YapShareInboxCoordinator.shared.forget(turns: gone)
+        search.forget(YapSearchForgotten(items: Set(gone.map(\.uuidString))))
         turns = store.loadTurns()
         recapEngine.clearCache()
         refreshCatchUp()
@@ -4265,6 +4298,7 @@ final class YapAppModel: ObservableObject {
         gone.forEach { ambientSpeakers.remove(turnID: $0) }
         YapOfflineTranslationService.shared.forget(turns: gone)
         YapShareInboxCoordinator.shared.forget(turns: gone)
+        search.forget(YapSearchForgotten(items: Set(gone.map(\.uuidString))))
         turns = store.loadTurns()
         // Ambient Listening keeps no audio. Any that is filed under what is forgotten, and
         // is no meeting's here, goes with it all the same.
@@ -4278,6 +4312,7 @@ final class YapAppModel: ObservableObject {
 
     func deleteBookmark(_ bookmark: YapMomentBookmark) {
         store.deleteBookmark(id: bookmark.id)
+        search.forget(YapSearchForgotten(uids: [YapSearchIndexer.uid(bookmark: bookmark.id)]))
         bookmarks = store.loadBookmarks()
         YapWidgetReloader.shared.note(.bookmarksChanged)
     }

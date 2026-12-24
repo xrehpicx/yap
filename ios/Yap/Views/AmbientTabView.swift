@@ -1,6 +1,7 @@
 import PhotosUI
 import SwiftUI
 import YapCore
+import YapSearch
 import YapSemantics
 
 /// What a link asked of the Ambient tab: a photo to open, a moment an answer of Ask the Tape comes
@@ -22,10 +23,12 @@ private struct AmbientLinkRequest: Equatable {
 ///     Day        the sleeve with the date, the day's count, and a step to the day before
 ///                and after
 ///     A paired Mac's session, only while one is running
-///     Filter     All · Bookmarked · Visuals, and Search
+///     Filter     All · Bookmarked · Visuals
 ///     Scrubber   the day from left to right: moments, meetings, and now
 ///     Rail       moments, photos and meetings down a hairline, quiet stretches between
 ///                them, and why nothing was recorded where Yap knows ("On a call · 12 min")
+///   Search       from the navigation bar: the field and what to look in, pinned at the top, and
+///                under them what was found on every day, in place of the console and the journal
 ///   Dock         pinned over the tab bar: Mark, Camera, Listen, Catch-Up, Meeting
 ///                (`YapAmbientDockView`)
 ///
@@ -36,6 +39,9 @@ struct AmbientTabView: View {
     /// Photos taken in Yap. They sit on the rail between the moments.
     @ObservedObject private var visual = YapVisualCaptureService.shared
     @ObservedObject private var photoImport = YapLibraryImporter.shared
+    @ObservedObject private var search = YapAppModel.shared.search
+    /// What is typed in the search field, and what was found on every day.
+    @ObservedObject private var timelineSearch = YapAppModel.shared.search.timeline
 
     @State private var filter: YapAmbientFilter = .all
     @State private var expanded: Set<String> = []
@@ -51,6 +57,16 @@ struct AmbientTabView: View {
     @State private var openedSaved: OpenedSaved?
     @State private var isPickingPhotos = false
     @State private var toast: String?
+    /// The line a search led to, while it is marked.
+    @State private var foundTurn: UUID?
+    @State private var revealing: Task<Void, Never>?
+    /// How far down its day that line is.
+    @State private var foundTurnY: CGFloat?
+    /// The day a search or a link led to, which can be scrolled to its date however short it is.
+    @State private var landedDay: String?
+    @State private var dockHeight: CGFloat = 0
+    /// Between the bars, and without the keyboard: read as the page is scrolled, not as a result is tapped.
+    @State private var pageHeight: CGFloat = 0
     /// Without its lip. It changes with what is on the console, not as the page scrolls.
     @State private var deckHeight: CGFloat = 0
 
@@ -73,6 +89,10 @@ struct AmbientTabView: View {
         model.settings.privacyLockEnabled || visual.isPrivacyLocked
     }
 
+    /// The search has its own say: it is locked as well when the saved settings cannot be read.
+    private var isSearchLocked: Bool { isPrivacyLocked || search.isLocked }
+    private var isSearchShown: Bool { isSearching && !isSearchLocked }
+
     private var todayKey: String {
         YapVibesDates.dayKey(for: Date(), calendar: .current)
     }
@@ -85,7 +105,7 @@ struct AmbientTabView: View {
     }
 
     private var query: Binding<String> {
-        Binding(get: { library.ambient.query }, set: { library.searchAmbient(for: $0) })
+        Binding(get: { timelineSearch.query }, set: { search.searchTimeline(for: $0) })
     }
 
     var body: some View {
@@ -109,7 +129,7 @@ struct AmbientTabView: View {
                             // The day it is a row of, which for words said after midnight is the one before.
                             let day = library.ambient.dayKey(ofItem: citation.documentID)
                                 ?? YapVibesDates.dayKey(for: citation.at, calendar: .current)
-                            reveal(citation.documentID, on: day, scroller: scroller)
+                            show(YapAmbientReveal(day: day, itemID: citation.documentID, turnID: citation.turnID), scroller: scroller)
                             return
                         }
                         guard case .visualNotes(let id) = request.destination else {
@@ -170,9 +190,11 @@ struct AmbientTabView: View {
         openedPhoto = nil
         if let newest = visual.moments.first {
             // The day it was taken on, with nothing filtered away from it.
-            library.searchAmbient(for: "")
+            endSearch()
             filter = .all
-            select(day: YapVibesDates.dayKey(for: newest.capturedAt, calendar: .current))
+            let day = YapVibesDates.dayKey(for: newest.capturedAt, calendar: .current)
+            select(day: day)
+            landedDay = day
             Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(120))
                 withAnimation {
@@ -188,8 +210,10 @@ struct AmbientTabView: View {
 
     // MARK: - Page
 
-    /// Where the timeline begins, under the console: Search brings it to the top.
+    /// Where the timeline begins, under the console.
     private static let timelineAnchor = "ambient-timeline"
+    /// The first of what was found.
+    private static let searchAnchor = "ambient-search"
     private static let deckAnchor = "ambient-deck"
 
     private func timelinePage(scroller: ScrollViewProxy) -> some View {
@@ -200,108 +224,110 @@ struct AmbientTabView: View {
         return GeometryReader { viewport in
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
-                // Edge to edge, and only as tall as what it says: the day begins under it.
-                YapAmbientDeckView(
-                    onOpenVisual: { openedPhoto = OpenedPhoto(id: $0.id) },
-                    onToast: show,
-                    onHeight: { deckHeight = $0 }
-                )
-                .yapDeckPullDown(deck)
-                .padding(.horizontal, -YapEditorialPalette.margin)
-                .padding(.top, -4)
-                // Over the page it stands on, so its shadow falls on what comes next.
-                .zIndex(1)
-                .id(Self.deckAnchor)
-
-                captureNotes
-
-                AmbientDayHeader(
-                    dayKey: dayKey,
-                    todayKey: todayKey,
-                    day: day,
-                    vibesDay: vibesDay,
-                    isPrivacyLocked: isPrivacyLocked,
-                    earlier: library.ambient.day(before: dayKey, today: todayKey),
-                    later: library.ambient.day(after: dayKey, today: todayKey),
-                    onSelect: { key in
-                        withAnimation(.snappy(duration: 0.22)) {
-                            select(day: key)
-                            expanded = []
-                        }
-                    },
-                    onOpenVibes: vibesDay == nil ? nil : { model.ambientNavigation.path.append(.day(dayKey)) }
-                )
-                .padding(.top, 14)
-                // The day's cover, washed across the top of its timeline. It rises out of
-                // the canvas under the deck, and has no edge of its own against it.
-                .background(alignment: .top) {
-                    YapCoverCrownBackdrop(
-                        seed: dayKey,
-                        reference: vibesDay?.artwork,
-                        palette: vibesDay?.displayPalette,
-                        localCoverFilename: vibesDay?.localCoverFilename,
-                        height: 300,
-                        risesFromCanvas: true
-                    )
-                    .padding(.horizontal, -YapEditorialPalette.margin - 8)
-                    .allowsHitTesting(false)
-                }
-                .id(Self.timelineAnchor)
-
-                // Not for the Mac that is on the deck already. A tap puts it there.
-                if let remote = model.remoteMacSession, remote.macID != model.ambientDeckDevice.macID {
-                    YapRemoteMacSessionCard(session: remote)
-                        .contentShape(Rectangle())
-                        .onTapGesture { showOnDeck(remote.macID, scroller: scroller) }
-                        .accessibilityAction(named: "Show on Deck") { showOnDeck(remote.macID, scroller: scroller) }
-                        .padding(.top, 14)
-                }
-
-                if isSearching {
-                    searchField
-                        .padding(.top, 14)
-                    if !isPrivacyLocked { YapAskTheTapeRow(question: library.ambient.query) }
-                }
-
-                filterBar(day, scroller: scroller)
-                    .padding(.top, isSearching ? 4 : 10)
-
-                if isSearching, let found = library.ambient.found {
-                    searchResults(found, scroller: scroller)
+                if isSearchShown {
+                    searchPage
+                        .id(Self.searchAnchor)
                 } else {
-                    let isLive = dayKey == todayKey && model.isAmbientListening
-                    // One or two things are a glance down the rail. It takes a few for the
-                    // strip to say more than they do.
-                    if isLive || day.items.filter({ !$0.isQuiet }).count >= 3 {
-                        AmbientDayScrubber(
+                    // Edge to edge, and only as tall as what it says: the day begins under it.
+                    YapAmbientDeckView(
+                        onOpenVisual: { openedPhoto = OpenedPhoto(id: $0.id) },
+                        onToast: show,
+                        onHeight: { deckHeight = $0 }
+                    )
+                    .yapDeckPullDown(deck)
+                    .padding(.horizontal, -YapEditorialPalette.margin)
+                    .padding(.top, -4)
+                    // Over the page it stands on, so its shadow falls on what comes next.
+                    .zIndex(1)
+                    .id(Self.deckAnchor)
+
+                    captureNotes
+
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        AmbientDayHeader(
                             dayKey: dayKey,
-                            items: day.items,
-                            isLive: isLive,
-                            accent: scrubberAccent(vibesDay)
-                        ) { id in
-                            withAnimation(.snappy(duration: 0.3)) {
-                                filter = .all
-                                scroller.scrollTo(id, anchor: .top)
-                            }
+                            todayKey: todayKey,
+                            day: day,
+                            vibesDay: vibesDay,
+                            isPrivacyLocked: isPrivacyLocked,
+                            earlier: library.ambient.day(before: dayKey, today: todayKey),
+                            later: library.ambient.day(after: dayKey, today: todayKey),
+                            onSelect: { key in
+                                withAnimation(.snappy(duration: 0.22)) {
+                                    select(day: key)
+                                    expanded = []
+                                }
+                            },
+                            onOpenVibes: vibesDay == nil ? nil : { model.ambientNavigation.path.append(.day(dayKey)) }
+                        )
+                        .padding(.top, 14)
+                        // The day's cover, washed across the top of its timeline. It rises out of
+                        // the canvas under the deck, and has no edge of its own against it.
+                        .background(alignment: .top) {
+                            YapCoverCrownBackdrop(
+                                seed: dayKey,
+                                reference: vibesDay?.artwork,
+                                palette: vibesDay?.displayPalette,
+                                localCoverFilename: vibesDay?.localCoverFilename,
+                                height: 300,
+                                risesFromCanvas: true
+                            )
+                            .padding(.horizontal, -YapEditorialPalette.margin - 8)
+                            .allowsHitTesting(false)
                         }
-                        .frame(height: AmbientDayScrubber.height)
-                        .padding(.top, 8)
-                    }
+                        .id(Self.timelineAnchor)
 
-                    if isPrivacyLocked, day.hasWords {
-                        lockBanner
-                            .padding(.top, 14)
-                    }
+                        // Not for the Mac that is on the deck already. A tap puts it there.
+                        if let remote = model.remoteMacSession, remote.macID != model.ambientDeckDevice.macID {
+                            YapRemoteMacSessionCard(session: remote)
+                                .contentShape(Rectangle())
+                                .onTapGesture { showOnDeck(remote.macID, scroller: scroller) }
+                                .accessibilityAction(named: "Show on Deck") { showOnDeck(remote.macID, scroller: scroller) }
+                                .padding(.top, 14)
+                        }
 
-                    let rows = library.ambient.rows(on: dayKey, filter: filter)
-                    // A day with nothing but gaps is still an empty one. They say why, under it.
-                    if rows.allSatisfy(\.isAside), filter != .activity || rows.isEmpty {
-                        emptyState(day)
+                        filterBar(day)
+                            .padding(.top, 10)
+
+                        let isLive = dayKey == todayKey && model.isAmbientListening
+                        // One or two things are a glance down the rail. It takes a few for the
+                        // strip to say more than they do.
+                        if isLive || day.items.filter({ !$0.isQuiet }).count >= 3 {
+                            AmbientDayScrubber(
+                                dayKey: dayKey,
+                                items: day.items,
+                                isLive: isLive,
+                                accent: scrubberAccent(vibesDay)
+                            ) { id in
+                                withAnimation(.snappy(duration: 0.3)) {
+                                    filter = .all
+                                    scroller.scrollTo(id, anchor: .top)
+                                }
+                            }
+                            .frame(height: AmbientDayScrubber.height)
+                            .padding(.top, 8)
+                        }
+
+                        if isPrivacyLocked, day.hasWords {
+                            lockBanner
+                                .padding(.top, 14)
+                        }
+
+                        let rows = library.ambient.rows(on: dayKey, filter: filter)
+                        // A day with nothing but gaps is still an empty one. They say why, under it.
+                        if rows.allSatisfy(\.isAside), filter != .activity || rows.isEmpty {
+                            emptyState(day)
+                        }
+                        if !rows.isEmpty {
+                            rail(rows, on: dayKey, palette: vibesDay?.displayPalette)
+                                .padding(.top, 12)
+                        }
                     }
-                    if !rows.isEmpty {
-                        rail(rows, on: dayKey, palette: vibesDay?.displayPalette)
-                            .padding(.top, 12)
-                    }
+                    // A day that is shorter than the page could not be scrolled to its date: a cut-off
+                    // piece of the console would stay over it.
+                    .frame(minHeight: landedDay == dayKey ? max(0, viewport.size.height - dockHeight - 20) : nil, alignment: .top)
+                    .coordinateSpace(.named(YapFoundTurnPlaceKey.day))
+                    .onPreferenceChange(YapFoundTurnPlaceKey.self) { foundTurnY = $0 }
                 }
             }
             .padding(.horizontal, YapEditorialPalette.margin)
@@ -309,11 +335,26 @@ struct AmbientTabView: View {
         }
         .yapFloatingBarClearance()
         .scrollDismissesKeyboard(.interactively)
+        // Here whatever is scrolled under it: what is looked for, where, and the ways out.
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if isSearchShown { searchBar(scroller: scroller) }
+        }
+        // Another search starts at its first result.
+        .onChange(of: [timelineSearch.words, timelineSearch.scope.rawValue]) { _, _ in
+            if isSearchShown { scroller.scrollTo(Self.searchAnchor, anchor: .top) }
+        }
         // Before the bars: the housing goes on from the dock under the tab bar.
         .safeAreaInset(edge: .bottom, spacing: 0) { dock }
         // The navigation bar is the housing's only while the housing is under it. The tab
         // bar always has the dock over it.
-        .yapDeckScrollBars(deck, viewport: viewport.size.height, deckHeight: deckHeight, holdsTabBar: true)
+        .yapDeckScrollBars(deck, holdsTop: isSearchShown, viewport: viewport.size.height, deckHeight: deckHeight, holdsTabBar: true)
+        // What was found, here or in the search of everything.
+        .task(id: model.ambientReveal) {
+            guard let reveal = model.ambientReveal else { return }
+            model.ambientReveal = nil
+            show(reveal, scroller: scroller)
+        }
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { pageHeight = $0 }
         }
         .background {
             YapEditorialPalette.canvas.ignoresSafeArea()
@@ -321,6 +362,10 @@ struct AmbientTabView: View {
         .navigationTitle("Ambient")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            // The one magnifying glass. While it is searching, the field has it.
+            if !isSearching, !isSearchLocked {
+                ToolbarItem(placement: .topBarTrailing) { searchButton(scroller: scroller) }
+            }
             ToolbarItem(placement: .topBarTrailing) {
                 importButton
             }
@@ -330,7 +375,7 @@ struct AmbientTabView: View {
         }
         .yapLibraryPicker(isPresented: $isPickingPhotos, onPicked: bringIn)
         // What the lock hides is not searched either.
-        .onChange(of: isPrivacyLocked) { _, locked in
+        .onChange(of: isSearchLocked) { _, locked in
             if locked { endSearch() }
         }
         // Its tab goes with the last of it, as it does with the lock.
@@ -382,6 +427,7 @@ struct AmbientTabView: View {
             }
         }
         .frame(maxWidth: .infinity)
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { dockHeight = $0 }
         .overlay(alignment: .top) {
             // No height of its own at the dock's top edge, so it stands on it.
             VStack(spacing: 0) {
@@ -453,37 +499,73 @@ struct AmbientTabView: View {
 
     // MARK: - Search
 
-    private var searchField: some View {
-        YapEditorialSearchField(
-            prompt: "Search what was heard",
-            text: query,
-            isFocused: $searchFocused,
-            onCancel: endSearch
-        )
-        .transition(.opacity.combined(with: .move(edge: .top)))
-        .accessibilityIdentifier("ambient_search_field")
+    private func searchButton(scroller: ScrollViewProxy) -> some View {
+        Button {
+            YapHaptics.light()
+            beginSearch(scroller: scroller)
+        } label: {
+            Image(systemName: "magnifyingglass")
+        }
+        .accessibilityLabel("Search Every Day")
+        .accessibilityIdentifier("ambient_search_button")
+    }
+
+    /// What is looked for and where, pinned over what was found.
+    private func searchBar(scroller: ScrollViewProxy) -> some View {
+        VStack(spacing: 0) {
+            YapEditorialSearchField(
+                prompt: "Search every day",
+                text: query,
+                isFocused: $searchFocused,
+                onCancel: {
+                    endSearch()
+                    scroller.scrollTo(Self.deckAnchor, anchor: .top)
+                }
+            )
+            .accessibilityIdentifier("ambient_search_field")
+            .padding(.horizontal, YapEditorialPalette.margin)
+            .padding(.top, 12)
+            YapSearchScopeStrip(scopes: YapSearchScope.timeline, board: timelineSearch)
+        }
+        .background(YapEditorialPalette.canvas)
+        .overlay(alignment: .bottom) { YapHairline() }
     }
 
     private func beginSearch(scroller: ScrollViewProxy) {
-        withAnimation(.snappy(duration: 0.25)) {
-            isSearching = true
-            scroller.scrollTo(Self.timelineAnchor, anchor: .top)
+        // Read again here: the settings may say so before the app does.
+        guard search.mayShow else { return YapVisualCaptureService.shared.refreshPrivacyLock() }
+        stopRevealing()
+        landedDay = nil
+        isSearching = true
+        search.prepare()
+        Task { @MainActor in
+            // The field has to be there to be typed into.
+            try? await Task.sleep(for: .milliseconds(50))
+            guard isSearchShown else { return }
+            scroller.scrollTo(Self.searchAnchor, anchor: .top)
+            searchFocused = true
         }
-        searchFocused = true
-        library.prepareAmbientSearch()
     }
 
     private func endSearch() {
-        library.searchAmbient(for: "")
+        stopRevealing()
+        search.searchTimeline(for: "")
+        timelineSearch.clear()
         searchFocused = false
-        withAnimation(.snappy(duration: 0.2)) { isSearching = false }
+        isSearching = false
+    }
+
+    private func stopRevealing() {
+        revealing?.cancel()
+        revealing = nil
+        foundTurn = nil
     }
 
     // MARK: - Filter
 
-    /// "All   Bookmarked 3   Visuals 2" over a rule the chosen word sits on, and Search at
-    /// the end of it. With Privacy Lock on there is nothing to search.
-    private func filterBar(_ day: YapAmbientDay, scroller: ScrollViewProxy) -> some View {
+    /// "All   Bookmarked 3   Visuals 2" over a rule the chosen word sits on, and at the end of it
+    /// Subtitles, which have nothing to translate with Privacy Lock on.
+    private func filterBar(_ day: YapAmbientDay) -> some View {
         HStack(spacing: 20) {
             // Four of them do not fit on a small iPhone.
             ScrollViewReader { tabs in
@@ -496,27 +578,11 @@ struct AmbientTabView: View {
                     withAnimation(.snappy(duration: 0.2)) { tabs.scrollTo(chosen) }
                 }
             }
-            if hasTimeline, !isPrivacyLocked, !isSearching {
-                if YapAppleOfflineTranslator.isSupported {
-                    YapSubtitleToggle()
-                        // Beside the magnifying glass, as close as two glyphs go.
-                        .padding(.trailing, -20)
-                }
-                Button {
-                    YapHaptics.light()
-                    beginSearch(scroller: scroller)
-                } label: {
-                    Image(systemName: "magnifyingglass")
-                        .font(.yap(15, .medium, relativeTo: .subheadline, limit: 1.2))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                // The glyph, not its 44 pt, is what lines up with the page's margin.
-                .padding(.trailing, -14)
-                .accessibilityLabel("Search Timeline")
-                .accessibilityIdentifier("ambient_search_button")
+            if hasTimeline, !isSearchLocked, YapAppleOfflineTranslator.isSupported {
+                YapSubtitleToggle()
+                    // The glyph, not its 36 pt, is what lines up with the page's margin.
+                    .padding(.trailing, -8)
+                    .frame(minHeight: 44)
             }
         }
         .overlay(alignment: .bottom) { YapHairline() }
@@ -609,6 +675,7 @@ struct AmbientTabView: View {
                 .padding(.leading, AmbientRailMetrics.railX)
                 .accessibilityHidden(true)
         }
+        .environment(\.yapFoundTurn, foundTurn)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("ambient_rail")
     }
@@ -642,57 +709,110 @@ struct AmbientTabView: View {
         )
     }
 
-    /// Every day's moments, meetings and photos that have the words searched for.
+    private var searchPage: some View {
+        LazyVStack(alignment: .leading, spacing: 0) {
+            if !isPrivacyLocked, !timelineSearch.words.isEmpty {
+                YapAskTheTapeRow(question: timelineSearch.words)
+                    .padding(.bottom, 8)
+            }
+            if timelineSearch.words.isEmpty {
+                YapSearchNote(
+                    title: "Find Any Moment",
+                    detail: "Everything Ambient heard, your meetings and photos, on every day this iPhone keeps.")
+            } else {
+                searchResults()
+            }
+        }
+    }
+
+    /// Every line said, photo and meeting that has the words, on every day, newest first.
     @ViewBuilder
-    private func searchResults(
-        _ found: [YapAmbientTimelineSnapshot.FoundDay], scroller: ScrollViewProxy
-    ) -> some View {
-        let related = isPrivacyLocked ? [] : library.relatedMoments
-        if found.isEmpty, related.isEmpty {
-            VStack(spacing: 6) {
-                Text("No Matches")
-                    .font(.yap(16, .semibold, relativeTo: .headline))
-                Text("Nothing heard or photographed matches “\(library.ambient.query)”.")
-                    .font(.yap(14, relativeTo: .subheadline))
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.top, 44)
-            .accessibilityElement(children: .contain)
-            .accessibilityIdentifier("ambient_search_empty")
-        } else {
-            ForEach(found) { day in
-                Text(YapMeetingLibrary.dayLabel(day.key))
-                    .font(.yap(12, .semibold, relativeTo: .caption1, limit: 1.3))
-                    .foregroundStyle(.secondary)
-                    .padding(.top, 18)
-                    .padding(.bottom, 2)
-                    .accessibilityAddTraits(.isHeader)
-                rail(day.rows, on: day.key, palette: nil)
-            }
-            if !related.isEmpty {
-                YapRelatedHeader()
-                ForEach(related) { moment in
-                    YapRelatedMomentRow(moment: moment) { show(moment, scroller: scroller) }
+    private func searchResults() -> some View {
+        let related = isPrivacyLocked || ![.all, .ambient, .thisDay].contains(timelineSearch.scope) ? [] : search.relatedMoments
+        if timelineSearch.isUnavailable {
+            YapSearchNote(title: "Search Isn’t Ready", detail: "Yap is still putting its index together. Try again in a moment.")
+        } else if let results = timelineSearch.results {
+            if results.isEmpty, related.isEmpty {
+                if timelineSearch.isAnswered {
+                    YapSearchNote(
+                        title: "No Matches",
+                        detail: timelineSearch.scope == .thisDay
+                            ? "Nothing on this day matches “\(timelineSearch.words)”."
+                            : "Nothing heard or photographed matches “\(timelineSearch.words)”.")
+                        .accessibilityIdentifier("ambient_search_empty")
+                }
+            } else {
+                ForEach(results.days) { day in
+                    YapSearchHeader(title: YapMeetingLibrary.dayLabel(day.day))
+                    ForEach(day.hits) { hit in
+                        YapSearchHitRow(hit: hit) {
+                            YapHaptics.light()
+                            searchFocused = false
+                            model.jumpToSearchHit(hit)
+                        }
+                    }
+                }
+                if results.isCut {
+                    Text("These are the newest \(results.hits.count). Type more to find older ones.")
+                        .font(.yap(13, relativeTo: .footnote))
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 14)
+                        .accessibilityIdentifier("ambient_search_cut")
+                }
+                if !related.isEmpty {
+                    YapRelatedHeader()
+                    ForEach(related) { moment in
+                        YapRelatedMomentRow(moment: moment) {
+                            model.ambientReveal = YapAmbientReveal(
+                                day: moment.day, itemID: moment.itemID, turnID: moment.turnID.flatMap(UUID.init(uuidString:)))
+                        }
+                    }
                 }
             }
         }
     }
 
-    /// A related moment is shown open, in its own day.
-    private func show(_ moment: YapRelatedMoment, scroller: ScrollViewProxy) {
-        reveal(moment.itemID, on: moment.day, scroller: scroller)
-    }
+    /// Read again from the saved settings each time: Privacy Lock may have come on since the tap.
+    private var canShowFound: Bool { search.mayShow && !isPrivacyLocked }
 
-    private func reveal(_ itemID: String, on day: String, scroller: ScrollViewProxy) {
+    /// Shows what a search led to: its day, with the moment it is in open at that very line.
+    private func show(_ reveal: YapAmbientReveal, scroller: ScrollViewProxy) {
         endSearch()
+        guard canShowFound else { return YapVisualCaptureService.shared.refreshPrivacyLock() }
         filter = .all
-        select(day: day)
-        expanded.insert(itemID)
-        Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(120))
-            withAnimation { scroller.scrollTo(itemID, anchor: .top) }
+        select(day: reveal.day)
+        landedDay = reveal.day
+        if let item = reveal.itemID, reveal.turnID != nil { expanded.insert(item) }
+        foundTurn = reveal.turnID
+        revealing = Task { @MainActor in
+            // The day has to be laid out before it can be scrolled, and the moment opened.
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled, canShowFound else { return }
+            // A line that is said early in its day is shown from the date down. SwiftUI goes back to where
+            // it was sent last when the page changes, so it is not sent to the moment on the way there.
+            let isLine = reveal.turnID != nil
+            scroller.scrollTo(isLine ? Self.timelineAnchor : reveal.itemID ?? Self.timelineAnchor, anchor: .top)
+            switch reveal.opening {
+            case .photo(let id)?: openedPhoto = OpenedPhoto(id: id)
+            case .saved(let id)?: openedSaved = OpenedSaved(id: id)
+            case nil: break
+            }
+            guard let turn = reveal.turnID else { return }
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled, canShowFound else { return }
+            // In the middle, but only from below it: from above, the console would come down with it.
+            if foundTurnY.map({ $0 > (pageHeight - dockHeight) / 2 }) ?? true {
+                // Far down the day its moment is not laid out yet, and the line is not there to go to.
+                if foundTurnY == nil, let item = reveal.itemID {
+                    scroller.scrollTo(item, anchor: .top)
+                    try? await Task.sleep(for: .milliseconds(100))
+                    guard !Task.isCancelled, canShowFound else { return }
+                }
+                withAnimation(.snappy(duration: 0.3)) { scroller.scrollTo(turn, anchor: .center) }
+            }
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.6)) { foundTurn = nil }
         }
     }
 
