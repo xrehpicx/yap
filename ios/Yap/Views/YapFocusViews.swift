@@ -13,6 +13,8 @@ struct YapCameraAssistStrip: View {
     @ObservedObject var assist: YapCameraAssist
     /// This camera can be told where to put its lens.
     let canFocus: Bool
+    /// The saved Privacy Lock, read again for every key.
+    let isLockedNow: () -> Bool
     let toggleFocus: () -> Void
 
     var body: some View {
@@ -59,6 +61,7 @@ struct YapCameraAssistStrip: View {
 
     private func key(_ title: String, isOn: Bool, action: @escaping () -> Void) -> some View {
         Button {
+            guard !isLockedNow() else { return }
             YapHaptics.light()
             action()
         } label: {

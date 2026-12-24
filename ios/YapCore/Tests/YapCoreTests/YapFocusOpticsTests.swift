@@ -206,6 +206,12 @@ final class YapFocusOpticsTests: XCTestCase {
         XCTAssertTrue(try block("private func toggleFocus() {", in: camera).contains("!isLockedNow()"))
         let expose = try block("private func expose(_ order: YapFilmOrder?", in: camera)
         XCTAssertTrue(expose.contains("isLocked: { !YapSharedStore.shared.isPrivacyLockConfirmedOff() }"))
+        assertInOrder(
+            ["guard YapSharedStore.shared.isPrivacyLockConfirmedOff() else {", "completion(nil)", "return true", "YapLongExposureShot(", "[weak self] ending in",
+             "!self.isRefusedByPrivacyLock()", "YapCameraStillness.hold(device)", "frames.listen(Self.exposureKey)"], in: expose)
+        try assertInOrder(
+            ["let ending = YapSharedStore.shared.isPrivacyLockConfirmedOff() ? ending : .cancelled", "accepted()", "develop((data, nil)"],
+            in: block("private func exposureEnded(", in: camera))
         // It goes the way of any photo from there: developed under the lock's eye, and asked about before it is kept.
         XCTAssertTrue(try block("private func exposureEnded(", in: camera).contains("develop((data, nil), order, completion)"))
         try assertInOrder(
@@ -213,7 +219,63 @@ final class YapFocusOpticsTests: XCTestCase {
             in: block("private func shoot() {", in: camera))
         // What there is of it goes before anybody is told.
         let engine = try code("YapCore/Sources/YapVision/YapLongExposureEngine.swift")
-        try assertInOrder(["isOver = true", "shown = nil", "stack = nil", "onEnd(ending)"], in: block("private func end(_ ending: Ending) {", in: engine))
+        try assertInOrder(
+            ["isOver = true", "shown = nil", "onEnd = nil", "stack = nil", "tell(ending)"], in: block("private func end(_ ending: Ending) {", in: engine))
+        // For every frame, and with no time in between that it is not asked in.
+        try assertInOrder(
+            ["guard !isLocked() else { return end(.cancelled) }", "stack.add(frame)", "guard !isLocked() else { return end(.cancelled) }", "shown = preview"],
+            in: block("private func add(_ frame: CVPixelBuffer) {", in: engine))
+        XCTAssertFalse(engine.contains("lockInterval"))
+    }
+
+    /// Another process can turn the lock on while the viewfinder is up, and nobody here has heard of it yet:
+    /// each thing that moves the camera reads what is saved, as it is asked for and again as it is done.
+    func testTheSavedLockIsReadBeforeTheCameraIsMoved() throws {
+        let camera = try code("Yap/Views/YapCameraCaptureView.swift")
+        let refused = "!self.isRefusedByPrivacyLock()"
+        for (part, change) in [
+            ("func setFocus(_ command: YapFocusControl.Command) {", "self.heldFocus = position"),
+            ("func selectLens(_ option: YapCameraLensOption) {", "device.ramp("),
+            ("func setPinchZoom(rawFactor: CGFloat) {", "self.setZoom("),
+            ("    func flip() {", "self.configure(position: next)")
+        ] {
+            try assertInOrder(["queue.async {", refused, change], in: block(part, in: camera))
+        }
+        for part in ["func selectLens(_ option: YapCameraLensOption) {", "    func flip() {"] {
+            try assertInOrder(["YapSharedStore.shared.isPrivacyLockConfirmedOff()", "queue.async {"], in: block(part, in: camera))
+        }
+        // The viewfinder hears of it, and closes.
+        XCTAssertTrue(try block("private func isRefusedByPrivacyLock() -> Bool {", in: camera).contains("return isRefusedByPrivacyLock(activeTicket)"))
+        // As the finger moves, and for every key.
+        try assertInOrder(["!isLockedNow()", "assist.turnFocus(to: position)", "camera.setFocus(command)"], in: block("private func turnFocus(to position: Double) {", in: camera))
+        XCTAssertTrue(try block("private var focusWheel: some View {", in: camera).contains("turn: turnFocus,"))
+        try assertInOrder(["!isLockedNow()", "assist.forgetFocus()", "camera.flip()"], in: block("    private func flip() {", in: camera))
+        XCTAssertTrue(try block("private var craftStrip: some View {", in: camera).contains("isLockedNow: isLockedNow"))
+        try assertInOrder(
+            ["guard !isLockedNow() else { return }", "action()"],
+            in: block("private func key(_ title: String, isOn: Bool, action: @escaping () -> Void) -> some View {", in: code("Yap/Views/YapFocusViews.swift")))
+    }
+
+    /// What is drawn over the viewfinder stops by itself, whether or not its view is still there.
+    func testNothingIsDrawnOverTheViewfinderUnderTheSavedLock() throws {
+        let renderer = try code("Yap/Services/YapViewfinderRenderer.swift")
+        try assertInOrder(
+            ["guard YapSharedStore.shared.isPrivacyLockConfirmedOff() else {", "draw(CIImage(color: .clear)", "return", "stage.draw(frame)"],
+            in: block("private func show(_ frame: CIImage, _ stage: YapViewfinderStage", in: renderer))
+        XCTAssertEqual(renderer.components(separatedBy: "stage.draw(").count - 1, 1, "one that nobody checked")
+        // Nor does a live frame take the place of an exposure that is over.
+        let assist = try code("Yap/Services/YapCameraAssist.swift")
+        try assertInOrder(
+            ["engine.preview", "guard !engine.hasEnded else { return CIImage(color: .clear)", "?? frame"], in: block("struct YapExposureStage: YapViewfinderStage {", in: assist))
+    }
+
+    /// Drawn as seldom as the rest on a warm iPhone.
+    func testTheLoupeKeepsToTheHeatAsPeakingDoes() throws {
+        XCTAssertTrue(try block("struct YapLoupeStage: YapViewfinderStage {", in: code("Yap/Services/YapCameraAssist.swift")).contains("let interval: TimeInterval"))
+        try assertInOrder(
+            ["let interval = YapFocusAssistPolicy.interval(for: camera.pressure)", "YapLoupeStage(", "interval: interval)"],
+            in: block("private var loupe: some View {", in: code("Yap/Views/YapCameraCaptureView.swift")))
+        XCTAssertGreaterThan(try XCTUnwrap(YapFocusAssistPolicy.interval(for: .fair)), try XCTUnwrap(YapFocusAssistPolicy.interval(for: .nominal)))
     }
 
     func testWhateverComesInBetweenEndsTheExposureAndGivesTheCameraBack() throws {
@@ -247,7 +309,12 @@ final class YapFocusOpticsTests: XCTestCase {
         try assertInOrder(["if heldFocus != nil { needsRebuild = true }", "letGoOfFocus()"], in: block("    func stop() {", in: camera))
         XCTAssertTrue(try block("private func changeCamera(from device: AVCaptureDevice) {", in: camera).contains("isMainLensBroken = true"))
         let still = try block("static func hold(_ device: AVCaptureDevice) {", in: code("Yap/Services/YapCameraAssist.swift"))
-        assertInOrder(["isExposureModeSupported(.custom)", "setExposureModeCustom("], in: still)
+        assertInOrder(
+            ["isExposureModeSupported(.custom)", "frame.isNumeric", "YapLongExposurePolicy.longestShutter(", "YapLongExposurePolicy.shutter(",
+             "device.exposureMode = .locked", "return", "setExposureModeCustom("], in: still)
+        // The place of the lens that is in use, and not of the camera that is several.
+        try assertInOrder(
+            ["device.isVirtualDevice ? device.activePrimaryConstituent : device", "lens.lensPosition"], in: block("var lensPosition: Double? {", in: camera))
         assertInOrder(["!= .unsupported", "setPrimaryConstituentDeviceSwitchingBehavior("], in: still)
     }
 

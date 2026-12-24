@@ -4,6 +4,7 @@ import Metal
 import QuartzCore
 import SwiftUI
 import UIKit
+import YapCore
 import YapVision
 
 // The viewfinder's picture is the system's, and no table can be put on it. While something has to be
@@ -23,6 +24,9 @@ extension YapViewfinderStage {
 }
 
 /// Draws one frame at a time into a layer. What comes meanwhile is left out.
+///
+/// The saved Privacy Lock is read before each of them, whichever process turned it on and whether or not the
+/// view has heard. While it is on, or cannot be read, nothing is drawn, and what was there is wiped.
 final class YapViewfinderRenderer: @unchecked Sendable {
     /// How the system's own picture lies.
     struct Placement: Equatable {
@@ -43,6 +47,8 @@ final class YapViewfinderRenderer: @unchecked Sendable {
     private var isDrawing = false
     private var isOver = false
     private var lastDrawn: TimeInterval = 0
+    /// Nothing is in the layer since the lock came on. Only touched on `queue`.
+    private var isWiped = false
 
     init?(layer: CAMetalLayer, stage: YapViewfinderStage) {
         guard let device = MTLCreateSystemDefaultDevice(), let commands = device.makeCommandQueue() else { return nil }
@@ -84,13 +90,23 @@ final class YapViewfinderRenderer: @unchecked Sendable {
         }
         guard let (stage, placement) = job else { return }
         queue.async { [self] in
-            autoreleasepool { draw(stage.draw(CIImage(cvPixelBuffer: frame)), placement) }
+            autoreleasepool { show(CIImage(cvPixelBuffer: frame), stage, placement) }
             lock.withLock { isDrawing = false }
         }
     }
 
-    private func draw(_ picture: CIImage, _ placement: Placement) {
-        guard let drawable = layer.nextDrawable(), let buffer = commands.makeCommandBuffer() else { return }
+    private func show(_ frame: CIImage, _ stage: YapViewfinderStage, _ placement: Placement) {
+        guard YapSharedStore.shared.isPrivacyLockConfirmedOff() else {
+            if !isWiped { isWiped = draw(CIImage(color: .clear).cropped(to: frame.extent), placement) }
+            return
+        }
+        isWiped = false
+        _ = draw(stage.draw(frame), placement)
+    }
+
+    /// - Returns: whether it is on its way to the screen.
+    private func draw(_ picture: CIImage, _ placement: Placement) -> Bool {
+        guard let drawable = layer.nextDrawable(), let buffer = commands.makeCommandBuffer() else { return false }
         // As large as this one is: the layer can have been given another size since.
         let size = CGSize(width: drawable.texture.width, height: drawable.texture.height)
         let destination = CIRenderDestination(mtlTexture: drawable.texture, commandBuffer: buffer)
@@ -99,9 +115,10 @@ final class YapViewfinderRenderer: @unchecked Sendable {
         destination.colorSpace = space
         guard (try? context.startTask(
             toRender: placed(picture, placement, in: size), from: CGRect(origin: .zero, size: size), to: destination, at: .zero
-        )) != nil else { return }
+        )) != nil else { return false }
         buffer.present(drawable)
         buffer.commit()
+        return true
     }
 
     /// Upright, and as large as it takes to fill the layer, with the middle in the middle.

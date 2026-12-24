@@ -44,14 +44,16 @@ final class YapLongExposureStack {
         context = CIContext(options: [.workingColorSpace: Self.light, .workingFormat: CIFormat.RGBAh, .cacheIntermediates: false])
     }
 
-    /// Adds a frame to the average, or leaves it out: `false` when it lies too far from the first.
+    /// Adds a frame to the average, or leaves it out: `false` when it lies too far from the first, or when
+    /// nothing could be laid on it as the first.
     func add(_ frame: CVPixelBuffer) -> Bool {
         let whole = CGRect(x: 0, y: 0, width: width, height: height)
         let picture = Self.scaled(CIImage(cvPixelBuffer: frame), to: whole.size)
         guard let plane = luma(of: picture) else { return false }
         guard let aligner else {
             // Everything after it is laid on this one.
-            self.aligner = YapFrameAligner(reference: plane)
+            guard let aligner = YapFrameAligner(reference: plane) else { return false }
+            self.aligner = aligner
             context.render(picture, to: mean, bounds: whole, colorSpace: Self.light)
             count = 1
             return true

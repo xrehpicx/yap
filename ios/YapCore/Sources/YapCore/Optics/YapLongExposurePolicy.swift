@@ -104,6 +104,15 @@ public enum YapLongExposurePolicy {
 
     // MARK: Exposure
 
+    /// How long the shutter of one frame may stay open: until the next one, and no longer than the sensor can.
+    ///
+    /// `nil` when the time between two frames is not known. The sensor's own longest is no stand-in for it:
+    /// a second for each frame leaves next to none of them.
+    public static func longestShutter(frameDuration: TimeInterval, sensorLongest: TimeInterval) -> TimeInterval? {
+        guard frameDuration.isFinite, frameDuration > 0, sensorLongest.isFinite, sensorLongest > 0 else { return nil }
+        return min(frameDuration, sensorLongest)
+    }
+
     /// The same brightness with the shutter of every frame open for as long as the frames are apart, or as
     /// near to it as the sensor's least sensitivity allows: a car's light is a line then, and not dots.
     ///

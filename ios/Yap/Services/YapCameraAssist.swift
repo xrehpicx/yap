@@ -99,11 +99,13 @@ enum YapCameraStillness {
         if device.activePrimaryConstituentDeviceSwitchingBehavior != .unsupported {
             device.setPrimaryConstituentDeviceSwitchingBehavior(.locked, restrictedSwitchingBehaviorConditions: [])
         }
-        let format = device.activeFormat
-        // Several lenses as one camera can only be held where they are.
-        guard device.isExposureModeSupported(.custom), let shutter = YapLongExposurePolicy.shutter(
-            duration: device.exposureDuration.seconds, iso: Double(device.iso), minimumISO: Double(format.minISO),
-            longestDuration: min(device.activeVideoMinFrameDuration.seconds, format.maxExposureDuration.seconds)
+        let format = device.activeFormat, frame = device.activeVideoMinFrameDuration
+        // Several lenses as one camera can only be held where they are, and so is one that does not say how
+        // far its frames are apart: open for longer than that, the shutter would leave hardly any.
+        guard device.isExposureModeSupported(.custom), frame.isNumeric, let longest = YapLongExposurePolicy.longestShutter(
+            frameDuration: frame.seconds, sensorLongest: format.maxExposureDuration.seconds
+        ), let shutter = YapLongExposurePolicy.shutter(
+            duration: device.exposureDuration.seconds, iso: Double(device.iso), minimumISO: Double(format.minISO), longestDuration: longest
         ) else {
             if device.isExposureModeSupported(.locked) { device.exposureMode = .locked }
             return
@@ -134,7 +136,12 @@ struct YapExposureStage: YapViewfinderStage {
     let film: YapFilmStage?
 
     func draw(_ frame: CIImage) -> CIImage {
-        let picture = engine.preview ?? frame
+        let grown = engine.preview
+        // Asked after the picture: once it has ended or was called off this is clear, and draws no live frame
+        // where the exposure was.
+        guard !engine.hasEnded else { return CIImage(color: .clear).cropped(to: frame.extent) }
+        // Before the first frame there is only the live one.
+        let picture = grown ?? frame
         return film?.draw(picture) ?? picture
     }
 }
@@ -151,6 +158,7 @@ struct YapAssistStage: YapViewfinderStage {
 struct YapLoupeStage: YapViewfinderStage {
     let viewport: YapFramelineViewport
     let assist: YapFocusAssist
+    let interval: TimeInterval
 
     func draw(_ frame: CIImage) -> CIImage {
         guard let side = YapFocusLoupe.side(

@@ -7,8 +7,8 @@ import YapCore
 /// Takes one long exposure from the frames it is shown, and is over after that.
 ///
 /// It says how it ended exactly once. Under Privacy Lock it ends with nothing: the lock is asked before
-/// the first frame is looked at, a few times a second after that, before the photo is made, and again
-/// once it is. Called off, it lets go of the picture at once, whatever it is in the middle of.
+/// each frame is looked at, before what it adds is shown, before the photo is made, and again once it is.
+/// Called off, it lets go of the picture at once, whatever it is in the middle of.
 public final class YapLongExposureEngine: @unchecked Sendable {
     public enum Ending: Equatable, Sendable {
         /// - Parameter isShort: the iPhone moved too much for the whole of it.
@@ -18,13 +18,9 @@ public final class YapLongExposureEngine: @unchecked Sendable {
         case cancelled
     }
 
-    /// How often the saved lock is read while frames come in.
-    static let lockInterval: TimeInterval = 0.2
-
     private let angle: CGFloat
     private let isLocked: @Sendable () -> Bool
     private let now: @Sendable () -> TimeInterval
-    private let onEnd: (Ending) -> Void
     private let queue = DispatchQueue(label: "com.yap-dictate.ios.camera.exposure", qos: .userInitiated)
 
     private let lock = NSLock()
@@ -32,9 +28,10 @@ public final class YapLongExposureEngine: @unchecked Sendable {
     private var isBusy = false
     private var isOver = false
     private var shown: CVPixelBuffer?
+    /// Let go of once it is called, with whatever it holds on to.
+    private var onEnd: ((Ending) -> Void)?
     // Only touched on `queue`.
     private var stack: YapLongExposureStack?
-    private var askedAt: TimeInterval?
 
     /// - Parameter angle: what the frames have to be turned by to be upright, clockwise.
     /// - Parameter isLocked: the saved lock, and on when it cannot be read. Asked on any thread.
@@ -52,6 +49,9 @@ public final class YapLongExposureEngine: @unchecked Sendable {
 
     /// What there is of the picture, as the frames lie. `nil` before the first frame and once it is over.
     public var preview: CIImage? { lock.withLock { shown }.map { CIImage(cvPixelBuffer: $0) } }
+
+    /// It has ended, one way or another: there is nothing of it to show any more.
+    public var hasEnded: Bool { lock.withLock { isOver } }
 
     /// How many frames are in the picture, and how many were left out.
     public var frames: (kept: Int, dropped: Int) { lock.withLock { (run.kept, run.dropped) } }
@@ -86,15 +86,13 @@ public final class YapLongExposureEngine: @unchecked Sendable {
 
     private func add(_ frame: CVPixelBuffer) {
         guard !lock.withLock({ isOver }) else { return }
-        let time = now()
-        if askedAt.map({ time - $0 >= Self.lockInterval }) ?? true {
-            askedAt = time
-            guard !isLocked() else { return end(.cancelled) }
-        }
+        guard !isLocked() else { return end(.cancelled) }
         if stack == nil { stack = YapLongExposureStack(like: frame) }
         guard let stack else { return end(.nothing) }
         let isKept = stack.add(frame)
         let preview = isKept ? stack.preview() : nil
+        // The lock can have come on while it was added.
+        guard !isLocked() else { return end(.cancelled) }
         let isLast = lock.withLock { () -> Bool in
             run.took(isKept: isKept)
             // Called off while this one was added.
@@ -114,15 +112,16 @@ public final class YapLongExposureEngine: @unchecked Sendable {
     }
 
     private func end(_ ending: Ending) {
-        let isFirst = lock.withLock { () -> Bool in
-            guard !isOver else { return false }
+        let tell = lock.withLock { () -> ((Ending) -> Void)? in
+            guard !isOver else { return nil }
             isOver = true
             shown = nil
-            return true
+            defer { onEnd = nil }
+            return onEnd
         }
-        guard isFirst else { return }
+        guard let tell else { return }
         // The average goes as soon as nothing is being drawn into it.
         queue.async { [self] in stack = nil }
-        onEnd(ending)
+        tell(ending)
     }
 }

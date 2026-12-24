@@ -1,4 +1,5 @@
 import CoreImage
+import CoreMedia
 import ImageIO
 import XCTest
 @testable import YapCore
@@ -84,6 +85,17 @@ final class YapLongExposureOpticsTests: XCTestCase {
         for bad in [Double.nan, 0, -1, .infinity] {
             XCTAssertNil(YapLongExposurePolicy.shutter(duration: bad, iso: 100, minimumISO: 50, longestDuration: 1 / 30))
             XCTAssertNil(YapLongExposurePolicy.shutter(duration: 1 / 60, iso: bad, minimumISO: 50, longestDuration: 1 / 30))
+        }
+    }
+
+    /// A camera that does not say how far its frames are apart must not be given the sensor's longest, which
+    /// is a second and more: next to no frames would come.
+    func testTheShutterIsNeverOpenForLongerThanTheFramesAreApart() throws {
+        XCTAssertEqual(YapLongExposurePolicy.longestShutter(frameDuration: 1 / 30, sensorLongest: 1), 1 / 30)
+        XCTAssertEqual(YapLongExposurePolicy.longestShutter(frameDuration: 1 / 30, sensorLongest: 1 / 60), 1 / 60)
+        for bad in [Double.nan, .infinity, -.infinity, 0, -1, CMTime.invalid.seconds, CMTime.indefinite.seconds, CMTime.positiveInfinity.seconds, CMTime.zero.seconds] {
+            XCTAssertNil(YapLongExposurePolicy.longestShutter(frameDuration: bad, sensorLongest: 1), "\(bad)")
+            XCTAssertNil(YapLongExposurePolicy.longestShutter(frameDuration: 1 / 30, sensorLongest: bad), "\(bad)")
         }
     }
 
@@ -362,6 +374,16 @@ final class YapLongExposureOpticsTests: XCTestCase {
         XCTAssertEqual(stack.photo(turnedBy: 0), before)
     }
 
+    /// Too narrow for anything to be laid on it: not one frame is taken for the first.
+    func testAFrameThatNothingCanBeLaidOnIsNotTheFirst() throws {
+        let narrow = try frame(of: scene(), width: 1_920, height: 100)
+        let stack = try XCTUnwrap(YapLongExposureStack(like: narrow))
+        for _ in 0..<2 { XCTAssertFalse(stack.add(narrow)) }
+        XCTAssertEqual(stack.count, 0)
+        XCTAssertNil(stack.preview())
+        XCTAssertNil(stack.photo(turnedBy: 0))
+    }
+
     func testThePhotoIsUprightAndCarriesNothingButPixels() throws {
         let scene = try scene()
         // Red at the top left of the frame, as the sensor lies.
@@ -455,6 +477,33 @@ final class YapLongExposureOpticsTests: XCTestCase {
         engine.finish()
     }
 
+    /// The app's camera holds the engine, and what is told of the end holds the camera.
+    func testOnceItHasEndedItHoldsOnToNobody() throws {
+        final class Listener { var endings: [YapLongExposureEngine.Ending] = [] }
+        for isCancelled in [true, false] {
+            weak var gone: Listener?
+            let ended = expectation(description: "ended")
+            let engine = autoreleasepool { () -> YapLongExposureEngine in
+                let listener = Listener()
+                gone = listener
+                let engine = YapLongExposureEngine(length: .one, pressure: .nominal, angle: 0, isLocked: { false }) { ending in
+                    listener.endings.append(ending)
+                    ended.fulfill()
+                }
+                XCTAssertFalse(engine.hasEnded)
+                return engine
+            }
+            XCTAssertNotNil(gone)
+            if isCancelled { engine.cancel() } else { engine.finish() }
+            wait(for: [ended], timeout: 10)
+            XCTAssertTrue(engine.hasEnded)
+            let deadline = Date().addingTimeInterval(5)
+            while gone != nil, Date() < deadline { usleep(1_000) }
+            XCTAssertNil(gone, "cancelled: \(isCancelled)")
+            engine.cancel()
+        }
+    }
+
     func testNoFramesIsNoPhoto() throws {
         XCTAssertEqual(try expose(frames: 0).endings, [.nothing])
     }
@@ -485,8 +534,18 @@ final class YapLongExposureOpticsTests: XCTestCase {
             engine.see(frame)
         }
         XCTAssertEqual(middle.endings, [.cancelled])
-        XCTAssertLessThanOrEqual(middle.engine.frames.kept, 9 + Int(YapLongExposureEngine.lockInterval * 30) + 1)
+        XCTAssertLessThanOrEqual(middle.engine.frames.kept, 9, "not one more frame")
         XCTAssertNil(middle.engine.preview)
+        // While a frame is being added: it is asked before each, and again before what it adds is shown.
+        let asked = Box(0)
+        let within = try expose(isLocked: {
+            asked.change { $0 += 1 }
+            return asked.value >= 8
+        })
+        XCTAssertEqual(within.endings, [.cancelled])
+        XCTAssertEqual(asked.value, 8)
+        XCTAssertEqual(within.engine.frames.kept, 3, "the fourth is not counted, and not shown")
+        XCTAssertNil(within.engine.preview)
         // After the last frame: it is asked again before the photo is made, and once more after it.
         for late in 1...2 {
             let asked = Box(0), isEnding = Box(false)
