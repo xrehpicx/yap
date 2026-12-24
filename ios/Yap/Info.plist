@@ -64,6 +64,8 @@
 	<string>With Save Snaps to Photos turned on, Yap saves whiteboards, slides and moments you capture to your photo library and can remove copies you undo or delete if you have granted library access. Yap only requests add-only permission.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Yap uses your microphone for dictation, Ambient listening, and meetings. Audio is processed on this iPhone or on your own paired Mac over your private network when Mac Compute is enabled, and is never sent to third-party servers.</string>
+	<key>NSMotionUsageDescription</key>
+	<string>With Nod to Keep turned on, Yap reads the head motion of your AirPods while it asks whether to keep a moment, so you can nod yes or shake your head no. Nothing is recorded, and it never leaves this iPhone.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Yap can optionally use Apple's built-in on-device speech recognition as a local fallback.</string>
 	<key>NSFaceIDUsageDescription</key>

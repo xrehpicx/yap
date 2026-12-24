@@ -82,6 +82,7 @@ private struct MeetingsLibraryView: View {
     @EnvironmentObject private var model: YapAppModel
     @EnvironmentObject private var library: YapEditorialLibraryModel
     @ObservedObject private var semantics = YapSemanticSearchModel.shared
+    @ObservedObject private var tagger = YapShelfTaggerService.shared
 
     @State private var query = ""
     @State private var isSearching = false
@@ -102,7 +103,7 @@ private struct MeetingsLibraryView: View {
 
     var body: some View {
         let all = meetings
-        let shown = YapMeetingLibrary.filtered(all, filter: filter, query: query)
+        let shown = YapMeetingLibrary.filtered(all, filter: filter, query: query, tags: tagger.shelf.words(for:))
         let related = related(in: all, besides: shown)
         let deck = model.deck
         ScrollView {
@@ -288,6 +289,7 @@ private struct MeetingsLibraryView: View {
                 )
                 .transition(.opacity.combined(with: .move(edge: .top)))
                 .accessibilityIdentifier("meetings_search_field")
+                if !model.settings.privacyLockEnabled { YapAskTheTapeRow(question: query) }
             }
 
             if count > 0 {
@@ -336,7 +338,8 @@ private struct MeetingsLibraryView: View {
             NavigationLink(value: YapMeetingsRoute.meeting(entry.id)) {
                 MeetingLibraryRow(
                     entry: entry,
-                    snippet: relatedLine ?? YapMeetingLibrary.snippet(entry, for: query),
+                    snippet: relatedLine ?? YapMeetingLibrary.snippet(entry, for: query)
+                        ?? YapMeetingLibrary.tagged(tagger.shelf.words(for: entry.id), query).map { "Tagged “\($0)”" },
                     isPrivacyLocked: model.settings.privacyLockEnabled,
                     isRelated: relatedLine != nil
                 )

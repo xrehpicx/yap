@@ -255,6 +255,7 @@ public extension YapSettingsCatalog {
             "meetings.stemPinch": .init(.ambient, "ambient_settings_stem_pinch", section: "AirPods"),
             // Only there while the switch is on, and right under it.
             "meetings.stemPinchMode": .init(.ambient, "ambient_settings_stem_pinch", section: "AirPods"),
+            "meetings.nodToKeep": .init(.ambient, "ambient_settings_nod_to_keep", section: "AirPods"),
             "ambient.autoResume": .init(.ambient, "ambient_settings_auto_resume", section: "Calls & Interruptions"),
             "ambient.mirrorMac": .init(.ambient, "ambient_settings_mac_mirror", section: "Paired Mac Continuity"),
 

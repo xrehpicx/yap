@@ -91,7 +91,9 @@ struct AmbientDayScrubber: View {
                     }
                 }
 
-                ForEach(items) { item in
+                // Not by the items' own ids: those are the rows' on the rail, and a page that scrolls to
+                // one would find its mark here first, and stay where it is.
+                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                     mark(item, x: x)
                 }
 
@@ -735,9 +737,11 @@ struct AmbientMomentDrawer: View {
 
     @EnvironmentObject private var model: YapAppModel
     @Environment(\.colorScheme) private var scheme
+    @ObservedObject private var tagger = YapShelfTaggerService.shared
 
     var body: some View {
         let tints = YapSpeakerPalette.tints(for: episode.speakers)
+        let topics = tagger.shelf.tags(for: episode.id)?.topics ?? []
         let bands = YapMoodRibbon.bands(turns: episode.turns, start: episode.start, end: episode.end)
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         VStack(alignment: .leading, spacing: 0) {
@@ -751,6 +755,16 @@ struct AmbientMomentDrawer: View {
                 YapMoodLegend(moods: bands.compactMap(\.mood))
                     .padding(.top, 4)
                     .padding(.bottom, 10)
+            }
+            if !topics.isEmpty {
+                VibeFlowLayout(spacing: 6, lineSpacing: 6) {
+                    ForEach(topics, id: \.self) { YapEditorialTag(title: $0) }
+                }
+                .padding(.top, 4)
+                .padding(.bottom, 10)
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("About \(topics.joined(separator: ", "))")
+                .accessibilityIdentifier("ambient_moment_tags")
             }
             YapHairline()
             actions

@@ -298,6 +298,8 @@ final class YapAppModel: ObservableObject {
     // Widgets
     /// The place a widget's link asked for, until the tab that shows it has taken it.
     @Published var widgetDestination: YapWidgetLink.Destination? = nil
+    /// The place on the tape a line of an answer leads to, until the page that shows it has taken it.
+    @Published var tapeDestination: YapTapeCitation? = nil
 
     let store: YapSharedStore
     let formatter = YapTextFormatter()
@@ -649,6 +651,9 @@ final class YapAppModel: ObservableObject {
         YapMeetingAudioRecorder.shared.prune(meetings: Set(meetings.map(\.id)))
         YapShareInboxCoordinator.shared.attach(to: self)
         library.attach(to: self)
+        YapShelfTaggerService.shared.attach(to: self)
+        YapAskTheTapeService.shared.attach(to: self)
+        YapHeadphoneMotionService.shared.attach(to: self)
         setupWidgetReloads()
         setupResourceMonitor()
 
@@ -1223,6 +1228,18 @@ final class YapAppModel: ObservableObject {
         selectedTab = .meetings
         meetingsSegment = segment
         meetingsNavigation.show(route)
+    }
+
+    /// Goes to the moment a line of an answer comes from: the meeting's page, which plays it from
+    /// there when its audio was kept, or the moment in its day. Ambient Listening keeps no audio.
+    func openTape(at citation: YapTapeCitation) {
+        guard !settings.privacyLockEnabled, store.isPrivacyLockConfirmedOff() else { return }
+        isShowingCatchUpSheet = false
+        tapeDestination = citation
+        switch citation.kind {
+        case .meeting: showMeetingsTab(.meetings, route: .meeting(citation.documentID))
+        case .moment: showAmbientTab()
+        }
     }
 
     /// The wall of notes, over Dictation, whatever was open on the tab.
@@ -4051,6 +4068,24 @@ final class YapAppModel: ObservableObject {
         return bookmark
     }
 
+    /// Marks something to do that was said a moment ago: the nod of "Nod to Keep". Returns whether it
+    /// did. Not under Privacy Lock, and not once the session it was said in is over.
+    @discardableResult
+    func keep(_ offer: YapNodToKeep.Offer) -> Bool {
+        guard !settings.privacyLockEnabled, store.isPrivacyLockConfirmedOff(), canMarkMoment, activeMeeting?.id == offer.meetingID,
+              turns.contains(where: { $0.id == offer.id }) else { return false }
+        let now = Date()
+        store.appendBookmark(YapNodToKeep.bookmark(
+            for: offer,
+            elapsed: offer.meetingID == nil ? ambientStartedAt.map { now.timeIntervalSince($0) } : meetingElapsed(at: now),
+            now: now
+        ))
+        bookmarks = store.loadBookmarks()
+        YapWidgetReloader.shared.note(.bookmarksChanged)
+        YapHaptics.success()
+        return true
+    }
+
     var canMarkMoment: Bool {
         activeMeeting != nil || isAmbientListening
     }
@@ -4974,6 +5009,10 @@ final class YapAppModel: ObservableObject {
             cancelKeyboardNoteDictation()
         }
         notes.setPrivacyLocked(settings.privacyLockEnabled)
+        if settings.privacyLockEnabled {
+            tapeDestination = nil
+            YapPhotoKeeperService.shared.forget()
+        }
         // Nor does a transcript stay on its way to a Mac: this iPhone names the meeting.
         if settings.privacyLockEnabled {
             macTitleRequests.values.forEach { $0.cancel() }

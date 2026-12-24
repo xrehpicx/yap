@@ -204,6 +204,9 @@ struct MeetingDetailView: View {
             .ignoresSafeArea()
         }
         .modifier(MeetingDeckBars(deck: showsDeck ? hardware : nil))
+        .onChange(of: model.tapeDestination, initial: true) { _, citation in
+            if citation?.documentID == entry.id { play(from: citation, of: entry) }
+        }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 // While something is being typed, the way to finish; otherwise the menu.
@@ -1338,6 +1341,28 @@ struct MeetingDetailView: View {
     }
 
     /// Opens the transcript on one turn: from a mark, or from a line of the brief.
+    /// A line of an answer from Ask the Tape led here: the playhead goes to its turn, and plays from its
+    /// first word when the meeting's audio is on this iPhone.
+    private func play(from citation: YapTapeCitation?, of entry: YapMeetingLibraryEntry) {
+        model.tapeDestination = nil
+        guard !isPrivacyLocked, !entry.isLocked, let citation, let id = citation.turnID,
+              let turn = entry.turns.first(where: { $0.id == id }) else { return }
+        speakerFilter = nil
+        query = ""
+        tab = .transcript
+        focusedTurn = id
+        Task { @MainActor in
+            // The deck gets the audio ready as it appears.
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !isPrivacyLocked else { return }
+            let start = entry.session?.startedAt ?? entry.turns.first?.timestamp ?? entry.startedAt
+            playback.pause()
+            playback.seek(to: turn.timestamp.timeIntervalSince(start))
+            // Without audio the playhead is on the line all the same, and stands there.
+            if playback.hasAudio { playback.play() }
+        }
+    }
+
     private func jump(to turn: UUID, scroller: ScrollViewProxy) {
         YapHaptics.light()
         query = ""

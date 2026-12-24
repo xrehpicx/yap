@@ -1532,6 +1532,8 @@ struct YapCameraCaptureView: View {
     /// A word about the shutter: why a clip has no sound, or how one is taken.
     @State private var hint: String?
     @State private var hintDismissal: Task<Void, Never>?
+    /// "Wipe your lens", for a few seconds.
+    @StateObject private var lens = YapLensSmudgeWatcher()
     /// The user's photo library is up.
     @State private var isPickingPhotos = false
     /// The system's own scanner for several pages is up.
@@ -1605,6 +1607,11 @@ struct YapCameraCaptureView: View {
     private var isViewfinderClear: Bool {
         !isPrivacyLocked && viewing == nil && !isScanningPages && !isPickingPhotos && !isChoosingTheme
             && surface == .capture && scenePhase == .active
+    }
+
+    /// The lens is looked at for a smudge: while the viewfinder is clear, and not during a clip.
+    private var isWatchingLens: Bool {
+        isViewfinderClear && camera.isOperable && !camera.isRecording
     }
 
     /// A QR code in the picture is offered: not during a clip, and not under anything else.
@@ -1687,6 +1694,7 @@ struct YapCameraCaptureView: View {
         .animation(.easeOut(duration: 0.18), value: camera.lensOptions)
         .animation(.easeOut(duration: 0.2), value: surface)
         .animation(.easeOut(duration: 0.18), value: hint)
+        .animation(.easeOut(duration: 0.18), value: lens.isShowing)
         .onAppear {
             visual.refreshPrivacyLock()
             // A clip only ever takes the microphone when nothing else in Yap has it.
@@ -1706,6 +1714,7 @@ struct YapCameraCaptureView: View {
         }
         .onDisappear {
             meter.unwatch()
+            lens.purge()
             camera.codes.setActive(false)
             isHeldByPrivacyLock = false
             camera.stop()
@@ -1735,6 +1744,9 @@ struct YapCameraCaptureView: View {
         }
         .onChange(of: isReadingCodes, initial: true) { _, isReading in
             camera.codes.setActive(isReading)
+        }
+        .onChange(of: isWatchingLens, initial: true) { _, isWatching in
+            lens.watch(isWatching && !isLockedNow() ? camera.frames : nil)
         }
         .onChange(of: isViewfinderClear) { _, isClear in
             if !isClear { shutter(.cancelled) }
@@ -1774,6 +1786,7 @@ struct YapCameraCaptureView: View {
             if locked { flattening = nil }
             if locked { isChoosingLook = false }
             if locked { camera.codes.purge() }
+            if locked { lens.purge() }
             if locked { closeForPrivacyLock() } else { reopenAfterPrivacyLock() }
         }
         // The camera found the lock on before anybody here had. Held until it goes off, which it may
@@ -2038,7 +2051,7 @@ struct YapCameraCaptureView: View {
     private var viewfinder: some View {
         if surface == .scan {
             YapScanSurfaceView(
-                scan: scan, isPrivacyLocked: isPrivacyLocked, keepPhoto: keepPhoto,
+                scan: scan, isPrivacyLocked: isPrivacyLocked, isLensSmudged: lens.isShowing, keepPhoto: keepPhoto,
                 capture: { show(surface: .capture) }
             )
             .environmentObject(model)
@@ -2402,6 +2415,9 @@ struct YapCameraCaptureView: View {
         } else if let hint, surface == .capture {
             word(hint, symbol: clipSound.label == hint ? "mic.slash.fill" : nil, identifier: "camera_hint")
                 .transition(.opacity)
+        } else if lens.isShowing, !isPrivacyLocked, surface == .capture {
+            word(YapLensSmudgePolicy.hint, symbol: "sparkles", identifier: "camera_lens_hint")
+                .transition(.opacity)
         }
     }
 
@@ -2706,6 +2722,7 @@ struct YapCameraCaptureView: View {
     /// "Keep photo" on the Scan surface: the one way anything there is kept.
     private func keepPhoto(_ photoData: Data) {
         save(photoData, flattensPage: false, look: visual.lookAtShutter())
+        if !isLockedNow() { lens.see(photo: photoData) }
     }
 
     /// The pages of the system's scanner, laid flat by it already, each a photo of its own.

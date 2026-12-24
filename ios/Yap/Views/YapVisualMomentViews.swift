@@ -402,6 +402,9 @@ struct YapVisualMomentDetailView: View {
     @State private var clipLook: AVVideoComposition?
     /// The picture is held, to see the original.
     @State private var isPeeking = false
+    /// The sticker that was just lifted out of the photo, to look at and share.
+    @State private var lifted: YapLiftedSticker?
+    @State private var lifting: Task<Void, Never>?
     @ObservedObject private var looks = YapLookSwitches.shared
 
     /// Wherever it was opened from, nothing of the photo or the clip is here under the lock.
@@ -474,6 +477,7 @@ struct YapVisualMomentDetailView: View {
             isEditingCaption = false
             captionDraft = ""
             isSplittingReceipt = false
+            letGoOfSticker()
         }
         // Locked again, by its button or because Yap left the screen: at once, and not when the
         // next picture has been read.
@@ -490,6 +494,7 @@ struct YapVisualMomentDetailView: View {
         }
         .onDisappear {
             endHoldForBlocks()
+            letGoOfSticker()
             // A caption still being dictated for this photo ends with what was said.
             if visual.captioningID == shownID {
                 visual.finishVoiceCaption()
@@ -502,6 +507,7 @@ struct YapVisualMomentDetailView: View {
             letGoOfWords()
             visual.closeLockedMoments()
         }
+        .sheet(item: $lifted) { YapLiftedStickerSheet(lifted: $0).environmentObject(model) }
         .accessibilityIdentifier("visual_detail_view")
     }
 
@@ -522,6 +528,7 @@ struct YapVisualMomentDetailView: View {
         image = nil
         dropLook()
         letGoOfWords()
+        letGoOfSticker()
     }
 
     private func dropLook() {
@@ -946,6 +953,19 @@ struct YapVisualMomentDetailView: View {
                     }
                     .accessibilityIdentifier("visual_detail_remove_lock")
                 }
+                if YapStickerLift.isOffered(for: moment, isPrivacyLocked: isPrivacyLocked) {
+                    Button { liftSticker(moment) } label: {
+                        Label("Lift Sticker", systemImage: "person.and.background.dotted")
+                    }
+                    .disabled(image == nil || lifting != nil)
+                    .accessibilityIdentifier("visual_detail_lift_sticker")
+                }
+                if !isPrivacyLocked {
+                    Button { lifted = YapLiftedSticker() } label: {
+                        Label("Lifted Stickers", systemImage: "face.smiling")
+                    }
+                    .accessibilityIdentifier("visual_detail_lifted_stickers")
+                }
                 if moment.isRedacted, !moment.isLocked {
                     Button { restoreOriginal(moment) } label: {
                         Label("Remove All Blocks", systemImage: "rectangle.dashed")
@@ -983,6 +1003,41 @@ struct YapVisualMomentDetailView: View {
 
     private func unlock(_ moment: YapVisualMoment) {
         Task { _ = await visual.openLocked(moment) }
+    }
+
+    // MARK: Lift Sticker
+
+    /// Cuts out what stands out in the photo, as it is shown, look and blocks included.
+    private func liftSticker(_ moment: YapVisualMoment) {
+        guard YapStickerLift.isOffered(for: moment, isPrivacyLocked: isPrivacyLocked), lifting == nil,
+              let picture = (graded ?? image)?.cgImage else { return }
+        YapHaptics.light()
+        say("Lifting…")
+        let store = visual.store
+        let caption = words.caption
+        // The same number later on means that the lock has not been on in between.
+        let unlocked = store.confirmedUnlockedGeneration
+        lifting = Task {
+            defer { lifting = nil }
+            do {
+                let sticker = try await YapStickerCutoutService.lift(picture, caption: caption, store: store) {
+                    unlocked == nil || store.confirmedUnlockedGeneration != unlocked
+                }
+                guard !Task.isCancelled, isOpen, shownID == moment.id else { return }
+                notice = nil
+                YapHaptics.success()
+                lifted = YapLiftedSticker(newest: sticker.id, isOnKeyboard: sticker.isOnKeyboard)
+            } catch {
+                guard !Task.isCancelled, isOpen, shownID == moment.id else { return }
+                YapHaptics.warning()
+                say((error as? YapStickerLiftError ?? .notSaved).message)
+            }
+        }
+    }
+
+    private func letGoOfSticker() {
+        lifting?.cancel()
+        lifted = nil
     }
 
     /// Lock needs one tap and nothing else. Opening needs Face ID.
@@ -1424,6 +1479,7 @@ struct YapVisualMomentStrip: View {
     @EnvironmentObject private var model: YapAppModel
     @ObservedObject private var visual = YapVisualCaptureService.shared
     @State private var viewing: YapVisualMoment?
+    @State private var suggested: YapVisualMoment?
     @Namespace private var zoom
 
     var body: some View {
@@ -1431,6 +1487,7 @@ struct YapVisualMomentStrip: View {
         if !photos.isEmpty {
             VStack(alignment: .leading, spacing: 12) {
                 VibeSectionHeader("Photos")
+                if let suggested, photos.contains(suggested), model.settings.useRealPhotoDayCovers { suggestion(suggested) }
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 10) {
                         ForEach(photos) { moment in
@@ -1461,6 +1518,43 @@ struct YapVisualMomentStrip: View {
             }
             .yapMomentViewer($viewing, in: zoom, model: model)
             .accessibilityIdentifier("vibes_day_photo_strip")
+            // Asked again when a photo comes, goes or changes, and when a cover is chosen.
+            .task(id: Wanted(files: photos.map(\.imageFilename), hasCover: photos.contains(where: \.useAsDayCover),
+                             isOn: model.settings.useRealPhotoDayCovers)) {
+                suggested = nil
+                // One photo is not a choice.
+                guard photos.count > 1, model.settings.useRealPhotoDayCovers else { return }
+                let best = await YapPhotoKeeperService.shared.coverCandidate(among: photos) { [model, visual] in
+                    model.settings.privacyLockEnabled || visual.isPrivacyLocked
+                }
+                if !Task.isCancelled { suggested = best }
+            }
         }
+    }
+
+    private struct Wanted: Equatable {
+        var files: [String]
+        var hasCover: Bool
+        var isOn: Bool
+    }
+
+    /// The photo of the day that looks best, to be its cover with one tap. Nothing is chosen for the
+    /// user, and a day that has a photo for a cover is left alone.
+    private func suggestion(_ moment: YapVisualMoment) -> some View {
+        HStack(spacing: 12) {
+            YapVisualThumbnail(moment: moment, side: 48, cornerRadius: 10)
+            Text("Best photo of the day")
+                .font(.yap(14, relativeTo: .subheadline))
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button("Use as Cover") {
+                YapHaptics.light()
+                visual.setDayCover(moment, true)
+            }
+            .buttonStyle(YapMatteButtonStyle(height: 44))
+            .fixedSize()
+            .accessibilityIdentifier("vibes_day_suggested_cover")
+        }
+        .accessibilityElement(children: .contain)
     }
 }
