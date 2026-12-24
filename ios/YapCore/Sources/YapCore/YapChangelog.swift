@@ -210,6 +210,18 @@ public enum YapChangelog {
     public static let entries: [YapChangelogEntry] = [
         YapChangelogEntry(
             version: "0.1.87",
+            build: 22,
+            date: "2026-12-23",
+            headline: "Yapper ID v1 Foundation with per-device keys, Top 5 Apple SDK Quick Wins (Nod to Keep, Keeper & Smudge Hint, Cut & Keep Stickers, Shelf Tags, Ask the Tape), and 60-minute Mac Voice Clean-Up with dual-attached photo privacy.",
+            highlights: [
+                YapChangelogHighlight("Yapper ID v1 Foundation", "Cryptographic per-device identity, printable Recovery Kits, sealed local Mac-iPhone handoff, and verified contact cards — 100% local-first and fail-closed under Privacy Lock.", category: .privacy),
+                YapChangelogHighlight("Ask the Tape & Shelf Tags", "Ask on-device Apple Intelligence questions across your transcripts with jump-to-line playback citations, and browse meetings automatically organized with local Shelf Tags.", category: .meetings),
+                YapChangelogHighlight("Nod to Keep, Photo Keeper & Cut & Keep Stickers", "Confirm Ambient moments hands-free with AirPods head gestures, get on-device Vision cover suggestions and lens smudge hints, and lift subject stickers directly into Yap Keyboard.", category: .capture),
+                YapChangelogHighlight("60-Minute Mac Voice Clean-Up & Stateless Compute", "Clean up voices on your paired Mac for meetings up to 60 minutes with automatic hang-up cancellation, stateless compute even when your Mac vault is locked, and strict dual-attached photo privacy.", category: .compute)
+            ]
+        ),
+        YapChangelogEntry(
+            version: "0.1.87",
             build: 21,
             date: "2026-12-23",
             headline: "Seamless Mac-to-iPhone People & Voiceprint sync, spacious 4-row Emoji Picker with sharp iOS 26 search, Camera Optics & .cube Film Recipes, Catch-Up on Apple Intelligence, Silent & Fast Typing, and up to 200 synced Mac meetings.",

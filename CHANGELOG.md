@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.92 · Dec 23, 2026
+
+- **Yapper ID v1 Foundation & Per-Device Keys (macOS + iOS):** Cryptographic local-first identity (`YapperKeys`, `YapperCard`, `YapperRecovery`, `YapperHandoff`, `YapperPresence`, `YapperBook`) with printable Recovery Kits, sealed local handoff between your paired devices, anonymous rotating Ghost beacons, and strict fail-closed Privacy Lock enforcement.
+- **60-Minute Mac Voice Clean-Up, Stateless Compute Exemption & Dual-Attached Photo Privacy (macOS + iOS):** Raises Clean Up Voices on Mac from 10 to 60 minutes (with 10-minute server deadline, client hang-up cancellation, and accurate length vs. size messages), allows stateless iPhone compute requests when the Mac Ambient Vault is locked without ever touching Mac data, and preserves dual-attached Meeting + Ambient photo privacy on Ambient Forget and Privacy Lock.
+- **Yap for iOS `0.1.87` (Build 22):**
+  - **Top 5 Apple SDK Quick Wins:** **Nod to Keep** (opt-in AirPods head gestures for Ambient marks), **Photo Keeper & Lens Smudge Hint** (on-device Vision cover ranking & smudge banner), **Cut & Keep Stickers** (lift stickers straight to Yap Keyboard with lock-safe rollback), **Shelf Tags** (automatic local topic tags for meetings), and **Ask the Tape** (private on-device `FoundationModels` Q&A over your transcripts with jump-to-line citations).
+  - **Includes all Build 21 improvements:** Seamless E2EE People & Voiceprint Sync ("You" + named speakers), spacious 4-row Emoji Picker & crisp iOS 26 emoji search, Camera Optics & `.cube` Film Recipes, Catch-Up on Apple Intelligence, Silent & Fast Typing, and up to 200 synced Mac meetings.
+  - **App Store Connect Siri/Shortcuts compliance fix:** Updated `Dictate to Pocket` intent description to pass ITMS-90626 validation cleanly.
+
 ## 0.1.91 · Dec 23, 2026
 
 - **Seamless E2EE People & Voiceprint Sync (macOS ↔ iOS):** Automatically syncs your Voice ID ("You") and named speaker voiceprints over end-to-end encrypted local sync between Mac and iPhone, with fail-closed Privacy Lock enforcement and clean forget/sync-history propagation.
