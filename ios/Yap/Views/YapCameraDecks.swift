@@ -380,6 +380,9 @@ struct YapCameraLastCapture<Shape: InsettableShape>: View {
     let height: CGFloat
     let radius: CGFloat
     let shape: Shape
+    /// How far past the picture a touch still counts, for one smaller than 44 points. It takes no
+    /// room, and the photo's page still grows out of the picture alone.
+    var touchOutset = EdgeInsets()
 
     var body: some View {
         if let last = state.last {
@@ -399,8 +402,12 @@ struct YapCameraLastCapture<Shape: InsettableShape>: View {
                 }
                 .clipShape(shape)
                 .contentShape(shape)
+                .padding(touchOutset)
+                .contentShape(touchOutset == EdgeInsets() ? AnyShape(shape) : AnyShape(Rectangle()))
             }
             .buttonStyle(YapDeckPressStyle())
+            .padding(EdgeInsets(
+                top: -touchOutset.top, leading: -touchOutset.leading, bottom: -touchOutset.bottom, trailing: -touchOutset.trailing))
             .transition(.identity)
             .yapMomentZoomSource("last-\(last.id)", in: state.zoom)
             .accessibilityLabel(last.isVideo ? "Last Clip" : "Last Photo")

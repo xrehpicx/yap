@@ -265,6 +265,27 @@ public enum YapCameraStageCurve {
     }
 }
 
+// MARK: - Lens Fan
+
+/// Data Back's lenses, one under the other round the right side of its shutter. Each can be
+/// touched on a square of its own, and none of those is over another one or over the shutter.
+public enum YapCameraLensFan {
+    /// The smallest a key may be to touch, both ways.
+    public static let target = 44.0
+    /// How far the middle of a key is from the middle of the shutter.
+    public static let radius = 80.0
+    /// The row the shutter is in. Four lenses reach over it by no more than `overhang`, into the
+    /// space the housing keeps free over and under it.
+    public static let rowHeight = 152.0
+    public static let overhang = 12.0
+
+    /// The middle of key `index` out of `count`, from the middle of the shutter.
+    public static func offset(_ index: Int, of count: Int) -> (x: Double, y: Double) {
+        let y = (Double(index) - Double(count - 1) / 2) * target
+        return (max(0, radius * radius - y * y).squareRoot(), y)
+    }
+}
+
 // MARK: - Look Dial
 
 /// The dial with every look on it: Original, and then the days, newest first. It clicks from one

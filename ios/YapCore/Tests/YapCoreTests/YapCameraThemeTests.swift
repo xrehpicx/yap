@@ -430,6 +430,153 @@ final class YapCameraThemeTests: XCTestCase {
         }
     }
 
+    // MARK: - Privacy Lock
+
+    /// The camera, the themes and a clip each ask the lock as the app has it and as it is saved.
+    func testNothingInTheCameraBeginsUnderPrivacyLock() throws {
+        let camera = try code("Yap/Views/YapCameraCaptureView.swift")
+        let now = try block("private func isLockedNow() -> Bool {", in: camera)
+        XCTAssertTrue(now.contains("visual.refreshPrivacyLock()"), "the saved settings are read again")
+        XCTAssertTrue(now.contains("return isPrivacyLocked"))
+        let service = try code("Yap/Services/YapVisualCaptureService.swift")
+        XCTAssertTrue(try block("func refreshPrivacyLock(enabled: Bool? = nil) {", in: service).contains("!store.isPrivacyLockConfirmedOff()"))
+
+        XCTAssertTrue(try block("private var isViewfinderClear: Bool {", in: camera).contains("!isPrivacyLocked"))
+        // One way to start the camera, and it asks first.
+        XCTAssertEqual(camera.components(separatedBy: "camera.start()").count - 1, 1)
+        try assertInOrder(
+            ["isHeldByPrivacyLock = isLockedNow()", "guard !isHeldByPrivacyLock else { return }", "camera.start()"],
+            in: block("private func startCamera() {", in: camera))
+        try assertInOrder(["!isLockedNow() else { return }", "isChoosingTheme = true"], in: block("private func openThemes() {", in: camera))
+        XCTAssertEqual(camera.components(separatedBy: "isChoosingTheme = true").count - 1, 1)
+        try assertInOrder(["!isLockedNow() else { return }", "press.startLocked()"], in: block("private func recordHandsFree() {", in: camera))
+        try assertInOrder(["!isLockedNow() else { return }", "press.began("], in: block("private func shutter(_ event: YapShutterEvent) {", in: camera))
+        try assertInOrder(["!isLockedNow() else {", "camera.startRecording {"], in: block("private func startClip() {", in: camera))
+        // The last picture is not left standing behind the deck.
+        try assertInOrder(["} else if isPrivacyLocked {", "YapCameraPreview("], in: block("private var viewfinder: some View {", in: camera))
+
+        let record = try block("private var record: some View {", in: code("Yap/Views/YapCameraDataBackDeck.swift"))
+        assertInOrder(["} else if !state.isPrivacyLocked {", "actions.recordHandsFree()", ".disabled(!state.isOperable || state.isPrivacyLocked"], in: record)
+    }
+
+    func testTheLockComingOnThrowsTheClipAwayAndStopsTheCamera() throws {
+        let camera = try code("Yap/Views/YapCameraCaptureView.swift")
+        let changed = try block(".onChange(of: isPrivacyLocked, initial: true) { _, locked in", in: camera)
+        for line in [
+            "if locked { viewing = nil }", "if locked { flattening = nil }", "if locked { isChoosingLook = false }",
+            "if locked { closeForPrivacyLock() } else { reopenAfterPrivacyLock() }"
+        ] {
+            XCTAssertTrue(changed.contains(line), line)
+        }
+        // Thrown away before the session is stopped, which would hand the clip over.
+        try assertInOrder(
+            ["camera.discardRecording()", "isChoosingTheme = false", "stageOpenness = 0", "isHeldByPrivacyLock = true", "camera.stop()"],
+            in: block("private func closeForPrivacyLock() {", in: camera))
+        try assertInOrder(
+            ["guard isHeldByPrivacyLock, surface == .capture, !isScanningPages else { return }", "startCamera()"],
+            in: block("private func reopenAfterPrivacyLock() {", in: camera))
+        XCTAssertTrue(try block(".onDisappear {", in: camera).contains("isHeldByPrivacyLock = false"), "a closed camera stays closed")
+
+        // Its file is gone before anybody hears of it.
+        try assertInOrder(["clips.discardsClip = true", "stopRecording()"], in: block("func discardRecording() {", in: camera))
+        XCTAssertTrue(try block("func startRecording(_ completion: @escaping (YapRecordedClip?) -> Void) {", in: camera).contains("clips.discardsClip = false"))
+        try assertInOrder(
+            ["guard isWhole, !self.discardsClip else {", "removeItem(at: outputFileURL)", "completion?(nil)", "return", "completion?(YapRecordedClip("],
+            in: code("Yap/Services/YapClipRecorder.swift"))
+        // One that had ended already is asked about before it is saved, and before it is stored.
+        try assertInOrder(
+            ["camera.startRecording {", "guard !isLockedNow() else {", "removeItem(at: clip.url)", "return", "save(clip,"],
+            in: block("private func startClip() {", in: camera))
+        let service = try code("Yap/Services/YapVisualCaptureService.swift")
+        let capture = try XCTUnwrap(service.range(of: "        clip: YapRecordedClip,"))
+        assertInOrder(
+            ["let locksBefore = locksSeen", "YapVisualVideoProcessor.prepare(", "guard locksSeen == locksBefore, !isLockedNow() else {", "removeItem(at: clip.url)", "return nil", "store.addVisualMoment("],
+            in: String(service[capture.upperBound...]))
+    }
+
+    // MARK: - Something to Press
+
+    /// Half of Data Back's shutter, which is touched on a circle.
+    private static let dataBackShutter = 49.0
+
+    private func reachesShutter(x: ClosedRange<Double>, y: ClosedRange<Double>) -> Bool {
+        let near = (x: min(max(0, x.lowerBound), x.upperBound), y: min(max(0, y.lowerBound), y.upperBound))
+        return (near.x * near.x + near.y * near.y).squareRoot() < Self.dataBackShutter
+    }
+
+    func testTheLensesOfDataBackAreEachTouchedApart() {
+        let half = YapCameraLensFan.target / 2
+        XCTAssertGreaterThanOrEqual(YapCameraLensFan.target, 44)
+        for count in 1...4 {
+            let places = (0..<count).map { YapCameraLensFan.offset($0, of: count) }
+            for (index, place) in places.enumerated() {
+                XCTAssertFalse(
+                    reachesShutter(x: (place.x - half)...(place.x + half), y: (place.y - half)...(place.y + half)), "\(index) of \(count)")
+                // Clear of the keys over the row, and of the zoom's knob, 60 points in from the edge.
+                XCTAssertLessThanOrEqual(abs(place.y) + half, YapCameraLensFan.rowHeight / 2 + YapCameraLensFan.overhang)
+                XCTAssertLessThanOrEqual(place.x + half, (375.0 - 28) / 2 - 60, "\(index) of \(count)")
+                for other in places[(index + 1)...] {
+                    XCTAssertTrue(abs(place.x - other.x) >= 44 || abs(place.y - other.y) >= 44, "\(index) of \(count)")
+                }
+            }
+        }
+    }
+
+    /// The three surfaces are 132 points wide, at the top of a column 142 tall.
+    func testTheSurfacesOfDataBackAreClearOfItsShutter() {
+        for width in [375.0, 390, 393, 402, 430, 460] {
+            let leading = -(width - 28) / 2
+            XCTAssertFalse(reachesShutter(x: leading...(leading + 3 * 44), y: -71...(-27)), "\(width)")
+        }
+    }
+
+    func testEveryCompactKeyIsAtLeast44PointsToTouch() throws {
+        let target = ".frame(minWidth: 44, minHeight: 44)\n"
+        let back = try code("Yap/Views/YapCameraDataBackDeck.swift")
+        for part in ["private var surfaces: some View {", "private var shutter: some View {"] {
+            let keys = try block(part, in: back)
+            assertInOrder([target, ".contentShape(Rectangle())"], in: keys)
+        }
+        XCTAssertTrue(back.contains("YapCameraLensFan.offset(index, of: state.lenses.count)"))
+        XCTAssertTrue(back.contains(".frame(height: YapCameraLensFan.rowHeight)"))
+        XCTAssertTrue(back.contains("VStack(alignment: .leading, spacing: 54) {"))
+        // 40 and 2 on either side.
+        XCTAssertTrue(back.contains("touchOutset: EdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0)"))
+
+        let meter = try code("Yap/Views/YapCameraLightMeterDeck.swift")
+        try assertInOrder(
+            [target, ".contentShape(Rectangle())"],
+            in: block("private func named<Cap: View>(_ name: String, @ViewBuilder _ cap: () -> Cap) -> some View {", in: meter))
+        // LAST is a button inside its name: 32 and 12 both ways.
+        XCTAssertTrue(meter.contains("touchOutset: EdgeInsets(top: 11, leading: 6, bottom: 1, trailing: 6)"))
+        XCTAssertTrue(meter.contains(".padding(.vertical, 11)"), "all of it is inside the name")
+        let last = try block("struct YapCameraLastCapture<Shape: InsettableShape>: View {", in: code("Yap/Views/YapCameraDecks.swift"))
+        assertInOrder([".padding(touchOutset)", ".contentShape(touchOutset", ".padding(EdgeInsets(", ".yapMomentZoomSource("], in: last)
+    }
+
+    private func assertInOrder(_ parts: [String], in text: String, file: StaticString = #filePath, line: UInt = #line) {
+        var from = text.startIndex
+        for part in parts {
+            guard let found = text.range(of: part, range: from..<text.endIndex) else {
+                return XCTFail("\(part) is missing or out of order", file: file, line: line)
+            }
+            from = found.upperBound
+        }
+    }
+
+    /// From `opening` to the brace that closes it.
+    private func block(_ opening: String, in code: String) throws -> String {
+        let start = try XCTUnwrap(code.range(of: opening), opening)
+        var depth = 1
+        var index = start.upperBound
+        while index < code.endIndex, depth > 0 {
+            if code[index] == "{" { depth += 1 }
+            if code[index] == "}" { depth -= 1 }
+            index = code.index(after: index)
+        }
+        return String(code[start.lowerBound..<index])
+    }
+
     private func source(_ path: String) throws -> String {
         let ios = (0..<4).reduce(URL(fileURLWithPath: #filePath)) { url, _ in url.deletingLastPathComponent() }
         return try String(contentsOf: ios.appendingPathComponent(path), encoding: .utf8)

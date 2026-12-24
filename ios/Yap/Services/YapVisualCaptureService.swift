@@ -809,6 +809,7 @@ final class YapVisualCaptureService: ObservableObject {
         let kind = Self.clipKind(for: requestedKind)
         let startedAt = Date()
         let meetingId = YapCaptureAttribution.meetingId(recorded: recordedMeetingId, active: app?.activeMeeting?.id)
+        let locksBefore = locksSeen
         var read = await YapVisualVideoProcessor.prepare(movieAt: clip.url)
         if read == nil, UIApplication.shared.applicationState != .active {
             // The lock button ended the clip, and in the background iOS may refuse to decode
@@ -822,6 +823,13 @@ final class YapVisualCaptureService: ObservableObject {
         guard let prepared = read else {
             try? FileManager.default.removeItem(at: clip.url)
             yapLog(.app, "camera.capture_failed", ["kind": kind.rawValue, "stage": "prepare", "video": true])
+            return nil
+        }
+        // Reading it can take until Yap is back on screen. Privacy Lock can have come on since, and
+        // have gone off again.
+        guard locksSeen == locksBefore, !isLockedNow() else {
+            try? FileManager.default.removeItem(at: clip.url)
+            yapLog(.app, "camera.clip_discarded", ["kind": kind.rawValue])
             return nil
         }
         let id = UUID()

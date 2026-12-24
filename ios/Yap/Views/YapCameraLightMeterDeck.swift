@@ -193,10 +193,12 @@ struct YapCameraLightMeterDeck: View {
             HStack(spacing: 0) {
                 rocker
                 Spacer(minLength: 90)
-                HStack(alignment: .top, spacing: 4) {
+                HStack(alignment: .top, spacing: 0) {
                     named("LAST") {
                         YapCameraLastCapture(
-                            state: state, action: actions.openLast, width: 32, height: 32, radius: 16, shape: Circle())
+                            state: state, action: actions.openLast, width: 32, height: 32, radius: 16, shape: Circle(),
+                            // Up more than down: the shutter's switch for sound is under it.
+                            touchOutset: EdgeInsets(top: 11, leading: 6, bottom: 1, trailing: 6))
                     }
                     YapCameraFlipKey(state: state, actions: actions) {
                         named("FLIP") { cap("arrow.triangle.2.circlepath", isLit: !state.isBackCamera) }
@@ -257,8 +259,9 @@ struct YapCameraLightMeterDeck: View {
                 .fixedSize()
                 .accessibilityHidden(true)
         }
-        .frame(width: 41)
-        .padding(.vertical, 5)
+        // Room for the whole of what LAST is touched on.
+        .padding(.vertical, 11)
+        .frame(minWidth: 44, minHeight: 44)
         .contentShape(Rectangle())
     }
 }

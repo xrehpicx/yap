@@ -189,7 +189,7 @@ struct YapCameraDataBackDeck: View {
             if state.isRecording {
                 actions.shutter(.began)
                 actions.shutter(.ended)
-            } else {
+            } else if !state.isPrivacyLocked {
                 actions.recordHandsFree()
             }
         } label: {
@@ -202,7 +202,7 @@ struct YapCameraDataBackDeck: View {
         }
         .buttonStyle(YapDeckPressStyle())
         // One begun by holding the shutter ends as the finger comes up.
-        .disabled(!state.isOperable || (state.isRecording && !state.isHandsFree))
+        .disabled(!state.isOperable || state.isPrivacyLocked || (state.isRecording && !state.isHandsFree))
         .accessibilityLabel(state.isRecording ? "Stop Recording" : "Record Clip")
         .accessibilityHint(state.isRecording ? "" : "Records until it is pressed again")
         .accessibilityIdentifier("camera_record_key")
@@ -214,7 +214,8 @@ struct YapCameraDataBackDeck: View {
         ZStack {
             shutter
             HStack(alignment: .bottom, spacing: 0) {
-                VStack(alignment: .leading, spacing: 11) {
+                // The surfaces are clear of the shutter up here, where it is narrow.
+                VStack(alignment: .leading, spacing: 54) {
                     surfaces
                     filmPocket
                 }
@@ -222,7 +223,7 @@ struct YapCameraDataBackDeck: View {
                 zoomKnob
             }
         }
-        .frame(height: 118)
+        .frame(height: YapCameraLensFan.rowHeight)
     }
 
     private var surfaces: some View {
@@ -236,14 +237,17 @@ struct YapCameraDataBackDeck: View {
                     if isSelected { Circle().fill(YapDeckInk.orange).frame(width: 6, height: 6) }
                 }
             }
-            .frame(width: 34, height: 48)
+            .frame(minWidth: 44, minHeight: 44)
             .contentShape(Rectangle())
         }
     }
 
     /// The last capture, seen in the pocket the film's box end goes in.
     private var filmPocket: some View {
-        YapCameraLastCapture(state: state, action: actions.openLast, width: 90, height: 40, radius: 20, shape: Capsule())
+        YapCameraLastCapture(
+            state: state, action: actions.openLast, width: 90, height: 40, radius: 20, shape: Capsule(),
+            touchOutset: EdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0)
+        )
             .padding(2)
             .background(Color(hex: 0x1B1B1C), in: Capsule())
             .yapRecessedEdge(Capsule(), light: 0.95, dark: 0.55, width: 1.25)
@@ -262,10 +266,8 @@ struct YapCameraDataBackDeck: View {
         }
         .overlay {
             // The lenses down its right side, with a dot at the one in use.
-            let count = state.lenses.count
-            let spread = min(27.0, 104 / Double(max(1, count - 1)))
             ForEach(Array(state.lenses.enumerated()), id: \.element.id) { index, option in
-                let angle = (Double(index) - Double(count - 1) / 2) * spread * .pi / 180
+                let place = YapCameraLensFan.offset(index, of: state.lenses.count)
                 YapCameraLensKey(state: state, actions: actions, option: option) { isActive, _ in
                     HStack(spacing: 3) {
                         Circle().fill(state.deck.ink).frame(width: 4, height: 4).opacity(isActive ? 1 : 0)
@@ -275,9 +277,10 @@ struct YapCameraDataBackDeck: View {
                             .fixedSize()
                     }
                     .frame(width: 34, height: 25, alignment: .leading)
+                    .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
                 }
-                .offset(x: 70 * CGFloat(cos(angle)) + 5, y: 70 * CGFloat(sin(angle)))
+                .offset(x: place.x, y: place.y)
             }
         }
     }

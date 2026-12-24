@@ -20,8 +20,8 @@ import YapCore
 // Whatever is taken is saved at once and the viewfinder stays clear for the next one. A small
 // pill says "Saved to Ambient" for a few seconds, with Undo and Lock, and until it is gone the
 // photo goes neither to the Mac nor to Photos (`YapCaptureHold`). Its thumbnail opens the photo.
-// Under Privacy Lock the camera still takes photos and shows none that are stored: no thumbnail,
-// and nothing to open.
+// Under Privacy Lock the camera is off, and nothing that is stored is shown: no picture, no
+// shutter, no thumbnail and no themes. A clip that is running as the lock comes on is thrown away.
 //
 // Scan reads and keeps nothing: `YapScanSurfaceView`.
 //
@@ -552,6 +552,7 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
         }
         isRecording = true
         stopsOnceStarted = false
+        clips.discardsClip = false
         pageOutline = nil
         #if DEBUG && targetEnvironment(simulator)
         if isSimulated {
@@ -625,6 +626,13 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
         }
     }
 
+    /// Ends the clip and keeps nothing of it: the file is deleted, and `completion` gets `nil`.
+    func discardRecording() {
+        guard isRecording else { return }
+        clips.discardsClip = true
+        stopRecording()
+    }
+
     #if DEBUG && targetEnvironment(simulator)
     // MARK: Simulator
 
@@ -664,7 +672,11 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
         simulatedClipCompletion = nil
         let seconds = min(max(Date().timeIntervalSince(startedAt), 1), 20)
         Task { @MainActor in
-            let url = await YapCameraSample.clip(seconds: seconds)
+            var url = await YapCameraSample.clip(seconds: seconds)
+            if self.clips.discardsClip, let discarded = url {
+                try? FileManager.default.removeItem(at: discarded)
+                url = nil
+            }
             self.isRecording = false
             self.recordingStartedAt = nil
             completion?(url.map { YapRecordedClip(url: $0, startedAt: startedAt, hasAudio: hasSound) })
@@ -1492,6 +1504,8 @@ struct YapCameraCaptureView: View {
     @State private var isChoosingTheme = false
     @State private var stageOpenness = 0.0
     @State private var stageCaption: CGFloat = 116
+    /// Privacy Lock is why the camera is off: it is started again as the lock goes off.
+    @State private var isHeldByPrivacyLock = false
     @State private var themes = YapCameraThemeBrowser()
     @State private var lookMemo = YapCameraLookMemo()
     /// The stage's decks have a last capture too, which nothing opens out of.
@@ -1500,6 +1514,13 @@ struct YapCameraCaptureView: View {
     /// The lock as the app has it, or as the saved settings do: either is enough.
     private var isPrivacyLocked: Bool {
         model.settings.privacyLockEnabled || visual.isPrivacyLocked
+    }
+
+    /// The same, with the saved settings read again now: before the camera starts, before a clip
+    /// begins and before one is saved. Settings that cannot be read count as locked.
+    private func isLockedNow() -> Bool {
+        visual.refreshPrivacyLock()
+        return isPrivacyLocked
     }
 
     /// The photo "Saved · Undo · Lock" is about, while it is still there.
@@ -1535,7 +1556,8 @@ struct YapCameraCaptureView: View {
     /// Nothing is over the viewfinder. Only then are the volume buttons and the Camera Control
     /// a shutter.
     private var isViewfinderClear: Bool {
-        viewing == nil && !isScanningPages && !isPickingPhotos && !isChoosingTheme && surface == .capture && scenePhase == .active
+        !isPrivacyLocked && viewing == nil && !isScanningPages && !isPickingPhotos && !isChoosingTheme
+            && surface == .capture && scenePhase == .active
     }
 
     var body: some View {
@@ -1625,10 +1647,11 @@ struct YapCameraCaptureView: View {
                 scan.begin()
                 return
             }
-            camera.start()
+            startCamera()
         }
         .onDisappear {
             meter.unwatch()
+            isHeldByPrivacyLock = false
             camera.stop()
             scan.end()
             holdTimer?.cancel()
@@ -1691,6 +1714,7 @@ struct YapCameraCaptureView: View {
             if locked { viewing = nil }
             if locked { flattening = nil }
             if locked { isChoosingLook = false }
+            if locked { closeForPrivacyLock() } else { reopenAfterPrivacyLock() }
         }
         .fullScreenCover(isPresented: $isScanningPages) {
             YapDocumentCamera { pages in
@@ -1703,7 +1727,7 @@ struct YapCameraCaptureView: View {
         // The system's scanner has a camera session of its own.
         .onChange(of: isScanningPages) { _, isScanning in
             guard surface == .capture else { return }
-            if isScanning { camera.stop() } else { camera.start() }
+            if isScanning { camera.stop() } else { startCamera() }
         }
         .yapScreenAwake(.init(
             isRecording: camera.isRecording || (model.activeMeeting != nil && !model.isMeetingPaused),
@@ -1713,6 +1737,34 @@ struct YapCameraCaptureView: View {
         // A container, or its name would take the place of those of the keys in it.
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("camera_capture_view")
+    }
+
+    // MARK: Privacy Lock
+
+    /// The only way the camera is started: not under Privacy Lock.
+    private func startCamera() {
+        isHeldByPrivacyLock = isLockedNow()
+        guard !isHeldByPrivacyLock else { return }
+        camera.start()
+    }
+
+    /// The lock came on. The clip goes first: stopping the camera hands over one that is running.
+    private func closeForPrivacyLock() {
+        holdTimer?.cancel()
+        camera.discardRecording()
+        isChoosingTheme = false
+        stageOpenness = 0
+        takenOutline = nil
+        hint = nil
+        isHeldByPrivacyLock = true
+        camera.stop()
+    }
+
+    /// The lock went off with the camera still up. Scan and the page scanner have the camera to
+    /// themselves, and start this one as they are left.
+    private func reopenAfterPrivacyLock() {
+        guard isHeldByPrivacyLock, surface == .capture, !isScanningPages else { return }
+        startCamera()
     }
 
     // MARK: Surfaces
@@ -1735,7 +1787,7 @@ struct YapCameraCaptureView: View {
             camera.whenIdle { if surface == .scan { scan.begin() } }
         } else {
             scan.end()
-            camera.start()
+            startCamera()
         }
         AccessibilityNotification.Announcement(wanted.title).post()
     }
@@ -1770,7 +1822,7 @@ struct YapCameraCaptureView: View {
             isHandsFree: press.isLocked,
             recordingStartedAt: camera.recordingStartedAt,
             isBusy: camera.isCapturing || isSaving || press.isPressed,
-            isOperable: camera.isOperable && !camera.isSwitchingSound,
+            isOperable: camera.isOperable && !camera.isSwitchingSound && !isPrivacyLocked,
             isBackCamera: camera.position == .back,
             lenses: camera.position == .back ? camera.lensOptions : [],
             zoomSetup: camera.zoomSetup,
@@ -1872,7 +1924,7 @@ struct YapCameraCaptureView: View {
     }
 
     private func openThemes() {
-        guard !camera.isRecording, !isChoosingTheme else { return }
+        guard !camera.isRecording, !isChoosingTheme, !isLockedNow() else { return }
         YapHaptics.light()
         isChoosingLook = false
         hint = nil
@@ -1923,6 +1975,12 @@ struct YapCameraCaptureView: View {
                 capture: { show(surface: .capture) }
             )
             .environmentObject(model)
+        } else if isPrivacyLocked {
+            unavailable(
+                title: "Camera Is Off",
+                message: "Privacy Lock is on. Turn it off in Settings to take photos and clips.",
+                systemImage: "lock.fill"
+            ) {}
         } else {
             switch camera.state {
             case .starting, .running:
@@ -1965,7 +2023,7 @@ struct YapCameraCaptureView: View {
                     systemImage: "exclamationmark.triangle"
                 ) {
                     Button("Try Again") {
-                        camera.start()
+                        startCamera()
                     }
                     .buttonStyle(.bordered)
                 }
@@ -2066,6 +2124,7 @@ struct YapCameraCaptureView: View {
                 .frame(width: 44, height: 44)
                 .yapCameraGlass(in: Circle())
         }
+        .disabled(isPrivacyLocked)
         .accessibilityLabel("Camera Theme")
         .accessibilityValue(theme.displayName)
         .accessibilityHint("Chooses how the camera's controls look")
@@ -2379,7 +2438,7 @@ struct YapCameraCaptureView: View {
         switch event {
         case .began:
             // A volume button pressed while a photo is open at full size is not a shutter.
-            guard camera.isOperable, isViewfinderClear else { return }
+            guard camera.isOperable, isViewfinderClear, !isLockedNow() else { return }
             isChoosingLook = false
             press.began(at: now)
             holdTimer?.cancel()
@@ -2416,9 +2475,9 @@ struct YapCameraCaptureView: View {
         }
     }
 
-    /// VoiceOver's "Record Clip", which has no finger to hold with.
+    /// Data Back's red key, and VoiceOver's "Record Clip", which has no finger to hold with.
     private func recordHandsFree() {
-        guard camera.isOperable, isViewfinderClear else { return }
+        guard camera.isOperable, isViewfinderClear, !isLockedNow() else { return }
         perform(press.startLocked())
     }
 
@@ -2522,7 +2581,7 @@ struct YapCameraCaptureView: View {
         Task { @MainActor in
             guard let image = await YapVisualImageLoader.shared.image(
                 filename: moment.imageFilename, maxPixel: YapVisualThumbnail.pixelSize
-            ), savedNotice?.moment.id == moment.id else { return }
+            ), savedNotice?.moment.id == moment.id, !isPrivacyLocked else { return }
             flattening = YapFlatteningPage(id: moment.id, image: image, outline: outline)
         }
     }
@@ -2558,7 +2617,7 @@ struct YapCameraCaptureView: View {
     // MARK: Recording a Clip
 
     private func startClip() {
-        guard !camera.isSwitchingSound, !isSaving else {
+        guard !camera.isSwitchingSound, !isSaving, !isLockedNow() else {
             press.clipEnded()
             return
         }
@@ -2577,8 +2636,18 @@ struct YapCameraCaptureView: View {
         camera.startRecording { clip in
             guard let clip else {
                 press.clipEnded()
-                failureMessage = "That clip didn't come out. Try again."
-                YapHaptics.warning()
+                // Thrown away for Privacy Lock, it did not fail.
+                if !camera.clips.discardsClip {
+                    failureMessage = "That clip didn't come out. Try again."
+                    YapHaptics.warning()
+                }
+                finishClosing()
+                return
+            }
+            // The lock can have come on as the clip ended.
+            guard !isLockedNow() else {
+                try? FileManager.default.removeItem(at: clip.url)
+                press.clipEnded()
                 finishClosing()
                 return
             }
@@ -2603,7 +2672,7 @@ struct YapCameraCaptureView: View {
                 )
                 YapHaptics.light()
                 AccessibilityNotification.Announcement("Clip saved").post()
-            } else {
+            } else if !isLockedNow() {
                 failureMessage = "That clip couldn't be saved."
                 YapHaptics.warning()
             }

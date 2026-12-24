@@ -42,6 +42,10 @@ final class YapClipRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
     /// Called on the main thread.
     var deactivateAudioSession: (YapAudioSessionClaims.Claim) -> Void = { _ in }
 
+    /// The clip that is running is to be thrown away: its file is deleted as it ends, and nobody is
+    /// given it. Set back as the next one begins. Main thread.
+    var discardsClip = false
+
     private let output = AVCaptureMovieFileOutput()
     // Only touched on the session queue.
     private var microphone: AVCaptureDeviceInput?
@@ -252,7 +256,7 @@ final class YapClipRecorder: NSObject, AVCaptureFileOutputRecordingDelegate {
             let completion = self.completion
             self.completion = nil
             self.onStart = nil
-            guard isWhole else {
+            guard isWhole, !self.discardsClip else {
                 try? FileManager.default.removeItem(at: outputFileURL)
                 completion?(nil)
                 return
