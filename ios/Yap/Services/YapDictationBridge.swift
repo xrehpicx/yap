@@ -68,6 +68,8 @@ enum YapSettingsRoute: String, Hashable, CaseIterable {
     case sounds
     /// The camera's themes.
     case camera
+    /// My Yapper ID, contacts and teams.
+    case yapperID = "yapper-id"
 
     /// The pages on the way to this one, ending with it.
     var path: [YapSettingsRoute] {
@@ -89,6 +91,7 @@ enum YapSettingsRoute: String, Hashable, CaseIterable {
         case "widgets", "controls", "action-button": self = .shortcuts
         case "sound-effects", "sound-pack": self = .sounds
         case "camera-theme", "camera-themes": self = .camera
+        case "yapper", "contacts": self = .yapperID
         default:
             guard let route = YapSettingsRoute(rawValue: linkName.lowercased()) else { return nil }
             self = route
@@ -447,6 +450,9 @@ final class YapAppModel: ObservableObject {
     private var speakerSessions: [UUID: YapMeetingSpeakerSession] = [:]
     /// People & Voices, Quick Sort and Sync History.
     let people: YapPeopleModel
+    /// My Yapper ID, and the lock it asks from any thread.
+    let yapper: YapperModel
+    let yapperLock: YapYapperLock
     /// The meetings a title is being worked out for.
     @Published private(set) var namingMeetingIDs: Set<UUID> = []
     /// Meetings Yap has tried to name by itself since it was opened. Once each.
@@ -491,6 +497,9 @@ final class YapAppModel: ObservableObject {
         self.store = store
         let people = YapPeopleModel(store: store, isLocked: store.loadSettings().privacyLockEnabled)
         self.people = people
+        let yapperLock = YapYapperLock(store: store)
+        self.yapperLock = yapperLock
+        self.yapper = .app(lock: yapperLock)
         let sync = YapSyncManager(store: store, versions: .standard)
         sync.journal = people.journal
         self.sync = sync
@@ -520,6 +529,8 @@ final class YapAppModel: ObservableObject {
         speechService.setPrivacyLocked(loadedSettings.privacyLockEnabled)
         YapOfflineTranslationService.shared.setPrivacyLocked(loadedSettings.privacyLockEnabled)
         sync.setPrivacyLocked(loadedSettings.privacyLockEnabled)
+        yapperLock.say(loadedSettings.privacyLockEnabled)
+        yapper.setLocked(loadedSettings.privacyLockEnabled)
 
         // A fresh launch is never a warm bridge, whatever an earlier process left behind.
         store.clearBridgeStatus()
@@ -1085,8 +1096,11 @@ final class YapAppModel: ObservableObject {
     // `yap://resume-session`, `yap://live-session`. From a widget, besides those:
     // `yap://vibes`, `yap://history`, `yap://ambient` and `yap://compute`, which name a
     // place in Yap (`YapWidgetLink.destination(for:)`). And `yap://notes`, the wall of notes.
+    // `yap://id/…`, the same card as `https://yap.raj.how/id#…`, and a `.yapper` file are somebody's
+    // Yapper ID (`openYapperID`).
 
     func handleIncomingURL(_ url: URL) {
+        if openYapperID(url) { return }
         guard url.scheme?.lowercased() == "yap" else { return }
         let host = url.host?.lowercased() ?? ""
         let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
@@ -4974,6 +4988,8 @@ final class YapAppModel: ObservableObject {
             cancelKeyboardNoteDictation()
         }
         notes.setPrivacyLocked(settings.privacyLockEnabled)
+        // My Yapper ID, my contacts and whatever is being handed over.
+        setYapperLocked(settings.privacyLockEnabled)
         // Nor does a transcript stay on its way to a Mac: this iPhone names the meeting.
         if settings.privacyLockEnabled {
             macTitleRequests.values.forEach { $0.cancel() }

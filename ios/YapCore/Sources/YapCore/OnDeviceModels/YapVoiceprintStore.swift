@@ -124,6 +124,9 @@ public struct YapVoiceprintProfile: Codable, Equatable, Identifiable, Sendable, 
     /// Profiles learned on this iPhone that the user said are this same person. What was learned of
     /// them is part of this one's own contribution since, and their ids still lead here.
     var absorbed: Set<String> = []
+    /// The contact this person is (`YapperContact.id`), when the user said so. Known on this iPhone
+    /// only: it goes to no Mac, comes from none, and moves neither the date nor the version.
+    public internal(set) var linkedYapperID: String?
     /// When the name was given. Not always `updatedAt`: a merge can bring newer samples and
     /// an older name.
     var named: Stamp
@@ -208,6 +211,7 @@ public struct YapVoiceprintProfile: Codable, Equatable, Identifiable, Sendable, 
         }
         take(theirs)
         absorbed.formUnion(other.absorbed.union([other.id]))
+        linkedYapperID = linkedYapperID ?? other.linkedYapperID
         settle()
     }
 
@@ -351,6 +355,7 @@ public struct YapVoiceprintProfile: Codable, Equatable, Identifiable, Sendable, 
         copy.heardTopics = []
         copy.contributions = [:]
         copy.absorbed = []
+        copy.linkedYapperID = nil
         return copy
     }
 
@@ -358,6 +363,7 @@ public struct YapVoiceprintProfile: Codable, Equatable, Identifiable, Sendable, 
         case id
         case displayName = "name"
         case centroid, sampleCount, heardTopics, updatedAt, syncVersion, modelVersion, contributions, named, givenName, absorbed
+        case linkedYapperID
     }
 
     public init(from decoder: Decoder) throws {
@@ -386,6 +392,7 @@ public struct YapVoiceprintProfile: Codable, Equatable, Identifiable, Sendable, 
             givenName = name
         }
         absorbed = Set(try c.decodeIfPresent([String].self, forKey: .absorbed)?.map(Self.opaqueID) ?? [])
+        linkedYapperID = try c.decodeIfPresent(String.self, forKey: .linkedYapperID)
         guard let parts = try c.decodeIfPresent([String: Contribution].self, forKey: .contributions) else { return }
         contributions = [:]
         for (raw, part) in parts {
@@ -419,6 +426,7 @@ public struct YapVoiceprintProfile: Codable, Equatable, Identifiable, Sendable, 
         if named != Stamp(updatedAt: updatedAt, syncVersion: syncVersion) { try c.encode(named, forKey: .named) }
         if givenName != displayName { try c.encode(givenName, forKey: .givenName) }
         if !absorbed.isEmpty { try c.encode(absorbed.sorted(), forKey: .absorbed) }
+        try c.encodeIfPresent(linkedYapperID, forKey: .linkedYapperID)
     }
 
     /// The usable profiles in a JSON list, such as a Mac's `voiceprints.json`. One without a
@@ -734,6 +742,19 @@ public final class YapVoiceprintStore: @unchecked Sendable {
         }
     }
 
+    /// Says which contact a person is, or with nil that they are none. One contact is one person.
+    public func link(id: String, toYapperID yapperID: String?) throws {
+        try change { state in
+            guard let index = state.profiles.firstIndex(where: { $0.id == id }) else { throw YapVoiceprintError.unknownSpeaker }
+            if let yapperID {
+                for other in state.profiles.indices where state.profiles[other].linkedYapperID == yapperID {
+                    state.profiles[other].linkedYapperID = nil
+                }
+            }
+            state.profiles[index].linkedYapperID = yapperID
+        }
+    }
+
     // MARK: Taking back
 
     /// One person as they are now, for `restore`.
@@ -889,7 +910,9 @@ public final class YapVoiceprintStore: @unchecked Sendable {
         var result = YapVoiceprintMergeResult()
         var incoming: [String: YapVoiceprintProfile] = [:]
         // A redacted copy has no voice in it.
-        for profile in remote where profile.centroid.count == YapVoiceprintMath.dimension {
+        for var profile in remote where profile.centroid.count == YapVoiceprintMath.dimension {
+            // Only this iPhone says who is which contact here. Taking something back here is no other device.
+            if !restoringDeleted { profile.linkedYapperID = nil }
             // Deleted here, or made there from the voice of somebody who was.
             let origins = profile.origins
             if state.deleted.contains(where: origins.contains) {

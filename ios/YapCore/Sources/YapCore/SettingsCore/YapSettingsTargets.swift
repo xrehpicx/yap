@@ -23,6 +23,7 @@ public enum YapSettingsScreen: String, CaseIterable, Sendable {
     case models
     case shortcuts
     case privacy
+    case yapperID = "yapper-id"
 
     // The pages without one.
     case alerts
@@ -104,6 +105,7 @@ public extension YapSettingsCatalog {
             "page.ambient": .init(.ambient),
             "page.vibes": .init(.vibes),
             "page.privacy": .init(.privacy),
+            "people.yapperID": .init(.yapperID),
 
             "look.deck": .init(.hub, "settings_deck_style_picker", section: appearance),
             "look.set": .init(.hub, "settings_hardware_set", section: appearance),

@@ -742,6 +742,8 @@ final class YapPhoneSyncServer: @unchecked Sendable {
         // Only pairing and syncing hand an address back, so only they look the interfaces up.
         let finishesPairing = request.path == PhoneSyncPairV2.finishPath
         let isPairing = request.path == "/v1/pair" || finishesPairing
+        // Both wait for somebody at this Mac to say yes.
+        let asksSomebody = finishesPairing || request.path == YapperHandoff.path
         let known = isPairing || request.path == "/v1/sync" ? addresses() : nil
         let local = isPairing ? known.flatMap { PhoneSyncNetwork.pairingHost(dialed: dialed, addresses: $0) } : nil
         var info = PhoneSyncConnectionInfo(localHost: local, port: port, tailscaleHost: known?.tailscale)
@@ -757,10 +759,10 @@ final class YapPhoneSyncServer: @unchecked Sendable {
         let isRemote = PhoneSyncRemoteRoute.isRemote(request.path)
         // A catch-up recognizes what Ambient has not transcribed yet and then asks the LLM, so
         // it is given as long as a transcription is.
-        // So is the end of a pairing: someone has to say yes at this Mac.
+        // So is what somebody has to say yes to at this Mac.
         setDeadline(
             session,
-            after: isCompute || isRemote || finishesPairing ? Self.computeResponseTimeout : Self.responseTimeout
+            after: isCompute || isRemote || asksSomebody ? Self.computeResponseTimeout : Self.responseTimeout
         ) {
             [weak self, weak session] in
             guard let self, let session else { return }
@@ -778,9 +780,9 @@ final class YapPhoneSyncServer: @unchecked Sendable {
         }
         // Stopped when the caller goes away first, so a catch-up nobody will read lets go of
         // the recognizer and the LLM too.
-        if isCompute || isRemote || finishesPairing {
+        if isCompute || isRemote || asksSomebody {
             session.work = work
-            if finishesPairing { watchForHangUp(session) }
+            if asksSomebody { watchForHangUp(session) }
         }
     }
 

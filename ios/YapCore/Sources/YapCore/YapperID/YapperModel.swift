@@ -1,0 +1,188 @@
+import Combine
+import Foundation
+
+/// My Yapper ID, contacts and teams, as the pages show them. Main thread.
+///
+/// Locked, it holds nothing: every name, card and code is let go of in the same turn, and nothing is
+/// read until the lock is off again. Only a card that was just opened waits (`YapperInbox`).
+public final class YapperModel: ObservableObject, @unchecked Sendable {
+    /// A card that somebody new handed over: the user is asked.
+    public struct Question: Equatable, Identifiable, Sendable {
+        public let card: YapperCard
+        public let trust: YapperTrust
+        /// Contacts with that name already.
+        public let namesakes: Int
+        public var id: String { card.yapperID }
+    }
+
+    @Published public private(set) var isLocked = true
+    @Published public private(set) var hasLoaded = false
+    @Published public private(set) var snapshot = YapperSnapshot()
+    @Published public var question: Question?
+    /// "Maya is a contact now."
+    @Published public var notice: String?
+    @Published public var problem: String?
+    /// A card is waiting for the lock to go off. Says nothing about whose.
+    @Published public private(set) var isHolding = false
+
+    public let vault: YapperVault
+    private let inbox: YapperInbox
+    /// What is to be shown changed: the visibility, or whether there is an ID at all.
+    public var onChanged: () -> Void = {}
+
+    public init(vault: YapperVault) {
+        self.vault = vault
+        inbox = YapperInbox(vault: vault)
+    }
+
+    // MARK: The lock
+
+    public func setLocked(_ locked: Bool) {
+        if locked { letGo() }
+        guard locked != isLocked else { return }
+        isLocked = locked
+        if !locked {
+            if hasLoaded || !inbox.isEmpty { reload() }
+            show(inbox.resume())
+        }
+        onChanged()
+    }
+
+    private func letGo() {
+        vault.releaseMemory()
+        snapshot = YapperSnapshot()
+        question = nil
+        notice = nil
+        problem = nil
+    }
+
+    // MARK: Reading and changing
+
+    public func reload() {
+        hasLoaded = true
+        guard !isLocked else { return }
+        _ = run { try vault.snapshot() }.map { if $0 != snapshot { snapshot = $0 } }
+    }
+
+    /// Runs a change, reads again, and says so when it could not be made.
+    @discardableResult
+    public func attempt<T>(_ body: (YapperVault) throws -> T) -> T? {
+        guard !isLocked else { return nil }
+        problem = nil
+        guard let value = run({ try body(vault) }) else { return nil }
+        reload()
+        onChanged()
+        return value
+    }
+
+    /// The same for what takes a moment, which is done off the main thread.
+    @MainActor
+    @discardableResult
+    public func attemptSlowly<T: Sendable>(_ body: @escaping @Sendable (YapperVault) async throws -> T) async -> T? {
+        guard !isLocked else { return nil }
+        problem = nil
+        let vault = vault
+        let result = await Task.detached(priority: .userInitiated) { () -> Result<T, Error> in
+            do { return .success(try await body(vault)) } catch { return .failure(error) }
+        }.value
+        guard !isLocked, let value = run({ try result.get() }) else { return nil }
+        reload()
+        onChanged()
+        return value
+    }
+
+    private func run<T>(_ body: () throws -> T) -> T? {
+        do { return try body() } catch YapperVault.Failure.locked {
+            // Somebody else switched it on, and this has not been told yet.
+            letGo()
+            isLocked = true
+            return nil
+        } catch is CancellationError { return nil } catch {
+            problem = Self.text(for: error)
+            return nil
+        }
+    }
+
+    // MARK: Cards that are handed over
+
+    /// Whether the link is one of these. Then it is dealt with here, and by nothing else.
+    @discardableResult
+    public func open(_ url: URL) -> Bool {
+        guard YapperShare.isLink(url) else { return false }
+        receive { try YapperShare(url: url) }
+        return true
+    }
+
+    public func open(file: Data) { receive { try YapperShare(file: file) } }
+    public func paste(_ text: String) { receive { try YapperShare(text: text) } }
+
+    private func receive(_ read: () throws -> YapperShare) {
+        notice = nil
+        problem = nil
+        do { show(inbox.receive(try read(), trust: .addedViaLink)) } catch {
+            // Said once it is unlocked at the earliest: nothing is shown on a locked page.
+            if !isLocked { problem = Self.text(for: error) }
+        }
+    }
+
+    /// What the camera read off somebody's screen. They are standing there, so nobody is asked again.
+    /// Nil, and nothing said, for a code that is not a Yapper ID.
+    public func scanned(_ text: String) -> YapperContact? {
+        guard !isLocked, let share = try? YapperShare(text: text) else { return nil }
+        guard let outcome = attempt({ try $0.take(share, trust: .scannedInPerson) }) else { return nil }
+        notice = Self.text(for: outcome)
+        return outcome.contact
+    }
+
+    public func answer(_ accepts: Bool) {
+        question = nil
+        guard accepts else { return inbox.dismiss() }
+        show(inbox.accept())
+    }
+
+    private func show(_ result: YapperInbox.Result?) {
+        isHolding = result == .held
+        switch result {
+        case nil, .held: break
+        case .asks(let card, let trust, let namesakes): question = Question(card: card, trust: trust, namesakes: namesakes)
+        case .done(let outcome):
+            notice = Self.text(for: outcome)
+            reload()
+        case .refused(let failure): problem = Self.text(for: failure)
+        case .failed: problem = Self.text(for: YapperVault.Failure.unreadable)
+        }
+    }
+
+    // MARK: Words
+
+    static func text(for outcome: YapperBook.Outcome) -> String {
+        switch outcome {
+        case .added(let contact, let namesakes):
+            return namesakes == 0 ? "\(contact.name) is a contact now."
+                : "\(contact.name) is a contact now. You know somebody else with that name."
+        case .updated(let contact): return "\(contact.name) is up to date."
+        case .unchanged(let contact): return "You already have \(contact.name)."
+        case .moved(let contact): return "\(contact.name) has a new Yapper ID, signed with the old one."
+        }
+    }
+
+    static func text(for error: Error) -> String {
+        switch error {
+        case YapperBook.Failure.yourself: return "That’s your own card."
+        case YapperBook.Failure.keyChanged, YapperBook.Failure.movedOn:
+            return "This card doesn’t match the contact you have. Nothing was changed. Ask them in person."
+        case YapperBook.Failure.full: return "There’s no room for more."
+        case YapperBook.Failure.emptyName, YapperVault.Failure.emptyName: return "Type a name."
+        case YapperBook.Failure.unknown: return "They’re not a contact any more."
+        case YapperID.Failure.unsupportedVersion: return "This was made by a newer Yap. Update Yap to open it."
+        case is YapperID.Failure: return "That isn’t a valid Yapper ID."
+        case YapperRecovery.Failure.weakPassphrase:
+            return "Use a longer passphrase: \(YapperRecovery.minPassphraseLength) characters or more, not all the same."
+        case YapperRecovery.Failure.wrongPassphrase: return "That passphrase doesn’t open this kit."
+        case is YapperRecovery.Failure: return "That isn’t a recovery kit."
+        case YapperVault.Failure.unreadable: return "Your Yapper ID can’t be read right now. Nothing was changed."
+        case YapperVault.Failure.noIdentity: return "Make your Yapper ID first."
+        default: return (error as? LocalizedError)?.errorDescription ?? "That couldn’t be saved. Try again."
+        }
+    }
+}

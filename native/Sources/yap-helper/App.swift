@@ -734,6 +734,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             handoffAtLaunch = nil
             continueHandoff(handoff)
         }
+        if !linksAtLaunch.isEmpty {
+            let links = linksAtLaunch
+            linksAtLaunch = []
+            application(NSApp, open: links)
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -835,6 +840,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     if isNearby { self?.store?.trace.places?.adopt(from: request.events) }
                 }
             })
+    }
+
+    // MARK: Yapper IDs (`yap://id/…` and `.yapper` files)
+
+    private var linksAtLaunch: [URL] = []
+
+    /// macOS hands over the links and files Yap says it opens (`InfoPlist.d`). A Yapper ID is all there
+    /// is: any app can open a `yap://` link, and none of them starts anything here.
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard let store, windowController != nil else {
+            linksAtLaunch += urls
+            return
+        }
+        // One at a time: each asks a question of its own.
+        guard let url = urls.first else { return }
+        guard store.yapper.open(url) else {
+            Log.info("links: one that Yap does not know was ignored")
+            return
+        }
+        openSettings(tab: .people)
     }
 
     // MARK: Same Place (Handoff from the iPhone)
@@ -971,6 +996,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             }
         }
         store.syncHistory.onChanged = { [weak self] in self?.reloadDataChangedOnDisk() }
+        store.yapper.isBusy = { [weak self] in
+            guard let self else { return true }
+            return self.meetingController.isRecording || !self.phase.isIdle
+        }
+        store.yapper.onQuestion = { [weak self] in self?.openSettings(tab: .people) }
+        store.yapper.onPresenceChanged = { [weak self] in self?.collab.presenceChanged() }
+        store.yapper.start()
     }
 
     /// `yap speakers`, `yap sync` and Sync History change files this app also keeps in memory.
@@ -2455,6 +2487,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             remote: phoneSyncRemoteHost(),
             selectionEnvironment: .live(),
             trace: phoneSyncTraceHost(),
+            yapperID: store.yapper.host,
             // Settings → Models shows an iPhone's samples as they come in.
             phoneTelemetryReceived: { _ in PhoneResourceTelemetryMonitor.shared.telemetryArrived() },
             versionGate: .strict,

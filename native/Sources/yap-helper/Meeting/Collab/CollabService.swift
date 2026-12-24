@@ -408,6 +408,8 @@ final class CollabService: @unchecked Sendable {
             status = .idle
         }
         let advertiseAmbient = ambientListening && config.broadcastAmbientPresence
+        // Main thread, as everything here. What the user chose for their Yapper ID, if they have one.
+        let allowed = store?.yapper.broadcast(isAmbientRecording: advertiseAmbient)
         return Self.makeDiscoverySettings(
             visible: config.collabVisible,
             hasPeerToPeerBrowseDemand: !peerToPeerDemands.isEmpty,
@@ -417,7 +419,12 @@ final class CollabService: @unchecked Sendable {
             freezeToken: roomSnapshot.isInLiveRoom,
             ambientListening: advertiseAmbient,
             ambientSessionToken: advertiseAmbient ? ambientSessionToken : nil,
-            appVersion: appVersion)
+            appVersion: appVersion).limited(to: allowed)
+    }
+
+    /// The Yapper ID's visibility changed, or People was locked or unlocked.
+    func presenceChanged() {
+        if discoveryRunning { discovery.update(discoverySettings) }
     }
 
     private func reconcileDiscovery() {

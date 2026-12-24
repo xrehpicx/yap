@@ -5,7 +5,7 @@ import Foundation
 // Mac's own key, and asking the person in front of it whether the two match codes are the same.
 
 /// An iPhone that knows the PIN, waiting for someone at this Mac to say that it is theirs.
-struct PhoneSyncPairingRequest: Equatable, Sendable {
+struct PhoneSyncPairingRequest: Equatable, Identifiable, Sendable {
     var id = UUID()
     var deviceName: String
     /// The four digits the iPhone shows too.
@@ -13,26 +13,26 @@ struct PhoneSyncPairingRequest: Equatable, Sendable {
 }
 
 /// Holds the one question there may be, until it is answered here or in time. Any thread.
-final class PhoneSyncPairingApprovals: @unchecked Sendable {
+final class PhoneSyncApprovals<Request: Identifiable & Sendable>: @unchecked Sendable where Request.ID == UUID {
     /// Less than the iPhone waits for an answer.
-    static let timeout: TimeInterval = 60
+    static var timeout: TimeInterval { 60 }
 
     private let lock = NSLock()
     private let timeout: TimeInterval
-    private var pending: (request: PhoneSyncPairingRequest, continuation: CheckedContinuation<Bool, Never>)?
+    private var pending: (request: Request, continuation: CheckedContinuation<Bool, Never>)?
     var onChange: (() -> Void)?
 
-    init(timeout: TimeInterval = PhoneSyncPairingApprovals.timeout) {
+    init(timeout: TimeInterval = PhoneSyncApprovals.timeout) {
         self.timeout = timeout
     }
 
-    var current: PhoneSyncPairingRequest? {
+    var current: Request? {
         lock.withLock { pending?.request }
     }
 
     /// False when nobody answers, when the iPhone goes away, and when another one is being asked
     /// about already.
-    func ask(_ request: PhoneSyncPairingRequest) async -> Bool {
+    func ask(_ request: Request) async -> Bool {
         let timer = Task { [weak self, timeout] in
             try await Task.sleep(for: .seconds(timeout))
             self?.answer(false, to: request.id)
@@ -65,6 +65,8 @@ final class PhoneSyncPairingApprovals: @unchecked Sendable {
         onChange?()
     }
 }
+
+typealias PhoneSyncPairingApprovals = PhoneSyncApprovals<PhoneSyncPairingRequest>
 
 /// This Mac's lasting key, in a private file next to the paired devices. Made the first time an
 /// iPhone pairs. One that cannot be read is an error: another in its place would be another Mac.

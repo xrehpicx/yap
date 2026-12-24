@@ -450,6 +450,9 @@ public enum YapSettingsCatalog {
     ]
 
     private static let destinations: [YapSettingsDestination] = [
+        .init(id: "people.yapperID", title: "My Yapper ID",
+              keywords: ["identity", "contact card", "contacts", "qr code", "teams", "recovery kit", "ghost", "nearby", "visibility"],
+              page: .privacyAndStorage),
         .init(id: "look.set", title: "Hardware Set",
               keywords: ["match deck", "companion", "curated", "switcher", "sound pack", "keyboard theme"],
               page: .lookAndFeel),

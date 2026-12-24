@@ -150,7 +150,10 @@ extension SpeakerVoiceprintStore.Entry {
     }
 
     /// There is a name, and nothing the user added to it.
-    var isBare: Bool { samples.isEmpty && !isSelfProfile && role == nil && notes == nil && colorHex == nil && linkedDeviceId == nil }
+    var isBare: Bool {
+        samples.isEmpty && !isSelfProfile && role == nil && notes == nil && colorHex == nil && linkedDeviceId == nil
+            && linkedYapperID == nil
+    }
 
     /// As they may be shown or shared while the vault is on: without samples from Ambient, sealed or
     /// not, and with no trace of who is known from there alone. `ambient`: its conversations, for
