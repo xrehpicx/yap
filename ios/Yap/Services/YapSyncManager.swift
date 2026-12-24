@@ -117,6 +117,9 @@ final class YapSyncManager: ObservableObject {
     private var isSyncing = false
     private var syncAgainWhenDone = false
     private let parity: YapMacParityClient
+    /// The Mac's meetings, listened to here: asked for over nothing but a sealed connection.
+    private let meetingAPI: YapMacMeetingAPI
+    private let meetingCache: YapMacMeetingCache
     private var isSyncingVoices = false
     private var syncsVoicesAgain = false
     /// How far each paired Mac's clock is from this iPhone's, from the syncs since launch.
@@ -193,6 +196,8 @@ final class YapSyncManager: ObservableObject {
         compute: YapMacComputeClient = YapMacComputeClient(),
         remoteAPI: YapRemoteMacAPI = YapRemoteMacAPI(transport: YapPhoneSyncE2EETransport.standard),
         parityTransport: YapSyncTransport = YapPhoneSyncE2EETransport.standard,
+        meetingTransport: YapSyncTransport = YapPhoneSyncE2EETransport.standard.requiringEncryption,
+        meetingCache: YapMacMeetingCache? = nil,
         versions: YapMacVersionCheck = YapMacVersionCheck(gate: .lenient)
     ) {
         self.versions = versions
@@ -209,6 +214,9 @@ final class YapSyncManager: ObservableObject {
         // Read from the file each time: settings that cannot be read count as locked.
         self.parity = YapMacParityClient(
             transport: parityTransport, versions: versions, isPrivacyLocked: { store.loadPrivacyLockEnabled() })
+        self.meetingAPI = YapMacMeetingAPI(
+            transport: meetingTransport, versions: versions, isPrivacyLocked: { store.loadPrivacyLockEnabled() })
+        self.meetingCache = meetingCache ?? .standard(isPrivacyLocked: { store.loadPrivacyLockEnabled() })
         // A pairing made by a build that knew one Mac becomes the first paired Mac here.
         var loaded = store.loadSyncStateMigratingPairedMacs()
         // That build kept its one token under one name. It is copied to the Mac's own slot
@@ -636,6 +644,18 @@ final class YapSyncManager: ObservableObject {
         artworkUnreachableUntil = nil
         let artwork = artwork
         Task { await artwork.removeAll() }
+        // So did the meetings that were listened to.
+        meetingCache.wipe()
+    }
+
+    /// Listens to one of the Primary Sync Mac's meetings.
+    func makeMeetingStream() -> YapMacMeetingStream {
+        let store = store
+        return YapMacMeetingStream(
+            api: meetingAPI, cache: meetingCache, isPrivacyLocked: { store.loadPrivacyLockEnabled() },
+            mac: { [weak self] in
+                self?.pairedMacs.first { $0.isPrimarySync && $0.kind == .mac && !$0.token.isEmpty }
+            })
     }
 
     // MARK: - Paste Into the Mac
@@ -1545,6 +1565,12 @@ final class YapSyncManager: ObservableObject {
 
         artworkUnreachableUntil = nil
         store.saveVibesSnapshot(snapshot)
+        // A meeting that was deleted on the Mac, or that it keeps to itself now, goes from here too.
+        if snapshot.ambientLocked {
+            meetingCache.wipe()
+        } else {
+            meetingCache.retain(Set(snapshot.meetings.filter { !$0.isLocked && !$0.isAmbient }.map(\.id)))
+        }
         // Under Privacy Lock nothing made from Ambient Listening is kept or fetched ahead. The
         // cache knows which covers those are before anything shows these Vibes.
         let sealing = sealArtwork(of: snapshot)
@@ -1591,7 +1617,11 @@ final class YapSyncManager: ObservableObject {
     func setPrivacyLocked(_ isLocked: Bool) {
         let wasLocked = isPrivacyLocked == true
         gateReader.tell(isLocked)
-        if isLocked { lockCount += 1 }
+        if isLocked {
+            lockCount += 1
+            // What was listened to of the Mac's meetings, and whatever of them is on its way.
+            meetingCache.wipe()
+        }
         // What was said and selected goes with the lock. Once more as it goes off, should the
         // first time not have worked.
         if isLocked || wasLocked { _ = YapVoiceMagicStorage.clearAll(in: store) }

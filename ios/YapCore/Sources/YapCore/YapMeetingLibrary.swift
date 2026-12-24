@@ -211,6 +211,11 @@ public struct YapMeetingLibraryEntry: Identifiable, Equatable, Sendable {
         session?.id ?? YapMeetingLibrary.sessionID(fromLocalID: id)
     }
 
+    /// What every offset into it is counted from. A Mac's recording begins before its first word.
+    public var clockStart: Date {
+        session?.startedAt ?? (source == .mac ? startedAt : turns.first?.timestamp ?? startedAt)
+    }
+
     public var hasTranscript: Bool {
         !turns.isEmpty
     }

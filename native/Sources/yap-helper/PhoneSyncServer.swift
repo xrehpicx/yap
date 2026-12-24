@@ -653,6 +653,8 @@ final class YapPhoneSyncServer: @unchecked Sendable {
         let isLong = PhoneSyncComputeRoute.isWork(path) || PhoneSyncParityExtraRoute.isServed(path)
             || PhoneSyncRemoteRoute.isRemote(path) || path == PhoneSyncPairV2.finishPath
             || path == YapperHandoff.path
+            // An older recording may have to be put together before it can be listened to.
+            || PhoneSyncMeetingAudio.handles(path)
         return isLong ? computeResponseTimeout : responseTimeout
     }
 

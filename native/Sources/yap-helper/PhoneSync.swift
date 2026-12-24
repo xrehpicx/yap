@@ -2149,6 +2149,8 @@ final class PhoneSyncEngine: @unchecked Sendable {
         var parity = PhoneSyncParityHost()
         /// The meeting or Ambient session on this Mac, for an iPhone to watch and steer.
         var remote = PhoneSyncRemoteHost()
+        /// This Mac's saved meetings, to be listened to on an iPhone. Closed until the app says otherwise.
+        var meetingAudio = PhoneSyncMeetingAudioHost()
         /// What is selected on this Mac, for Reach. Until the app supplies the real thing there
         /// is nothing to read.
         var selectionEnvironment: PhoneSyncSelectionEnvironment = .nowhere
@@ -2196,6 +2198,8 @@ final class PhoneSyncEngine: @unchecked Sendable {
     let computeJobs = PhoneSyncComputeJobs()
     /// Voice isolation and cover art. In the same slot as transcribing, so neither runs beside it.
     private(set) lazy var parity = PhoneSyncParityHandler(host: host.parity, jobs: computeJobs)
+    /// Saved meetings, a piece at a time. See `PhoneSyncMeetingAudio.swift`.
+    private(set) lazy var meetingAudio = PhoneSyncMeetingAudioHandler(host: host.meetingAudio)
     /// Audio paired iPhones are sending a piece at a time. See `PhoneSyncCompute.swift`.
     let streams: PhoneSyncStreamStore
     /// What paired iPhones changed on this Mac, and the way back. Beside the sync state.
@@ -2320,6 +2324,8 @@ final class PhoneSyncEngine: @unchecked Sendable {
             return await respondToHandoff(request)
         case let path where PhoneSyncParityExtraRoute.isServed(path):
             return await parity.respond(to: request, device: authenticate(request))
+        case PhoneSyncMeetingAudio.playbackPath, PhoneSyncMeetingAudio.audioPath:
+            return await meetingAudio.respond(to: request, device: authenticate(request))
         case PhoneSyncMedia.path:
             return await media.respond(to: request, device: authenticate(request), now: host.now())
         case "/v1/paste":
@@ -2771,6 +2777,7 @@ final class PhoneSyncEngine: @unchecked Sendable {
             return min(PhoneSyncTelemetry.maxBodyBytes, PhoneSyncProtocol.maxBodyBytes)
         case AmbientTraceSyncRequest.path: return AmbientTraceSyncRequest.maxBodyBytes
         case YapperHandoff.path: return min(YapperHandoff.maxBodyBytes, PhoneSyncProtocol.maxBodyBytes)
+        case PhoneSyncMeetingAudio.playbackPath, PhoneSyncMeetingAudio.audioPath: return PhoneSyncMeetingAudio.maxBodyBytes
         default: return PhoneSyncProtocol.maxBodyBytes
         }
         guard head.method == "POST", head.headers["origin"] == nil, authenticateHead(head) != nil
@@ -2805,6 +2812,7 @@ final class PhoneSyncEngine: @unchecked Sendable {
         switch path {
         case "/v1/sync", "/v1/logs", "/v1/paste", "/v1/vibes", PhoneSyncMedia.path, PhoneSyncTelemetry.path,
              AmbientTraceSyncRequest.path, YapperHandoff.path,
+             PhoneSyncMeetingAudio.playbackPath, PhoneSyncMeetingAudio.audioPath,
              PhoneSyncComputeRoute.capabilities, PhoneSyncComputeRoute.transcribe, PhoneSyncComputeRoute.polish,
              PhoneSyncComputeRoute.meetingTitle, PhoneSyncComputeRoute.streamChunk, PhoneSyncComputeRoute.streamFinish, PhoneSyncComputeRoute.streamCancel,
              PhoneSyncRemoteRoute.status, PhoneSyncRemoteRoute.action, PhoneSyncRemoteRoute.selection,

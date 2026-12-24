@@ -62,7 +62,8 @@ extension PhoneSyncEngine {
     /// each about one thing and go on. So does taking a photo back, which is never refused.
     static func syncsData(_ request: PhoneSyncHTTPRequest) -> Bool {
         switch request.path {
-        case "/v1/sync", "/v1/vibes", PhoneSyncMedia.path, PhoneSyncParityExtraRoute.voiceprints.rawValue, YapperHandoff.path:
+        case "/v1/sync", "/v1/vibes", PhoneSyncMedia.path, PhoneSyncParityExtraRoute.voiceprints.rawValue, YapperHandoff.path,
+             PhoneSyncMeetingAudio.playbackPath, PhoneSyncMeetingAudio.audioPath:
             return true
         default: return request.path.hasPrefix(PhoneSyncArtwork.pathPrefix)
         }

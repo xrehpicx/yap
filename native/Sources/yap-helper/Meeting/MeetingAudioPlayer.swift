@@ -57,7 +57,7 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
         let resolveRange: (Double) -> ClosedRange<Double>?
     }
 
-    private static let supportedRates: [Float] = [1.0, 1.25, 1.5, 2.0]
+    static let supportedRates: [Float] = [1.0, 1.25, 1.5, 2.0]
     static let defaultWaveformBinCount = 320
 
     /// The one that played last, for controls outside the window. Main thread.
@@ -806,10 +806,14 @@ final class MeetingAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegat
         } else {
             nextIdx = 0
         }
-        playbackRate = Self.supportedRates[nextIdx]
-        if let player {
-            player.rate = playbackRate
-        }
+        setPlaybackRate(Self.supportedRates[nextIdx])
+    }
+
+    /// Plays at `rate` from here on, when it is one of `supportedRates`.
+    func setPlaybackRate(_ rate: Float) {
+        guard Self.supportedRates.contains(rate) else { return }
+        playbackRate = rate
+        player?.rate = rate
     }
 
     func stop() {

@@ -2550,6 +2550,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             compute: phoneSyncComputeHost(),
             parity: phoneSyncParityHost(),
             remote: phoneSyncRemoteHost(),
+            meetingAudio: phoneSyncMeetingAudioHost(),
             selectionEnvironment: .live(),
             trace: phoneSyncTraceHost(),
             yapperID: store.yapper.host,
@@ -2657,6 +2658,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     privacyLocked: ambient.isPrivacyMutedOrAboutToBe, hooksPaused: true)
             },
             compute: phoneSyncComputeHost(), hookEngine: hookEngine, allowedHookEvents: { [] })
+    }
+
+    /// Saved meetings, for a paired iPhone to listen to. Not while the Ambient Vault or Privacy Mute is
+    /// on, or something is still being forgotten. A Mac whose screen is locked goes on: listening away
+    /// from it is what this is for.
+    private func phoneSyncMeetingAudioHost() -> PhoneSyncMeetingAudioHost {
+        let ambient = ambientController
+        return PhoneSyncMeetingAudioHost(gate: { [weak self] in
+            guard let self else { return PhoneSyncMeetingAudioGate() }
+            let config = await MainActor.run { self.config }
+            return PhoneSyncMeetingAudioGate(
+                vaultLocked: config.ambientEncryptWithSecureEnclave || ambient.liveRecapInput().isVaultLocked,
+                privacyLocked: ambient.isPrivacyMutedOrAboutToBe || ambient.isForgetting)
+        })
     }
 
     /// This Mac's speech model and local LLM, as a paired iPhone may borrow them.
