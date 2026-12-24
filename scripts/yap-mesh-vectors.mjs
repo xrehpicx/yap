@@ -125,9 +125,13 @@ const conversation = mesh("direct", ...sorted(ada.IK, ben.IK)).subarray(0, 16);
 const epoch = BigInt(at - 1_577_836_800);
 const prev = [run(0x10, 16), run(0x20, 16)];
 const text = cat(Buffer.alloc(16), Buffer.from("On my way — 牛"));
+// What is signed holds the mark of the body, and the body follows with its salt: it can be taken out.
+const salt = run(0xc0, 16);
+const mark = (body) => mesh("body", salt, body);
 const opSigned = cat(
-  byte(1, 1), conversation, ada.device.id, u64((epoch << 32n) | 3n), u64((BigInt(now) << 16n) | 7n), u64(5), byte(2), ...prev, long(text));
-const op = cat(opSigned, signFor("mesh-op", ada.device.sign, opSigned));
+  byte(2, 1), conversation, ada.device.id, u64((epoch << 32n) | 3n), u64((BigInt(now) << 16n) | 7n), u64(5), byte(2), ...prev, mark(text));
+const opFront = cat(opSigned, signFor("mesh-op", ada.device.sign, opSigned));
+const op = cat(opFront, byte(1), salt, long(text)), strippedOp = cat(opFront, byte(0));
 const opID = mesh("op", opSigned).subarray(0, 16);
 
 // MARK: A session, and an envelope each way
@@ -155,12 +159,29 @@ function envelope(from, to, opening, header, key, content) {
 const content = (author, op) => cat(byte(1), long(Buffer.alloc(0)), long(author.cert), op);
 const first = envelope(
   ada, ben, session.E.pub, cat(sessionID, session.first.pub, u32(0), u32(0)), mac(chain1, byte(1)), content(ada, op));
+const replyText = cat(opID, Buffer.from("Bring the tripod"));
 const replySigned = cat(
-  byte(1, 1), conversation, ben.device.id, u64((epoch << 32n) | 1n), u64(BigInt(now) << 16n), u64(6), byte(1), opID,
-  long(cat(opID, Buffer.from("Bring the tripod"))));
-const reply = cat(replySigned, signFor("mesh-op", ben.device.sign, replySigned));
+  byte(2, 1), conversation, ben.device.id, u64((epoch << 32n) | 1n), u64(BigInt(now) << 16n), u64(6), byte(1), opID, mark(replyText));
+const reply = cat(replySigned, signFor("mesh-op", ben.device.sign, replySigned), byte(1), salt, long(replyText));
 const second = envelope(ben, ada, null, cat(sessionID, session.reply.pub, u32(0), u32(0)), mac(chain2, byte(1)), content(ben, reply));
 const envelopeID = mesh("envelope", first).subarray(0, 12);
+
+// MARK: A file in two pieces, and what is said of it
+
+const blobKey = run(0xd0, 32), blobID = run(0xe0, 16);
+const file = Buffer.from(Array.from({ length: 65_536 + 5 }, (_, i) => (i * 7) & 255));
+const piece = (index, last) => seal(
+  blobKey, cat(u32(0), u64(index)), cat(label(MESH, "blob"), blobID, u32(index), byte(last ? 1 : 0)),
+  file.subarray(index * 65_536, (index + 1) * 65_536));
+const pieces = [piece(0, false), piece(1, true)];
+// 48 bars of five bits: 0, 1, 2… and again from 0 after 31.
+const bars = Array.from({ length: 48 }, (_, i) => (i % 32).toString(2).padStart(5, "0")).join("");
+const waveform = Buffer.from(bars.match(/.{8}/g).map((bits) => parseInt(bits, 2)));
+const transcript = cat(short("en"), short("Parakeet"), u16(2), byte(0), long(Buffer.from("Bring the tripod")), byte(255), long(Buffer.from("Yes")));
+const attachment = cat(
+  byte(1), blobID, byte(4), u32(file.length), sha(...pieces), blobKey, short("audio/aac"), u32(0), u32(0), u32(12_500),
+  long(Buffer.alloc(0)), long(waveform), long(transcript), ada.IK, byte(5), u64(now), byte(1), short("Trip planning"),
+  u32(40_000), u32(52_500), byte(3), byte(2), short("Ada"), short("Ben"), u64(now + 86400_000), byte(0));
 
 const rosterSigned = cat(byte(1), ada.IK, u32(at / 60), byte(1), ada.cert, byte(1), u64(BigInt(now) << 16n));
 const roster = cat(rosterSigned, signFor("mesh-roster", ada.ik, rosterSigned));
@@ -173,7 +194,7 @@ const deviceKeys = (who) => cat(who.device.id, who.device.signRaw, who.device.bo
 const vectors = {
   adaSeed: ada.seed, benSeed: ben.seed, adaDevice: deviceKeys(ada), benDevice: deviceKeys(ben),
   adaCard: ada.card, benCard: ben.card, adaCert: ada.cert, benCert: ben.cert,
-  linkSecret, linkHint: hint, conversation, op, opID, route: route(ben.device.id), sessionID,
+  linkSecret, linkHint: hint, conversation, op, opID, strippedOp, attachment, blobPiece: pieces[1], blobDigest: sha(...pieces), route: route(ben.device.id), sessionID,
   firstEnvelope: first, firstEnvelopeID: envelopeID, replyEnvelope: second, roster, receipt, reset,
   noiseSecret: run(0x70, 32), noise1: psk0.messages[0], noise2: psk0.messages[1], noise3: psk0.messages[2], noise4: psk0.messages[3],
   noiseHash: psk0.hash,

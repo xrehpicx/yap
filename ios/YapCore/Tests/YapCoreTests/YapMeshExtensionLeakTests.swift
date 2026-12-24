@@ -42,9 +42,23 @@ final class YapMeshExtensionLeakTests: XCTestCase {
             XCTAssertTrue(phase.contains("/* YapTrace in Frameworks */"), "the app and its tests link Trace, and no extension does")
         }
         // The app's own files of Chats are in the app and nowhere else.
-        for file in ["YapMeshService.swift", "YapMeshRehearsalView.swift"] {
+        let files = try Self.chatFiles(root)
+        XCTAssertEqual(files.count, 18)
+        for file in files.map({ $0.components(separatedBy: "/").last! }) {
             XCTAssertEqual(project.components(separatedBy: "/* \(file) in Sources */,").count - 1, 1, file)
         }
+        let sources = project.components(separatedBy: "/* Begin PBXSourcesBuildPhase section */")[1]
+            .components(separatedBy: "/* End PBXSourcesBuildPhase section */")[0].components(separatedBy: "isa = PBXSourcesBuildPhase;").dropFirst()
+        XCTAssertEqual(sources.filter { $0.contains("YapChatsModel.swift") }.count, 1)
+        XCTAssertTrue(try XCTUnwrap(sources.first { $0.contains("YapChatsModel.swift") }).contains("/* YapApp.swift in Sources */"))
+    }
+
+    /// The app's own files of Chats.
+    static func chatFiles(_ root: URL) throws -> [String] {
+        try ["ios/Yap/Views", "ios/Yap/Services"].flatMap { folder in
+            try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent(folder).path)
+                .filter { $0.hasPrefix("YapChat") && $0.hasSuffix(".swift") && !$0.contains("Sample") }.map { "\(folder)/\($0)" }
+        }.sorted()
     }
 
     func testNoExtensionAndNothingTheyShareKnowsOfIt() throws {
@@ -69,15 +83,15 @@ final class YapMeshExtensionLeakTests: XCTestCase {
         }
         for file in try swiftFiles(in: "ios/YapCore/Sources/YapMesh") {
             for line in try text(file).components(separatedBy: "\n") where line.hasPrefix("import ") {
-                XCTAssertTrue(["import CryptoKit", "import Foundation", "import Network", "import SQLite3", "import YapCore"].contains(line), "\(file): \(line)")
+                XCTAssertTrue(["import AVFoundation", "import Combine", "import CryptoKit", "import Foundation", "import Network", "import SQLite3", "import YapCore"].contains(line), "\(file): \(line)")
             }
         }
     }
 
     func testNothingOfItIsInTheAppGroupOrInALog() throws {
-        let service = try text("ios/Yap/Services/YapMeshService.swift")
+        let service = try text("ios/Yap/Services/YapChatsModel.swift")
         XCTAssertTrue(service.contains(".applicationSupportDirectory"))
-        for file in try swiftFiles(in: "ios/YapCore/Sources/YapMesh") + ["ios/Yap/Services/YapMeshService.swift", "ios/Yap/Views/YapMeshRehearsalView.swift"] {
+        for file in try swiftFiles(in: "ios/YapCore/Sources/YapMesh") + Self.chatFiles(root) {
             let source = try text(file)
             for word in ["containerURL", "group.com", "appGroup", "print(", "NSLog(", "os_log(", "Logger(", "yapLog("] {
                 XCTAssertFalse(source.contains(word), "\(file): \(word)")
@@ -85,14 +99,15 @@ final class YapMeshExtensionLeakTests: XCTestCase {
         }
     }
 
-    /// Nobody sees any of it without asking for it when Yap is started.
-    func testItIsBehindTheRehearsalFlag() throws {
-        let service = try text("ios/Yap/Services/YapMeshService.swift")
-        XCTAssertTrue(service.contains("YapMeshRehearsal"))
-        XCTAssertTrue(service.contains("#if DEBUG"))
-        for file in try swiftFiles(in: "ios/Yap") where !file.hasSuffix("YapMeshService.swift") {
+    /// Nothing of it runs for somebody without a tab: one place makes the engine, and the tab or Nearby wakes it.
+    func testOnlyTheTabAndNearbyWakeIt() throws {
+        for file in try swiftFiles(in: "ios/Yap") where !file.hasSuffix("YapChatsModel.swift") && !file.contains("Sample") {
             XCTAssertFalse(try text(file).contains("YapMeshEngine("), file)
         }
+        let model = try text("ios/Yap/Services/YapChatsModel.swift")
+        XCTAssertTrue(model.contains("guard !isAwake else { return }"))
+        XCTAssertTrue(model.contains("if isTabShown, isNearbyOn { wake() }"))
+        XCTAssertTrue(model.contains("guard isAwake, !isRecording else { return }"))
         let info = try text("ios/Yap/Info.plist")
         XCTAssertTrue(info.contains("<string>_yap-mesh._tcp</string>") && info.contains("<string>_yap-sync._tcp</string>"))
     }

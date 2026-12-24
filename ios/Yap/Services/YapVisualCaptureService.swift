@@ -386,7 +386,7 @@ final class YapVisualCaptureService: ObservableObject {
     var isMicrophoneInUse: Bool {
         guard let app else { return true }
         return app.isAmbientListening || app.activeMeeting != nil
-            || app.isDictating || app.islandDictation != nil || captioningID != nil
+            || app.isDictating || app.islandDictation != nil || captioningID != nil || app.chats.voice.isRecording
             || app.speechService.isEngineHot || app.speechService.isAmbientCapturing
     }
 

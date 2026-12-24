@@ -59,7 +59,8 @@ final class MeshInteropTests: XCTestCase {
         addTeardownBlock { defaults.removePersistentDomain(forName: name) }
         let desk = MeshDesk(
             gate: gate, yapper: yapper, folder: MeshFolder(directory: folder), secrets: YapperMemorySecrets(), transport: transport,
-            defaults: defaults, ghostFile: ghost ?? folder.appendingPathComponent("ghost.json"))
+            defaults: defaults, ghostFile: ghost ?? folder.appendingPathComponent("ghost.json"), isMuted: { false })
+        desk.wake()
         addTeardownBlock { desk.stop() }
         return Mac(gate: gate, yapper: yapper, desk: desk, folder: folder)
     }

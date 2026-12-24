@@ -2777,7 +2777,7 @@ final class YapBuild8IntegrationTests: XCTestCase {
         // Meetings first, then Ambient, and the keyboard is a page of Settings, not a tab.
         // Dictation is the second half of the Meetings tab.
         let root = code(try source("Yap/Views/YapRootView.swift"))
-        let tags = [".tag(YapTab.meetings)", ".tag(YapTab.ambient)", ".tag(YapTab.vibes)", ".tag(YapTab.settings)"]
+        let tags = [".tag(YapTab.meetings)", ".tag(YapTab.ambient)", ".tag(YapTab.chats)", ".tag(YapTab.vibes)", ".tag(YapTab.settings)"]
         let positions = try tags.map { try XCTUnwrap(root.range(of: $0)).lowerBound }
         XCTAssertEqual(positions, positions.sorted())
         XCTAssertFalse(root.contains("YapTab.keyboard"))

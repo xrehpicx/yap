@@ -97,6 +97,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             guard let self else { return }
             self.systemPacks.privacyClosed()
             self.catchUpPrivacyClosed()
+            self.store?.mesh.privacyChanged()
             self.fileTranscriber.cancel()
             self.hud.privacyClosed()
             self.store?.yapper.model.photoPrivacyChanged()
@@ -151,6 +152,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var meetingHUDMinimized = false
     private var meetingHUDExplicitlyShown = false
     private var voiceSampleRecorder: Recorder?
+    /// The dot of unread chats in the menu bar.
+    private var chatsObservation: AnyCancellable?
     private var voiceSampleTarget: VoiceSampleTarget?
     private var voiceSampleAutoStopWork: DispatchWorkItem?
     /// Nearby Macs: Voice ID sync now, multi-mic rooms later. Idle unless Nearby is on.
@@ -775,7 +778,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     func applicationWillTerminate(_ notification: Notification) {
         ResourceUsageMonitor.shared.stop()
-        store?.mesh?.stop()
+        store?.mesh.stop()
         systemPacks.shutdown()
         fileTranscriber.cancel()
         BilingualSubtitles.engine.setTarget(nil)
@@ -1028,6 +1031,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         store.yapper.onPresenceChanged = { [weak self] in self?.collab.presenceChanged() }
         store.yapper.isPrivacyMuted = { [weak ambientController] in ambientController?.isPrivacyMutedOrAboutToBe ?? true }
         store.yapper.start()
+        setUpChats(store)
+    }
+
+    /// Chats: what shuts them, and the microphone and the recognizer for voice notes.
+    private func setUpChats(_ store: AppStore) {
+        store.mesh.follow(mute: { [ambientController] in ambientController.isPrivacyMutedOrAboutToBe })
+        chatsObservation = store.mesh.$unreadChats.removeDuplicates().dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in self?.refresh() }
+        let voice = store.chats.voice
+        voice.obstacle = { [weak self] in
+            guard let self else { return "Yap isn’t ready to record yet." }
+            if self.state.microphone != "granted" { return "Microphone access is off. Turn it on in System Settings." }
+            if self.meetingController.isRecording { return "A meeting is being recorded. Voice notes are back when it ends." }
+            if !self.phase.isIdle || self.voiceSampleRecorder != nil { return "Yap is recording something else. Try again in a moment." }
+            return nil
+        }
+        voice.transcribe = { [weak self] samples in
+            guard let transcriber = await MainActor.run(body: { [weak self] in self?.transcriber }),
+                  let text = try? await transcriber.transcribe(samples), !text.isEmpty else { return nil }
+            return (text, "Parakeet")
+        }
+        // As during a dictation: what is said into a note is not a moment of Ambient.
+        voice.holdsMicrophone = { [weak self] _ in self?.syncAmbientDictationFlag() }
     }
 
     /// `yap speakers`, `yap sync` and Sync History change files this app also keeps in memory.
@@ -3120,6 +3145,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var dictationNames = IsolatedName(vocabulary: [], commands: [])
 
     private func beginRecording(click: Bool = true) {
+        // Dictation wins over a voice note in progress.
+        store?.chats.voice.giveWay()
         let sendStart = DictationSendClock.now()
         // The previous paste's watch ends here: one last read, then learn from whatever was fixed.
         editObserver.flush(reason: .nextTake)
@@ -4687,7 +4714,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             guard !listeners.isEmpty else { return .none }
             return listeners.allSatisfy(\.isConfirmedMuted) ? .muted : .listening
         }()
-        statusItem?.button?.image = MenuBarIcon.image(for: icon, nearbyAmbient: nearbyBadge)
+        statusItem?.button?.image = MenuBarIcon.image(for: icon, nearbyAmbient: nearbyBadge, hasUnread: (store?.mesh.unreadChats ?? 0) > 0)
         updateMeetingStatusBarButton()
         if phase.isIdle {
             nearbyAmbientToast.flushDeferredIfEligible(
@@ -5618,7 +5645,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     /// `SIGSTOP`/`SIGCONT` of its finalizer worker) instead of letting it read `phase` off-main.
     private func syncAmbientDictationFlag() {
         if !phase.isIdle { lylaAssistant?.reset() }
-        let busy = !phase.isIdle || speaker.isSpeaking || readBackSpanStartUptime != nil
+        let busy = !phase.isIdle || speaker.isSpeaking || readBackSpanStartUptime != nil || store?.chats.voice.isRecording == true
         if busy {
             ambientSearch?.reset()
             if config.meetingQuestionSearch != .off { meetingSearch.reset() }
@@ -5760,7 +5787,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             tokenHashes: { [pairedPhones] in pairedPhones.devices.map(\.tokenHash) })
         self.ghost = ghost
         store?.ghost = ghost
-        store?.mesh?.follow(ghost)
+        store?.mesh.follow(ghost)
     }
 
     @MainActor
@@ -5829,6 +5856,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                         self.store?.trace.engine?.privacyChanged()
                         self.store?.yapper.model.photoPrivacyChanged()
                         if !snapshot.isPrivacyMuted { self.store?.yapper.ask() }
+                        self.store?.mesh.privacyChanged()
                     }
                 }
                 if self.store?.activeAmbientMutedPeers != snapshot.activeMutedPeerNames {
@@ -6373,6 +6401,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         fromExternalIPC: Bool = false,
         hookDepth: Int = 0
     ) -> Result<String, Error> {
+        store?.chats.voice.giveWay()
         // A meeting owns the microphone; an unfinished voice sample is dropped, never half-saved.
         if voiceSampleRecorder != nil {
             cancelVoiceSampleRecording(message: "Voice sample cancelled — a meeting started.")

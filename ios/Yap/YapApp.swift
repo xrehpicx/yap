@@ -59,7 +59,7 @@ struct YapApp: App {
                 model.people.appOpened()
                 YapTraceService.shared.becameActive()
                 model.sync.resumeBrowsing()
-                model.mesh?.sceneDidBecomeActive()
+                model.chats.appBecameActive()
                 YapShareInboxCoordinator.shared.refresh()
                 YapSpotlightService.shared.becameActive()
                 // What could not come in while Privacy Lock was on, or could not be asked.
@@ -74,7 +74,7 @@ struct YapApp: App {
                 model.sceneDidEnterBackground()
                 YapSpotlightService.shared.enteredBackground()
                 model.sync.pauseBrowsing()
-                model.mesh?.sceneDidEnterBackground(isRecording: model.isAmbientListening || model.activeMeeting != nil)
+                model.chats.appEnteredBackground(isRecording: model.isAmbientListening || model.activeMeeting != nil)
                 // The last moment before the phone may be locked: tell the locked camera
                 // what to open on, and which meeting its photos belong to.
                 YapLockedCameraHandoff.publishContext(meetingId: model.activeMeeting?.id)

@@ -142,7 +142,7 @@ final class YapMeshLinkTests: XCTestCase {
 
     func testWithoutACommonVersionBothSidesKnowAndNothingIsSent() throws {
         var (a, b) = try ends()
-        b.versions = 2...3
+        b.versions = 3...4
         let result = try shake(a, b)
         XCTAssertEqual(problem(result.dialler), .versions)
         XCTAssertEqual(problem(result.listener), .versions)
@@ -184,7 +184,9 @@ final class YapMeshLinkTests: XCTestCase {
         let frames: [YapMeshFrame] = [
             .roster(Data([1, 2])), .offer(ids), .offer([]), .want(ids), .envelope(from: YapMesh.randomBytes(32), Data([7])),
             .slip(.init(kind: .reset, toward: YapMesh.randomBytes(32), data: Data([3]))), .bye, .done, .known([known]), .known([]),
-            .delivered([YapMesh.randomBytes(16)]), .token(token), .unknown(8), .unknown(200),
+            .delivered([YapMesh.randomBytes(16)]), .token(token), .unknown(16), .unknown(200),
+            .blobWant(YapMesh.randomBytes(16), from: 8), .blob(YapMesh.randomBytes(16), 3, Data([1, 2])), .blob(YapMesh.randomBytes(16), 0, Data()),
+            .blobHave([YapMesh.randomBytes(16)]), .lacking([YapMesh.randomBytes(16)]), .live(.typing),
         ]
         for frame in frames { XCTAssertEqual(try YapMeshFrame(data: frame.data), frame) }
         XCTAssertThrowsError(try YapMeshFrame(data: Data()))
@@ -225,7 +227,7 @@ final class YapMeshLinkTests: XCTestCase {
         let chat = try await b.engine.conversations()
         XCTAssertEqual(chat.map(\.title), ["Ada"])
         XCTAssertEqual(chat[0].unreadCount, 1)
-        XCTAssertEqual(chat[0].lastMessage, .init(isMine: true, text: "second"))
+        XCTAssertEqual(chat[0].lastMessage?.words, "second")
     }
 
     /// Everything that went over the wire, as somebody who listens has it.

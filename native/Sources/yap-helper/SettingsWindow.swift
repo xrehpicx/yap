@@ -79,6 +79,8 @@ final class AppStore: ObservableObject {
     enum Tab: String, CaseIterable, Identifiable {
         case home = "Home"
         case vibes = "Vibes"
+        /// Only for somebody with a Yapper ID.
+        case chats = "Chats"
         /// People & Voices.
         case people = "People"
         case history = "History"
@@ -90,6 +92,8 @@ final class AppStore: ObservableObject {
 
         /// Tabs drawn by the segmented `TabSwitcher`; `.ambient` sits after it.
         static let primary: [Tab] = [.home, .vibes, .people, .history, .settings]
+
+        static func primary(hasChats: Bool) -> [Tab] { hasChats ? [.home, .vibes, .chats, .people, .history, .settings] : primary }
 
         var showsNearbyAmbientRail: Bool { self == .home || self == .ambient }
     }
@@ -999,8 +1003,10 @@ final class AppStore: ObservableObject {
     lazy var syncHistory = SyncHistoryModel(gate: peopleVoices.gate)
     /// My Yapper ID, contacts and teams, behind it too.
     lazy var yapper = YapperDesk(gate: peopleVoices.gate)
-    /// Chats with devices nearby. Nil unless Yap was started to rehearse them.
-    lazy var mesh = MeshDesk.rehearsal(gate: peopleVoices.gate, yapper: yapper.model)
+    /// Chats with devices nearby. Shut until Privacy Mute can be asked (`MeshDesk.follow(mute:)`).
+    lazy var mesh = MeshDesk(gate: peopleVoices.gate, yapper: yapper.model)
+    /// What the Chats tab has open.
+    lazy var chats = ChatsModel(desk: mesh)
     /// Quick Sort is to open in People & Voices, for one meeting or for all.
     @Published var wantsQuickSort = false
     var quickSortMeeting: String?
@@ -3411,6 +3417,8 @@ private struct IsolatedTabContent: View, Equatable {
             HomeView(store: store, chrome: chrome)
         case .vibes:
             VibeInsightsView(store: store)
+        case .chats:
+            ChatsView(store: store)
         case .people:
             PeopleHubView(store: store)
         case .history:
@@ -3638,6 +3646,7 @@ private struct TopBar: View {
             // Option 4: Single continuous frosted rail (`Home · Vibes · History · Settings · Ambient [switch]`)
             // with matched-geometry sliding thumb across all five destinations.
             TabSwitcher(
+                desk: store.mesh,
                 selection: $tabSelection.selectedTab,
                 ambientEnabled: Binding(
                     get: { store.config.ambientEnabled },
@@ -3898,6 +3907,7 @@ private struct StatusLabel: View {
 }
 
 private struct TabSwitcher: View {
+    @ObservedObject var desk: MeshDesk
     @Binding var selection: AppStore.Tab
     @Binding var ambientEnabled: Bool
     let ambientSnapshot: AmbientRecordingController.Snapshot
@@ -3920,7 +3930,7 @@ private struct TabSwitcher: View {
 
     var body: some View {
         HStack(spacing: 1) {
-            ForEach(AppStore.Tab.primary) { tab in
+            ForEach(AppStore.Tab.primary(hasChats: desk.isTabShown)) { tab in
                 let active = selection == tab
                 Button {
                     withAnimation(.snappy(duration: 0.24)) { selection = tab }
@@ -3931,7 +3941,12 @@ private struct TabSwitcher: View {
                         .foregroundStyle(
                             active ? Color.primary : hovered == tab ? Color.primary.opacity(0.8) : Color.secondary
                         )
-                        .frame(width: 60, height: 22)
+                        .frame(width: desk.isTabShown ? 53 : 60, height: 22)
+                        .overlay(alignment: .topTrailing) {
+                            if tab == .chats, desk.unreadChats > 0 {
+                                Circle().fill(Palette.accent).frame(width: 5, height: 5).padding(4)
+                            }
+                        }
                         .background {
                             if active { activeThumb }
                         }
@@ -3940,6 +3955,7 @@ private struct TabSwitcher: View {
                 .buttonStyle(.plain)
                 .onHover { hovered = $0 ? tab : (hovered == tab ? nil : hovered) }
                 .accessibilityAddTraits(active ? .isSelected : [])
+                .accessibilityLabel(tab == .chats && desk.unreadChats > 0 ? "Chats, \(desk.unreadChats) unread" : tab.rawValue)
             }
 
             ambientEndSegment

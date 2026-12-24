@@ -102,7 +102,7 @@ extension YapAppModel {
         // What is saved counts as well: an unlock that could not be saved yet opens nothing.
         let isShut = yapperLock.isLocked
         // Before the page lets go: nobody is written to or heard from while it does.
-        mesh?.setLocked(isShut)
+        chats.setLocked(isShut)
         let wasHolding = yapper.isHolding
         yapper.setLocked(isShut)
         if wasHolding, !yapper.isLocked, !yapper.isHolding { openSettings(.yapperID) }

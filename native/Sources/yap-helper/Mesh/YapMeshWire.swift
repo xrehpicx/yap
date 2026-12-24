@@ -17,7 +17,8 @@ import YapCore
 public enum YapMesh {
     static let domain = "yap.mesh.v1"
     /// The versions of all this that this Yap speaks. Compared before any envelope moves.
-    public static let versions: ClosedRange<UInt8> = 1...1
+    /// 1 was only ever spoken by a Yap that was started to rehearse Chats.
+    public static let versions: ClosedRange<UInt8> = 2...2
 
     static let keyBytes = 32
     static let deviceBytes = 16
@@ -42,6 +43,12 @@ public enum YapMesh {
         case empty
         /// Ten thousand messages of one chat are waiting already.
         case tooManyWaiting
+        /// Five chats are pinned already.
+        case tooManyPinned
+        /// It was deleted, taken back, or its time is over.
+        case gone
+        /// Not all of the file is on this device.
+        case notHere
         case closed
     }
 
@@ -84,6 +91,9 @@ public enum YapMesh {
         return hash("direct", keys[0], keys[1]).prefix(16).bytes
     }
 
+    /// Where a person keeps what is only for their own devices: what is pinned, muted, deleted for them, and drafts.
+    static func privateLog(_ identity: Data) -> Data { hash("private", identity).prefix(16).bytes }
+
     static func milliseconds(_ date: Date) -> UInt64 {
         let value = (date.timeIntervalSince1970 * 1_000).rounded(.down)
         return value > 0 && value < 4_398_046_511_104 ? UInt64(value) : 0
@@ -108,6 +118,13 @@ struct YapMeshWriter {
     mutating func raw(_ value: Data) { data.append(value) }
     mutating func number<Number: FixedWidthInteger>(_ value: Number) {
         withUnsafeBytes(of: value.bigEndian) { data.append(contentsOf: $0) }
+    }
+
+    /// With its length, one byte, in front.
+    mutating func short(_ text: String) {
+        let bytes = Data(text.utf8.prefix(255))
+        byte(UInt8(bytes.count))
+        raw(bytes)
     }
 
     /// With its length, four bytes, in front.
@@ -154,6 +171,12 @@ struct YapMeshReader {
         let count: UInt32 = try number()
         guard count <= limit else { throw YapMesh.Failure.tooLarge }
         return try take(Int(count))
+    }
+
+    mutating func short() throws -> String {
+        let count = Int(try byte())
+        guard let text = String(data: try take(count), encoding: .utf8) else { throw YapMesh.Failure.malformed }
+        return text
     }
 
     func end() throws { guard isAtEnd else { throw YapMesh.Failure.malformed } }

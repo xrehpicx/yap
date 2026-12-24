@@ -64,7 +64,7 @@ final class YapMeshStorageTests: XCTestCase {
         let (a, _) = try pair()
         let db = a.room.store.db
         XCTAssertEqual(try db.first("PRAGMA journal_mode") { $0.text(0) }, "wal")
-        for (name, value) in [("secure_delete", 1), ("auto_vacuum", 2), ("foreign_keys", 1), ("synchronous", 1), ("temp_store", 2), ("user_version", 1)] {
+        for (name, value) in [("secure_delete", 1), ("auto_vacuum", 2), ("foreign_keys", 1), ("synchronous", 1), ("temp_store", 2), ("user_version", 2)] {
             XCTAssertEqual(try db.int("PRAGMA \(name)"), Int64(value), name)
         }
     }
@@ -87,7 +87,7 @@ final class YapMeshStorageTests: XCTestCase {
         // Not that they are looked for in the wrong place: an id is in the clear, and found.
         let id = try XCTUnwrap(a.order(b(a)).first?.id)
         XCTAssertTrue(try files(a.folder).values.contains { $0.range(of: id) != nil })
-        for column in ["signed_sealed FROM ops", "body_sealed FROM messages", "card_sealed FROM conversations", "last_sealed FROM conversations", "state_sealed FROM sessions", "sealed FROM meta"] {
+        for column in ["signed_sealed FROM ops", "body_sealed FROM messages", "card_sealed FROM conversations", "state_sealed FROM sessions", "sealed FROM meta"] {
             for value in try a.room.store.db.all("SELECT \(column)", [], { $0.blob(0) }) {
                 XCTAssertGreaterThanOrEqual(value.count, 28, column)
                 XCTAssertNil(value.range(of: Data("owl".utf8)), column)
@@ -145,7 +145,7 @@ final class YapMeshStorageTests: XCTestCase {
 
     func testAFileOfAnotherVersionIsNotOpened() throws {
         let (a, _) = try pair()
-        try a.room.store.db.execute("PRAGMA user_version = 2")
+        try a.room.store.db.execute("PRAGMA user_version = 3")
         a.room.store.close()
         XCTAssertMeshFailure(.unsupportedVersion, try open(a))
     }
@@ -206,7 +206,7 @@ final class YapMeshStorageTests: XCTestCase {
     func testNothingThatHoldsAKeyOrAMessagePrintsIt() throws {
         let (a, _) = try pair()
         let message = try a.messages(b(a))[0]
-        let conversation = try a.room.store.conversations()[0]
+        let conversation = try a.room.store.conversations(me: a.person.card.identityKey)[0]
         for value in [message, conversation, a.keys, YapMeshPeople(keys: a.keys, contacts: [])] as [Any] {
             let text = "\(value) \(String(reflecting: value)) \(Mirror(reflecting: value).children.count)"
             XCTAssertTrue(text.contains("redacted"), text)

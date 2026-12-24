@@ -109,14 +109,37 @@ enum YapMeshBench {
         @discardableResult
         func say(_ text: String, to other: Person) throws -> Data { try room.send(text, to: other.card.identityKey) }
 
+        /// A file of `bytes` bytes, sealed and sent like the engine does it.
+        @discardableResult
+        func share(
+            _ file: Data, to other: Person, kind: YapMeshAttachment.Kind = .photo, caption: String = "", expires: Date? = nil,
+            thumbnail: Data = Data("a small picture".utf8), transcript: YapMeshAttachment.Transcript? = nil
+        ) throws -> Data {
+            let id = YapMesh.randomBytes(16), key = YapMesh.randomBytes(32), sealed = try YapMeshBlob.seal(file, id: id, key: key)
+            let attachment = YapMeshAttachment(
+                id: id, kind: kind, mime: "image/jpeg", bytes: file.count, digest: sealed.digest, key: key, thumbnail: thumbnail,
+                transcript: transcript,
+                attribution: .init(owner: person.card.identityKey, source: .camera, time: clock.now, device: keys.certificate.kind),
+                expires: expires)
+            return try room.send(attachment, sealed.pieces, caption: caption, to: other.card.identityKey, replyTo: nil)
+        }
+
+        func file(_ id: Data) throws -> Data { try room.file(of: id) }
+        /// What is on the disk beside the store.
+        var files: [String] {
+            ((try? FileManager.default.contentsOfDirectory(atPath: folder.appendingPathComponent("Blobs").path)) ?? []).sorted()
+        }
+
         func chat(_ other: Person) -> Data { YapMesh.conversation(person.card.identityKey, other.card.identityKey) }
         func messages(_ other: Person, limit: Int = 100_000) throws -> [YapMeshMessage] {
-            try room.store.messages(chat(other), limit: limit)
+            try room.store.messages(chat(other), me: person.card.identityKey, limit: limit)
         }
         func texts(_ other: Person) throws -> [String] { try messages(other).map(\.words) }
         func order(_ other: Person) throws -> [YapMeshPlace] { try room.store.order(chat(other)) }
         func count(_ sql: String) throws -> Int64 { try room.store.db.int(sql) }
     }
+
+    struct Endless: Error {}
 
     /// Two devices are in reach until neither has anything more to say. `loses` drops a frame on its way, and
     /// `limit` ends it after so many.
@@ -136,6 +159,8 @@ enum YapMeshBench {
                 if toward.allSatisfy(\.isEmpty) { return said }
                 continue
             }
+            // Two devices that never come to an end would talk for as long as they are near.
+            guard said.count < 50_000 else { throw Endless() }
             // Through its bytes, as over a link.
             let frame = try YapMeshFrame(data: toward[side].removeFirst().data)
             said.append(frame)
@@ -205,7 +230,14 @@ enum YapMeshBench {
 
 extension YapMeshMessage {
     var words: String { if case .text(let text) = body { return text } else { return "?" } }
-    var isDelivered: Bool { if case .delivered = state { return true } else { return false } }
+    var isDelivered: Bool {
+        switch state {
+        case .delivered, .read: return true
+        default: return false
+        }
+    }
+    var media: YapMeshMedia? { if case .media(let media) = body { return media } else { return nil } }
+    var removal: YapMeshRemoval? { if case .removed(let why, _) = body { return why } else { return nil } }
 }
 
 extension XCTestCase {

@@ -591,6 +591,9 @@ private struct AmbientPhotoTile: View {
                 Label("Copy Text", systemImage: "doc.on.doc")
             }
         }
+        if !moment.isLocked, !moment.isVideo {
+            YapSendInChatButton { await $0.draft(visual: moment) }
+        }
         Button(role: .destructive) {
             deleteFailed = !visual.delete(moment)
         } label: {
@@ -774,6 +777,7 @@ struct AmbientMomentCard: View {
             Label("Copy", systemImage: "doc.on.doc")
         }
         ShareLink(item: episode.shareableText)
+        YapSendInChatButton { await $0.draft(moment: episode) }
         Button(role: .destructive) {
             model.deleteTurns(episode.turns)
         } label: {

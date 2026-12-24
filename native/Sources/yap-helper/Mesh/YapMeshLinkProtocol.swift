@@ -315,13 +315,22 @@ enum YapMeshFrame: Equatable, Sendable {
     case delivered([Data])
     /// What this device shows nearby from now on.
     case token(Data)
+    /// Pieces of the file of a message, from this one on.
+    case blobWant(Data, from: UInt32)
+    /// One piece, sealed as it lies on the disk. Empty when this side does not have it.
+    case blob(Data, UInt32, Data)
+    /// Files that were asked for in vain, and are here now.
+    case blobHave([Data])
+    /// Messages of which only the place is known here. Whoever has their words sends them once more.
+    case lacking([Data])
+    /// What somebody is doing in a chat now. Never kept and never carried.
+    case live(YapMeshLive)
     /// From a later Yap, or for something that this one does not do yet. Left alone.
     case unknown(UInt8)
 
     static let maxIDs = 1_000
     static let nobody = Data(count: YapMesh.keyBytes)
 
-    // 6, 7 and 8 are for attachments and for what is never kept, such as typing.
     private var type: UInt8 {
         switch self {
         case .roster: return 1
@@ -334,6 +343,11 @@ enum YapMeshFrame: Equatable, Sendable {
         case .known: return 11
         case .delivered: return 12
         case .token: return 13
+        case .blobWant: return 6
+        case .blob: return 7
+        case .live: return 8
+        case .blobHave: return 14
+        case .lacking: return 15
         case .unknown(let type): return type
         }
     }
@@ -343,7 +357,7 @@ enum YapMeshFrame: Equatable, Sendable {
         writer.byte(type)
         switch self {
         case .roster(let data), .token(let data): writer.raw(data)
-        case .offer(let ids), .want(let ids), .delivered(let ids):
+        case .offer(let ids), .want(let ids), .delivered(let ids), .blobHave(let ids), .lacking(let ids):
             writer.number(UInt16(ids.count))
             ids.forEach { writer.raw($0) }
         case .envelope(let from, let data):
@@ -363,6 +377,14 @@ enum YapMeshFrame: Equatable, Sendable {
                     writer.number(count)
                 }
             }
+        case .blobWant(let id, let from):
+            writer.raw(id)
+            writer.number(from)
+        case .blob(let id, let index, let piece):
+            writer.raw(id)
+            writer.number(index)
+            writer.raw(piece)
+        case .live(let live): writer.byte(live.rawValue)
         case .bye, .done, .unknown: break
         }
         return writer.data
@@ -404,6 +426,16 @@ enum YapMeshFrame: Equatable, Sendable {
         case 13:
             self = .token(try reader.take(YapMeshHello.tokenBytes))
             try reader.end()
+        case 6:
+            self = .blobWant(try reader.take(YapMeshOp.idBytes), from: try reader.number())
+            try reader.end()
+        case 7:
+            let id = try reader.take(YapMeshOp.idBytes), index: UInt32 = try reader.number()
+            guard reader.left <= YapMeshBlob.sealedBytes else { throw YapMesh.Failure.tooLarge }
+            self = .blob(id, index, reader.remaining())
+        case 8: self = YapMeshLive(rawValue: try reader.byte()).map { .live($0) } ?? .unknown(8)
+        case 14: self = .blobHave(try ids(YapMeshOp.idBytes))
+        case 15: self = .lacking(try ids(YapMeshOp.idBytes))
         case let type: self = .unknown(type)
         }
     }

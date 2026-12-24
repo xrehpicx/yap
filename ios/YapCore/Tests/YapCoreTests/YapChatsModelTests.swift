@@ -1,0 +1,245 @@
+import XCTest
+@testable import YapCore
+@testable import YapMesh
+
+/// What the screens show, on the iPhone and on the Mac: the same models.
+@MainActor
+final class YapChatsModelTests: XCTestCase {
+    private final class Center: YapMeshNoticePosting {
+        var shown: [String] = [], withdrewAll = 0
+        func post(id: String, chat: String, title: String, body: String) { shown.append(body) }
+        func withdraw(chat: String?) { if chat == nil { withdrewAll += 1; shown = [] } }
+    }
+
+    private struct Two {
+        let ada, ben: YapMeshBench.Person
+        let a, b: YapMeshBench.Yap
+        let chats: YapMeshChats, center: Center
+    }
+
+    /// Ada's iPhone with its screens, and Ben's.
+    private func two() async throws -> Two {
+        let room = YapMeshLoopbackRoom(), ada = try YapMeshBench.Person("Ada"), ben = try YapMeshBench.Person("Ben")
+        let a = try YapMeshBench.Yap(self, ada, [ben], YapMeshLoopbackTransport(room: room))
+        let b = try YapMeshBench.Yap(self, ben, [ada], YapMeshLoopbackTransport(room: room), kind: .mac)
+        let chats = YapMeshChats(engine: a.engine), center = Center(), saved = a.isSavedLocked
+        chats.notices = YapMeshNotices(poster: center, isLocked: { saved.isOn })
+        chats.setLocked(false)
+        b.engine.unlock()
+        await eventually("linked") { !chats.status.linked.isEmpty }
+        return Two(ada: ada, ben: ben, a: a, b: b, chats: chats, center: center)
+    }
+
+    func testAMessageComesIsCountedAndIsReadWhenTheChatIsOpened() async throws {
+        let two = try await two()
+        try await two.b.engine.send("Are you coming?", to: two.ada.card)
+        await eventually("listed") { two.chats.conversations.first?.unreadCount == 1 }
+        XCTAssertEqual(two.chats.unreadChats, 1)
+        await eventually("told") { two.center.shown == ["Are you coming?"] }
+        let thread = YapMeshThread(contact: two.ben.card, chats: two.chats)
+        thread.setSeen(true)
+        await eventually("shown") { thread.messages.count == 1 }
+        XCTAssertEqual(thread.firstNew, thread.messages[0].id)
+        await eventually("read") { two.chats.unreadChats == 0 && two.chats.conversations.first?.unreadCount == 0 }
+        try await eventually("and Ben knows") {
+            if case .read = try await two.b.messages(two.ada).last?.state { return true } else { return false }
+        }
+        // A second one while it is open is read at once, and nobody is told of it.
+        try await two.b.engine.send("Hello?", to: two.ada.card)
+        await eventually("shown too") { thread.messages.count == 2 }
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(two.center.shown.count, 1)
+        XCTAssertEqual(two.chats.unreadChats, 0)
+    }
+
+    func testPrivacyLockEmptiesEverythingInTheSameTurn() async throws {
+        let two = try await two()
+        try await two.b.engine.send("a secret", to: two.ada.card)
+        let thread = YapMeshThread(contact: two.ben.card, chats: two.chats)
+        thread.reload()
+        await eventually("shown") { thread.messages.count == 1 && two.chats.unreadChats == 1 }
+        thread.draft = "half a sentence"
+        thread.answering = thread.messages[0]
+        two.a.isSavedLocked.isOn = true
+        two.chats.setLocked(true)
+        // Without giving anything else a turn.
+        XCTAssertTrue(two.chats.isLocked)
+        XCTAssertEqual(two.chats.conversations, [])
+        XCTAssertEqual(two.chats.unreadChats, 0)
+        XCTAssertEqual(two.chats.status, YapMeshStatus())
+        XCTAssertEqual(thread.messages, [])
+        XCTAssertEqual(thread.draft, "")
+        XCTAssertEqual(thread.devices, [])
+        XCTAssertNil(thread.answering)
+        XCTAssertNil(thread.firstNew)
+        XCTAssertEqual(two.center.shown, [])
+        XCTAssertGreaterThan(two.center.withdrewAll, 0)
+        XCTAssertEqual(two.a.engine.holdings, .init(isOpen: false, hasTimer: false, isRunning: false, links: 0, strangers: 0))
+        // What was asked for before it is not shown after it, and nothing can be done.
+        thread.draft = "x"
+        thread.send()
+        thread.reload()
+        two.chats.reload()
+        try await two.b.engine.send("while locked", to: two.ada.card)
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(two.chats.conversations, [])
+        XCTAssertEqual(thread.messages, [])
+        XCTAssertEqual(two.center.shown, [])
+        two.a.isSavedLocked.isOn = false
+        two.chats.setLocked(false)
+        await eventually("back as it was, and what waited") { two.chats.conversations.first?.unreadCount == 2 }
+    }
+
+    /// The lock comes on while an answer is on its way to the screen.
+    func testAnAnswerThatComesAfterTheLockIsDropped() async throws {
+        let two = try await two()
+        try await two.a.engine.send("mine", to: two.ben.card)
+        for _ in 0..<20 {
+            let thread = YapMeshThread(contact: two.ben.card, chats: two.chats)
+            thread.reload()
+            two.chats.reload()
+            if Bool.random() { await Task.yield() }
+            two.chats.setLocked(true)
+            try? await Task.sleep(nanoseconds: 5_000_000)
+            XCTAssertEqual(thread.messages, [])
+            XCTAssertEqual(two.chats.conversations, [])
+            two.chats.setLocked(false)
+        }
+    }
+
+    func testADraftSurvivesTheLockAndComesBack() async throws {
+        let two = try await two()
+        let thread = YapMeshThread(contact: two.ben.card, chats: two.chats)
+        thread.setSeen(true)
+        await eventually("loaded") { thread.hasLoaded }
+        thread.draft = "let's do the"
+        try? await Task.sleep(nanoseconds: 500_000_000)
+        two.chats.setLocked(true)
+        XCTAssertEqual(thread.draft, "")
+        two.chats.setLocked(false)
+        thread.reload()
+        await eventually("it is there again") { thread.draft == "let's do the" }
+        thread.send()
+        XCTAssertEqual(thread.draft, "", "gone from the field at once")
+        try await eventually("sent, and the draft is gone") {
+            let draft = try await two.a.engine.draft(for: two.ben.card)
+            return thread.messages.map(\.words) == ["let's do the"] && draft.isEmpty
+        }
+    }
+
+    func testEditingPutsTheDraftBack() async throws {
+        let two = try await two()
+        let thread = YapMeshThread(contact: two.ben.card, chats: two.chats)
+        thread.setSeen(true)
+        thread.draft = "On my wya"
+        thread.send()
+        await eventually("sent") { thread.messages.count == 1 }
+        thread.draft = ""
+        thread.editLast()
+        XCTAssertEqual(thread.draft, "On my wya")
+        thread.draft = "On my way"
+        thread.send()
+        XCTAssertEqual(thread.draft, "")
+        await eventually("changed") { thread.messages.first?.words == "On my way" && thread.messages.first?.editedAt != nil }
+        thread.draft = "next"
+        thread.edit(thread.messages[0])
+        thread.stopEditing()
+        XCTAssertEqual(thread.draft, "next")
+    }
+
+    func testTypingIsSeenAndGoesByItself() async throws {
+        let two = try await two()
+        two.b.engine.tell(.typing, to: two.ada.card)
+        let id = two.ben.card.yapperID
+        await eventually("seen") { two.chats.status.live[id] == .typing }
+        let words = YapMeshWords.standing(
+            of: id, name: "Ben", status: two.chats.status, isNearbyOn: true, isGhost: false, waitsOnOwnDevice: false, lastLink: nil)
+        XCTAssertEqual(words.text, "typing…")
+        await eventually("gone after six seconds", within: 9) { two.chats.status.live[id] == nil }
+        XCTAssertTrue(two.a.engine.holdings.isOpen)
+    }
+
+    // MARK: - The tab
+
+    func testTheTabIsShownOnceThereIsAYapperIDAndStaysUnderTheLock() throws {
+        let name = "yap-chats-\(UUID().uuidString)", defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let tab = YapMeshTab(defaults: defaults)
+        XCTAssertFalse(tab.isShown)
+        XCTAssertTrue(tab.isUnknown)
+        tab.learn(hasIdentity: nil)
+        XCTAssertTrue(tab.isUnknown, "nobody can tell under the lock")
+        tab.learn(hasIdentity: false)
+        XCTAssertFalse(tab.isShown)
+        XCTAssertFalse(tab.isUnknown)
+        tab.learn(hasIdentity: true)
+        XCTAssertTrue(tab.isShown)
+        tab.learn(hasIdentity: nil)
+        XCTAssertTrue(YapMeshTab(defaults: defaults).isShown, "and it is saved")
+        tab.learn(hasIdentity: false)
+        XCTAssertFalse(tab.isShown)
+    }
+
+    // MARK: - Rows and words
+
+    private func message(_ id: UInt8, _ seconds: TimeInterval, isMine: Bool = false, _ text: String = "x") -> YapMeshMessage {
+        YapMeshMessage(
+            id: Data([id]), conversation: Data(), author: "", authorDevice: Data(), isMine: isMine,
+            time: YapMeshClock.hlc(YapMeshBench.start + seconds), body: .text(text))
+    }
+
+    func testDaysClustersAndWhereTheNewOnesBegin() {
+        let messages = [
+            message(1, -86_400), message(2, 0), message(3, 60), message(4, 400), message(5, 430, isMine: true), message(6, 440), message(7, 450)
+        ]
+        let rows = YapMeshRow.rows(messages, firstNew: Data([7]), now: YapMeshBench.start + 500)
+        let shape = rows.map { row -> String in
+            switch row.content {
+            case .day(let day): return day
+            case .new: return "new"
+            case .message(let message, let isFirst, let isLast): return "\(message.id[0])\(isFirst ? "(" : "")\(isLast ? ")" : "")"
+            }
+        }
+        XCTAssertEqual(shape, ["Yesterday", "1()", "Today", "2(", "3)", "4()", "5()", "6()", "new", "7()"])
+        XCTAssertEqual(Set(rows.map(\.id)).count, rows.count)
+    }
+
+    func testAMessageIsReadAloudInOneGo() {
+        var one = message(1, 0, "Are you coming tonight?")
+        one.reactions = [.init(author: "", isMine: true, emoji: "❤️")]
+        let time = YapMeshWords.time(one.date)
+        XCTAssertEqual(YapMeshWords.spoken(one, name: "Maya"), "Maya, \(time). Are you coming tonight? One reaction: ❤️ from you.")
+        var mine = message(2, 0, isMine: true, "On my way")
+        mine.state = .waiting(on: .here)
+        mine.quote = .init(id: Data(), isMine: false, body: one.body)
+        XCTAssertEqual(YapMeshWords.spoken(mine, name: "Maya"), "You, \(time). Answers Maya: Are you coming tonight? On my way. Waiting.")
+    }
+
+    func testTheLineUnderTheNameIsTheFirstThatIsSo() {
+        func words(_ change: (inout YapMeshStatus) -> Void = { _ in }, near: Bool = true, ghost: Bool = false, onMac: Bool = false, last: Date? = nil) -> String {
+            var status = YapMeshStatus()
+            change(&status)
+            return YapMeshWords.standing(
+                of: "m", name: "Maya", status: status, isNearbyOn: near, isGhost: ghost, waitsOnOwnDevice: onMac, lastLink: last,
+                now: YapMeshBench.start + 7_200).text
+        }
+        XCTAssertEqual(words({ $0.linked = ["m"] }), "nearby")
+        XCTAssertEqual(words({ $0.linked = ["m"]; $0.live = ["m": .recording] }), "recording…")
+        XCTAssertEqual(words({ $0.wrongIdentity = ["m"]; $0.linked = ["m"] }), "Not the Maya you added")
+        XCTAssertEqual(words(ghost: true, onMac: true), "Ghost is on")
+        XCTAssertEqual(words(onMac: true), "On your other device")
+        XCTAssertEqual(words(near: false), "Nearby is off")
+        XCTAssertEqual(words(last: YapMeshBench.start + 3_600), "Last here Today")
+        XCTAssertEqual(words(), "Not here yet")
+    }
+
+    func testStubsAndNearbyNames() {
+        XCTAssertEqual(YapMeshWords.stub(.takenBack, .photo, isMine: false, name: "Maya"), "Maya took this back.")
+        XCTAssertEqual(YapMeshWords.stub(.takenBack, .photo, isMine: true, name: "Maya"), "You took this back.")
+        XCTAssertEqual(YapMeshWords.stub(.expired, .photo, isMine: false, name: "Maya"), "This photo expired.")
+        XCTAssertEqual(YapMeshWords.nearby(["Maya", "Arjun"]), "Maya and Arjun are nearby")
+        XCTAssertEqual(YapMeshWords.nearby(["Maya", "Arjun", "Sana", "Dev"]), "Maya, Arjun and 2 more are nearby")
+        XCTAssertEqual(YapMeshWords.clock(130), "2:10")
+        XCTAssertEqual(YapMeshWords.clock(.nan), "0:00")
+    }
+}

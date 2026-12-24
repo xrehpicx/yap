@@ -8,13 +8,15 @@ import YapCore
 import YapSearch
 import YapTelemetry
 
-/// The four tabs, in tab bar order: Meetings, Ambient, Vibes, Settings. Yap opens on
+/// The tabs, in tab bar order: Meetings, Ambient, Chats, Vibes, Settings. Yap opens on
 /// Meetings. Dictation, which used to be a tab of its own (raw value `0`), is the second
 /// half of the Meetings tab (`YapMeetingsSegment.dictation`). The keyboard's page, which
 /// used to be a tab too (raw value `2`), is in Settings (`YapSettingsRoute.keyboard`).
 enum YapTab: Int, Hashable, CaseIterable {
     case meetings = 0
     case ambient = 1
+    /// Only for somebody with a Yapper ID (`YapChatsModel.isTabShown`).
+    case chats = 5
     case vibes = 4
     case settings = 3
 }
@@ -147,6 +149,8 @@ final class YapAppModel: ObservableObject {
     @Published var meetingsNavigation = YapTabNavigation<YapMeetingsRoute>()
     /// What is pushed in the Ambient tab. A link to that tab empties it (`showAmbientTab`).
     @Published var ambientNavigation = YapTabNavigation<VibeRoute>()
+    /// What is pushed in the Chats tab. Emptied by Privacy Lock.
+    @Published var chatsNavigation = YapTabNavigation<YapChatsRoute>()
     /// The action items ticked off, and titles and notes given to meetings from the Mac.
     @Published private(set) var meetingAnnotations = YapMeetingAnnotations()
     /// Meetings a paired Mac would have sent, for looking at the library with. Only ever
@@ -540,8 +544,8 @@ final class YapAppModel: ObservableObject {
     let yapperLock: YapYapperLock
     /// Keeps it the same on the paired Macs.
     let yapperSync: YapperAutoSync
-    /// Chats with devices nearby. Nil unless Yap was started to rehearse them.
-    private(set) lazy var mesh = YapMeshService.rehearsal(store: store, lock: yapperLock, yapper: yapper, ghost: ghost)
+    /// Chats with devices nearby. Opens nothing before somebody comes to the tab, or has left Nearby on.
+    private(set) lazy var chats = YapChatsModel(app: self)
     /// The meetings a title is being worked out for.
     @Published private(set) var namingMeetingIDs: Set<UUID> = []
     /// Meetings Yap has tried to name by itself since it was opened. Once each.

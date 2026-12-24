@@ -17,10 +17,12 @@ enum MenuBarIcon {
         case none, listening, muted
     }
 
-    static func image(for state: State, nearbyAmbient: NearbyAmbientBadge = .none) -> NSImage {
+    static func image(for state: State, nearbyAmbient: NearbyAmbientBadge = .none, hasUnread: Bool = false) -> NSImage {
         let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { _ in
             if let context = NSGraphicsContext.current?.cgContext {
                 draw(state, nearbyAmbient: nearbyAmbient, in: context)
+                // Something new in Chats: a dot, and never from whom or how much.
+                if hasUnread { context.fillEllipse(in: CGRect(x: 1, y: 1, width: 3.6, height: 3.6)) }
             }
             return true
         }
@@ -33,6 +35,7 @@ enum MenuBarIcon {
         case .muted:
             image.accessibilityDescription = "Yap — Muted from nearby Ambient"
         }
+        if hasUnread { image.accessibilityDescription = (image.accessibilityDescription ?? "Yap") + ", unread chats" }
         return image
     }
 

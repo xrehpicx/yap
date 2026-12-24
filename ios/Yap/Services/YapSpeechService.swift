@@ -1137,6 +1137,10 @@ final class YapSpeechService: NSObject, ObservableObject {
         var hasReportedSpeech = false
         /// Nothing more is recorded: a sound played from here on is not in the dictation.
         var onCaptureStopped: (@MainActor () -> Void)?
+        /// The recording itself, for a voice note: in memory, and before it is read.
+        var onRecorded: (@MainActor ([Float]) -> Void)?
+        /// Another dictation has the microphone now, and this recording is gone. Not told of `cancelDictation`.
+        var onTaken: (@MainActor () -> Void)?
         var onCountdown: (@MainActor (Int?) -> Void)?
         var autoStopAfterSilence: TimeInterval?
         var giveUpIfSilentFor: TimeInterval?
@@ -2564,12 +2568,16 @@ final class YapSpeechService: NSObject, ObservableObject {
         onFinishing: (@MainActor () -> Void)? = nil,
         onSpeechHeard: (@MainActor () -> Void)? = nil,
         onCaptureStopped: (@MainActor () -> Void)? = nil,
+        onRecorded: (@MainActor ([Float]) -> Void)? = nil,
+        onTaken: (@MainActor () -> Void)? = nil,
         onCountdown: (@MainActor (Int?) -> Void)? = nil,
         onPartial: @escaping @MainActor (String, Double) -> Void,
         onComplete: @escaping @MainActor (String, YapSpeechEngine, TimeInterval) -> Void,
         onError: @escaping @MainActor (String) -> Void
     ) {
+        let taken = active?.onTaken
         discardActiveDictation()
+        taken?()
 
         let dictation = ActiveDictation(
             engine: preferredEngine,
@@ -2580,6 +2588,8 @@ final class YapSpeechService: NSObject, ObservableObject {
             onFinishing: onFinishing,
             onSpeechHeard: onSpeechHeard,
             onCaptureStopped: onCaptureStopped,
+            onRecorded: onRecorded,
+            onTaken: onTaken,
             onCountdown: onCountdown,
             autoStopAfterSilence: autoStopAfterSilence,
             giveUpIfSilentFor: giveUpIfSilentFor,
@@ -2763,6 +2773,7 @@ final class YapSpeechService: NSObject, ObservableObject {
                 pausedTotal: dictation.pausedTotal,
                 pausedAt: dictation.pausedAt
             )
+            dictation.onRecorded?(Self.simulatorSamples(since: dictation.startedAt))
             // The Simulator has no microphone: a quiet stand-in goes to the Mac instead.
             offerToPairedMac(id: id, samples: Self.simulatorSamples(since: dictation.startedAt)) {
                 OnDeviceReading(text: dictation.simulatedRaw ?? dictation.latestText, engine: dictation.engine)
@@ -2794,6 +2805,7 @@ final class YapSpeechService: NSObject, ObservableObject {
         let mode = box.currentMode
         let samples = box.end()
         dictation.onCaptureStopped?()
+        dictation.onRecorded?(samples)
         // What was recorded is what is in the buffer: nothing is added to it while the
         // dictation is paused, and the reading that follows takes no part in it.
         active?.recordedSeconds = YapDictationDuration.recorded(
@@ -3082,6 +3094,18 @@ final class YapSpeechService: NSObject, ObservableObject {
     /// settles it; one that fails, cannot be loaded or runs out of time hands on to the
     /// next (`YapTranscriptionChain`), so a model that is not there yet can never turn a
     /// dictation into "nothing heard".
+    /// A voice note that somebody sent, read on this iPhone and nowhere else. Nil when nothing was made out.
+    func readNote(_ samples: [Float], preferred: YapSpeechEngine) async -> (text: String, engine: YapSpeechEngine)? {
+        guard samples.count >= 1_600 else { return nil }
+        if canUseParakeet(preferred) {
+            let read = await transcribeWithParakeet(samples, liveTranscript: "", allowsSystem: true)
+            return read.text.isEmpty ? nil : (read.text, read.engine)
+        }
+        guard await Self.requestSpeechAuthorization() else { return nil }
+        let text = await transcribeBufferWithSystem(samples, isIsland: false)
+        return text.isEmpty ? nil : (text, .appleOnDevice)
+    }
+
     private func transcribeWithParakeet(
         _ samples: [Float],
         liveTranscript: String,
