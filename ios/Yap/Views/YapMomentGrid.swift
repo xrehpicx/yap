@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import UIKit
 import YapCore
@@ -253,29 +254,97 @@ private struct YapMomentGridCell: View {
     }
 }
 
-/// The whole picture, while a cell of the grid is held.
+/// The whole picture, while a cell of the grid is held. It is in a window of its own, which outlives
+/// the grid: when Privacy Lock comes on it goes black by itself, and stays so.
 private struct YapMomentPreview: View {
     let moment: YapVisualMoment
     @State private var picture: YapDecodedPicture?
+    @State private var isPrivacyLocked: Bool
+
+    private var visual: YapVisualCaptureService { .shared }
 
     init(moment: YapVisualMoment) {
         self.moment = moment
+        let isPrivacyLocked = YapVisualCaptureService.shared.isLockedNow()
+        _isPrivacyLocked = State(initialValue: isPrivacyLocked)
+        guard !isPrivacyLocked else { return }
         let sizes = [YapVisualImageProcessor.maxLongEdge] + YapThumbnailBucket.sizes.reversed()
         _picture = State(initialValue: sizes.lazy.compactMap { YapDecodedPicture.ready(for: moment, maxPixel: $0) }.first)
     }
 
     var body: some View {
         ZStack {
-            if let picture, picture.shows(moment) {
-                Image(uiImage: picture.image).resizable().scaledToFit()
+            if isPrivacyLocked {
+                Color.black
+                    .frame(minWidth: 240, minHeight: 240)
+                    .overlay {
+                        Image(systemName: "lock.fill").font(.system(size: 28, weight: .semibold)).foregroundStyle(.white)
+                    }
+                    .accessibilityElement()
+                    .accessibilityLabel("Hidden by Privacy Lock")
+            } else if let picture, picture.shows(moment) {
+                YapMomentPreviewPicture(image: picture.image)
             } else {
                 YapLockedMomentFace(moment: moment, glyph: 28).frame(width: 240, height: 240)
             }
         }
+        .onReceive(visual.$isPrivacyLocked) { if $0 { hide() } }
         .task {
             let loaded = await YapDecodedPicture.load(for: moment, maxPixel: YapVisualImageProcessor.maxLongEdge)
-            if !Task.isCancelled, let loaded { picture = loaded }
+            guard !visual.isLockedNow() else { return hide() }
+            if !Task.isCancelled, !isPrivacyLocked, let loaded { picture = loaded }
         }
+    }
+
+    private func hide() {
+        isPrivacyLocked = true
+        picture = nil
+    }
+}
+
+/// The picture of the preview. The lock takes the grid away as well, and UIKit puts the preview away in
+/// the same update: SwiftUI does not get to draw it again, and it would shrink with the photo in it. So
+/// it blackens itself, there and then.
+private struct YapMomentPreviewPicture: UIViewRepresentable {
+    let image: UIImage
+
+    func makeUIView(context: Context) -> YapMomentPreviewView { YapMomentPreviewView() }
+
+    func updateUIView(_ view: YapMomentPreviewView, context: Context) { view.show(image) }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: YapMomentPreviewView, context: Context) -> CGSize? {
+        let room = proposal.replacingUnspecifiedDimensions(by: image.size)
+        guard image.size.width > 0, image.size.height > 0 else { return .zero }
+        let scale = min(room.width / image.size.width, room.height / image.size.height)
+        guard scale.isFinite else { return image.size }
+        return CGSize(width: image.size.width * scale, height: image.size.height * scale)
+    }
+}
+
+private final class YapMomentPreviewView: UIImageView {
+    private var lock: AnyCancellable?
+
+    init() {
+        super.init(frame: .zero)
+        contentMode = .scaleAspectFit
+        backgroundColor = .black
+        lock = YapVisualCaptureService.shared.$isPrivacyLocked.filter { $0 }.sink { [weak self] _ in
+            guard let self else { return }
+            self.image = nil
+            // On the screen before anything is moved, whatever else this update has in it.
+            self.layer.contents = nil
+            CATransaction.flush()
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not used")
+    }
+
+    func show(_ image: UIImage) {
+        guard !YapVisualCaptureService.shared.isLockedNow() else { return self.image = nil }
+        if self.image !== image { self.image = image }
     }
 }
 

@@ -329,6 +329,64 @@ final class YapMediaViewerTests: XCTestCase {
         XCTAssertEqual(YapPendingMomentDeletion.label(count: 3), "3 Deleted")
     }
 
+    /// The photos are on the disk until Undo is over, which is where Catch-Up reads them.
+    func testCatchUpHasNothingOfAPhotoWhileItsDeletionCanBeUndone() async {
+        let kept = YapVisualMoment(capturedAt: noon.addingTimeInterval(-60), kind: .slide, ocrText: "Roadmap\nPhase one", calendar: utc)
+        let deleted = YapVisualMoment(
+            capturedAt: noon.addingTimeInterval(-90), kind: .whiteboard, caption: "Not for sharing", ocrText: "NORTHWIND offer", calendar: utc
+        )
+        let ledger = YapPendingDeletionLedger(), now = noon
+        let engine = YapQuickRecapEngine(visualMomentSource: { ledger.visible { [kept, deleted] } })
+        func everything() async -> String {
+            let written = await engine.summarizeAsync(turns: [], window: .fiveMinutes, now: now)
+            return [
+                engine.summarize(turns: [], window: .fiveMinutes, now: now),
+                engine.summarizeExtractive(turns: [], window: .fiveMinutes, now: now), written
+            ].map(\.shareableText).joined(separator: "\n")
+        }
+        let before = await everything()
+        XCTAssertTrue(before.contains("NORTHWIND") && before.contains("Not for sharing"), before)
+
+        // The summary from a moment ago, with it in, is not what is shown now.
+        ledger.note(YapPendingMomentDeletion(ids: [deleted.id], deadline: noon))
+        let during = await everything()
+        XCTAssertTrue(during.contains("Roadmap"), during)
+        for word in ["NORTHWIND", "Not for sharing"] { XCTAssertFalse(during.contains(word), during) }
+
+        ledger.note(nil)
+        let after = await everything()
+        XCTAssertEqual(after, before, "Undo brings it back")
+    }
+
+    /// Deleted for good, or just deleted, while the photos are being read.
+    func testAPhotoDoesNotSlipIntoCatchUpAsItsDeletionBeginsOrEnds() {
+        let photo = moment(0), other = moment(1)
+        let pending = YapPendingMomentDeletion(ids: [photo.id], deadline: noon)
+        let ledger = YapPendingDeletionLedger()
+        for (before, during) in [(pending, nil), (nil, pending)] as [(YapPendingMomentDeletion?, YapPendingMomentDeletion?)] {
+            ledger.note(before)
+            let seen = ledger.visible {
+                ledger.note(during)
+                return [photo, other]
+            }
+            XCTAssertEqual(seen.map(\.id), [other.id])
+        }
+    }
+
+    // MARK: - Where It Was Taken
+
+    func testAMeetingsNameIsNotSaidOverAMomentBehindItsLock() {
+        for title in ["Acme acquisition", "", nil] as [String?] {
+            for isInMeeting in [true, false] {
+                XCTAssertEqual(YapMomentPlace.label(isInMeeting: isInMeeting, meetingTitle: title, isOpen: false), "Locked")
+            }
+        }
+        XCTAssertEqual(YapMomentPlace.label(isInMeeting: true, meetingTitle: "Acme acquisition", isOpen: true), "Acme acquisition")
+        XCTAssertEqual(YapMomentPlace.label(isInMeeting: true, meetingTitle: "", isOpen: true), "Meeting")
+        XCTAssertEqual(YapMomentPlace.label(isInMeeting: true, meetingTitle: nil, isOpen: true), "Meeting")
+        XCTAssertEqual(YapMomentPlace.label(isInMeeting: false, meetingTitle: nil, isOpen: true), "Ambient")
+    }
+
     /// Yap is ended with Undo still up: the photo is there, and goes nowhere until the user says so.
     func testAPhotoWhoseUndoWasCutShortIsKeptAndHeld() {
         let photo = moment(0)
@@ -513,6 +571,66 @@ final class YapMediaViewerTests: XCTestCase {
             .contains("!visual.isLockedNow()"))
     }
 
+    /// Whoever asks for a photo, the loader asks the saved settings: before it hands one out of memory,
+    /// before it reads one, and again before it shows or keeps what it decoded.
+    func testNoDecodedPhotoIsHandedOutUnderPrivacyLock() throws {
+        let service = try code("Yap/Services/YapVisualCaptureService.swift")
+        let loader = try block(service, "final class YapVisualImageLoader: @unchecked Sendable {")
+        assertInOrder(
+            ["guard store.isPrivacyLockConfirmedOff() else {", "forgetAll()", "return nil", "return found"],
+            in: try block(loader, "private func allowed(_ found: UIImage?, _ store: YapSharedStore) -> UIImage? {")
+        )
+        XCTAssertEqual(loader.components(separatedBy: ".object(forKey:").count - 1, 1, "there is one way into the caches")
+        XCTAssertEqual(loader.components(separatedBy: "allowed(cached(").count - 1, 1)
+        XCTAssertTrue(loader.contains("return allowed(sizes.lazy.compactMap"))
+        assertInOrder([
+            "memoryImage(filename: filename, maxPixel: maxPixel, look: look, store: store)",
+            "guard isWanted(), store.isPrivacyLockConfirmedOff(), let data = store.visualMomentImageData(filename: filename)",
+            "guard let decoded, store.isPrivacyLockConfirmedOff(), forgetCount(filename).purge == purge else { return nil }",
+            ".setObject(decoded"
+        ], in: loader)
+
+        // And whoever shows one asks before it does.
+        let pager = try code("Yap/Views/YapMediaPager.swift")
+        assertInOrder(["!model.visual.isLockedNow() {", "canvas.showPlaceholder("], in: pager)
+        assertInOrder(["await model.picture(of: moment)", "guard !model.visual.isLockedNow() else {", "canvas.show(loaded.original"], in: pager)
+        assertInOrder(
+            ["!visual.isLockedNow()", "image = nil", "return", "anyMemoryImage("],
+            in: try block(try code("Yap/Views/YapMediaViewerController.swift"), "fileprivate func fill() {")
+        )
+        let preview = try block(try code("Yap/Views/YapMomentGrid.swift"), "private struct YapMomentPreview: View {")
+        assertInOrder([
+            "YapVisualCaptureService.shared.isLockedNow()", "guard !isPrivacyLocked else { return }", "YapDecodedPicture.ready(",
+            "if isPrivacyLocked {", "Color.black", "} else if let picture", "YapMomentPreviewPicture(image: picture.image)",
+            ".onReceive(visual.$isPrivacyLocked) { if $0 { hide() } }",
+            "YapDecodedPicture.load(", "guard !visual.isLockedNow() else { return hide() }", "picture = loaded"
+        ], in: preview)
+        // UIKit puts the preview away as the grid goes: the photo is off the screen before that begins.
+        let blackens = try block(try code("Yap/Views/YapMomentGrid.swift"), "private final class YapMomentPreviewView: UIImageView {")
+        assertInOrder(["$isPrivacyLocked.filter { $0 }.sink", "self.image = nil", "CATransaction.flush()", "isLockedNow()"], in: blackens)
+        // Face ID opens nothing under it either, however long the prompt was up.
+        let opens = try block(service, "func openLocked(_ moment: YapVisualMoment, reason: String = \"Open this locked moment.\") async -> Bool {")
+        assertInOrder(
+            ["guard !isLockedNow() else { return false }", "YapMomentAuthenticator.authenticate(reason)", "guard !isLockedNow(),", "access.grant("],
+            in: opens
+        )
+    }
+
+    func testAClipIsSilentAgainAfterPrivacyLockAndNothingIsLeftOfOneThatWasRefused() throws {
+        let clip = try code("Yap/Services/YapClipPlayback.swift")
+        assertInOrder(["wantsSound = false", "evict()"], in: try block(clip, "func letGoForPrivacyLock() {"))
+        assertInOrder(
+            ["guard let copy, !Task.isCancelled, ticket == generation, !isPrivacyLocked() else {", "copy?.remove()", "evict()", "return", "staged = copy"],
+            in: try block(clip, "func load(_ moment: YapVisualMoment, store: YapSharedStore, access: YapMomentAccess, look recipe: YapLookRecipe?) async {")
+        )
+    }
+
+    func testWhatOnePhotoPlaysStopsAsThePageTurns() throws {
+        let card = try block(try code("Yap/Views/YapMomentViewer.swift"), "struct YapSaidAroundCard: View {")
+        assertInOrder(["playback.stop()", "playing = nil"], in: try block(card, ".onChange(of: momentID) { _, _ in"))
+        XCTAssertTrue(try code("Yap/Views/YapMomentInspector.swift").contains("YapSaidAroundCard(momentID: moment.id,"))
+    }
+
     func testTheLockTakesDownWhatIsOverThePageBeforeThePage() throws {
         let viewer = try code("Yap/Views/YapMediaViewerController.swift")
         let locks = try block(viewer, "func privacyLockChanged(isLocked: Bool) {")
@@ -521,7 +639,7 @@ final class YapMediaViewerTests: XCTestCase {
             in: locks
         )
         let model = try code("Yap/Services/YapMediaViewerModel.swift")
-        assertInOrder(["clip.evict()", "evict()", "visual.closeLockedMoments()"], in: try block(model, "func letGoForPrivacyLock() {"))
+        assertInOrder(["clip.letGoForPrivacyLock()", "evict()", "visual.closeLockedMoments()"], in: try block(model, "func letGoForPrivacyLock() {"))
         XCTAssertTrue(model.contains("excludedActivityTypes = [.saveToCameraRoll]"))
         assertInOrder(
             ["dismiss(animated: false)", "dropCopies()"], in: try block(model, "func dismiss() {")
@@ -549,6 +667,10 @@ final class YapMediaViewerTests: XCTestCase {
             ["!remove($0)", "pendingDeletion = nil", "failedDeletions += 1"], in: try block(service, "func commitDeletion() -> Bool {")
         )
         assertInOrder(["UIApplication.didEnterBackgroundNotification", "self.commitDeletion()"], in: service)
+        // Catch-Up reads the disk, and goes by the same.
+        XCTAssertTrue(service.contains("didSet { Self.deletions.note(pendingDeletion) }"))
+        XCTAssertTrue(try code("Yap/Services/YapDictationBridge.swift")
+            .contains("visualMomentSource: { YapVisualCaptureService.deletions.visible { YapSharedStore.shared.loadVisualMoments() } }"))
         XCTAssertTrue(service.contains("YapPendingMomentDeletion.visible(store.loadVisualMoments().reversed(), pending: pendingDeletion)"))
     }
 

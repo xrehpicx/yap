@@ -207,10 +207,10 @@ final class YapMediaZoomSourceView: UIImageView {
         return convert(bounds, to: window).intersects(window.bounds)
     }
 
-    /// Nothing of a moment behind a lock.
+    /// Nothing of a moment behind a lock, nor under Privacy Lock as it is saved now.
     fileprivate func fill() {
         let visual = YapVisualCaptureService.shared
-        guard !visual.isPrivacyLocked, let moment = visual.moment(id), !moment.isLocked else {
+        guard !visual.isPrivacyLocked, !visual.isLockedNow(), let moment = visual.moment(id), !moment.isLocked else {
             image = nil
             return
         }

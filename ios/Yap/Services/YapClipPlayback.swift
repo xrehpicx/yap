@@ -43,6 +43,8 @@ final class YapClipPlayback: ObservableObject {
     @Published private(set) var duration: Double = 0
     /// The moment whose clip is loaded, or is on its way.
     @Published private(set) var momentID: UUID?
+    /// The one that was asked for last and could not be loaded.
+    @Published private(set) var refusedID: UUID?
 
     /// Set by whoever shows it. Without either, nothing is ever heard.
     var isMicrophoneInUse: () -> Bool = { true }
@@ -59,7 +61,7 @@ final class YapClipPlayback: ObservableObject {
     private var staged: YapStagedMoment?
     private var transcript: YapMomentTranscript?
     private var hasAudio = false
-    /// For as long as the viewer is up, and no longer.
+    /// For as long as the viewer is up, and no longer than until Privacy Lock comes on.
     private var wantsSound = false
     private var look: AVVideoComposition?
     private var isPeeking = false
@@ -137,7 +139,9 @@ final class YapClipPlayback: ObservableObject {
         // Turned away from, or locked, meanwhile: the copy goes as it is let go of here.
         guard let copy, !Task.isCancelled, ticket == generation, !isPrivacyLocked() else {
             copy?.remove()
-            if ticket == generation { pause() }
+            guard ticket == generation else { return }
+            evict()
+            if !Task.isCancelled { refusedID = moment.id }
             return
         }
         staged = copy
@@ -215,7 +219,15 @@ final class YapClipPlayback: ObservableObject {
         if hasEnded { hasEnded = false }
         if activeLineID != nil { activeLineID = nil }
         if momentID != nil { momentID = nil }
+        if refusedID != nil { refusedID = nil }
         sound = .none
+    }
+
+    /// Privacy Lock came on: and the next clip begins without its sound again, though the viewer stays
+    /// up.
+    func letGoForPrivacyLock() {
+        wantsSound = false
+        evict()
     }
 
     // MARK: Transport

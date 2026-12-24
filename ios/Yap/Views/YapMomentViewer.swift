@@ -499,6 +499,7 @@ struct YapDrawerCard<Content: View>: View {
 /// goes to it. For a photo the line closest to it is lit, and a tap plays the meeting from there
 /// or shows it in its timeline.
 struct YapSaidAroundCard: View {
+    let momentID: UUID
     let transcript: YapMomentTranscript
     /// Plays the clip, when this is one.
     let clip: YapClipPlayback?
@@ -521,6 +522,11 @@ struct YapSaidAroundCard: View {
             // Set up as a meeting's own page sets it up: it never takes the microphone.
             playback.isMicrophoneInUse = { YapVisualCaptureService.shared.isMicrophoneInUse }
             playback.deactivateAudioSession = { [speech = model.speechService] in speech.releaseAudioSession($0) }
+        }
+        // The sheet stays open while the pages turn: what one was playing does not go on over the next.
+        .onChange(of: momentID) { _, _ in
+            playback.stop()
+            playing = nil
         }
         .onDisappear { playback.stop() }
         .accessibilityElement(children: .contain)

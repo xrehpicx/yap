@@ -247,7 +247,7 @@ final class YapMediaViewerModel: ObservableObject {
     /// Everything of it that is here goes. The controller has put away what is over it by then, and
     /// takes the pages down after.
     func letGoForPrivacyLock() {
-        clip.evict()
+        clip.letGoForPrivacyLock()
         if captioningID != nil { visual.finishVoiceCaption() }
         evict()
         isChromeVisible = true
@@ -300,7 +300,7 @@ final class YapMediaViewerModel: ObservableObject {
             self.host?.pagesChanged()
             guard moment.isVideo else { return }
             await self.clip.load(moment, store: self.visual.store, access: self.access, look: self.drawnLook(moment))
-            guard !Task.isCancelled, self.currentID == id else { return }
+            guard !Task.isCancelled, self.currentID == id, self.clip.momentID == id else { return }
             self.clip.follow(self.transcript)
         }
     }
@@ -341,7 +341,7 @@ final class YapMediaViewerModel: ObservableObject {
 
     /// A page's picture as it was taken, and in its look when it is shown in one. `nil` under a lock.
     func picture(of moment: YapVisualMoment) async -> (original: UIImage, graded: UIImage?)? {
-        guard isOpen(moment.id) else { return nil }
+        guard isOpen(moment.id), !visual.isLockedNow() else { return nil }
         let loaded: UIImage?
         if moment.isLocked {
             // Not through the loader, which keeps what it has decoded.
@@ -380,12 +380,14 @@ final class YapMediaViewerModel: ObservableObject {
         return formatter
     }()
 
-    /// The meeting it was taken in, or Ambient.
+    /// The meeting it was taken in, or Ambient. Of one behind its lock only that it is locked.
     var place: String {
-        guard let id = moment?.meetingId else { return "Ambient" }
+        guard isOpen, let id = moment?.meetingId else {
+            return YapMomentPlace.label(isInMeeting: false, meetingTitle: nil, isOpen: isOpen)
+        }
         let meetings = app.meetings.hidingGeneratedTitles(app.settings.privacyLockEnabled)
         let title = (meetings.first { $0.id == id } ?? app.activeMeeting.flatMap { $0.id == id ? $0 : nil })?.title
-        return title.map { $0.isEmpty ? "Meeting" : $0 } ?? "Meeting"
+        return YapMomentPlace.label(isInMeeting: true, meetingTitle: title, isOpen: isOpen)
     }
 
     /// The line over the picture.

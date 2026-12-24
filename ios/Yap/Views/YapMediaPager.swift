@@ -215,15 +215,19 @@ final class YapMediaPageController: UIViewController {
         if moment.isVideo, let video = moment.video {
             canvas.setClipSize(CGSize(width: video.pixelWidth, height: video.pixelHeight))
         }
-        if isAnother, !moment.isLocked {
+        // By the settings as they are saved now: the model may not have heard of the lock yet.
+        if isAnother, !moment.isLocked, !model.visual.isLockedNow() {
             canvas.showPlaceholder(YapVisualImageLoader.shared.anyMemoryImage(filename: moment.imageFilename, look: look))
         }
         describe(moment)
         loading?.cancel()
         loading = Task { [weak self] in
-            guard let model = self?.model, let loaded = await model.picture(of: moment) else { return }
-            // Asked again: a lock may have come on, or the page gone, while it was being read.
-            guard !Task.isCancelled, let self, self.shown == next, model.isOpen(self.id), !model.visual.isLockedNow() else { return }
+            guard let model = self?.model else { return }
+            let loaded = await model.picture(of: moment)
+            // Asked again: a lock may have come on, or the page gone, while it was being read. One the
+            // viewer has not heard of takes its pages down here.
+            guard !model.visual.isLockedNow() else { return model.visual.refreshPrivacyLock() }
+            guard let loaded, !Task.isCancelled, let self, self.shown == next, model.isOpen(self.id) else { return }
             self.original = loaded.original
             self.canvas.show(loaded.original, graded: loaded.graded)
             self.settleCurrent()

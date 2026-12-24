@@ -229,7 +229,7 @@ struct YapViewerBottomBar: View {
     private var transport: some View {
         if let video = model.moment?.video, model.isOpen {
             YapClipTransportBar(
-                clip: clip, video: video, isLoaded: clip.momentID == model.currentID,
+                clip: clip, video: video, isLoaded: clip.momentID == model.currentID, isRefused: clip.refusedID == model.currentID,
                 markers: model.transcript?.markers.map(\.position) ?? [], onScrub: onScrub
             )
         }
@@ -452,12 +452,14 @@ private struct YapClipTransportBar: View {
     let video: YapVisualVideo
     /// Not in the moment after the page was turned: it shows by then what it is about to be.
     let isLoaded: Bool
+    /// It could not be loaded: it is not about to play either.
+    let isRefused: Bool
     @Environment(\.verticalSizeClass) private var height
     let markers: [Double]
     let onScrub: (YapClipScrub?) -> Void
 
     var body: some View {
-        let isPlaying = isLoaded ? clip.isPlaying : UIAccessibility.isVideoAutoplayEnabled
+        let isPlaying = isLoaded ? clip.isPlaying : !isRefused && UIAccessibility.isVideoAutoplayEnabled
         HStack(spacing: 2) {
             Button(action: clip.toggle) {
                 Image(systemName: isPlaying ? "pause.fill" : "play.fill")

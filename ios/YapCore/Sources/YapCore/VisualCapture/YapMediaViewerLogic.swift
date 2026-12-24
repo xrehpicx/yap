@@ -277,6 +277,25 @@ public extension YapMomentTranscript {
     }
 }
 
+// MARK: - Where It Was Taken
+
+/// The line under the time at the top of the viewer.
+public enum YapMomentPlace {
+    public static let ambient = "Ambient"
+    public static let meeting = "Meeting"
+    /// All there is to say of one behind its lock: a meeting's name says what it was about.
+    public static let locked = "Locked"
+
+    /// - Parameters:
+    ///   - meetingTitle: as it may be shown now. `nil` when there is none, or no such meeting.
+    ///   - isOpen: the moment is not locked, or Face ID has opened it.
+    public static func label(isInMeeting: Bool, meetingTitle: String?, isOpen: Bool) -> String {
+        guard isOpen else { return locked }
+        guard isInMeeting else { return ambient }
+        return meetingTitle.flatMap { $0.isEmpty ? nil : $0 } ?? meeting
+    }
+}
+
 // MARK: - Grid
 
 /// The three sizes a photo is decoded at to be shown small. Each place asks for the one that has
@@ -334,5 +353,26 @@ public struct YapPendingMomentDeletion: Equatable, Sendable {
     /// `Deleted`, or `3 Deleted`.
     public static func label(count: Int) -> String {
         count > 1 ? "\(count) Deleted" : "Deleted"
+    }
+}
+
+/// The deletion that can still be undone, for whoever reads the photos off the disk, where they are
+/// until then, and on whatever thread: Quick Catch-Up.
+public final class YapPendingDeletionLedger: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending: YapPendingMomentDeletion?
+
+    public init() {}
+
+    public func note(_ pending: YapPendingMomentDeletion?) {
+        lock.withLock { self.pending = pending }
+    }
+
+    /// What `load` reads, without the ones that are being deleted. Asked before and after: they may
+    /// be deleted for good, and be pending no longer, right after they were read.
+    public func visible(_ load: () -> [YapVisualMoment]) -> [YapVisualMoment] {
+        let before = lock.withLock { pending }
+        let loaded = YapPendingMomentDeletion.visible(load(), pending: before)
+        return YapPendingMomentDeletion.visible(loaded, pending: lock.withLock { pending })
     }
 }

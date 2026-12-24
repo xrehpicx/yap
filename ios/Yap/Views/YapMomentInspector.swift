@@ -81,7 +81,7 @@ struct YapMomentInspector: View {
             // Not there at all when nothing was said. What was said about the photo is the caption,
             // under it, and never in it.
             if let transcript = model.transcript {
-                YapSaidAroundCard(transcript: transcript, clip: moment.isVideo ? clip : nil) { _ in
+                YapSaidAroundCard(momentID: moment.id, transcript: transcript, clip: moment.isVideo ? clip : nil) { _ in
                     model.jump(toMeeting: transcript.meetingId)
                 }
                 .id(Self.said)
