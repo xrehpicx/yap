@@ -52,6 +52,12 @@ enum YapMeetingsRoute: Hashable {
     }
 }
 
+/// A row of the Ambient timeline, by the day it is on and its id there.
+struct YapLinkedMoment: Equatable {
+    var day: String
+    var itemID: String
+}
+
 /// A page of Settings that can be opened from outside it: by a link
 /// (`yap://settings/keyboard`), or by a button on another tab.
 enum YapSettingsRoute: String, Hashable, CaseIterable {
@@ -324,6 +330,10 @@ final class YapAppModel: ObservableObject {
     @Published var widgetDestination: YapWidgetLink.Destination? = nil
     /// The place on the tape a line of an answer leads to, until the page that shows it has taken it.
     @Published var tapeDestination: YapTapeCitation? = nil
+    /// The place in a meeting a link asked for, until that meeting's page has taken it.
+    @Published var linkedPlace: YapSpotlightLink.Destination? = nil
+    /// The row of the Ambient timeline a link asked for, until the tab has taken it.
+    @Published var linkedMoment: YapLinkedMoment? = nil
 
     // Search
     /// The search of everything is up.
@@ -674,8 +684,11 @@ final class YapAppModel: ObservableObject {
             return "\(settings.macCompanionHost):\(settings.macCompanionPort)"
         }
         sync.onDataMerged = { [weak self] in
-            self?.reloadFromStore()
-            self?.people.reload()
+            guard let self else { return }
+            self.reloadFromStore()
+            self.people.reload()
+            // Sync History may be open.
+            if !self.settings.privacyLockEnabled { self.people.reloadSyncs(quietly: true) }
         }
         people.speech = speechService
         people.isMicrophoneInUse = { YapVisualCaptureService.shared.isMicrophoneInUse }
@@ -749,6 +762,8 @@ final class YapAppModel: ObservableObject {
         YapShelfTaggerService.shared.attach(to: self)
         YapAskTheTapeService.shared.attach(to: self)
         YapHeadphoneMotionService.shared.attach(to: self)
+        // After the library, whose meetings it goes by.
+        YapSpotlightService.shared.attach(to: self)
         setupWidgetReloads()
         setupResourceMonitor()
 
@@ -1272,6 +1287,7 @@ final class YapAppModel: ObservableObject {
     // place in Yap (`YapWidgetLink.destination(for:)`). And `yap://notes`, the wall of notes.
     // `yap://id/…`, the same card as `https://yap.raj.how/id#…`, and a `.yapper` file are somebody's
     // Yapper ID (`openYapperID`).
+    // From Spotlight: `yap://meeting/<uuid>?t=<seconds>`, and `yap://moment/<uuid>`.
 
     func handleIncomingURL(_ url: URL) {
         if openYapperID(url) { return }
@@ -1338,10 +1354,17 @@ final class YapAppModel: ObservableObject {
             // From Yap Keyboard (`?source=keyboard`), which may not use the camera itself.
             YapLipReadingService.shared.open(in: self, link: YapLipReadLink.request(from: url))
         case "meeting", "meetings":
+            // `yap://meeting/<uuid>`: that meeting, and with `?t=` the place in it.
+            if let place = YapSpotlightLink.destination(for: url) {
+                open(place)
+                break
+            }
             // The Meetings tab, on its list. `yap://meeting/live` opens the workspace of
             // the meeting being recorded, when there is one.
             let page = url.pathComponents.first(where: { $0 != "/" })?.lowercased()
             showMeetingsTab(.meetings, route: page == "live" && activeMeeting != nil ? .live : nil)
+        case "moment":
+            openMoment(YapSpotlightLink.momentID(for: url))
         case "notes":
             openNotes()
         case "vibes", "history", "ambient", "compute":
@@ -1479,6 +1502,47 @@ final class YapAppModel: ObservableObject {
         }
         // The Ambient tab by itself has nothing more to show.
         widgetDestination = destination == .ambient ? nil : destination
+    }
+
+    /// Goes to a meeting recorded on this iPhone, and with `seconds` has its playhead put there.
+    /// Nothing starts to play. The place is left in `linkedPlace` for the meeting's page, which
+    /// may not have been drawn yet. Under Privacy Lock no meeting's page is opened, the one being
+    /// recorded included: the page has its title and its cover. The link leads to the list.
+    func open(_ place: YapSpotlightLink.Destination) {
+        isShowingCatchUpSheet = false
+        guard !isPrivacyLockOnOrUnknown else {
+            linkedPlace = nil
+            showMeetingsTab(.meetings)
+            return
+        }
+        guard activeMeeting?.id != place.meetingID else {
+            linkedPlace = nil
+            showMeetingsTab(.meetings, route: .live)
+            return
+        }
+        linkedPlace = place.seconds == nil ? nil : place
+        showMeetingsTab(.meetings, route: .meeting(YapMeetingLibrary.localID(place.meetingID)))
+    }
+
+    /// Goes to a mark, a photo or something Ambient Listening heard. One that is not here, or not any
+    /// more, leads to the Ambient tab, and so does every one under Privacy Lock.
+    private func openMoment(_ id: UUID?) {
+        isShowingCatchUpSheet = false
+        linkedMoment = nil
+        let place = isPrivacyLockOnOrUnknown ? nil : id.flatMap {
+            YapSpotlightMomentPlace(of: $0, bookmarks: bookmarks, meetings: Set(meetings.map(\.id)), timeline: library.ambient)
+        }
+        switch place {
+        case .meeting(let destination):
+            open(destination)
+        case .photo(let id):
+            open(.visualNotes(id: id))
+        case .ambient(let day, let itemID):
+            showAmbientTab()
+            linkedMoment = YapLinkedMoment(day: day, itemID: itemID)
+        case nil:
+            showAmbientTab()
+        }
     }
 
     /// - Parameter macID: asked for on a paired Mac's card: that Mac's Catch-Up, whatever
@@ -5296,6 +5360,12 @@ final class YapAppModel: ObservableObject {
 
     // MARK: - Privacy Lock
 
+    /// On here, on by what is saved, or no telling. For what comes from outside Yap, which may
+    /// arrive before a lock that was saved elsewhere is taken over here.
+    var isPrivacyLockOnOrUnknown: Bool {
+        settings.privacyLockEnabled || store.loadPrivacyLockEnabled() || store.isPrivacyLockOnOrUnknown
+    }
+
     /// The one way Privacy Lock is switched. Turning it on takes effect at once: a summary
     /// being read aloud stops, summaries still being worked out are dropped, and Live
     /// Activities are redrawn without what was said.
@@ -5358,6 +5428,12 @@ final class YapAppModel: ObservableObject {
             cancelKeyboardNoteDictation()
         }
         notes.setPrivacyLocked(settings.privacyLockEnabled)
+        // Spotlight has a copy of its own, and shows it without asking Yap.
+        YapSpotlightService.shared.setPrivacyLocked(settings.privacyLockEnabled)
+        if settings.privacyLockEnabled {
+            linkedPlace = nil
+            linkedMoment = nil
+        }
         // What the people around sounded like goes too.
         if settings.privacyLockEnabled {
             forgetAmbientVoices()
@@ -5435,6 +5511,11 @@ final class YapAppModel: ObservableObject {
         // The store saved Privacy Lock as on, although it is off here: the saved copies did not
         // agree, and nobody turned it off. Then it is on here as well.
         if !wasUnlocked, !settings.privacyLockEnabled, store.loadSettings().privacyLockEnabled { adoptStoredSettings() }
+        // They go by what is saved, and may have been asked before this was.
+        if wasUnlocked, !settings.privacyLockEnabled {
+            people.reload()
+            people.reloadSyncs(quietly: true)
+        }
     }
 
     // MARK: - Yap Keyboard Preferences

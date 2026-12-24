@@ -160,6 +160,13 @@ struct AmbientTabView: View {
                         model.widgetDestination = nil
                         open(photo: id, scroller: scroller)
                     }
+                    // `yap://moment/<uuid>`, for something that was heard. As with a photo, it may
+                    // have been asked for before this tab was drawn.
+                    .task(id: model.linkedMoment) {
+                        guard let moment = model.linkedMoment else { return }
+                        model.linkedMoment = nil
+                        if !model.isPrivacyLockOnOrUnknown { show(day: moment.day, itemID: moment.itemID, scroller: scroller) }
+                    }
             }
             // A link that leads to another tab is not left behind the photo one opened.
             .onChange(of: model.selectedTab) { _, tab in
@@ -845,7 +852,22 @@ struct AmbientTabView: View {
     }
 
     /// Read again from the saved settings each time: Privacy Lock may have come on since the tap.
-    private var canShowFound: Bool { search.mayShow && !isPrivacyLocked }
+    private var canShowFound: Bool { search.mayShow && !model.isPrivacyLockOnOrUnknown }
+
+    /// Shows what a Spotlight moment link led to: its day, with the moment expanded and scrolled into view.
+    private func show(day: String, itemID: String, scroller: ScrollViewProxy) {
+        endSearch()
+        guard canShowFound else { return YapVisualCaptureService.shared.refreshPrivacyLock() }
+        filter = .all
+        select(day: day)
+        landedDay = day
+        expanded.insert(itemID)
+        revealing = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled, canShowFound else { return }
+            withAnimation { scroller.scrollTo(itemID, anchor: .top) }
+        }
+    }
 
     /// Shows what a search led to: its day, with the moment it is in open at that very line.
     private func show(_ reveal: YapAmbientReveal, scroller: ScrollViewProxy) {

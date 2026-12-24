@@ -147,6 +147,10 @@ final class YapSyncManager: ObservableObject {
     private var artworkUnreachableUntil: Date?
     /// Privacy Lock, once the app has said (`setPrivacyLocked`).
     private var isPrivacyLocked: Bool?
+    /// Goes up when Privacy Lock comes on: what a Mac was asked before that is not kept after it.
+    private var lockCount = 0
+    /// Goes up with every question for the text selected on a Mac: only the last one is kept.
+    private var selectionRequests = 0
 
     /// A backlog of log lines is sent in at most this many extra requests after a sync.
     private static let maxLogBacklogUploads = 4
@@ -1500,6 +1504,10 @@ final class YapSyncManager: ObservableObject {
     func setPrivacyLocked(_ isLocked: Bool) {
         let wasLocked = isPrivacyLocked == true
         isPrivacyLocked = isLocked
+        if isLocked { lockCount += 1 }
+        // What was said and selected goes with the lock. Once more as it goes off, should the
+        // first time not have worked.
+        if isLocked || wasLocked { _ = YapVoiceMagicStorage.clearAll(in: store) }
         sealArtwork(of: macVibes)
         guard wasLocked, !isLocked, let macVibes, state.isPaired else { return }
         Task { _ = await prefetchArtwork(for: macVibes, policy: .ifStale) }
@@ -2046,6 +2054,41 @@ extension YapSyncManager {
             probe.latencyMs = nil
         }
         computeProbes[macID] = probe
+    }
+
+    // MARK: Reach
+
+    /// Asks a paired Mac for the text selected on it, and leaves it where Yap Keyboard can read it,
+    /// for two minutes. Only for somebody who has just asked for it: nothing calls this by itself.
+    ///
+    /// Whatever comes of it, what an earlier one left is gone. Under Privacy Lock no Mac is asked,
+    /// and an answer that arrives after the lock came on is not kept, also when it is off again.
+    ///
+    /// - Parameter macID: the Primary Sync Mac when it is not given.
+    func fetchSelection(from macID: UUID? = nil) async throws -> YapReachSelectionOutcome {
+        selectionRequests += 1
+        let asked = selectionRequests, locks = lockCount, store = store
+        let kept = YapVoiceMagicStore<YapReachSelectionPayload>(store: store)
+        // One that cannot be cleared is not to pass for the new one either.
+        guard kept.clear() else { throw YapComputeFailure.unavailable }
+        let isLocked: @Sendable () -> Bool = { store.loadPrivacyLockEnabled() || store.isPrivacyLockOnOrUnknown }
+        guard isPrivacyLocked != true, !isLocked() else { return .privacyLocked }
+        guard let mac = pairedMacs.first(where: { macID == nil ? $0.isPrimarySync : $0.id == macID }) else {
+            throw YapComputeFailure.unreachable
+        }
+        // One of the two is too old to talk to the other.
+        guard !mac.isPrimarySync || peerUpdateRequirement == nil else { throw YapComputeFailure.unsupported }
+        let outcome = try await remoteAPI.fetchSelection(on: mac, isPrivacyLocked: isLocked)
+        guard lockCount == locks, isPrivacyLocked != true, !isLocked() else {
+            yapLog(.sync, "reach", ["answer": YapReachSelectionOutcome.privacyLocked.logValue])
+            return .privacyLocked
+        }
+        yapLog(.sync, "reach", ["answer": outcome.logValue])
+        guard case .selection(let payload) = outcome else { return outcome }
+        // Another question was asked meanwhile, or that Mac is no longer paired.
+        guard asked == selectionRequests, state.pairedMac(id: mac.id) != nil else { throw CancellationError() }
+        guard kept.save(payload, isPrivacyLocked: isLocked()) else { throw YapComputeFailure.badResponse }
+        return outcome
     }
 
     // MARK: Offloading a Dictation

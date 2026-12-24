@@ -35,7 +35,8 @@ public struct YapReachSelectionPayload: YapVoiceMagicSnapshot, Equatable {
         self.init(text: text, sourceMacName: sourceMacName, capturedAt: capturedAt, ttlSeconds: ttlSeconds, wasTruncated: false)
     }
 
-    private init(text: String, sourceMacName: String, capturedAt: Date, ttlSeconds: TimeInterval, wasTruncated: Bool) {
+    /// - Parameter wasTruncated: `text` was cut before it got here.
+    init(text: String, sourceMacName: String, capturedAt: Date, ttlSeconds: TimeInterval, wasTruncated: Bool) {
         let kept = String(text.prefix(Self.maximumCharacters))
         self.text = kept
         self.sourceMacName = String(sourceMacName.prefix(64))
@@ -88,5 +89,66 @@ public struct YapReachSelectionPayload: YapVoiceMagicSnapshot, Equatable {
         guard line.count > Self.previewCharacters else { return isTruncated ? line + "…" : line }
         let start = line.prefix(Self.previewCharacters)
         return (start.last == " " ? String(start.dropLast()) : String(start)) + "…"
+    }
+}
+
+// MARK: - Asking a Mac
+
+/// Why a Mac handed over no text.
+public enum YapReachSelectionDecline: String, CaseIterable, Sendable {
+    /// Nothing is selected there.
+    case empty
+    case secureField
+    /// Yap has no Accessibility access on that Mac.
+    case noAccessibility
+    /// A password manager, or an app the user excluded there.
+    case blockedApp
+    /// It looks like a password, a key, a code or a card number.
+    case sensitiveText
+    case screenLocked
+    case paused
+    /// "Read the words on screen" is off there.
+    case disabled
+    case vaultLocked
+    /// A reason a newer Mac has and this build does not know.
+    case other
+}
+
+/// What came of asking a paired Mac for the text selected on it.
+public enum YapReachSelectionOutcome: Equatable, Sendable {
+    case selection(YapReachSelectionPayload)
+    case declined(YapReachSelectionDecline)
+    /// Privacy Lock is on, on this iPhone. The Mac was not asked, or its answer was not read.
+    case privacyLocked
+
+    /// What the diagnostic log shows: never the text, nor how long it is.
+    public var logValue: String {
+        switch self {
+        case .selection: return "text"
+        case .declined(let reason): return reason.rawValue
+        case .privacyLocked: return "privacy_locked"
+        }
+    }
+}
+
+/// Body of `GET /v1/remote/selection`, as the Mac writes it. It is not the payload that is kept:
+/// its time is in seconds since 1970, and a Mac that declines says why in place of the text.
+struct YapReachSelectionResponse: Decodable {
+    var text: String?
+    var sourceMacName: String?
+    var truncated: Bool?
+    var reason: String?
+
+    /// - Parameter askedAt: when the Mac was asked. It reads the selection at that moment, so this is
+    ///   how old the text is, by the clock that will tell when it has expired: the Mac's may be off.
+    func outcome(from mac: YapPairedMac, askedAt: Date) -> YapReachSelectionOutcome {
+        guard let text, text.contains(where: { !$0.isWhitespace }) else {
+            return .declined(reason.map { YapReachSelectionDecline(rawValue: $0) ?? .other } ?? .empty)
+        }
+        let name = sourceMacName.flatMap { $0.isEmpty ? nil : $0 } ?? mac.macName
+        return .selection(YapReachSelectionPayload(
+            text: text, sourceMacName: name, capturedAt: askedAt,
+            ttlSeconds: YapReachSelectionPayload.defaultTTLSeconds, wasTruncated: truncated ?? false
+        ))
     }
 }

@@ -1280,7 +1280,7 @@ final class YapEcosystemE1Tests: XCTestCase {
             .appendingPathComponent("Sources/YapCore/Ecosystem")
         let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
             .filter { $0.pathExtension == "swift" }
-        XCTAssertEqual(files.count, 7)
+        XCTAssertEqual(files.count, 8)
         for file in files {
             let lines = try String(contentsOf: file, encoding: .utf8).components(separatedBy: .newlines)
             let imports = lines.map { $0.trimmingCharacters(in: .whitespaces) }

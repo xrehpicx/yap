@@ -1132,6 +1132,36 @@ final class YapPeopleVoicesTests: XCTestCase {
         }
     }
 
+    /// An open Sync History is read again when the lock goes off, and after a sync, and not under the
+    /// lock.
+    func testSyncHistoryIsReadAgainAfterUnlockingAndAfterASync() throws {
+        let ios = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        func body(_ start: String, until end: String, in path: String) throws -> String {
+            let text = try String(contentsOf: ios.appendingPathComponent(path), encoding: .utf8)
+            let rest = text[try XCTUnwrap(text.range(of: start), start).upperBound...]
+            return String(rest.prefix(upTo: try XCTUnwrap(rest.range(of: end), start).lowerBound))
+        }
+        let model = "Yap/Services/YapPeopleModel.swift"
+        let lock = try body("func setPrivacyLocked(_ locked: Bool) {", until: "\n    }\n", in: model)
+        let unlocked = try XCTUnwrap(lock.range(of: "if !locked {\n            reload()\n            reloadSyncs()\n        }"))
+        XCTAssertLessThan(try XCTUnwrap(lock.range(of: "isLocked = locked\n        // Read again")).lowerBound, unlocked.lowerBound)
+        XCTAssertTrue(lock.contains("syncs = []"))
+        let read = try body("func reloadSyncs(quietly: Bool = false) {", until: "\n    }\n", in: model)
+        // Also under one that is saved and has not been said here, or that cannot be read.
+        XCTAssertTrue(read.hasPrefix("\n        guard !isLocked, !lock.isLocked else {\n            if !syncs.isEmpty { syncs = [] }\n            return\n"))
+        XCTAssertTrue(try body("init(store: YapSharedStore, isLocked: Bool", until: "\n    }\n", in: model)
+            .contains("let lock = YapPrivacyLockState(store: store, isLocked: isLocked)"))
+        // An unlock that could be saved only later.
+        XCTAssertTrue(try body("private func settingsWereSaved() {", until: "\n    }\n", in: "Yap/Services/YapDictationBridge.swift")
+            .contains("people.reloadSyncs(quietly: true)"))
+        let merged = try body("sync.onDataMerged = { [weak self] in", until: "\n        }\n", in: "Yap/Services/YapDictationBridge.swift")
+        XCTAssertTrue(merged.contains("if !self.settings.privacyLockEnabled { self.people.reloadSyncs(quietly: true) }"))
+        // The settings as they are saved are taken over first, and the lock with them.
+        XCTAssertLessThan(
+            try XCTUnwrap(merged.range(of: "self.reloadFromStore()")).lowerBound, try XCTUnwrap(merged.range(of: "reloadSyncs")).lowerBound
+        )
+    }
+
     /// The Mac's rules are these, word for word.
     func testTheMacSortsByTheSameRules() throws {
         let repository = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()

@@ -7,6 +7,7 @@ import Foundation
 //
 //   GET  /v1/remote/status?windowMinutes=5&includeCatchUp=true  → YapRemoteMacStatus
 //   POST /v1/remote/action          YapRemoteMacActionRequest → YapRemoteMacActionResponse
+//   GET  /v1/remote/selection       → YapReachSelectionResponse, the text selected there
 //
 // And a dictation no longer has to be finished before a Mac hears it. The audio goes over in
 // short pieces while the user is still talking, and the Mac answers each with the words so
