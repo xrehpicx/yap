@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.96 · Dec 24, 2026
+
+- **Yap Spaces, Dimensions & Table Session (macOS + iOS):** Scan rooms into private encrypted 3D Spaces, switch between personal and shared Group Dimensions with pinned photos, audio, notes, and clips, host opt-in Spaces from your Mac, and gather around a live AR Table Session with Ghost Mode instant retraction, speaker highlights, and fail-closed Privacy Lock.
+- **Offline Group Chats, No-Screenshots Protection, Chunked File Sharing & Shared Meetings (macOS + iOS):** Create peer-to-peer encrypted offline groups with signed epoch manifests and forward-only sender keys, protect sensitive threads with No Screenshots notices and shielded viewers, share large files over resumable 1 MB AEAD chunks, send photos straight from the camera, and share full meetings in chat.
+- **Lyla Chat Inside Chats Tab (macOS + iOS):** Replaces Ask the Tape with Lyla pinned at the top of Chats so you can ask grounded questions over your local meetings and Ambient timeline with playable timestamp citations, end-to-end encrypted Mac compute fallback, and strict Privacy Lock isolation.
+- **Visual Suite — Glimpse, Postcard, Day Sheet & Day Chord (macOS + iOS):** Turns your day into editorial cards — quick Glimpses, stamped two-sided Postcards, full Day Sheets, and an interactive Day Chord summary — while respecting Privacy Lock and forgotten moments.
+- **Meeting Audio Streaming & Speaker-Track UI (macOS + iOS):** Stream encrypted meeting audio from your Mac to iPhone with per-speaker waveforms, clean playback arbitration, and zero unencrypted disk leaks.
+- **Yap for iOS `0.1.88` (Build 26):**
+  - **Heritage & Reel Camera Themes:** Two new editorial camera themes with matching viewfinder chrome and tactile shutter styling.
+  - Includes Spaces, Dimensions & Table Session, Offline Groups & No Screenshots, Lyla Chat, Visual Suite (Glimpse, Postcard, Day Sheet, Day Chord), and Meeting Audio Streaming with speaker tracks.
+
 ## 0.1.95 · Dec 24, 2026
 
 - **Offline Chats Tab — Voice Notes, Photos & Moments (macOS + iOS):** Opens the local-first encrypted Chats tab across iPhone and Mac with 1:1 text, AAC voice notes with playback arbitration, EXIF-stripped photos, direct Send-in-Chat from Ambient moments, automatic nearby Bonjour/AWDL delivery, strict fail-closed Privacy Lock & Ghost Mode silence, and zero iOS extension leakage.

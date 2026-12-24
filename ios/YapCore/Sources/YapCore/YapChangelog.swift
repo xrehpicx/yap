@@ -210,6 +210,20 @@ public enum YapChangelog {
     public static let entries: [YapChangelogEntry] = [
         YapChangelogEntry(
             version: "0.1.88",
+            build: 26,
+            date: "2026-12-24",
+            headline: "Spaces, Dimensions & Table Session, Offline Group Chats & No Screenshots, Lyla Chat in Chats, Visual Suite Day Cards (Glimpse, Postcard, Day Sheet, Day Chord), Meeting Audio Playback with Speaker Tracks, and Heritage & Reel Camera Themes.",
+            highlights: [
+                YapChangelogHighlight("Spaces, Dimensions & Table Session", "Capture encrypted 3D Spaces, pin notes, audio, and photos across Personal and Group Dimensions, and gather around a live Table Session with instant Ghost Mode retraction.", category: .sync),
+                YapChangelogHighlight("Offline Group Chats, No Screenshots & Chunked Files", "Chat in peer-to-peer encrypted offline groups, protect threads with No Screenshots shields, transfer large files in 1 MB encrypted chunks, and send camera shots or full meetings straight into chat.", category: .privacy),
+                YapChangelogHighlight("Lyla Chat Inside Chats", "Ask Lyla grounded questions over your meetings and Ambient timeline right at the top of Chats, with jump-to-moment citations and sealed Mac compute fallback.", category: .compute),
+                YapChangelogHighlight("Glimpse, Postcard, Day Sheet & Day Chord", "Turn each day into tactile editorial cards — Glimpses, two-sided stamped Postcards, Day Sheets, and Day Chords — strictly respecting Privacy Lock.", category: .ambient),
+                YapChangelogHighlight("Meeting Audio Playback & Speaker Tracks", "Listen to Mac meetings on iPhone over encrypted local audio with per-speaker tracks and clean playback handoff.", category: .ambient),
+                YapChangelogHighlight("Heritage & Reel Camera Themes", "Two new camera themes bringing classic film-inspired chrome and shutter feel to Yap Camera.", category: .capture)
+            ]
+        ),
+        YapChangelogEntry(
+            version: "0.1.88",
             build: 25,
             date: "2026-12-24",
             headline: "Offline Encrypted Chats (voice notes, photos & moments), Automatic Yapper ID & Profile Photo Sync, Yap Server Linux Compute Nodes & Privacy Lock Detail Config, Ambient Editorial Redesign, Camera Optics Pack B & 60fps Viewfinder, Theme-Matched Locked Camera, and Dictation Bar & Next-Message Prediction.",
