@@ -1006,7 +1006,8 @@ public struct YapKeyboardView: View {
     /// With the emoji up there is nothing to suggest a word for: the bar has the search and the
     /// other drawers. A dictation, one that waits and a passing note still come first.
     private var showsEmojiBar: Bool {
-        guard isQwerty, drawers.open == .emoji, !hasPassingStatus else { return false }
+        guard isQwerty, drawers.open == .emoji, !hasPassingStatus,
+              studio.proof.state == .empty, studio.panel == nil else { return false }
         switch barMode {
         case .standard, .result: return true
         case .capture, .pending: return false
