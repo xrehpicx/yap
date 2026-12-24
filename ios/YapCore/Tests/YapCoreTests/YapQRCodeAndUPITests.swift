@@ -590,8 +590,10 @@ final class YapQRCodeAndUPITests: XCTestCase {
         XCTAssertNil(resolved(9.9, now: 10.2, cutoff: 10))
         XCTAssertNil(resolved(10, now: 10.2, cutoff: 10), "at the very moment")
         XCTAssertNil(resolved(9.9, now: 60, cutoff: 10), "however late word of it comes")
-        // It is known to be from after the purge, so there is nothing to wait for.
-        XCTAssertEqual(resolved(10.01, now: 10.02, cutoff: 10, isDrained: false), 10.01)
+        // While the queue drain barrier is pending after a purge, reject all frames (even positively skewed clocks).
+        XCTAssertNil(resolved(10.01, now: 10.02, cutoff: 10, isDrained: false))
+        XCTAssertNil(resolved(10.004, now: 10.01, cutoff: 10, isDrained: false))
+        XCTAssertEqual(resolved(10.01, now: 10.02, cutoff: 10, isDrained: true), 10.01)
     }
 
     func testAClockThatIsALittleAheadLosesNoCode() {

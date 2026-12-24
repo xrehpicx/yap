@@ -46,15 +46,14 @@ public enum YapQRCodeFrameTime {
     public static func resolve(
         captured: TimeInterval?, now: TimeInterval, cutoff: TimeInterval?, isDrained: Bool
     ) -> TimeInterval? {
+        if cutoff != nil, !isDrained { return nil }
         if let captured, captured.isFinite, captured <= now + allowedSkew {
             guard let cutoff else { return min(captured, now) }
-            // Its clock is ahead, so a frame that waited behind the purge could pass for a later one.
-            if captured > now, !isDrained { return nil }
             let taken = min(captured, now)
             return taken > cutoff ? taken : nil
         }
         guard let cutoff else { return now }
-        return isDrained && now >= cutoff + drainWindow ? now : nil
+        return now >= cutoff + drainWindow ? now : nil
     }
 }
 
