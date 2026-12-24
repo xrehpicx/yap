@@ -1676,6 +1676,7 @@ final class YapKeyboardStudioHostedTests: XCTestCase {
         let (host, field) = try showSensors(), silent = host.session.silent, studio = host.session.studio
         try holdTwo(host)
         XCTAssertEqual(silent.mode, .burst)
+        XCTAssertNotEqual(lease?.wants.contains(.murmur), true, "Burst withdraws Murmur lease immediately before any signal")
         try tap(host.deck, typing: "thr station")
         // Long enough after the last key for the iPhone to be at the ear, and before the lease is renewed.
         pump(0.7)

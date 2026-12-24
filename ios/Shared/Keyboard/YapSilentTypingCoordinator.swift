@@ -296,6 +296,8 @@ public final class YapSilentTypingCoordinator: ObservableObject {
         self.mode = mode
         // Letters are tapped while a lane has them, and not swiped.
         session?.silentLanesDidChange()
+        // Withdraw or restore the Murmur sensor lease immediately when Burst begins or ends.
+        for case let sensor as YapSensorLane in lanes { sensor.reload() }
     }
 
     /// Each lane has chips of its own, told apart by their IDs' first part: `pocket.…`.
