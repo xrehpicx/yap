@@ -63,7 +63,12 @@ public enum YapWidgetSnapshotBuilder {
     /// `YapComputeRouter` asks for a computer's token as well. That is in the Keychain,
     /// where the widget extension does not look, and a record read from the shared store
     /// never carries it; a computer that is paired is taken to have one.
-    static func resolveRoute(preference: YapComputePreference, computers: [YapPairedMac]) -> Route {
+    ///
+    /// - Parameter gate: what Privacy Lock lets out. A computer it does not is not where voice goes.
+    static func resolveRoute(
+        preference: YapComputePreference, computers: [YapPairedMac], gate: YapComputeLockGate? = nil
+    ) -> Route {
+        let computers = computers.filter { gate?.allows($0) ?? true && $0.does(.dictation) }
         let computer: YapPairedMac?
         switch preference.mode {
         case .thisDeviceOnly:
@@ -122,9 +127,10 @@ public enum YapWidgetSnapshotBuilder {
             isMeetingOn: store.isMeetingActive(now: now),
             isAmbientOn: store.isAmbientListeningActiveForWidgets(now: now),
             bridgeStatus: store.loadBridgeStatus(),
-            computers: store.loadPairedMacs(),
+            computers: store.loadSyncState().computeNodes,
             computePreference: store.loadComputePreference(),
             privacyLockEnabled: store.loadPrivacyLockEnabled(),
+            gate: store.loadComputeLockGate(),
             now: now
         )
     }
@@ -137,11 +143,12 @@ public enum YapWidgetSnapshotBuilder {
         computers: [YapPairedMac],
         computePreference: YapComputePreference,
         privacyLockEnabled: Bool,
+        gate: YapComputeLockGate? = nil,
         now: Date = Date()
     ) -> YapLaunchpadWidgetSnapshot {
         let warmUntil = bridgeWarmUntil(bridgeStatus, now: now)
         let isBridgeWarm = warmUntil != nil
-        let route = resolveRoute(preference: computePreference, computers: computers)
+        let route = resolveRoute(preference: computePreference, computers: computers, gate: gate)
 
         // The computer voice goes to when it goes to one; the Primary Sync one otherwise.
         let shown = route.computer ?? computers.first(where: \.isPrimarySync) ?? computers.first
@@ -878,13 +885,14 @@ public enum YapWidgetSnapshotBuilder {
         let sync = store.loadSyncState()
         let settings = store.loadSettings()
         return compute(
-            computers: sync.macs,
+            computers: sync.computeNodes,
             lastSyncedAt: sync.lastSyncedAt.map { Date(timeIntervalSince1970: $0) },
             computePreference: store.loadComputePreference(),
             speechEngine: settings.speechEngine,
             modelTier: settings.modelTier,
             bridgeStatus: store.loadBridgeStatus(),
             privacyLockEnabled: settings.privacyLockEnabled,
+            gate: store.loadComputeLockGate(),
             now: now
         )
     }
@@ -897,10 +905,11 @@ public enum YapWidgetSnapshotBuilder {
         modelTier: YapModelTier,
         bridgeStatus: YapBridgeStatus?,
         privacyLockEnabled: Bool,
+        gate: YapComputeLockGate? = nil,
         now: Date = Date()
     ) -> YapComputeWidgetSnapshot {
         let warmUntil = bridgeWarmUntil(bridgeStatus, now: now)
-        let route = resolveRoute(preference: computePreference, computers: computers)
+        let route = resolveRoute(preference: computePreference, computers: computers, gate: gate)
         let primary = computers.first(where: \.isPrimarySync) ?? computers.first
 
         // The Primary Sync computer first, then the rest in the order voice is offered.

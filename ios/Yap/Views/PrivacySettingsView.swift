@@ -46,18 +46,26 @@ struct PrivacySettingsView: View {
                 set: { model.setPrivacyLockEnabled($0) }
             ))
             .yapSettingRow("settings_privacy_lock")
+
+            NavigationLink(value: YapSettingsRoute.privacyLock) {
+                LabeledContent("Privacy Lock Details", value: allowed)
+            }
+            .accessibilityIdentifier("settings_privacy_lock_details")
         } header: {
             Text("Privacy Lock")
         } footer: {
-            Text(lockFooter)
+            Text(YapPrivacyLock.explanation)
         }
     }
 
-    /// What Privacy Lock hides, and, while a paired Mac may be sent what is dictated, that
-    /// the lock is not what decides that.
-    private var lockFooter: String {
-        guard sync.computeRoute.usesMac else { return YapPrivacyLock.explanation }
-        return "\(YapPrivacyLock.explanation) It doesn’t change where audio is processed: Mac Compute sends what you dictate to your own paired Mac. To keep audio on this iPhone, choose This iPhone Only in Compute & Streaming."
+    /// What the lock lets through.
+    private var allowed: String {
+        switch (model.settings.lockAllowsPairedMacs, model.settings.lockAllowsComputeServers) {
+        case (false, false): return "Strict"
+        case (true, false): return "Allows Macs"
+        case (false, true): return "Allows Servers"
+        case (true, true): return "Allows Macs & Servers"
+        }
     }
 
     // MARK: - Diagnostics

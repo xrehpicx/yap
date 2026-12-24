@@ -6307,6 +6307,7 @@ private struct SettingsView: View {
         case .tts: readAloudVoiceSection
         case .lyla: LylaSettingsSection(store: store)
         case .iphone: PhoneSyncSettingsSection(store: store)
+        case .computeServers: ComputeServersSettingsSection()
         case .nearby: NearbySettingsSection(store: store)
         case .ai: AISettingsSection(store: store)
         case .agentContext: agentContextSection
@@ -6322,6 +6323,7 @@ private struct SettingsView: View {
         case .resources: resourceTimelineSection
         case .updates: updatesSection
         case .history: historySection
+        case .privacyLock: PrivacyLockSettingsSection(store: store)
         case .app: appSection
         }
     }

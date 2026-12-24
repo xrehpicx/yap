@@ -608,7 +608,7 @@ final class YapWidgetsIntegrationTests: XCTestCase {
         let sync = code(try source("Yap/Services/YapSyncManager.swift"))
         let adopt = block(in: sync, from: "func adoptStoredComputePreference() {")
         XCTAssertTrue(adopt.contains("var stored = store.loadComputePreference()"))
-        XCTAssertTrue(adopt.contains("stored.prune(to: state.macs)"))
+        XCTAssertTrue(adopt.contains("stored.prune(to: state.computeNodes)"))
         assertOrder("guard stored != computePreference else { return }", "computePreference = stored", in: adopt)
         // It takes over and does not write back.
         XCTAssertFalse(adopt.contains("saveComputePreference"))

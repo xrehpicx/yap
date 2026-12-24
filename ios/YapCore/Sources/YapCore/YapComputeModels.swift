@@ -48,6 +48,8 @@ public struct YapMacComputeCapabilities: Codable, Equatable, Sendable {
     /// The Mac says what session it is running and takes its controls (`/v1/remote/…`).
     /// `nil` from a Mac that does not say.
     public var supportsRemoteSession: Bool?
+    /// What is answering. A Linux server says `linux-server`.
+    public var kind: YapComputeNodeKind = .mac
 
     /// What stands in for the polish model when the Mac's polish is switched off.
     public static let polishOffLabel = "Mac AI Polish off"
@@ -109,6 +111,7 @@ public struct YapMacComputeCapabilities: Codable, Equatable, Sendable {
         supportsStreaming = try? c.decodeIfPresent(Bool.self, forKey: .supportsStreaming)
         maxStreamDictationSeconds = try? c.decodeIfPresent(Int.self, forKey: .maxStreamDictationSeconds)
         supportsRemoteSession = try? c.decodeIfPresent(Bool.self, forKey: .supportsRemoteSession)
+        kind = try YapComputeNodeKind.said(in: c, forKey: .kind)
     }
 
     /// Switched on, and its speech model is loaded.
@@ -204,6 +207,8 @@ public struct YapPairedMac: Codable, Equatable, Identifiable, Sendable {
     public private(set) var e2eeRequired = false
     /// The Mac's lasting key, as the pairing proved it.
     public private(set) var macE2EEPubKey: Data?
+    /// What it is, as the pairing said. It never changes: not for anything it says later.
+    public let kind: YapComputeNodeKind
 
     public init(
         id: UUID = UUID(),
@@ -225,8 +230,10 @@ public struct YapPairedMac: Codable, Equatable, Identifiable, Sendable {
         lastServerTime: Double = 0,
         lastPushedAt: Double? = nil,
         remoteMacId: String? = nil,
-        iconSymbolName: String? = nil
+        iconSymbolName: String? = nil,
+        kind: YapComputeNodeKind = .mac
     ) {
+        self.kind = kind
         self.id = id
         self.macName = macName
         self.token = token
@@ -254,7 +261,7 @@ public struct YapPairedMac: Codable, Equatable, Identifiable, Sendable {
         case id, macName, bonjourServiceName, bonjourDomain, lastHost, port, manualHost, manualPort
         case autoFilledTailscaleHost, pairedAt, lastSyncedAt, capabilities, isPrimarySync, computeEnabled
         case lastWorkingEndpoint, lastServerTime, lastPushedAt, remoteMacId, iconSymbolName
-        case e2eeRequired, macE2EEPubKey
+        case e2eeRequired, macE2EEPubKey, kind
     }
 
     public init(from decoder: Decoder) throws {
@@ -287,6 +294,8 @@ public struct YapPairedMac: Codable, Equatable, Identifiable, Sendable {
         iconSymbolName = YapDeviceIconCatalog.validated(try? c.decodeIfPresent(String.self, forKey: .iconSymbolName))
         macE2EEPubKey = try? c.decodeIfPresent(Data.self, forKey: .macE2EEPubKey)
         e2eeRequired = (try? c.decodeIfPresent(Bool.self, forKey: .e2eeRequired)) ?? (macE2EEPubKey != nil)
+        // One of a kind this build does not know is no Mac. Its record is not read at all.
+        kind = try YapComputeNodeKind.said(in: c, forKey: .kind)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -312,6 +321,7 @@ public struct YapPairedMac: Codable, Equatable, Identifiable, Sendable {
         try c.encodeIfPresent(iconSymbolName, forKey: .iconSymbolName)
         if e2eeRequired { try c.encode(true, forKey: .e2eeRequired) }
         try c.encodeIfPresent(macE2EEPubKey, forKey: .macE2EEPubKey)
+        if kind != .mac { try c.encode(kind, forKey: .kind) }
     }
 
     /// This Mac was paired with over v2, and holds `key`. There is no way back from it.
@@ -537,6 +547,8 @@ public extension YapSyncState {
 
     /// Adds a Mac, or replaces the record it already has.
     mutating func upsertPairedMac(_ mac: YapPairedMac, makePrimary: Bool, now: Date = Date()) {
+        // A server has no place among what is synced with (`upsertComputeServer`).
+        guard mac.kind == .mac else { return }
         reconcilePairedMacs(now: now)
         var list = pairedMacs ?? []
         var incoming = mac
@@ -981,13 +993,15 @@ public struct YapComputeRoute: Equatable, Sendable {
 
 public enum YapComputeRouter {
     /// `macs` in compute priority: the ones named in `priority` first, in that order, then
-    /// the rest by when they were paired.
+    /// the rest by when they were paired. Every Mac comes before every Linux server: a Mac formats
+    /// with the user's vocabulary, and a server's words are still to be formatted here.
     public static func ordered(_ macs: [YapPairedMac], priority: [UUID]) -> [YapPairedMac] {
         var rank: [UUID: Int] = [:]
         for (index, id) in priority.enumerated() where rank[id] == nil {
             rank[id] = index
         }
         return macs.enumerated().sorted { a, b in
+            if a.element.kind != b.element.kind { return a.element.kind == .mac }
             switch (rank[a.element.id], rank[b.element.id]) {
             case let (x?, y?): return x < y
             case (.some, nil): return true

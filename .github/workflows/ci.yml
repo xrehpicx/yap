@@ -21,6 +21,7 @@ jobs:
           node --check scripts/build-native.mjs
           node --check scripts/build-dmg.mjs
           node bin/yap.js --help
+          npm run test:server
 
       - name: Swift tests
         run: swift test --package-path native

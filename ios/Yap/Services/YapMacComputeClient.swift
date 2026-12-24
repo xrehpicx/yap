@@ -164,37 +164,23 @@ final class YapMacComputeClient: @unchecked Sendable {
 
     /// Sends a finished dictation's audio to a paired Mac to be transcribed and cleaned up.
     ///
-    /// Returns `nil` when this iPhone should do the work: straight away for "This iPhone
-    /// Only" or with no Mac paired, and otherwise once every Mac of the route has been
-    /// asked and none took it (switched off, busy, out of reach, too slow), or `deadline`
-    /// has passed. That is never an error to show.
-    func transcribeAndPolish(
-        samples16k: [Float],
-        settings: YapSettings,
-        preference: YapComputePreference,
-        pairedMacs: [YapPairedMac],
-        deadline: TimeInterval = YapComputeTiming.foregroundDeadline
-    ) async -> YapRemoteComputeResult? {
-        await offload(
-            samples16k: samples16k,
-            settings: settings,
-            preference: preference,
-            pairedMacs: pairedMacs,
-            deadline: deadline
-        ).outcome.result
-    }
-
-    /// The same, with what led to the outcome. Writes one line to the diagnostic log:
+    /// The outcome is `.runOnDevice` when this iPhone should do the work: straight away for "This
+    /// iPhone Only" or with nothing paired, and otherwise once everything on the route has been
+    /// asked and none took it (switched off, busy, out of reach, too slow), or `deadline` has
+    /// passed. That is never an error to show. Writes one line to the diagnostic log:
     /// `compute.offload target=2 transport=wifi result=ok ms=412 audio_s=18.4`.
     ///
     /// - Parameter deadline: how long all of the Macs get between them, from now. When it
     ///   passes the request in flight is cancelled and this returns `.runOnDevice`.
+    /// - Parameter gate: Privacy Lock as it is saved. Read again before anything is sent, and before
+    ///   what comes back is used.
     func offload(
         samples16k: [Float],
         settings: YapSettings,
         preference: YapComputePreference,
         pairedMacs: [YapPairedMac],
-        deadline: TimeInterval = YapComputeTiming.foregroundDeadline
+        deadline: TimeInterval = YapComputeTiming.foregroundDeadline,
+        gate: @escaping @Sendable () -> YapComputeLockGate
     ) async -> YapComputeOffloadReport {
         let route = YapComputeRouter.route(preference: preference, pairedMacs: pairedMacs)
         let audioSeconds = YapComputeAudio.seconds(sampleCount: samples16k.count)
@@ -210,6 +196,7 @@ final class YapMacComputeClient: @unchecked Sendable {
             knownEndpoints: routes.endpoints,
             unreachable: routes.unreachable,
             deadline: deadline,
+            maySend: { gate().allows($0) },
             encode: { format in
                 await Self.encodeOffMainActor(samples16k, as: format)
             }

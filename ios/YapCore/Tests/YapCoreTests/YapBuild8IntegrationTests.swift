@@ -2624,7 +2624,7 @@ final class YapBuild8IntegrationTests: XCTestCase {
         let manager = code(try source("Yap/Services/YapSyncManager.swift"))
         let open = block(in: manager, from: "func openThinClientStream(mode: YapComputeStreamMode) -> YapThinClientStreamHandle? {")
         XCTAssertTrue(open.contains("guard let macID = plan.streamingMacID, thinClientBackoff.allows(macID: macID),"))
-        XCTAssertTrue(open.contains("transport: .remoteMac(mac, api: api)"))
+        XCTAssertTrue(open.contains("transport: .remoteMac(mac, api: api, maySend: { store.loadComputeLockGate().allows(mac) })"))
         let ended = block(in: manager, from: "func thinClientStreamEnded(macID: UUID, failure: YapComputeFailure?) {")
         XCTAssertTrue(ended.contains("thinClientBackoff.noteFailure(failure, macID: macID)"))
         // What a Mac can do is checked again while it keeps answering, so a dictation

@@ -112,7 +112,7 @@ actor MeetingTitleServerLease {
 /// `LFM2.5-1.2B-Instruct` server (`SpeechRewriter.shared`). Falls back cleanly to keeping
 /// the default timestamp title if `llama-server` is unavailable or the output fails validation.
 enum MeetingTitleGenerator {
-    static var isAvailable: Bool { SpeechRewriter.isEngineAvailable }
+    static var isAvailable: Bool { SpeechRewriter.isEngineAvailable || ComputeServers.shared.hasServer }
 
     private static let minimumWordsForTitle = 12
 
@@ -420,15 +420,29 @@ enum MeetingTitleGenerator {
     /// Generates a concise meeting title using the shared local `LFM2.5-1.2B-Instruct` server.
     /// If `keepServerWarm` is `false` and the server was started just for this call, shuts it
     /// down afterward so idle RAM stays low for users who have `localPolish` disabled.
+    ///
+    /// - Parameter mayAskServer: a paired Linux server may be asked first. Only for a meeting of this
+    ///   Mac's own: what an iPhone sent here to be named is not passed on.
     static func generate(
         for doc: MeetingTranscriptDocument,
         notes: String = "",
         keepServerWarm: Bool = true,
-        timeoutSeconds: Double = 8.0
+        timeoutSeconds: Double = 8.0,
+        mayAskServer: Bool = false
     ) async -> String? {
         guard isAvailable else { return nil }
         guard let excerpt = buildContextExcerpt(doc: doc, notes: notes) else { return nil }
+        // Privacy Lock has its say in there. Never for what Ambient heard.
+        if mayAskServer, !doc.isAmbient,
+           let raw = await ComputeServers.shared.complete(
+               messages: messages(for: excerpt), maxTokens: 24, temperature: 0.1, timeout: timeoutSeconds),
+           let title = sanitizeTitle(raw) { return title }
+        guard SpeechRewriter.isEngineAvailable else { return nil }
         return await generate(excerpt: excerpt, keepServerWarm: keepServerWarm, timeoutSeconds: timeoutSeconds)
+    }
+
+    private static func messages(for excerpt: String) -> [[String: String]] {
+        [["role": "system", "content": systemPrompt]] + fewShotMessages + [["role": "user", "content": excerpt]]
     }
 
     /// The same prompt and the same checks for an excerpt that is already built.
@@ -448,12 +462,8 @@ enum MeetingTitleGenerator {
             keepServerWarm: keepServerWarm, maxWaitSeconds: maxWaitSeconds, allowDownload: allowDownload)
         else { return nil }
 
-        var messages: [[String: String]] = [["role": "system", "content": systemPrompt]]
-        messages.append(contentsOf: fewShotMessages)
-        messages.append(["role": "user", "content": excerpt])
-
         let raw = await SpeechRewriter.shared.complete(
-            messages: messages,
+            messages: messages(for: excerpt),
             maxTokens: 24,
             temperature: 0.1,
             timeoutSeconds: timeoutSeconds,

@@ -273,6 +273,7 @@ The pill follows your system appearance: ink on paper in light mode, paper on in
 | `yap loops [list\|complete\|dismiss]` | List or manage extracted Open Loops from the terminal |
 | `yap hook <subcommand>` | Manage local event hooks (`list`, `test --dry-run`, `logs`) |
 | `yap logs [-f]` | Show the log |
+| `yap server <subcommand>` | On Linux: transcribe and polish for your paired iPhone and Mac (`init`, `start`, `pair`, `status`, `revoke`). See [Yap Server](docker/yap-server/README.md). |
 
 ## Hotkey
 
@@ -338,7 +339,7 @@ On the same clips v2 got every technical term right (Redis, Kubernetes, PostgreS
 
 ## Privacy
 
-Audio is recorded only while you hold the hotkey (or during a hands-free take). Audio and screen context are processed on your Mac; audio is transcribed in memory and never uploaded. Transcripts stay on your Mac in `history.jsonl` unless you turn history off, along with the audio of each dictation for 24 hours (right-click a dictation in History to play it), and quick post-paste corrections are stored locally when edit learning is enabled. Yap has no analytics and no account.
+Audio is recorded only while you hold the hotkey (or during a hands-free take). Audio and screen context are processed on your Mac; audio is transcribed in memory and never uploaded. If you pair a [Linux server](docker/yap-server/README.md) of your own, a meeting’s transcript goes to it, sealed, to be given a title and a brief. It keeps nothing, and you can unpair it at any time. Transcripts stay on your Mac in `history.jsonl` unless you turn history off, along with the audio of each dictation for 24 hours (right-click a dictation in History to play it), and quick post-paste corrections are stored locally when edit learning is enabled. Yap has no analytics and no account.
 
 The Accessibility permission is used to watch the hotkey, detect focused text fields, read screen context when enabled (skipping focused secure password fields), and paste text. Screen text stays in memory unless `debug` logging is turned on. Yap does not log keystrokes. See [SECURITY.md](SECURITY.md).
 

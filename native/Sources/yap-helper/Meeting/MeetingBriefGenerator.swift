@@ -38,7 +38,7 @@ enum MeetingBriefGenerator {
     static let actionsBlockId = "actions"
     static let eventsBlockId = "events"
 
-    static var isAvailable: Bool { SpeechRewriter.isEngineAvailable }
+    static var isAvailable: Bool { SpeechRewriter.isEngineAvailable || ComputeServers.shared.hasServer }
 
     /// Below this a meeting has nothing worth briefing (a title is enough).
     static let minimumWords = 60
@@ -357,19 +357,32 @@ enum MeetingBriefGenerator {
     /// Asks the shared local model for a brief. Nil when the engine is unavailable, the meeting is
     /// too short, or the answer fails validation. Shares the title generator's server lease so a
     /// concurrent title never has the server shut down underneath it.
+    ///
+    /// - Parameter mayAskServer: a paired Linux server may be asked first. Only for a meeting of this
+    ///   Mac's own: what an iPhone sent here to be summed up is not passed on.
     static func generate(
-        for doc: MeetingTranscriptDocument, notes: String, keepServerWarm: Bool, timeoutSeconds: Double = 30
+        for doc: MeetingTranscriptDocument, notes: String, keepServerWarm: Bool, timeoutSeconds: Double = 30,
+        mayAskServer: Bool = false
     ) async -> MeetingBrief? {
         guard isAvailable,
             let excerpt = MeetingTitleGenerator.buildContextExcerpt(
                 doc: doc.namingEveryoneInOverlaps(), notes: notes, maxChars: maxExcerptChars)
         else { return nil }
-        guard await MeetingTitleServerLease.shared.acquire(keepServerWarm: keepServerWarm) else { return nil }
+        if mayAskServer, let raw = await fromServer(messages(excerpt: excerpt), for: doc), let brief = parse(raw) { return brief }
+        guard SpeechRewriter.isEngineAvailable,
+              await MeetingTitleServerLease.shared.acquire(keepServerWarm: keepServerWarm) else { return nil }
         let raw = await SpeechRewriter.shared.complete(
             messages: messages(excerpt: excerpt), maxTokens: 420, temperature: 0.1,
             timeoutSeconds: timeoutSeconds, priority: "background", requestGroup: "meeting-brief")
         await MeetingTitleServerLease.shared.release()
         return raw.flatMap(parse)
+    }
+
+    /// From a paired Linux server, when there is one and Privacy Lock lets it be asked. Never for what
+    /// Ambient heard.
+    private static func fromServer(_ messages: [[String: String]], for doc: MeetingTranscriptDocument) async -> String? {
+        guard !doc.isAmbient else { return nil }
+        return await ComputeServers.shared.complete(messages: messages, maxTokens: 700, temperature: 0.1, timeout: 60)
     }
 
     /// Writes the panel unless another panel appeared meanwhile (checked under the store lock),

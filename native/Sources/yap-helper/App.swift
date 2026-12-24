@@ -2604,6 +2604,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         phoneSync = service
         service.apply(enabled: config.phoneSyncEnabled)
+        // Linux servers. The lock is read anew for every request, and what is allowed under it from the
+        // file, which says no when it cannot be read.
+        ComputeServers.shared.open(folder: Paths.support) { [ambientVaultSwitch, ambientController] in
+            let now = MacSystemPrivacy(
+                privacyLocked: ambientController.isPrivacyMutedOrAboutToBe, vaultLocked: ambientVaultSwitch.isOn,
+                macLocked: MacSystemPrivacy.isMacLocked)
+            return ComputeServers.maySend(isLocked: now.isClosed)
+        }
     }
 
     /// Voice isolation and cover art for a paired iPhone. The gate is read afresh for every
@@ -6850,7 +6858,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             let generated = await MeetingTitleGenerator.generate(
                 for: doc,
                 notes: notes,
-                keepServerWarm: keepWarm
+                keepServerWarm: keepWarm,
+                mayAskServer: true
             )
             guard let self else { return }
             defer { finish(nil) }
@@ -6903,7 +6912,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             guard
                 MeetingBriefGenerator.shouldGenerate(
                     enabled: true, doc: doc, notes: notes, existing: MeetingAgentPanelStore.loadSurface(in: dir)),
-                let brief = await MeetingBriefGenerator.generate(for: doc, notes: notes, keepServerWarm: keepWarm),
+                let brief = await MeetingBriefGenerator.generate(
+                    for: doc, notes: notes, keepServerWarm: keepWarm, mayAskServer: true),
                 Config.load().meetingBrief, let current = MeetingStore.loadTranscript(in: dir),
                 current.id == doc.id, !current.isAmbient, current.status == .completed,
                 current.segments == doc.segments, current.speakers == doc.speakers,

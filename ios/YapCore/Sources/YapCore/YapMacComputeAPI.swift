@@ -15,10 +15,10 @@ import Foundation
 // A meeting's title is asked for the same way, with an excerpt of its transcript in place of
 // audio (`YapMeetingTitleOffloader`). That one is never sent while Privacy Lock is on.
 //
-// What is sent is the dictation's audio, and it goes only to a Mac the user paired, over
-// their own network. Privacy Lock has no part in it: that hides transcripts and summaries
-// on screen. The one thing that keeps audio on this iPhone is This iPhone Only, with which
-// nothing in this file is ever reached.
+// What is sent is the dictation's audio, and it goes only to a Mac or a Linux server the user
+// paired, over their own network. With This iPhone Only nothing in this file is ever reached.
+// While Privacy Lock is on nothing is sent either, except to what the user allowed for that
+// (`YapComputeLockGate`): asked right before the audio goes out, and again when the text is back.
 
 // MARK: - Failures
 
@@ -43,6 +43,8 @@ public enum YapComputeFailure: Error, Equatable, Sendable {
     /// The dictation is longer than this Mac takes as a stream. Nothing is wrong with the Mac: it
     /// may still have the recording whole.
     case tooLong
+    /// Privacy Lock is on, and does not allow this one. Nothing was sent, or what came back was dropped.
+    case privacyLocked
 
     /// What the diagnostic log shows.
     public var logValue: String {
@@ -57,6 +59,7 @@ public enum YapComputeFailure: Error, Equatable, Sendable {
         case .badResponse: return "bad_response"
         case .server(let status): return "http_\(status)"
         case .tooLong: return "too_long"
+        case .privacyLocked: return "privacy_lock"
         }
     }
 
@@ -71,6 +74,7 @@ public enum YapComputeFailure: Error, Equatable, Sendable {
         case .unauthorized: return "Pair again"
         case .unsupported: return "Update Yap on this Mac"
         case .badResponse, .server, .tooLong: return "Not available"
+        case .privacyLocked: return "Off while Privacy Lock is on"
         }
     }
 
@@ -694,6 +698,8 @@ public struct YapRemoteComputeResult: Equatable, Sendable {
     public var roundTripMs: Int
     /// "Mac Studio · Gemma 4 E2B": kept with the dictation.
     public var processedBy: String
+    /// A Linux server has no vocabulary, no learned corrections and no formatter: the rest is done here.
+    public var needsLocalFormatting = false
 
     public init(
         rawText: String,
@@ -867,6 +873,7 @@ public struct YapComputeOffloader: Sendable {
     ///   - deadline: how long all of the Macs get between them, from now. When it passes,
     ///     whatever is in flight is cancelled and this returns, so the caller can run the
     ///     dictation on this iPhone. See `YapComputeTiming.deadline(inBackground:)`.
+    ///   - maySend: whether Privacy Lock allows this one, as it is at that moment.
     ///   - encode: packs the audio in a format. `nil` when that format cannot be made, in
     ///     which case raw PCM is sent instead.
     public func run(
@@ -879,6 +886,7 @@ public struct YapComputeOffloader: Sendable {
         unreachable: Set<UUID> = [],
         budget: TimeInterval? = nil,
         deadline: TimeInterval = YapComputeTiming.foregroundDeadline,
+        maySend: @escaping @Sendable (YapPairedMac) -> Bool = { _ in true },
         encode: @escaping @Sendable (YapOffloadWireFormat) async -> Data?
     ) async -> YapComputeOffloadReport {
         let startedAt = Date()
@@ -911,6 +919,10 @@ public struct YapComputeOffloader: Sendable {
             }
             if knownEndpoints[mac.id] == nil, unreachable.contains(mac.id) {
                 report.attempts.append(YapComputeAttempt(macID: mac.id, failure: .unreachable))
+                continue
+            }
+            guard maySend(mac) else {
+                report.attempts.append(YapComputeAttempt(macID: mac.id, failure: .privacyLocked))
                 continue
             }
             // Too little of the deadline is left for this Mac, or for any after it.
@@ -991,6 +1003,11 @@ public struct YapComputeOffloader: Sendable {
             )
             let token = mac.token
             let timer = YapExchangeTimer()
+            // Finding it and packing the audio took a moment, in which the lock may have come on.
+            guard maySend(mac) else {
+                report.attempts.append(YapComputeAttempt(macID: mac.id, failure: .privacyLocked, transport: transport))
+                continue
+            }
             // One that answered just now is there. One from when the user began to talk, found by
             // its Bonjour name, may have peer-to-peer Wi-Fi to bring up again. It comes out of
             // this Mac's own time.
@@ -1012,14 +1029,14 @@ public struct YapComputeOffloader: Sendable {
             }
             report.connectMs = timer.connectMs
             report.uploadMs = timer.uploadMs
-            let answer = answered ?? .failure(.timeout)
+            let answer = maySend(mac) ? answered ?? .failure(.timeout) : .failure(.privacyLocked)
             switch answer {
             case .success(let response):
                 report.reachedEndpoints[mac.id] = endpoint
                 let name = response.macName.flatMap { $0.isEmpty ? nil : $0 } ?? mac.macName
                 // A Mac with its polish switched off did not polish, whatever model it has.
                 let polishModel = response.llmModel ?? mac.capabilities?.polishModel
-                let result = YapRemoteComputeResult(
+                var result = YapRemoteComputeResult(
                     rawText: response.rawText,
                     formattedText: response.formattedText,
                     macID: mac.id,
@@ -1038,6 +1055,7 @@ public struct YapComputeOffloader: Sendable {
                         polishApplied: response.polishApplied
                     )
                 )
+                result.needsLocalFormatting = mac.kind == .linuxServer
                 report.outcome = .processed(result)
                 report.ms = elapsed()
                 return report
@@ -1064,7 +1082,8 @@ public struct YapComputeOffloader: Sendable {
         }
 
         report.ms = elapsed()
-        if !route.fallsBackToDevice, let chosen = route.macs.first {
+        // The lock is no fault of the Mac's: with it on, this iPhone does the work whatever was chosen.
+        if !route.fallsBackToDevice, report.attempts.last?.failure != .privacyLocked, let chosen = route.macs.first {
             report.outcome = .unavailable(macName: chosen.macName)
         }
         return report

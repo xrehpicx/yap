@@ -1,0 +1,105 @@
+# Yap Server with a speech model (whisper.cpp) and a language model (Ollama), on the processor.
+# For a graphics card, put docker-compose.nvidia.yml or docker-compose.rocm.yml on top: see .env.example.
+#
+# Only Yap Server can be reached from outside. The two model servers have no port, no way out to the
+# internet, and no log: what they print could quote what somebody said.
+
+name: yap-server
+
+x-private: &private
+  restart: unless-stopped
+  networks: [models]
+  logging:
+    driver: none # To see why a model does not start, change this to json-file for as long as you look.
+  security_opt: ["no-new-privileges:true"]
+  ulimits:
+    core: 0
+  tmpfs: [/tmp]
+
+services:
+  yap:
+    build:
+      context: ../..
+      dockerfile: docker/yap-server/Dockerfile
+    image: yap-server
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ulimits:
+      core: 0
+    tmpfs: [/tmp]
+    networks: [default, models]
+    ports:
+      - "${YAP_SERVER_PORT:-48391}:${YAP_SERVER_PORT:-48391}"
+    environment:
+      YAP_SERVER_PORT: ${YAP_SERVER_PORT:-48391}
+      YAP_SERVER_NAME: ${YAP_SERVER_NAME:-Yap Server}
+      YAP_SERVER_HARDWARE: ${YAP_SERVER_HARDWARE:-}
+      YAP_SERVER_LAN_HOST: ${YAP_SERVER_LAN_HOST:-}
+      YAP_SERVER_TAILSCALE_HOST: ${YAP_SERVER_TAILSCALE_HOST:-}
+      YAP_ASR_BASE_URL: http://speech:8080/v1
+      YAP_ASR_MODEL: whisper ${WHISPER_MODEL:-small}
+      YAP_ASR_LANGUAGE: ${YAP_ASR_LANGUAGE:-}
+      YAP_LLM_BASE_URL: http://language:11434/v1
+      YAP_LLM_MODEL: ${LLM_MODEL:-gemma4:e2b}
+    volumes:
+      - state:/var/lib/yap-server
+
+  speech:
+    <<: *private
+    image: ghcr.io/ggml-org/whisper.cpp:main
+    entrypoint: [bash, -c]
+    command:
+      - >-
+        exec whisper-server --host 0.0.0.0 --port 8080 --inference-path /v1/audio/transcriptions
+        --language $${LANGUAGE:-auto} --suppress-nst -m /models/ggml-$${MODEL}.bin
+    environment:
+      MODEL: ${WHISPER_MODEL:-small}
+      LANGUAGE: ${YAP_ASR_LANGUAGE:-}
+    volumes:
+      - speech-models:/models:ro
+    depends_on:
+      fetch-speech: { condition: service_completed_successfully }
+
+  language:
+    <<: *private
+    image: ollama/ollama
+    environment:
+      OLLAMA_KEEP_ALIVE: ${OLLAMA_KEEP_ALIVE:-30m}
+    volumes:
+      - language-models:/root/.ollama
+    depends_on:
+      fetch-language: { condition: service_completed_successfully }
+
+  # The models are downloaded by these two, once, before anything of yours is there. They are the only
+  # ones that need the internet.
+  fetch-speech:
+    image: ghcr.io/ggml-org/whisper.cpp:main
+    entrypoint: [bash, -c]
+    command:
+      - test -s /models/ggml-$${MODEL}.bin || download-ggml-model.sh $${MODEL} /models
+    environment:
+      MODEL: ${WHISPER_MODEL:-small}
+    volumes:
+      - speech-models:/models
+
+  fetch-language:
+    image: ollama/ollama
+    entrypoint: [/bin/sh, -c]
+    command:
+      - ollama serve & until ollama list >/dev/null 2>&1; do sleep 1; done; ollama pull "$${MODEL}"
+    environment:
+      MODEL: ${LLM_MODEL:-gemma4:e2b}
+    volumes:
+      - language-models:/root/.ollama
+
+networks:
+  default:
+  models:
+    internal: true
+
+volumes:
+  state:
+  speech-models:
+  language-models:

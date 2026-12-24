@@ -46,6 +46,9 @@ public struct YapSyncPing: Codable, Equatable, Sendable {
     public var computeAvailable: Bool?
     /// Which Yap the Mac runs. `nil` from one from before it said so.
     public var peer: YapSyncPeerInfo?
+    /// A Linux server that only computes says so. Anybody can say anything here: what counts is
+    /// what the sealed pairing says.
+    public var kind: YapComputeNodeKind = .mac
 
     public init(
         app: String = YapPeerSyncConstants.appIdentifier,
@@ -76,6 +79,7 @@ public struct YapSyncPing: Codable, Equatable, Sendable {
         pairingActive = try c.decodeIfPresent(Bool.self, forKey: .pairingActive) ?? false
         computeAvailable = try? c.decodeIfPresent(Bool.self, forKey: .computeAvailable)
         peer = try? c.decodeIfPresent(YapSyncPeerInfo.self, forKey: .peer)
+        kind = try YapComputeNodeKind.said(in: c, forKey: .kind)
     }
 
     public var isYap: Bool {
@@ -108,6 +112,8 @@ public struct YapSyncPairResponse: Codable, Equatable, Sendable {
     public var macE2EEPubKey: Data?
     /// Which Yap the Mac runs. `nil` from one from before it said so.
     public var peer: YapSyncPeerInfo?
+    /// What was paired with. Only a Mac is ever synced with.
+    public var kind: YapComputeNodeKind = .mac
 
     public init(
         token: String,
@@ -135,6 +141,7 @@ public struct YapSyncPairResponse: Codable, Equatable, Sendable {
         macId = try? c.decodeIfPresent(String.self, forKey: .macId)
         macE2EEPubKey = try? c.decodeIfPresent(Data.self, forKey: .macE2EEPubKey)
         peer = try? c.decodeIfPresent(YapSyncPeerInfo.self, forKey: .peer)
+        kind = try YapComputeNodeKind.said(in: c, forKey: .kind)
     }
 }
 
@@ -1150,6 +1157,9 @@ public struct YapSyncState: Codable, Equatable, Sendable {
     /// describe that primary. `nil` in a state saved by a build that knew one Mac: read
     /// `macs`, which shows that Mac too. See `YapComputeModels.swift`.
     public var pairedMacs: [YapPairedMac]?
+    /// Linux servers this iPhone may have dictations transcribed by. In a list of their own, so that
+    /// nothing that syncs, pastes, or sends photos to `macs` can ever reach one. See `YapComputeServers.swift`.
+    public internal(set) var computeServers: [YapPairedMac]?
     /// Settings could not be saved when the primary's "Away From This Wi-Fi" host changed, and
     /// still hold the old one. Until they are, the primary's own record is what counts. See
     /// `YapSharedStore.saveAwayHost`.
@@ -1205,6 +1215,8 @@ public struct YapSyncState: Codable, Equatable, Sendable {
         autoFilledTailscaleHost = try c.decodeIfPresent(String.self, forKey: .autoFilledTailscaleHost)
         deletedTurnIds = try c.decodeIfPresent([UUID].self, forKey: .deletedTurnIds)
         pairedMacs = try c.decodeIfPresent([YapPairedMac].self, forKey: .pairedMacs)
+        computeServers = (try? c.decodeIfPresent([YapPairedMac].self, forKey: .computeServers))?
+            .filter { $0.kind == .linuxServer }
         owesAwayHostToSettings = try c.decodeIfPresent(Bool.self, forKey: .owesAwayHostToSettings)
     }
 

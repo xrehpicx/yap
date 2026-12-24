@@ -32,7 +32,7 @@ final class YapMacStudio: ObservableObject {
 
     /// The Mac that would be asked, or `nil`.
     static func mac(_ app: YapAppModel) -> YapPairedMac? {
-        app.settings.privacyLockEnabled ? nil : app.sync.computeRoute.macs.first
+        app.settings.privacyLockEnabled ? nil : app.sync.computeRoute.macs.first { $0.kind == .mac }
     }
 
     /// The cover on this iPhone was painted by a Mac and not composed here.

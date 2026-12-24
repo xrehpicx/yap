@@ -589,6 +589,12 @@ public struct YapSettings: Codable, Equatable, Sendable {
     /// waited asks for it: the lock may have gone on and off again meanwhile. Only
     /// `YapSharedStore.saveSettings` counts, whatever a copy that is saved says here.
     public internal(set) var privacyLockGeneration: UInt64 = 0
+    /// "While Locked, Allow Your Macs": send them what is said while Privacy Lock is on. Both of
+    /// these are off until somebody turns them on, and count for nothing when settings cannot be
+    /// read (`YapSharedStore.loadComputeLockGate`).
+    public var lockAllowsPairedMacs = false
+    /// The same for Linux servers.
+    public var lockAllowsComputeServers = false
     public var ambientListeningEnabled: Bool
     /// Manual Tailscale / LAN host for Mac Sync. Empty when only Bonjour is used.
     public var macCompanionHost: String
@@ -810,6 +816,8 @@ public struct YapSettings: Codable, Equatable, Sendable {
         privacyLockEnabled = try c.decodeIfPresent(Bool.self, forKey: .privacyLockEnabled) ?? d.privacyLockEnabled
         // Settings from before it was counted have none.
         privacyLockGeneration = (try? c.decodeIfPresent(UInt64.self, forKey: .privacyLockGeneration)) ?? 0
+        lockAllowsPairedMacs = (try? c.decodeIfPresent(Bool.self, forKey: .lockAllowsPairedMacs)) ?? false
+        lockAllowsComputeServers = (try? c.decodeIfPresent(Bool.self, forKey: .lockAllowsComputeServers)) ?? false
         ambientListeningEnabled = try c.decodeIfPresent(Bool.self, forKey: .ambientListeningEnabled) ?? d.ambientListeningEnabled
         let host = try c.decodeIfPresent(String.self, forKey: .macCompanionHost) ?? d.macCompanionHost
         // The first iOS build shipped a placeholder host; treat it as "not set".

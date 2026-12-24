@@ -1,0 +1,25 @@
+# AMD. The language model runs on ROCm, which the host's amdgpu driver has to support. whisper.cpp
+# publishes no ROCm image, so speech uses the same card through Vulkan.
+services:
+  yap:
+    environment:
+      YAP_ASR_MODEL: whisper ${WHISPER_MODEL:-large-v3-turbo}
+      YAP_LLM_MODEL: ${LLM_MODEL:-gemma4:12b}
+      YAP_SERVER_HARDWARE: ${YAP_SERVER_HARDWARE:-AMD GPU}
+  speech:
+    image: ghcr.io/ggml-org/whisper.cpp:main-vulkan
+    devices:
+      - /dev/dri:/dev/dri
+    environment:
+      MODEL: ${WHISPER_MODEL:-large-v3-turbo}
+  language:
+    image: ollama/ollama:rocm
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+  fetch-speech:
+    environment:
+      MODEL: ${WHISPER_MODEL:-large-v3-turbo}
+  fetch-language:
+    environment:
+      MODEL: ${LLM_MODEL:-gemma4:12b}

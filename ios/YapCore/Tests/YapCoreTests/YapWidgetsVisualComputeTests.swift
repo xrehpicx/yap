@@ -378,7 +378,8 @@ final class YapWidgetsVisualComputeTests: XCTestCase {
         XCTAssertTrue(automatic.isPrivacyLocked)
         XCTAssertTrue(automatic.canToggleComputeRoute)
         XCTAssertEqual(automatic.routeLabel, "Auto")
-        XCTAssertEqual(automatic.activeModelSummary, "Protected")
+        XCTAssertFalse(automatic.usesComputer, "nothing is sent out while the lock is strict")
+        XCTAssertEqual(automatic.activeModelSummary, "Local engine")
         XCTAssertEqual(automatic.primaryComputerName, "2 computers")
         XCTAssertEqual(automatic.computers.map(\.name), ["Computer 1", "Computer 2"])
 
@@ -394,7 +395,14 @@ final class YapWidgetsVisualComputeTests: XCTestCase {
         XCTAssertEqual(store.toggleWidgetComputeRoute(), .automatic)
         XCTAssertEqual(YapWidgetSnapshotBuilder.compute(store: store, now: now), automatic)
 
-        for snapshot in [automatic, onDevice] {
+        var settings = store.loadSettings()
+        settings.lockAllowsPairedMacs = true
+        XCTAssertTrue(store.saveSettings(settings))
+        let allowed = YapWidgetSnapshotBuilder.compute(store: store, now: now)
+        XCTAssertTrue(allowed.usesComputer)
+        XCTAssertEqual(allowed.activeModelSummary, "Protected")
+
+        for snapshot in [automatic, onDevice, allowed] {
             let text = contents(of: snapshot)
             for secret in ["Mayank", "Studio", "Laptop", "Parakeet", "Gemma"] {
                 XCTAssertFalse(text.contains(secret), secret)

@@ -99,6 +99,12 @@ final class YapSyncManagerPairingTests: XCTestCase {
             get { lock.withLock { _grantMacName } }
             set { lock.withLock { _grantMacName = newValue } }
         }
+        /// What it says it is, at the end of a pairing.
+        var kind: YapComputeNodeKind {
+            get { lock.withLock { _kind } }
+            set { lock.withLock { _kind = newValue } }
+        }
+        private var _kind = YapComputeNodeKind.mac
         private let lasting = YapPhoneSyncPairV2.PrivateKey()
         private var sessions: [YapPhoneSyncPairV2.MacSession] = []
         private var _codes: [String] = []
@@ -125,6 +131,7 @@ final class YapSyncManagerPairingTests: XCTestCase {
                 let issued = grantToken ?? token
                 var grant = YapSyncPairResponse(token: issued, macName: grantMacName, host: "", port: 48391, macId: "mac-id")
                 grant.macE2EEPubKey = lasting.publicKey.rawRepresentation
+                grant.kind = kind
                 return YapHTTPResponse(status: 200, body: try JSONEncoder().encode(phone.seal(JSONEncoder().encode(grant))))
             default:
                 return nil
@@ -930,6 +937,107 @@ final class YapSyncManagerPairingTests: XCTestCase {
             XCTAssertNotEqual(request.path, "/v1/pair")
             XCTAssertFalse(request.headers["Authorization"]?.hasPrefix("Bearer") == true, request.path)
         }
+    }
+
+    // MARK: - Linux servers
+
+    private func add(_ manager: YapSyncManager, serverOnly: Bool = true, key: Data? = nil) async throws -> UUID {
+        let pairing = Task { try await manager.pair(with: endpoint, pin: "731904", serverOnly: serverOnly, serverKey: key) }
+        await settle { manager.pairingMatchCode != nil }
+        manager.answerPairingMatch(true)
+        return try await pairing.value
+    }
+
+    /// Paired from either sheet, it is a place to compute and nothing else: it is no Mac, never the
+    /// primary, and is sent nothing to keep, with or without a Mac beside it.
+    func testALinuxServerIsNeverSyncedWith() async throws {
+        for (hasMac, serverOnly) in [(false, true), (false, false), (true, true)] {
+            var state = YapSyncState()
+            if hasMac {
+                var paired = YapPairedMac(id: macID, macName: "Mac Studio")
+                paired.notePairing(via: YapSyncEndpoint(host: "192.168.1.2"), reportedHost: nil, reportedPort: nil)
+                state.upsertPairedMac(paired, makePrimary: true)
+            }
+            store.saveSyncState(state)
+            mac = FakeMac(token: token)
+            mac.kind = .linuxServer
+            mac.grantMacName = "Rig"
+            let (manager, _) = launch()
+            let id = try await add(manager, serverOnly: serverOnly)
+
+            XCTAssertEqual(manager.primaryMac?.id, hasMac ? macID : nil)
+            XCTAssertEqual(manager.isPaired, hasMac)
+            XCTAssertEqual(manager.pairedMacs.map(\.id), hasMac ? [macID] : [])
+            XCTAssertEqual(manager.computeServers.map(\.macName), ["Rig"])
+            XCTAssertEqual(manager.computeServers.first?.token, token)
+            XCTAssertEqual(tokens.loadToken(for: id), token)
+            if !hasMac { await manager.syncNow(full: true) }
+            XCTAssertTrue(mac.requests.allSatisfy { !["/v1/sync", "/v1/vibes", "/v1/logs"].contains($0.path) }, "\(mac.requests.map(\.path))")
+
+            // It is there after a restart, and gone when it is unpaired. Pairing again adds no second one.
+            let relaunched = launch().manager
+            XCTAssertEqual(relaunched.computeServers.map(\.id), [id])
+            let again = try await add(relaunched)
+            XCTAssertEqual(again, id)
+            XCTAssertEqual(relaunched.computeServers.count, 1)
+            relaunched.removeComputeServer(id)
+            XCTAssertTrue(store.loadSyncState().servers.isEmpty)
+            XCTAssertNil(tokens.loadToken(for: id))
+            await settle { self.mac.requests.contains { $0.path == "/v1/unpair" } }
+        }
+    }
+
+    func testAMacIsNotAddedAsAServerNorAnotherServerThanTheQRCodeNames() async throws {
+        store.saveSyncState(YapSyncState())
+        let (manager, _) = launch()
+        await assertThrows { _ = try await self.add(manager) }
+        XCTAssertTrue(manager.pairedMacs.isEmpty && manager.computeServers.isEmpty)
+        mac.kind = .linuxServer
+        do {
+            _ = try await manager.pair(with: endpoint, pin: "731904", serverOnly: true, serverKey: Data(count: 32))
+            XCTFail("another server than the code names")
+        } catch { XCTAssertEqual(error as? YapPeerSyncError, .unauthenticatedRefusal) }
+        XCTAssertTrue(manager.computeServers.isEmpty)
+    }
+
+    private func assertThrows(_ work: () async throws -> Void, line: UInt = #line) async {
+        do {
+            try await work()
+            XCTFail("did not throw", line: line)
+        } catch {}
+    }
+
+    /// Where a dictation goes under Privacy Lock: nowhere, until it is allowed, and then only there.
+    func testTheLockDecidesWhereADictationGoes() async throws {
+        mac.kind = .linuxServer
+        let (manager, _) = launch()
+        let server = try await add(manager)
+        func route(_ change: (inout YapSettings) -> Void) -> [UUID] {
+            var settings = YapSettings()
+            change(&settings)
+            XCTAssertTrue(store.saveSettings(settings, explicitUnlock: true))
+            manager.setPrivacyLocked(settings.privacyLockEnabled)
+            return manager.computeRoute.macs.map(\.id)
+        }
+        XCTAssertEqual(route { _ in }, [macID, server])
+        XCTAssertEqual(route { $0.privacyLockEnabled = true }, [])
+        XCTAssertEqual(route { $0.privacyLockEnabled = true; $0.lockAllowsComputeServers = true }, [server])
+        XCTAssertEqual(route { $0.privacyLockEnabled = true; $0.lockAllowsPairedMacs = true }, [macID])
+
+        // Nothing goes out, whoever was chosen, and that is no error.
+        _ = route { $0.privacyLockEnabled = true }
+        manager.updateComputePreference { $0.choose(.specificMac(server)); $0.fallbackToDeviceIfUnavailable = false }
+        let before = mac.requests.count
+        let outcome = await manager.offloadDictation(samples16k: [Float](repeating: 0.1, count: 16_000), deadline: 5)
+        XCTAssertEqual(outcome, .runOnDevice)
+        XCTAssertEqual(mac.requests.count, before)
+        XCTAssertNil(manager.openThinClientStream(mode: .dictation))
+
+        // Damaged settings are the lock, and what was allowed under it counts for nothing.
+        XCTAssertEqual(route { $0.lockAllowsComputeServers = true }, [server], "that one was chosen")
+        for file in try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+        where file.lastPathComponent.contains("settings") && file.pathExtension == "json" { try Data("{".utf8).write(to: file) }
+        XCTAssertEqual(manager.computeRoute.macs.map(\.id), [])
     }
 
     // MARK: - Reach

@@ -1,0 +1,29 @@
+# NVIDIA. Needs the NVIDIA Container Toolkit on the host.
+x-gpu: &gpu
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - driver: nvidia
+            count: all
+            capabilities: [gpu]
+
+services:
+  yap:
+    environment:
+      YAP_ASR_MODEL: whisper ${WHISPER_MODEL:-large-v3-turbo}
+      YAP_LLM_MODEL: ${LLM_MODEL:-gemma4:12b}
+      YAP_SERVER_HARDWARE: ${YAP_SERVER_HARDWARE:-NVIDIA GPU}
+  speech:
+    <<: *gpu
+    image: ghcr.io/ggml-org/whisper.cpp:main-cuda
+    environment:
+      MODEL: ${WHISPER_MODEL:-large-v3-turbo}
+  language:
+    <<: *gpu
+  fetch-speech:
+    environment:
+      MODEL: ${WHISPER_MODEL:-large-v3-turbo}
+  fetch-language:
+    environment:
+      MODEL: ${LLM_MODEL:-gemma4:12b}

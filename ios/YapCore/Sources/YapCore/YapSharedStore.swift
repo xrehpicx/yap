@@ -377,6 +377,9 @@ public final class YapSharedStore: @unchecked Sendable {
         if let data = mirrored as? Data { damaged.append(data) }
         var settings = damaged.lazy.compactMap { self.decodeSettings($0) }.first ?? YapSettings()
         settings.privacyLockEnabled = true
+        // What the lock was allowed to let through is as unknown as the lock is.
+        settings.lockAllowsPairedMacs = false
+        settings.lockAllowsComputeServers = false
         return YapStoredSettings(settings: settings, source: source)
     }
 
