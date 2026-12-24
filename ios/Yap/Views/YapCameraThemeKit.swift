@@ -28,6 +28,8 @@ extension YapDeck {
                 cameraChassis: (Color(hex: 0xF1F1EF), Color(hex: 0xE4E4E1)), dark: false,
                 well: Color(hex: 0xC9C9C6), key: (.white, Color(hex: 0xEBEBE8))
             )
+        case .heritage: self = dark(0x121212, 0x0C0C0C, well: 0x070707, key: (0x232323, 0x1B1B1D))
+        case .reel: self = dark(0x000000, 0x000000, key: (0x1A1A1A, 0x101010))
         }
     }
 
@@ -61,6 +63,32 @@ enum YapCameraInk {
     static let amber = Color(hex: 0xF2B233)
     static let amberInk = Color(hex: 0x1D1403)
     static let lime = Color(hex: 0xC5F25C)
+    /// Heritage: the next photo will not be the camera's own. Lamps, fills and glyphs, and no small text.
+    static let vermilion = Color(hex: 0xDD482C)
+    /// What is written on a key that is lit, and what the key is filled with.
+    static let vermilionText = Color(hex: 0xFFD8CC)
+    static let vermilionWell = Color(hex: 0x2B1912)
+    /// Reel: record, and nothing else.
+    static let coral = Color(hex: 0xE22A1C)
+    /// Reel: recorded tape, and nothing else.
+    static let cobalt = Color(hex: 0x2A46FF)
+}
+
+// MARK: - Feel
+
+extension YapHaptics {
+    /// A key, the shutter or a clip, as the theme feels.
+    static func camera(_ tap: YapCameraThemeFeel.Tap) {
+        let style: UIImpactFeedbackGenerator.FeedbackStyle
+        switch tap.weight {
+        case .light: style = .light
+        case .medium: style = .medium
+        case .rigid: style = .rigid
+        case .soft: style = .soft
+        case .heavy: style = .heavy
+        }
+        UIImpactFeedbackGenerator(style: style).impactOccurred(intensity: tap.intensity)
+    }
 }
 
 // MARK: - Materials
@@ -353,6 +381,114 @@ struct YapCameraLookDialControl<Face: View>: View {
     }
 }
 
+// MARK: - Optics
+
+/// Natural, the shape or the film can be changed on a housing now. Without a `craft`, as under Privacy
+/// Lock, there is nothing to change and nothing to say.
+private extension YapCameraDeckState {
+    var shownCraft: YapCameraCraftState? { isPrivacyLocked ? nil : craft }
+    var canCraft: Bool { shownCraft != nil && isOperable && !isRecording }
+}
+
+/// Natural, on a housing that has it. Its face is given whether it is on.
+struct YapCameraNaturalKey<Face: View>: View {
+    let state: YapCameraDeckState
+    let actions: YapCameraDeckActions
+    @ViewBuilder var face: (Bool) -> Face
+
+    var body: some View {
+        let isOn = state.shownCraft?.isNatural ?? false
+        Button { actions.craft?.toggleNatural() } label: { face(isOn) }
+            .buttonStyle(YapDeckPressStyle())
+            .disabled(!state.canCraft)
+            .accessibilityLabel(YapNaturalOpticsPlan.label)
+            .accessibilityValue(isOn ? "On" : "Off")
+            .accessibilityHint("Less processing: softer sharpening and quieter colors")
+            .accessibilityShowsLargeContentViewer { Label(YapNaturalOpticsPlan.label, systemImage: "leaf") }
+            .accessibilityIdentifier("camera_natural")
+    }
+}
+
+/// The frame's shape on one key: a press goes to the next. Its face is given what the shape is called,
+/// and whether the photo is cut to it.
+struct YapCameraShapeKey<Face: View>: View {
+    let state: YapCameraDeckState
+    let actions: YapCameraDeckActions
+    @ViewBuilder var face: (String, Bool) -> Face
+
+    var body: some View {
+        let ratio = state.shownCraft?.ratio
+        Button {
+            if let ratio { actions.craft?.setRatio(ratio.next) }
+        } label: {
+            face(ratio?.label ?? "–", ratio.map { $0 != .native } ?? false)
+        }
+        .buttonStyle(YapDeckPressStyle())
+        .disabled(!state.canCraft)
+        .accessibilityLabel("Frame Shape")
+        .accessibilityValue(ratio?.spoken ?? "Off")
+        .accessibilityAdjustableAction { step($0 == .increment ? 1 : -1) }
+        .accessibilityShowsLargeContentViewer { Label(ratio?.label ?? "Frame Shape", systemImage: "aspectratio") }
+        .accessibilityIdentifier("camera_ratio")
+    }
+
+    /// Up and down stop at both ends.
+    private func step(_ by: Int) {
+        let all = YapCameraAspectRatio.allCases
+        guard state.canCraft, let ratio = state.shownCraft?.ratio, let index = all.firstIndex(of: ratio),
+              all.indices.contains(index + by) else { return }
+        actions.craft?.setRatio(all[index + by])
+    }
+}
+
+/// The way to the film recipes. Its face is given whether one is on, and never which.
+struct YapCameraFilmKey<Face: View>: View {
+    let state: YapCameraDeckState
+    let actions: YapCameraDeckActions
+    @ViewBuilder var face: (Bool) -> Face
+
+    var body: some View {
+        let isOn = state.shownCraft?.hasRecipe ?? false
+        Button { actions.craft?.openRecipes() } label: { face(isOn) }
+            .buttonStyle(YapDeckPressStyle())
+            .disabled(!state.canCraft)
+            .accessibilityLabel("Film Recipes")
+            .accessibilityValue(isOn ? "On" : "Off")
+            .accessibilityShowsLargeContentViewer { Label("Film Recipes", systemImage: "film") }
+            .accessibilityIdentifier("camera_film_recipes")
+    }
+}
+
+// MARK: - Record
+
+/// Begins a clip that runs with the hands off, and ends one that does.
+struct YapCameraRecordKey<Face: View>: View {
+    let state: YapCameraDeckState
+    let actions: YapCameraDeckActions
+    @ViewBuilder var face: (Bool) -> Face
+
+    var body: some View {
+        let name = state.isRecording ? "Stop Recording" : "Record Clip"
+        Button {
+            if state.isRecording {
+                actions.shutter(.began)
+                actions.shutter(.ended)
+            } else if !state.isPrivacyLocked {
+                actions.recordHandsFree()
+            }
+        } label: {
+            face(state.isRecording)
+        }
+        .buttonStyle(YapDeckPressStyle())
+        // One begun by holding the shutter ends as the finger comes up.
+        .disabled(!state.isOperable || state.isPrivacyLocked || (state.isRecording && !state.isHandsFree))
+        .accessibilityLabel(name)
+        .accessibilityHint(state.isRecording ? "" : "Records until it is pressed again")
+        .accessibilityShowsLargeContentViewer { Label(name, systemImage: state.isRecording ? "stop.fill" : "record.circle") }
+        .accessibilityIdentifier("camera_record_key")
+    }
+}
+
 // MARK: - Flip and Import
 
 struct YapCameraFlipKey<Face: View>: View {
@@ -533,7 +669,7 @@ struct YapCameraLensKey<Face: View>: View {
     var body: some View {
         let isActive = option.id == state.activeLensID
         Button {
-            if state.hapticsEnabled { YapHaptics.light() }
+            if state.hapticsEnabled { YapHaptics.camera(state.feel.key) }
             actions.selectLens(option)
         } label: {
             face(isActive, isActive ? state.zoomLabel : option.label)
@@ -541,6 +677,7 @@ struct YapCameraLensKey<Face: View>: View {
         .buttonStyle(YapDeckPressStyle())
         .disabled(!state.isOperable)
         .yapCameraLens(option, isActive: isActive, value: state.zoomLabel)
+        .accessibilityShowsLargeContentViewer { Label("\(option.label)×", systemImage: "camera.aperture") }
     }
 }
 

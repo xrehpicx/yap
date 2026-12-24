@@ -1222,6 +1222,30 @@ struct YapLockedCameraScreen: View {
 
     private var theme: YapCameraThemeID { context?.selectedThemeID ?? .default }
     private var hardware: YapHardwareDeckStyle { context?.deckStyle ?? .default }
+    private var themeSpec: YapCameraThemeSpec { .spec(for: theme, deck: hardware) }
+    private var themeFeel: YapCameraThemeFeel { .feel(for: theme) }
+    /// The housing has Natural and the shape on it, and the row at the top does not.
+    private var isOpticsInHousing: Bool { themeSpec.optics == .housing }
+
+    /// No recipe: this camera knows nothing of them.
+    private var craftState: YapCameraCraftState {
+        YapCameraCraftState(isNatural: isNatural, ratio: ratio, hasRecipe: false)
+    }
+
+    private var craftActions: YapCameraCraftActions {
+        YapCameraCraftActions(
+            toggleNatural: {
+                guard mode == .snap, isOperable, !camera.isRecording else { return }
+                feel(themeFeel.key)
+                isNatural.toggle()
+            },
+            setRatio: {
+                guard mode == .snap, isOperable, !camera.isRecording else { return }
+                feel(themeFeel.key)
+                ratio = $0
+            },
+            openRecipes: {})
+    }
 
     private func deckState(width: CGFloat, bottomInset: CGFloat) -> YapCameraDeckState {
         return YapCameraDeckState(
@@ -1245,6 +1269,9 @@ struct YapLockedCameraScreen: View {
             isListening: false,
             videoQuality: camera.videoQuality,
             canImport: false,
+            // A page is kept whole, and as it is.
+            craft: mode == .snap ? craftState : nil,
+            hasRecipes: false,
             shootsOnEverySurface: true,
             isOnPages: mode == .page,
             hasLibrary: false,
@@ -1260,14 +1287,14 @@ struct YapLockedCameraScreen: View {
             // A page is a photo, for VoiceOver too.
             recordHandsFree: { if mode == .snap, isOperable, !camera.isRecording { perform(press.startLocked()) } },
             toggleSound: {
-                feel(.light)
+                feel(themeFeel.key)
                 show(hint: YapClipSound.lockedCamera(isMeetingActive: meetingId != nil).label)
             },
             setSurface: { set($0 == .capture ? .snap : .scan) },
             selectLens: { camera.selectLens($0) },
             zoom: { camera.setPinchZoom(rawFactor: CGFloat($0)) },
             flip: {
-                feel(.light)
+                feel(themeFeel.key)
                 camera.flip()
             },
             openLast: {
@@ -1276,13 +1303,14 @@ struct YapLockedCameraScreen: View {
                 isOpticsOpen = false
                 isReviewing = true
             },
-            scanPages: { set(.page) }
+            scanPages: { set(.page) },
+            craft: craftActions
         )
     }
 
     private func set(_ next: YapLockedCaptureSetup.Mode) {
         guard next != mode, !camera.isRecording else { return }
-        feel(.light)
+        feel(themeFeel.key)
         shutter(.cancelled)
         mode = next
         pageCount = 0
@@ -1302,7 +1330,7 @@ struct YapLockedCameraScreen: View {
                 if !camera.isRecording, camera.status == .running {
                     if camera.hasFlash { flashButton }
                     gridButton
-                    opticsButton
+                    if !isOpticsInHousing { opticsButton }
                 }
                 Spacer(minLength: 0)
                 if !camera.isRecording {
@@ -1313,29 +1341,16 @@ struct YapLockedCameraScreen: View {
             .frame(height: YapCameraIsland.height)
             // A housing with a display has the clip's clock on it.
             .overlay {
-                if camera.isRecording, YapCameraThemeSpec.spec(for: theme, deck: hardware).clipClock == .island {
+                if camera.isRecording, themeSpec.clipClock == .island {
                     YapCameraIslandHUD(state: deckState(width: screen.width, bottomInset: 0), actions: deckActions)
                         .transition(.opacity)
                 }
             }
-            if isOpticsOpen, mode == .snap, !camera.isRecording, camera.status == .running {
-                YapCameraCraftStrip(
-                    state: YapCameraCraftState(isNatural: isNatural, ratio: ratio, hasRecipe: false),
-                    actions: YapCameraCraftActions(
-                        toggleNatural: {
-                            feel(.light)
-                            isNatural.toggle()
-                        },
-                        setRatio: {
-                            feel(.light)
-                            ratio = $0
-                        },
-                        openRecipes: {}),
-                    hasRecipes: false
-                )
-                .fixedSize(horizontal: true, vertical: false)
-                .yapCameraGlass(in: Capsule())
-                .transition(.opacity)
+            if isOpticsOpen, !isOpticsInHousing, mode == .snap, !camera.isRecording, camera.status == .running {
+                YapCameraCraftStrip(state: craftState, actions: craftActions, hasRecipes: false)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .yapCameraGlass(in: Capsule())
+                    .transition(.opacity)
             }
         }
         .foregroundStyle(.white)
@@ -1550,15 +1565,20 @@ struct YapLockedCameraScreen: View {
                 return
             }
             isOpticsOpen = false
-            feel(.medium)
+            feel(themeFeel.transport)
         case .lockClip:
-            feel(.medium)
+            feel(themeFeel.transport)
         case .stopClip:
-            feel(.medium)
+            feel(themeFeel.transport)
             camera.stopClip()
         case nil:
             break
         }
+    }
+
+    private func feel(_ tap: YapCameraThemeFeel.Tap) {
+        guard context?.hapticsEnabled != false else { return }
+        YapHaptics.camera(tap)
     }
 
     private func feel(_ style: UIImpactFeedbackGenerator.FeedbackStyle) {
@@ -1579,7 +1599,7 @@ struct YapLockedCameraScreen: View {
 
     /// The camera has taken the photo on. Not before: a blink is a photo.
     private func blink() {
-        feel(.light)
+        feel(themeFeel.shutter)
         withAnimation(.easeOut(duration: 0.06)) { flash = true }
         withAnimation(.easeIn(duration: 0.18).delay(0.06)) { flash = false }
     }

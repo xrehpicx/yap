@@ -21,6 +21,8 @@
 		5AFECA300000000000000016 /* YapCameraGridDeck.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA7E3A100000000000000004 /* YapCameraGridDeck.swift */; };
 		5AFECA300000000000000017 /* YapCameraGlassDeck.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA7E3A100000000000000005 /* YapCameraGlassDeck.swift */; };
 		5AFECA300000000000000018 /* YapCameraDataBackDeck.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA7E3A100000000000000006 /* YapCameraDataBackDeck.swift */; };
+		5AFECA300000000000000021 /* YapCameraHeritageDeck.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA7E3A100000000000000008 /* YapCameraHeritageDeck.swift */; };
+		5AFECA300000000000000022 /* YapCameraReelDeck.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA7E3A100000000000000009 /* YapCameraReelDeck.swift */; };
 		5AFECA300000000000000019 /* YapFramelineMatte.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0F71CA100000000000000006 /* YapFramelineMatte.swift */; };
 		5AFECA300000000000000020 /* YapTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7983520F16C604C1A98BFB93 /* YapTheme.swift */; };
 		6F935DAFFC2D846A2ECE81E1 /* YapApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8844AE2460F22C7EBAA34B70 /* YapApp.swift */; };
@@ -191,6 +193,8 @@
 		CA7E3A200000000000000004 /* YapCameraGridDeck.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA7E3A100000000000000004 /* YapCameraGridDeck.swift */; };
 		CA7E3A200000000000000005 /* YapCameraGlassDeck.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA7E3A100000000000000005 /* YapCameraGlassDeck.swift */; };
 		CA7E3A200000000000000006 /* YapCameraDataBackDeck.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA7E3A100000000000000006 /* YapCameraDataBackDeck.swift */; };
+		CA7E3A200000000000000008 /* YapCameraHeritageDeck.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA7E3A100000000000000008 /* YapCameraHeritageDeck.swift */; };
+		CA7E3A200000000000000009 /* YapCameraReelDeck.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA7E3A100000000000000009 /* YapCameraReelDeck.swift */; };
 		CA7E3A200000000000000007 /* YapCameraThemePicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA7E3A100000000000000007 /* YapCameraThemePicker.swift */; };
 		0F71CA200000000000000001 /* YapCameraCraft.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0F71CA100000000000000001 /* YapCameraCraft.swift */; };
 		0F71CA200000000000000002 /* YapViewfinderRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0F71CA100000000000000002 /* YapViewfinderRenderer.swift */; };
@@ -733,6 +737,8 @@
 		CA7E3A100000000000000004 /* YapCameraGridDeck.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapCameraGridDeck.swift"; path = "Yap/Views/YapCameraGridDeck.swift"; sourceTree = "<group>"; };
 		CA7E3A100000000000000005 /* YapCameraGlassDeck.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapCameraGlassDeck.swift"; path = "Yap/Views/YapCameraGlassDeck.swift"; sourceTree = "<group>"; };
 		CA7E3A100000000000000006 /* YapCameraDataBackDeck.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapCameraDataBackDeck.swift"; path = "Yap/Views/YapCameraDataBackDeck.swift"; sourceTree = "<group>"; };
+		CA7E3A100000000000000008 /* YapCameraHeritageDeck.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapCameraHeritageDeck.swift"; path = "Yap/Views/YapCameraHeritageDeck.swift"; sourceTree = "<group>"; };
+		CA7E3A100000000000000009 /* YapCameraReelDeck.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapCameraReelDeck.swift"; path = "Yap/Views/YapCameraReelDeck.swift"; sourceTree = "<group>"; };
 		CA7E3A100000000000000007 /* YapCameraThemePicker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapCameraThemePicker.swift"; path = "Yap/Views/YapCameraThemePicker.swift"; sourceTree = "<group>"; };
 		0F71CA100000000000000001 /* YapCameraCraft.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapCameraCraft.swift"; path = "Yap/Services/YapCameraCraft.swift"; sourceTree = "<group>"; };
 		0F71CA100000000000000002 /* YapViewfinderRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapViewfinderRenderer.swift"; path = "Yap/Services/YapViewfinderRenderer.swift"; sourceTree = "<group>"; };
@@ -1165,6 +1171,8 @@
 				CA7E3A100000000000000004 /* YapCameraGridDeck.swift */,
 				CA7E3A100000000000000005 /* YapCameraGlassDeck.swift */,
 				CA7E3A100000000000000006 /* YapCameraDataBackDeck.swift */,
+				CA7E3A100000000000000008 /* YapCameraHeritageDeck.swift */,
+				CA7E3A100000000000000009 /* YapCameraReelDeck.swift */,
 				CA7E3A100000000000000007 /* YapCameraThemePicker.swift */,
 				0F71CA100000000000000001 /* YapCameraCraft.swift */,
 				0F71CA100000000000000002 /* YapViewfinderRenderer.swift */,
@@ -1911,6 +1919,8 @@
 				CA7E3A200000000000000004 /* YapCameraGridDeck.swift in Sources */,
 				CA7E3A200000000000000005 /* YapCameraGlassDeck.swift in Sources */,
 				CA7E3A200000000000000006 /* YapCameraDataBackDeck.swift in Sources */,
+				CA7E3A200000000000000008 /* YapCameraHeritageDeck.swift in Sources */,
+				CA7E3A200000000000000009 /* YapCameraReelDeck.swift in Sources */,
 				CA7E3A200000000000000007 /* YapCameraThemePicker.swift in Sources */,
 				0F71CA200000000000000001 /* YapCameraCraft.swift in Sources */,
 				0F71CA200000000000000002 /* YapViewfinderRenderer.swift in Sources */,
@@ -2246,6 +2256,8 @@
 				5AFECA300000000000000016 /* YapCameraGridDeck.swift in Sources */,
 				5AFECA300000000000000017 /* YapCameraGlassDeck.swift in Sources */,
 				5AFECA300000000000000018 /* YapCameraDataBackDeck.swift in Sources */,
+				5AFECA300000000000000021 /* YapCameraHeritageDeck.swift in Sources */,
+				5AFECA300000000000000022 /* YapCameraReelDeck.swift in Sources */,
 				5AFECA300000000000000019 /* YapFramelineMatte.swift in Sources */,
 				5AFECA300000000000000020 /* YapTheme.swift in Sources */,
 			);

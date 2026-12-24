@@ -188,27 +188,14 @@ struct YapCameraDataBackDeck: View {
 
     /// The red key: a clip that runs with the hands off, and the end of one that does.
     private var record: some View {
-        Button {
-            if state.isRecording {
-                actions.shutter(.began)
-                actions.shutter(.ended)
-            } else if !state.isPrivacyLocked {
-                actions.recordHandsFree()
-            }
-        } label: {
+        YapCameraRecordKey(state: state, actions: actions) { isRecording in
             YapCameraEmbossedKey(size: 46) {
-                RoundedRectangle(cornerRadius: state.isRecording ? 3 : 8, style: .continuous)
+                RoundedRectangle(cornerRadius: isRecording ? 3 : 8, style: .continuous)
                     .fill(RadialGradient(
                         colors: [Color(hex: 0xFF5A4A), Color(hex: 0xD3150F)], center: UnitPoint(x: 0.4, y: 0.3), startRadius: 0, endRadius: 11))
                     .frame(width: 16, height: 16)
             }
         }
-        .buttonStyle(YapDeckPressStyle())
-        // One begun by holding the shutter ends as the finger comes up.
-        .disabled(!state.isOperable || state.isPrivacyLocked || (state.isRecording && !state.isHandsFree))
-        .accessibilityLabel(state.isRecording ? "Stop Recording" : "Record Clip")
-        .accessibilityHint(state.isRecording ? "" : "Records until it is pressed again")
-        .accessibilityIdentifier("camera_record_key")
     }
 
     // MARK: Shutter and Knob

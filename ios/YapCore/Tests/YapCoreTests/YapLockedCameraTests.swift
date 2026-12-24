@@ -420,7 +420,7 @@ final class YapLockedCameraTests: XCTestCase {
     func testTheFilesItSharesWithTheAppNameNothingOfTheApps() throws {
         for file in [
             "YapDeckKit", "YapCameraDecks", "YapCameraThemeKit", "YapCameraPlateDeck", "YapCameraLightMeterDeck", "YapCameraGridDeck",
-            "YapCameraGlassDeck", "YapCameraDataBackDeck", "YapFramelineMatte", "YapCameraCraftStrip"
+            "YapCameraGlassDeck", "YapCameraDataBackDeck", "YapCameraHeritageDeck", "YapCameraReelDeck", "YapFramelineMatte", "YapCameraCraftStrip"
         ] {
             let text = try code("Yap/Views/\(file).swift")
             for other in ["YapAppModel", "YapVisualCaptureService", "YapSharedStore", "UIApplication.shared", "UserDefaults", "@AppStorage", "yapLog("] {

@@ -560,7 +560,7 @@ final class YapCameraLensAndSyncTests: XCTestCase {
         // Those are Classic's. The themes have theirs from the two wrappers that name them.
         let kit = code(try source("Yap/Views/YapCameraThemeKit.swift"))
         XCTAssertEqual(kit.components(separatedBy: ".yapCameraLens(option, isActive:").count - 1, 2)
-        for housing in ["Plate", "LightMeter", "Grid", "Glass", "DataBack"] {
+        for housing in ["Plate", "LightMeter", "Grid", "Glass", "DataBack", "Heritage", "Reel"] {
             let deck = code(try source("Yap/Views/YapCamera\(housing)Deck.swift"))
             XCTAssertTrue(deck.contains("YapCameraZoomControl(") || deck.contains("YapCameraLensKey("), housing)
             XCTAssertFalse(deck.contains("actions.selectLens("), housing)
@@ -608,7 +608,7 @@ final class YapCameraLensAndSyncTests: XCTestCase {
             XCTAssertTrue(inUse.contains(listener), listener)
         }
         // A clip is the meeting's it was begun in.
-        XCTAssertTrue(camera.contains("let meetingId = model.activeMeeting?.id\n        YapHaptics.medium()"))
+        XCTAssertTrue(camera.contains("let meetingId = model.activeMeeting?.id\n        YapHaptics.camera(feel.transport)"))
         XCTAssertTrue(camera.contains("visual.capture(clip: clip, kind: kind, meetingId: meetingId, look: look, permit: permit)"))
     }
 

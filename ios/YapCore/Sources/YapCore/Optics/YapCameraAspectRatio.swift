@@ -64,6 +64,18 @@ public enum YapCameraAspectRatio: String, CaseIterable, Codable, Sendable {
 
     public var label: String { rawValue }
 
+    /// `4 to 3`, for VoiceOver.
+    public var spoken: String {
+        let sides = rawValue.replacingOccurrences(of: ":", with: " to ")
+        return self == .panorama ? "Panorama, \(sides)" : sides
+    }
+
+    /// The one after this, and the first after the last: a key with one shape on it goes round them.
+    public var next: YapCameraAspectRatio {
+        let all = Self.allCases
+        return all[((all.firstIndex(of: self) ?? 0) + 1) % all.count]
+    }
+
     /// The long side over the short one.
     public var value: Double {
         switch self {
