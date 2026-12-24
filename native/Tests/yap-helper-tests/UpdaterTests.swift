@@ -408,6 +408,80 @@ final class UpdaterTests: XCTestCase {
         XCTAssertEqual(terminated, 1)
     }
 
+    // MARK: - Asked for from an iPhone
+
+    @MainActor
+    private func settle(_ updater: Updater, _ done: @MainActor () -> Bool) async throws {
+        for _ in 0..<500 where !done() { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(done(), "\(updater.status)")
+    }
+
+    @MainActor
+    func testAskingChecksAndThenInstallsInOneGo() async throws {
+        let updater = Updater()
+        var seen: [UpdateStatus] = []
+        updater.onStatusChange = { seen.append($0) }
+        updater.fetchRelease = { _ in Self.sampleRelease(tag: "v99.0.0") }
+        updater.checkAndInstall(remotely: true)
+        XCTAssertEqual(updater.status, .checking)
+        XCTAssertEqual(updater.report(peer: .current(role: .mac, appVersion: "0.1.90")).status, .checking)
+        // Under `swift test` there is no Yap.app to replace, which is as far as an install gets.
+        try await settle(updater) { if case .failed = updater.status { true } else { false } }
+        XCTAssertTrue(seen.contains(.available(Self.sampleRelease(tag: "v99.0.0"))))
+    }
+
+    @MainActor
+    func testAskingWithNothingNewerInstallsNothing() async throws {
+        let updater = Updater()
+        updater.fetchRelease = { _ in Self.sampleRelease(tag: "v0.0.1") }
+        updater.checkAndInstall(remotely: true)
+        try await settle(updater) { !updater.status.isBusy }
+        guard case .upToDate = updater.status else { return XCTFail("\(updater.status)") }
+        // Nor does the next check, which nobody asked to install anything from.
+        updater.fetchRelease = { _ in Self.sampleRelease(tag: "v99.0.0") }
+        updater.checkNow(userInitiated: true)
+        try await settle(updater) { !updater.status.isBusy }
+        XCTAssertEqual(updater.status, .available(Self.sampleRelease(tag: "v99.0.0")))
+    }
+
+    @MainActor
+    func testAStagedUpdateWaitsForTheMeetingAndForTheAnswerToGoOut() async throws {
+        let updater = Updater()
+        let staged = try makeDummyStagedUpdate()
+        var launched: [Bool] = []
+        var terminated = 0
+        var isRecording = true
+        updater.canManualInstallNow = { !isRecording }
+        updater.swapLauncher = { _, _, _, background in launched.append(background) }
+        updater.terminateApp = { terminated += 1 }
+        updater.stageForTesting(staged, autoUpdate: false)
+
+        updater.checkAndInstall(remotely: true)
+        XCTAssertEqual(terminated, 0, "whoever asked hears back first")
+        XCTAssertEqual(updater.report(peer: .current(role: .mac, appVersion: "0")).status, .readyToInstall)
+        try await settle(updater) { updater.blockedRestartNotice != nil }
+        XCTAssertEqual(terminated, 0)
+        isRecording = false
+        XCTAssertTrue(updater.attemptHandoff())
+        XCTAssertEqual(launched, [true], "nobody is at the Mac: it comes back without a window")
+    }
+
+    /// An error can have a folder's name in it, and what the Mac is doing is nobody's business.
+    @MainActor
+    func testWhatAnIPhoneIsToldHasNoPathInIt() async throws {
+        struct Leaky: LocalizedError { var errorDescription: String? { "Can’t write /Users/raj/Secret" } }
+        let updater = Updater()
+        updater.fetchRelease = { _ in throw Leaky() }
+        updater.checkAndInstall(remotely: true)
+        try await settle(updater) { !updater.status.isBusy }
+        XCTAssertEqual(updater.status, .failed("Can’t write /Users/raj/Secret", release: nil))
+        let report = updater.report(peer: .current(role: .mac, appVersion: "0.1.90"))
+        XCTAssertEqual(report.status, .failed)
+        let sent = String(decoding: try JSONEncoder().encode(report), as: UTF8.self)
+        XCTAssertFalse(sent.contains("raj"))
+        XCTAssertFalse(sent.contains("Users"))
+    }
+
     private func makeDummyStagedUpdate() throws -> StagedUpdate {
         let root = try temporaryDirectory()
         return StagedUpdate(

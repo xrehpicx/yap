@@ -27,9 +27,10 @@ public struct YapLipPersonalTemplate: Codable, Equatable, Identifiable, Sendable
         guard duration > expected * 0.4, duration < expected * 4 + 1 else { return nil }
 
         let steps = YapLipDecoder.Line.resample(source.map(\.features.values), times: source.map(\.timestamp))
-        let rows = (0..<Self.frames).map { index in
+        let rows = (0..<Self.frames).map { (index: Int) -> [Double] in
+            let step: [Double] = steps[index * (steps.count - 1) / (Self.frames - 1)]
             // Three decimals: finer than either engine measures.
-            steps[index * (steps.count - 1) / (Self.frames - 1)].map { ($0 * 1_000).rounded() / 1_000 }
+            return step.map { (value: Double) -> Double in (value * 1_000).rounded() / 1_000 }
         }
         id = UUID()
         self.phrase = phrase

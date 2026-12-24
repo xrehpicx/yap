@@ -1175,6 +1175,8 @@ final class AppStore: ObservableObject {
     var onCopyText: ((String) -> Void)?
     var onCheckForUpdates: (() -> Void)?
     var onInstallUpdate: (() -> Void)?
+    /// Looks for an update and installs it, in one go.
+    var onUpdateNow: (() -> Void)?
     var onOpenReleaseNotes: (() -> Void)?
     var onShowChangelog: (() -> Void)?
     var levelProvider: (() -> Float)?

@@ -56,6 +56,8 @@ public enum YapMacParityFailure: Error, Equatable, Sendable {
     case disabled
     /// The Mac's Yap is from before this existed.
     case updateMac
+    /// The two do not sync until this one of them is updated. Nothing was sent, or the Mac refused it.
+    case updateRequired(YapPeerUpdateRequirement.Side)
     /// The Mac knows the feature and cannot do it now: its model is not installed, or it is off.
     case featureMissing
     case busy
@@ -86,6 +88,7 @@ public enum YapMacParityFailure: Error, Equatable, Sendable {
         case .offline: return "offline"
         case .disabled: return "disabled"
         case .updateMac: return "unsupported"
+        case .updateRequired: return "update_required"
         case .featureMissing: return "unavailable"
         case .busy: return "busy"
         case .timeout: return "timeout"
@@ -115,6 +118,16 @@ public enum YapMacParityFailure: Error, Equatable, Sendable {
         case .badResponse: self = .badResponse
         case .server(let status):
             self = [400, 413, 415, 422].contains(status) ? .invalidRequest : .server(status)
+        }
+    }
+
+    init(sending error: Error) {
+        if let failure = error as? YapMacParityFailure {
+            self = failure
+        } else if let mismatch = error as? YapMacVersionCheck.Mismatch {
+            self = .updateRequired(mismatch.requirement.side)
+        } else {
+            self.init(YapMacComputeAPI.failure(for: error))
         }
     }
 
@@ -188,13 +201,22 @@ public struct YapMacParityFleet: Equatable, Sendable {
     }
 }
 
-/// One request to one Mac, over the transport Yap Sync uses.
+/// One request to one Mac, over the transport Yap Sync uses. One with something of the user's in it
+/// goes only to a Mac that has said that it runs a Yap that can sync with this one
+/// (`YapMacVersionCheck`).
 public struct YapMacParityAPI: Sendable {
     private let transport: YapSyncTransport
     private let connectTimeout: TimeInterval
+    private let versions: YapMacVersionCheck
 
-    public init(transport: YapSyncTransport, connectTimeout: TimeInterval = YapComputeTiming.connectTimeout) {
+    /// - Parameter versions: `.standard` in the app. No default: whoever makes one has to say.
+    public init(
+        transport: YapSyncTransport,
+        versions: YapMacVersionCheck,
+        connectTimeout: TimeInterval = YapComputeTiming.connectTimeout
+    ) {
         self.transport = transport
+        self.versions = versions
         self.connectTimeout = connectTimeout
     }
 
@@ -205,7 +227,7 @@ public struct YapMacParityAPI: Sendable {
         now: @Sendable () -> Date = { Date() }
     ) async -> YapMacParityStatus {
         let request = YapMacComputeAPI.capabilitiesRequest(token: mac.token)
-        let answer = await exchange(request, with: mac, preferring: nil, timeout: timeout)
+        let answer = await exchange(request, with: mac, preferring: nil, timeout: timeout, mayGo: nil)
         var status = YapMacParityStatus(macID: mac.id, macName: mac.macName, isReachable: false, checkedAt: now())
         guard case .success(let (response, endpoint)) = answer else { return status }
         status.isReachable = true
@@ -224,54 +246,86 @@ public struct YapMacParityAPI: Sendable {
     }
 
     /// The first address of `mac` where Yap answers. Asked with a plain `GET /v1/ping`, which
-    /// carries nothing and does nothing, so here every failure may move on to the next one.
+    /// carries nothing and does nothing, so here every failure of it may move on to the next one.
+    /// The Mac there has then said which Yap it runs, and may be sent something (`postOnce`).
     func reach(
         _ mac: YapPairedMac, preferring preferred: YapSyncEndpoint?
     ) async -> Result<YapSyncEndpoint, YapMacParityFailure> {
         guard !mac.token.isEmpty else { return .failure(.unauthorized) }
         let ping = YapHTTPRequest(method: "GET", path: "/v1/ping")
-        let transport = transport
+        let transport = transport, versions = versions
         let candidates = Self.candidates(of: mac, preferring: preferred)
         let probe = YapComputeTiming.probeTimeout
-        let found = try? await YapProximity.walk(
-            candidates, timeout: probe * Double(candidates.count), connectTimeout: connectTimeout,
-            isUnreachable: { !($0 is CancellationError) }
-        ) { endpoint, left, connect in
-            let time = min(left, probe)
-            let answer = await YapComputeOffloader.within(time) { () -> YapHTTPResponse? in
-                try? await transport.send(ping, to: endpoint, timeout: time, connectTimeout: min(time, connect))
+        do {
+            let found = try await YapProximity.walk(
+                candidates, timeout: 2 * probe * Double(candidates.count), connectTimeout: connectTimeout,
+                isUnreachable: { !Self.settlesReach($0) }
+            ) { endpoint, left, connect in
+                let time = min(left, probe)
+                let answer = await YapComputeOffloader.within(time) { () -> YapHTTPResponse? in
+                    try? await transport.send(ping, to: endpoint, timeout: time, connectTimeout: min(time, connect))
+                }
+                guard let response = answer ?? nil, YapMacParityFailure.of(response) == nil,
+                      let found = try? JSONDecoder().decode(YapSyncPing.self, from: response.body), found.isYap
+                else { throw YapPeerSyncError.notYap }
+                let checked = await YapComputeOffloader.within(probe) { () -> Result<Void, Error> in
+                    do {
+                        try await versions.verify(
+                            endpoint, token: mac.token, over: transport, timeout: probe, connectTimeout: probe)
+                        return .success(())
+                    } catch {
+                        return .failure(error)
+                    }
+                }
+                guard let checked else { throw YapPeerSyncError.unreachable("No answer in time.") }
+                try checked.get()
             }
-            guard let response = answer ?? nil, YapMacParityFailure.of(response) == nil,
-                  let found = try? JSONDecoder().decode(YapSyncPing.self, from: response.body), found.isYap
-            else { throw YapPeerSyncError.notYap }
+            return .success(found.endpoint)
+        } catch {
+            if Task.isCancelled { return .failure(.cancelled) }
+            return .failure(Self.settlesReach(error) ? YapMacParityFailure(sending: error) : .offline)
         }
-        if let found { return .success(found.endpoint) }
-        return .failure(Task.isCancelled ? .cancelled : .offline)
+    }
+
+    /// What another address of the same Mac would not change.
+    private static func settlesReach(_ error: Error) -> Bool {
+        error is CancellationError || error is YapMacVersionCheck.Mismatch || error as? YapPeerSyncError == .unauthorized
     }
 
     /// Sends something that must not happen twice: to one address, one time.
     ///
     /// The transport says `.unreachable` both when no connection came up and when one broke
     /// after it took the request, so no failure from it is read as "not sent". Find the
-    /// address with `reach` first. Whatever goes wrong from here on is `.ambiguousDelivery`,
-    /// except what is known to be from before anything was sent: `.invalidRequest`,
-    /// `.cancelled` and `.offline`.
+    /// address with `reach` first: one it did not find is not sent anything. Whatever goes wrong
+    /// from here on is `.ambiguousDelivery`, except what is known to be from before anything was
+    /// sent (`.invalidRequest`, `.cancelled`, `.offline` and `.privacyLocked`) and what the Mac turned
+    /// away for its version.
+    ///
+    /// - Parameter privacy: asked right before it goes, in the task that sends it: the lock may have
+    ///   come on while that was waiting to run.
     func postOnce<Body: Encodable, Answer: Decodable>(
         _ path: String,
         body: Body,
         to mac: YapPairedMac,
         at endpoint: YapSyncEndpoint,
+        privacy: @escaping YapMacParityPrivacyCheck,
         timeout: TimeInterval,
         maxResponseBytes: Int,
         as type: Answer.Type
     ) async -> Result<Answer, YapMacParityFailure> {
         guard let request = Self.request(path, body: body, token: mac.token) else { return .failure(.invalidRequest) }
         if Task.isCancelled { return .failure(.cancelled) }
-        let transport = transport
+        guard versions.isVerified(endpoint, token: mac.token) else { return .failure(.offline) }
+        let transport = transport, versions = versions
         let connectTimeout = YapProximity.connectTimeout(connectTimeout, to: endpoint, timeout: timeout)
         let answer = await YapComputeOffloader.within(timeout) { () -> Result<YapHTTPResponse, YapMacParityFailure> in
+            if privacy().blocksOffload { return .failure(.privacyLocked) }
             do {
-                return .success(try await transport.send(request, to: endpoint, timeout: timeout, connectTimeout: connectTimeout))
+                return .success(try await versions.deliver(
+                    request, to: endpoint, token: mac.token, over: transport,
+                    timeout: timeout, connectTimeout: connectTimeout))
+            } catch let mismatch as YapMacVersionCheck.Mismatch {
+                return .failure(YapMacParityFailure(sending: mismatch))
             } catch YapPeerSyncError.invalidEndpoint {
                 return .failure(.offline)
             } catch {
@@ -289,12 +343,16 @@ public struct YapMacParityAPI: Sendable {
         body: Body,
         to mac: YapPairedMac,
         preferring endpoint: YapSyncEndpoint?,
+        privacy: @escaping YapMacParityPrivacyCheck,
         timeout: TimeInterval,
         maxResponseBytes: Int,
         as type: Answer.Type
     ) async -> Result<Answer, YapMacParityFailure> {
         guard let request = Self.request(path, body: body, token: mac.token) else { return .failure(.invalidRequest) }
-        return await exchange(request, with: mac, preferring: endpoint, timeout: timeout).flatMap {
+        let mayGo: @Sendable () throws -> Void = {
+            if privacy().blocksOffload { throw YapMacParityFailure.privacyLocked }
+        }
+        return await exchange(request, with: mac, preferring: endpoint, timeout: timeout, mayGo: mayGo).flatMap {
             Self.answer(in: $0.0, maxResponseBytes: maxResponseBytes, as: type)
         }
     }
@@ -331,7 +389,7 @@ public struct YapMacParityAPI: Sendable {
         _ path: String,
         feature: YapMacParityFeature,
         fleet: YapMacParityFleet,
-        privacy: YapMacParityPrivacyCheck,
+        privacy: @escaping YapMacParityPrivacyCheck,
         timeout: TimeInterval,
         maxResponseBytes: Int,
         now: Date,
@@ -352,7 +410,7 @@ public struct YapMacParityAPI: Sendable {
             let status = fleet.statuses[mac.id]
             let answer = await post(
                 path, body: body(status), to: mac, preferring: status?.endpoint,
-                timeout: left, maxResponseBytes: maxResponseBytes, as: type
+                privacy: privacy, timeout: left, maxResponseBytes: maxResponseBytes, as: type
             )
             switch answer {
             case .success(let answer):
@@ -362,6 +420,8 @@ public struct YapMacParityAPI: Sendable {
                 last = .badResponse
             case .failure(.cancelled):
                 return .failure(.cancelled)
+            case .failure(.privacyLocked):
+                return .failure(.privacyLocked)
             case .failure(let failure):
                 last = failure
             }
@@ -373,24 +433,34 @@ public struct YapMacParityAPI: Sendable {
     /// connection that breaks after it took the request counts as out of reach too, so the
     /// Mac may see `request` twice: what must not happen twice goes through `postOnce`.
     /// Returns when `timeout` has passed whether or not the transport kept to it.
+    ///
+    /// - Parameter mayGo: asked before each address is sent anything. `nil` for a request with
+    ///   nothing of the user's in it, which goes to any Mac.
     private func exchange(
         _ request: YapHTTPRequest,
         with mac: YapPairedMac,
         preferring preferred: YapSyncEndpoint?,
-        timeout: TimeInterval
+        timeout: TimeInterval,
+        mayGo: (@Sendable () throws -> Void)?
     ) async -> Result<(YapHTTPResponse, YapSyncEndpoint), YapMacParityFailure> {
         guard !mac.token.isEmpty else { return .failure(.unauthorized) }
         let candidates = Self.candidates(of: mac, preferring: preferred)
-        let transport = transport
+        let transport = transport, versions = versions
         let connectTimeout = connectTimeout
         typealias Exchanged = Result<(YapHTTPResponse, YapSyncEndpoint), YapMacParityFailure>
         let answer = await YapComputeOffloader.within(timeout) { () -> Exchanged in
             do {
                 return .success(try await YapProximity.walk(
                     candidates, timeout: timeout, connectTimeout: connectTimeout,
-                    isUnreachable: { !($0 is CancellationError) && YapMacComputeAPI.failure(for: $0) == .unreachable }
+                    isUnreachable: { !($0 is CancellationError) && YapMacParityFailure(sending: $0) == .offline }
                 ) { endpoint, left, connect in
-                    try await transport.send(request, to: endpoint, timeout: left, connectTimeout: connect)
+                    guard let mayGo else {
+                        return try await transport.send(
+                            versions.identified(request), to: endpoint, timeout: left, connectTimeout: connect)
+                    }
+                    return try await versions.send(
+                        request, to: endpoint, token: mac.token, over: transport, timeout: left,
+                        connectTimeout: connect, mayGo: mayGo)
                 })
             } catch YapProximity.WalkFailure.outOfTime {
                 return .failure(.timeout)
@@ -398,7 +468,7 @@ public struct YapMacParityAPI: Sendable {
                 return .failure(.offline)
             } catch {
                 if error is CancellationError { return .failure(.cancelled) }
-                return .failure(YapMacParityFailure(YapMacComputeAPI.failure(for: error)))
+                return .failure(YapMacParityFailure(sending: error))
             }
         }
         if Task.isCancelled { return .failure(.cancelled) }

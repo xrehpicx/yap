@@ -55,7 +55,7 @@ final class YapMacParityExtraTests: XCTestCase {
     private let mac = YapPairedMac(macName: "Studio", token: "secret", lastHost: "10.0.0.2", manualHost: "studio.tail.ts.net")
 
     private func client(_ transport: YapSyncTransport, locked: Bool = false) -> YapMacParityClient {
-        YapMacParityClient(transport: transport) { locked }
+        YapMacParityClient(transport: transport, versions: YapMacVersionCheck(gate: .lenient)) { locked }
     }
 
     private static func little(_ value: Int, _ count: Int) -> Data {
@@ -164,7 +164,7 @@ final class YapMacParityExtraTests: XCTestCase {
                 locked.value = true
                 return YapHTTPResponse(status: 200, body: Data("{}".utf8))
             }
-            let (endpoint, call) = calls(YapMacParityClient(transport: transport) { locked.value })[index]
+            let (endpoint, call) = calls(YapMacParityClient(transport: transport, versions: YapMacVersionCheck(gate: .lenient)) { locked.value })[index]
             let failure = await failure(call)
             XCTAssertEqual(failure, .privacyLocked, endpoint.rawValue)
         }
@@ -995,7 +995,7 @@ final class YapMacParityExtraTests: XCTestCase {
             guard online.value else { throw YapPeerSyncError.unreachable("") }
             return Self.summary(for: request)
         }
-        let sender = YapMacHookSender(client: YapMacParityClient(transport: transport) { locked.value })
+        let sender = YapMacHookSender(client: YapMacParityClient(transport: transport, versions: YapMacVersionCheck(gate: .lenient)) { locked.value })
         let sent = YapMacHookTrigger(eventID: "sent", event: .meetingEnded)
         let waiting = YapMacHookTrigger(eventID: "waiting", event: .momentMarked)
         guard case .delivered = await sender.fire(sent, to: mac) else { return XCTFail("not delivered") }

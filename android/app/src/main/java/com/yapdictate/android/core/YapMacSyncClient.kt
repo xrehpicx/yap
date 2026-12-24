@@ -5,6 +5,7 @@ import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
+import com.yapdictate.android.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -35,6 +36,17 @@ import java.util.concurrent.Executors
 
 const val YAP_SYNC_SERVICE_TYPE = "_yap-sync._tcp."
 const val YAP_SYNC_DEFAULT_PORT = 48391
+
+/**
+ * Which Yap this is, said with every request to a paired Mac. A Mac syncs nothing with one that
+ * doesn't say, or that speaks an older version than it needs. The same numbers as
+ * `YapSyncVersionGate` in `YapSyncVersionGate.swift`; names are lowercase.
+ */
+internal val SYNC_VERSION_HEADERS = mapOf(
+    "x-yap-peer" to "android",
+    "x-yap-app-version" to BuildConfig.VERSION_NAME,
+    "x-yap-sync-version" to "2",
+)
 
 @Serializable
 data class YapSyncPing(
@@ -476,7 +488,7 @@ class YapMacSyncClient(
                         )
                     }
                 )
-                val request = MacRequest("POST", "/v1/sync", json.encodeToString(payload).toByteArray())
+                val request = MacRequest("POST", "/v1/sync", json.encodeToString(payload).toByteArray(), SYNC_VERSION_HEADERS)
                 val resp = json.decodeFromString<YapSyncResponse>(textOf(transport.send(request, token, host, state.port)))
                 repository.mergeSyncResponse(resp)
                 resp
@@ -508,7 +520,7 @@ class YapMacSyncClient(
                     source = item.source.wireValue,
                     deviceName = deviceName
                 )
-                val request = MacRequest("POST", "/v1/paste", json.encodeToString(req).toByteArray())
+                val request = MacRequest("POST", "/v1/paste", json.encodeToString(req).toByteArray(), SYNC_VERSION_HEADERS)
                 json.decodeFromString<YapMacPasteResponse>(textOf(transport.send(request, token, host, state.port)))
             }
         }
@@ -528,7 +540,7 @@ class YapMacSyncClient(
         val state = repository.syncState.value
         val token = checkNotNull(state.token) { "Not paired with a Mac." }
         val host = checkNotNull(state.host) { "Not paired with a Mac." }
-        val request = MacRequest("POST", path, body.toByteArray(), connectTimeoutMs = 1_500, readTimeoutMs = timeoutMs)
+        val request = MacRequest("POST", path, body.toByteArray(), SYNC_VERSION_HEADERS, connectTimeoutMs = 1_500, readTimeoutMs = timeoutMs)
         return textOf(transport.send(request, token, host, state.port))
     }
 

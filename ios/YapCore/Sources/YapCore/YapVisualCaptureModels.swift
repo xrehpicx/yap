@@ -289,8 +289,13 @@ public struct YapVisualMoment: Identifiable, Codable, Equatable, Sendable {
     /// keeps every file there may be.
     public var filenames: [String] {
         if let protection, protection.isLocked, protection.photo != nil { return protection.filenames }
-        return [imageFilename] + (video.map { [$0.filename] } ?? []) + (page.map { [$0.otherFilename] } ?? [])
-            + (glimpse.map { [$0.filename] } ?? []) + (protection?.filenames ?? [])
+        // One at a time: Swift 6.2 gives up on them as one sum.
+        var all = [imageFilename]
+        if let video { all.append(video.filename) }
+        if let page { all.append(page.otherFilename) }
+        if let glimpse { all.append(glimpse.filename) }
+        all += protection?.filenames ?? []
+        return all
     }
 
     /// The photos that were in `before` and are in `after` no longer: deleted, cleared, or
@@ -2037,6 +2042,9 @@ public enum YapMediaUploadOutcome: Equatable, Sendable {
     case unauthorized
     /// 404 / 405: a Mac from before photos were synced.
     case unsupported
+    /// The Mac or this iPhone has to be updated first: the Mac's version says so and the photo was not
+    /// sent, or it was and the Mac refused it (426). It waits, and goes after the next sync.
+    case updateRequired
     /// No address answered.
     case unreachable
 
@@ -2047,7 +2055,7 @@ public enum YapMediaUploadOutcome: Equatable, Sendable {
     /// Worth sending the same photo again later.
     public var shouldRetry: Bool {
         switch self {
-        case .vaultLocked, .transientFailure, .unsupported, .unreachable: return true
+        case .vaultLocked, .transientFailure, .unsupported, .updateRequired, .unreachable: return true
         case .saved, .rejected, .unauthorized: return false
         }
     }
@@ -2061,6 +2069,7 @@ public enum YapMediaUploadOutcome: Equatable, Sendable {
         case .transientFailure: return "transient_failure"
         case .unauthorized: return "unauthorized"
         case .unsupported: return "unsupported"
+        case .updateRequired: return "update_required"
         case .unreachable: return "unreachable"
         }
     }
@@ -2072,7 +2081,7 @@ public enum YapMediaUploadOutcome: Equatable, Sendable {
         let reason: String?
         switch self {
         case .rejected(let why), .transientFailure(let why): reason = why
-        case .saved, .vaultLocked, .unauthorized, .unsupported, .unreachable: reason = nil
+        case .saved, .vaultLocked, .unauthorized, .unsupported, .updateRequired, .unreachable: reason = nil
         }
         guard let reason, !reason.isEmpty else { return nil }
         let isCode = reason.utf8.count <= 32 && reason.utf8.allSatisfy { byte in
@@ -2178,16 +2187,24 @@ public enum YapMediaDeleteOutcome: Equatable, Sendable {
 public struct YapVisualMediaClient: Sendable {
     private let transport: YapSyncTransport
     private let timeout: TimeInterval
+    /// No photo goes to a Mac that this has not let through.
+    let versions: YapMacVersionCheck
 
     /// A photo is over a megabyte of Base64, so it gets longer than a sync does.
-    public init(transport: YapSyncTransport, timeout: TimeInterval = 20) {
+    ///
+    /// - Parameter versions: the app's is strict (`init(timeout:)`).
+    public init(
+        transport: YapSyncTransport, timeout: TimeInterval = 20,
+        versions: YapMacVersionCheck = YapMacVersionCheck(gate: .lenient)
+    ) {
         self.transport = transport
         self.timeout = timeout
+        self.versions = versions
     }
 
     #if canImport(Network)
     public init(timeout: TimeInterval = 20) {
-        self.init(transport: YapPhoneSyncE2EETransport.standard, timeout: timeout)
+        self.init(transport: YapPhoneSyncE2EETransport.standard, timeout: timeout, versions: .standard)
     }
     #endif
 
@@ -2239,7 +2256,10 @@ public struct YapVisualMediaClient: Sendable {
             return YapMediaUploadResult(.saved, receipt: decoded.receipt)
         case 401, 403:
             return YapMediaUploadResult(.unauthorized)
-        case 404, 405:
+        case 426 where YapSyncUpdateRequired(body: response.body) != nil:
+            return YapMediaUploadResult(.updateRequired)
+        case 404, 405, 426:
+            // Any other 426 is about how the request was sent.
             return YapMediaUploadResult(.unsupported)
         case 423:
             return YapMediaUploadResult(.vaultLocked)
@@ -2255,8 +2275,9 @@ public struct YapVisualMediaClient: Sendable {
         result(for: response, sentID: sentID).outcome
     }
 
-    /// One `POST /v1/media` to one address. Throws only when that address could not be
-    /// reached, so another can be tried.
+    /// One `POST /v1/media` to one address, once the Mac there is known to run a Yap that can take
+    /// it (`YapMacVersionCheck`). Throws only when that address could not be reached, so another can
+    /// be tried.
     public func upload(
         _ upload: YapMediaUploadRequest,
         to endpoint: YapSyncEndpoint,
@@ -2266,7 +2287,15 @@ public struct YapVisualMediaClient: Sendable {
         guard request.body.count <= YapMediaUploadRequest.maxBodyBytes else {
             return YapMediaUploadResult(.rejected(reason: "tooLarge"))
         }
-        let response = try await transport.send(request, to: endpoint, timeout: timeout)
+        let response: YapHTTPResponse
+        do {
+            // Called back while the Mac was asked: then it does not go (`Task.checkCancellation`).
+            response = try await versions.send(
+                request, to: endpoint, token: token, over: transport, timeout: timeout, connectTimeout: timeout,
+                mayGo: {})
+        } catch is YapMacVersionCheck.Mismatch {
+            return YapMediaUploadResult(.updateRequired, reached: endpoint)
+        }
         var result = Self.result(for: response, sentID: upload.id)
         result.reached = endpoint
         return result
@@ -2372,6 +2401,7 @@ public struct YapVisualMediaClient: Sendable {
     /// nothing is tried again: a Mac out of reach keeps its copy.
     public func deleteOutcome(id: UUID, candidates: [YapSyncEndpoint], token: String) async -> YapMediaDeleteOutcome {
         guard !token.isEmpty else { return .unreachable }
+        // It has nothing in it but an id, and goes whatever Yap the Mac runs.
         let request = Self.deleteRequest(token: token, id: id)
         for candidate in candidates {
             do {

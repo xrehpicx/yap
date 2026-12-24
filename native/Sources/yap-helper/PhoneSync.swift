@@ -285,6 +285,8 @@ struct YapSyncResponse: Codable, Equatable, Sendable {
     /// What this Mac can transcribe and polish for the iPhone right now, the same object as
     /// `GET /v1/compute/capabilities`. Left out by a Mac that cannot.
     var compute: PhoneSyncComputeCapabilities?
+    /// Which Yap this is.
+    var peer: YapSyncPeerInfo?
 }
 
 struct YapSyncPing: Codable, Equatable, Sendable {
@@ -296,6 +298,8 @@ struct YapSyncPing: Codable, Equatable, Sendable {
     /// dictating nor working for another iPhone: a request sent now would be taken. Anyone on
     /// the network can read a ping, so it says no more than that. Left out by a Mac that cannot.
     var computeAvailable: Bool?
+    /// Which Yap this is, so that an iPhone can say who is too old before anything is synced.
+    var peer: YapSyncPeerInfo?
 }
 
 struct YapSyncPairRequest: Codable, Equatable, Sendable {
@@ -316,6 +320,8 @@ struct YapSyncPairResponse: Codable, Equatable, Sendable {
     var macId: String?
     /// This Mac's lasting key. Only in an answer to pairing v2, which is sealed.
     var macE2EEPubKey: Data?
+    /// Which Yap this is.
+    var peer: YapSyncPeerInfo?
 }
 
 /// `POST /v1/logs` body: diagnostic lines from a paired iPhone, for `iphone.log`.
@@ -2147,6 +2153,13 @@ final class PhoneSyncEngine: @unchecked Sendable {
         /// Whether an iPhone that knows the PIN may pair. Nil asks at this Mac, with the match
         /// code the iPhone shows as well: see `PhoneSyncPairingApprovals`.
         var approvePairing: (@Sendable (PhoneSyncPairingRequest) async -> Bool)?
+        /// Who is too old to sync with this Mac. Lenient, one that says nothing about its version is
+        /// let in, and this Mac says nothing about its own. The app is strict.
+        var versionGate = YapSyncVersionGate.lenient
+        /// Yap's own version, as an iPhone shows it.
+        var appVersion: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
+        /// Yap's updater, for a paired iPhone to follow and to start. Nil: this Mac cannot be asked.
+        var updates: PhoneSyncUpdateHost?
     }
 
     let pairing: PhoneSyncPairing
@@ -2177,6 +2190,8 @@ final class PhoneSyncEngine: @unchecked Sendable {
     let ledger: SyncProvenanceLedger
     /// Which sealed requests have been taken already. See `PhoneSyncE2EEEngine.swift`.
     let sealedWindow = PhoneSyncE2EE.ReplayWindow()
+    /// Which paired iPhones cannot sync until one of the two is updated. See `PhoneSyncUpdates.swift`.
+    let versions = PhoneSyncVersionBook()
     let approvals = PhoneSyncPairingApprovals()
     let identity: PhoneSyncIdentity
     private let persistQueue = DispatchQueue(label: "yap.phone-sync.state", qos: .utility)
@@ -2222,6 +2237,7 @@ final class PhoneSyncEngine: @unchecked Sendable {
         if connection.isPeerToPeer, request.openedFor == nil, Self.needsPairedDevice(request.path) {
             return Self.needsEncryption
         }
+        if let refusal = versionRefusal(request) { return refusal }
         switch request.path {
         case "/v1/ping":
             guard request.method == "GET" else { return .error(405, "Method not allowed", headers: ["Allow": "GET"]) }
@@ -2232,7 +2248,9 @@ final class PhoneSyncEngine: @unchecked Sendable {
             // the device rather than send its audio here to hear `busy`.
             let computeAvailable = ready ? !(await computeIsBusy()) : false
             return .json(200, YapSyncPing(
-                macName: macName, pairingActive: pairing.isActive, computeAvailable: computeAvailable))
+                macName: macName, pairingActive: pairing.isActive, computeAvailable: computeAvailable, peer: reportedPeer))
+        case YapMacUpdateReport.statusPath, YapMacUpdateReport.triggerPath:
+            return await respondToUpdate(request)
         case "/v1/pair":
             guard request.method == "POST" else { return .error(405, "Method not allowed", headers: ["Allow": "POST"]) }
             return pair(request, connection: connection)
@@ -2428,7 +2446,7 @@ final class PhoneSyncEngine: @unchecked Sendable {
     func pairResponse(token: String, connection: PhoneSyncConnectionInfo) -> YapSyncPairResponse {
         YapSyncPairResponse(
             token: token, macName: macName, host: connection.localHost ?? host.fallbackHost() ?? "",
-            port: Int(connection.port), tailscaleHost: Self.tailscaleHost(connection), macId: macId)
+            port: Int(connection.port), tailscaleHost: Self.tailscaleHost(connection), macId: macId, peer: reportedPeer)
     }
 
     /// The Tailscale address to report, and only ever a bare `100.64.0.0/10` address.
@@ -2580,7 +2598,7 @@ final class PhoneSyncEngine: @unchecked Sendable {
             ambientTurns: Array(turns.suffix(PhoneSyncProtocol.maxAmbientTurns)), serverTime: stamp,
             macName: macName, tailscaleHost: Self.tailscaleHost(connection), macId: macId,
             learnedCorrections: shared.learned,
-            compute: await computeCapabilities(enabled: shared.config.phoneSyncComputeEnabled))
+            compute: await computeCapabilities(enabled: shared.config.phoneSyncComputeEnabled), peer: reportedPeer)
     }
 
     /// Identifier and hash of each entry as the iPhone sent it, by the key it has here.
@@ -2732,6 +2750,8 @@ final class PhoneSyncEngine: @unchecked Sendable {
         case PhoneSyncComputeRoute.streamChunk:
             return min(PhoneSyncProtocol.maxStreamChunkBodyBytes, PhoneSyncProtocol.maxBodyBytes)
         case PhoneSyncComputeRoute.meetingTitle: return PhoneSyncProtocol.maxMeetingTitleBodyBytes
+        // Neither has anything to say in its body.
+        case YapMacUpdateReport.statusPath, YapMacUpdateReport.triggerPath: return PhoneSyncUpdateHost.maxBodyBytes
         // Resource samples are small. Nobody gets more than half a megabyte for them.
         case PhoneSyncTelemetry.path:
             return min(PhoneSyncTelemetry.maxBodyBytes, PhoneSyncProtocol.maxBodyBytes)
@@ -2772,7 +2792,8 @@ final class PhoneSyncEngine: @unchecked Sendable {
              AmbientTraceSyncRequest.path,
              PhoneSyncComputeRoute.capabilities, PhoneSyncComputeRoute.transcribe, PhoneSyncComputeRoute.polish,
              PhoneSyncComputeRoute.meetingTitle, PhoneSyncComputeRoute.streamChunk, PhoneSyncComputeRoute.streamFinish, PhoneSyncComputeRoute.streamCancel,
-             PhoneSyncRemoteRoute.status, PhoneSyncRemoteRoute.action, PhoneSyncRemoteRoute.selection:
+             PhoneSyncRemoteRoute.status, PhoneSyncRemoteRoute.action, PhoneSyncRemoteRoute.selection,
+             YapMacUpdateReport.statusPath, YapMacUpdateReport.triggerPath:
             return true
         default:
             return path.hasPrefix(PhoneSyncArtwork.pathPrefix) || PhoneSyncMedia.isItemPath(path)

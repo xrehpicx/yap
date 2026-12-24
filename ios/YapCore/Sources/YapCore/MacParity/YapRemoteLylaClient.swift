@@ -97,7 +97,8 @@ public enum YapLylaState: Equatable, Sendable {
             case .privacyLocked: return "Privacy Lock is on. Turn it off to talk to Lyla on your Mac."
             case .noMac: return "Pair a Mac to talk to Lyla."
             case .notChecked, .offline: return "Can’t reach \(macName)."
-            case .updateMac: return "Update Yap on \(macName) to use Lyla from here."
+            case .updateMac, .updateRequired(.mac): return "Update Yap on \(macName) to use Lyla from here."
+            case .updateRequired(.iPhone): return "Update Yap on this iPhone to use Lyla on \(macName)."
             case .featureMissing, .disabled: return "Lyla isn’t available on \(macName)."
             case .busy: return "Lyla is busy on \(macName). Try again in a moment."
             case .unauthorized: return "Pair \(macName) again."
@@ -200,6 +201,7 @@ public actor YapRemoteLylaClient {
             body: YapLylaRequest(requestId: UUID(), command: command, confirmationToken: pending?.token),
             to: mac,
             at: endpoint,
+            privacy: privacy,
             timeout: Self.timeout,
             maxResponseBytes: Self.maxResponseBytes,
             as: YapLylaResponse.self

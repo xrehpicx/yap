@@ -804,6 +804,14 @@ public final class YapResourceTelemetryStore: @unchecked Sendable {
         return loadWatermarks()[macID.uuidString].map { Date(timeIntervalSince1970: $0.syncedAt) }
     }
 
+    /// Voids every ticket currently issued for `macID` without erasing its watermark, so an
+    /// in-flight upload under an older pairing token cannot move the watermark after re-pairing.
+    public func invalidateTickets(forMacID macID: UUID) {
+        lock.lock()
+        defer { lock.unlock() }
+        generations[macID.uuidString, default: 0] += 1
+    }
+
     /// Forgets how far Macs that are no longer paired were sent the samples, and voids
     /// every ticket given for one of them: an upload to such a Mac that is still under way
     /// cannot bring its watermark back.

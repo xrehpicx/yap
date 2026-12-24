@@ -205,6 +205,10 @@ public struct YapVisualUploadPlanner: Equatable, Sendable {
         case .unsupported:
             pausedUntil = now.addingTimeInterval(Self.unsupportedPause)
             return .stop
+        case .updateRequired:
+            // No pause: the first sync that goes through says that it is over, and photos go with it.
+            unreachableStreak = 0
+            return .stop
         case .unauthorized:
             // The next sync finds out the pairing is gone. Until then every photo would get
             // the same answer, and one whose retry was already due would be sent again at

@@ -107,6 +107,7 @@ struct VibeStatusPill: View {
         switch sync.activity {
         case .syncing: return .syncing
         case .failed: return .unreachable
+        case .updateRequired(let requirement): return .needsUpdate(requirement.title)
         case .idle: return .idle
         }
     }
@@ -115,6 +116,7 @@ struct VibeStatusPill: View {
         switch link {
         case .unpaired: return "iphone"
         case .unreachable: return "wifi.slash"
+        case .needsUpdate: return "exclamationmark.arrow.triangle.2.circlepath"
         case .idle, .syncing: return "desktopcomputer"
         }
     }

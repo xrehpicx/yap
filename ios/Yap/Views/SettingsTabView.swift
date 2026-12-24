@@ -356,6 +356,8 @@ struct SettingsTabView: View {
             return "Syncing…"
         case .failed:
             return "Not reachable"
+        case .updateRequired(let requirement):
+            return requirement.title
         case .idle:
             return YapSyncStatusFormatter.syncedLabel(lastSyncedAt: sync.state.lastSyncedAt, now: now)
         }

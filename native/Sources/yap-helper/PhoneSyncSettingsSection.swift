@@ -18,6 +18,11 @@ struct PhoneSyncSettingsSection: View {
 
     var body: some View {
         Section {
+            if enabled {
+                PhoneSyncVersionBanners(
+                    notices: PhoneSyncVersionNotice.all(in: snapshot), canUpdate: !store.updateStatus.isBusy,
+                    updateHeadline: store.updateHeadline) { store.onUpdateNow?() }
+            }
             Toggle(isOn: Binding(
                 get: { enabled },
                 set: { on in store.updateConfig { $0.phoneSyncEnabled = on } }
@@ -170,6 +175,78 @@ struct PhoneSyncSettingsSection: View {
         let formatter = RelativeDateTimeFormatter()
         formatter.unitsStyle = .full
         return "Synced " + formatter.localizedString(for: Date(timeIntervalSince1970: stamp), relativeTo: now)
+    }
+}
+
+/// Why nothing is synced with a paired iPhone, as Settings says it.
+struct PhoneSyncVersionNotice: Equatable, Identifiable {
+    static let testFlight = URL(string: "https://testflight.apple.com/join/W7StHH3n")!
+
+    /// Never a device's own identifier: the paired iPhones are rows of the same section, and two rows
+    /// that go by one name are drawn as one.
+    var id: String
+    var title = "Update Required"
+    var detail: String
+    /// It is this Mac that has to be updated. Otherwise it is the phone.
+    var updatesMac: Bool
+    var offersTestFlight = false
+
+    /// This Mac once, however many iPhones are ahead of it, then each phone that is behind.
+    static func all(in snapshot: PhoneSyncSnapshot) -> [PhoneSyncVersionNotice] {
+        var mac: PhoneSyncVersionNotice?
+        var phones: [PhoneSyncVersionNotice] = []
+        for device in snapshot.devices {
+            switch snapshot.versionProblems[device.deviceId] {
+            case .selfTooOld(_, let running, let required):
+                let needs = required.map { " It needs Yap \($0) or later here." } ?? ""
+                let has = running.map { " This Mac has Yap \($0)." } ?? ""
+                mac = mac ?? PhoneSyncVersionNotice(
+                    id: "update-mac", detail: "Yap on \(device.deviceName) is newer, so nothing syncs with it.\(needs)\(has)",
+                    updatesMac: true)
+            case .peerTooOld(let role, let running, let required, _):
+                let has = running.map { "has Yap \($0)" } ?? "has an older Yap"
+                let isAndroid = role == .android
+                let needs = isAndroid ? "Update Yap on it to sync again." : "Update Yap on iPhone to \(required) or later in TestFlight."
+                phones.append(PhoneSyncVersionNotice(
+                    id: "update-\(device.deviceId)", detail: "\(device.deviceName) \(has), so nothing syncs with it. \(needs)",
+                    updatesMac: false, offersTestFlight: !isAndroid))
+            case .compatible, nil:
+                break
+            }
+        }
+        return [mac].compactMap { $0 } + phones
+    }
+}
+
+private struct PhoneSyncVersionBanners: View {
+    let notices: [PhoneSyncVersionNotice]
+    let canUpdate: Bool
+    let updateHeadline: String
+    let onUpdate: () -> Void
+
+    var body: some View {
+        ForEach(notices) { notice in
+            LabeledContent {
+                action(notice)
+            } label: {
+                Label(notice.title, systemImage: "exclamationmark.arrow.triangle.2.circlepath")
+                Text(notice.detail)
+                if notice.updatesMac, !canUpdate { Text(updateHeadline).monospacedDigit() }
+            }
+            .accessibilityElement(children: .contain)
+        }
+    }
+
+    @ViewBuilder
+    private func action(_ notice: PhoneSyncVersionNotice) -> some View {
+        if notice.updatesMac {
+            Button("Update Yap on Mac", action: onUpdate)
+                .buttonStyle(MatteButtonStyle(prominent: true))
+                .disabled(!canUpdate)
+        } else if notice.offersTestFlight {
+            Button("Open TestFlight") { NSWorkspace.shared.open(PhoneSyncVersionNotice.testFlight) }
+                .buttonStyle(MatteButtonStyle())
+        }
     }
 }
 

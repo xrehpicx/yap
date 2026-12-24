@@ -1080,11 +1080,10 @@ final class CollabService: @unchecked Sendable {
         let engine = AVAudioEngine()
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
-        guard format.sampleRate > 0, format.channelCount > 0 else { return }
         talkMuteSpeechStartWall = nil
         talkMuteLastSpeechWall = 0
         talkMuteLastPulseWall = 0
-        input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
+        let onBuffer: AVAudioNodeTapBlock = { [weak self] buffer, _ in
             guard let self, let ch = buffer.floatChannelData?[0] else { return }
             let n = Int(buffer.frameLength)
             guard n > 0 else { return }
@@ -1097,11 +1096,13 @@ final class CollabService: @unchecked Sendable {
             }
         }
         do {
-            try engine.start()
+            try safeInstallTap(on: input, bufferSize: 1024, format: format, block: onBuffer)
+            try safeStart(engine)
             talkMuteEngine = engine
             Log.info("collab: started local VAD talk-mute monitor")
         } catch {
-            input.removeTap(onBus: 0)
+            safeRemoveTap(on: input)
+            AudioEngineRetirementDrain.shared.schedule(engine)
             Log.info("collab: talk-mute monitor failed to start (\(error.localizedDescription))")
         }
     }
@@ -1113,9 +1114,9 @@ final class CollabService: @unchecked Sendable {
             talkMuteSpeechStartWall = nil
             broadcastAmbientVadSpan(startWallClock: start, endWallClock: end)
         }
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
         talkMuteEngine = nil
+        safeRemoveTap(on: engine.inputNode)
+        AudioEngineRetirementDrain.shared.schedule(engine)
         Log.info("collab: stopped local VAD talk-mute monitor")
     }
 

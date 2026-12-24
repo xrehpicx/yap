@@ -25,7 +25,7 @@ public final class YapPhoneSyncE2EETransport: YapSealingTransport, @unchecked Se
     #if canImport(Network) && canImport(Security)
     /// The one the app uses, so that every client shares what is known about each Mac.
     public static let standard = YapPhoneSyncE2EETransport(
-        base: YapNetworkTransport(), pins: YapKeychainPinStore())
+        base: YapNetworkTransport(), pins: YapKeychainPinStore(), identity: .thisIPhone)
     #endif
 
     /// What is known about one pairing while the app runs.
@@ -71,6 +71,9 @@ public final class YapPhoneSyncE2EETransport: YapSealingTransport, @unchecked Se
     /// Where a pin outlives the app, under the key's id.
     private let pins: YapE2EEPinStoring
     private let requireEncryption: Bool
+    /// Which Yap this is, said with every request to a paired Mac and inside the seal, so that the
+    /// Mac knows whom it can sync with. `nil` says nothing, as a Yap from before this does.
+    private let identity: YapSyncPeerInfo?
     private let now: @Sendable () -> Date
     private let lock = NSLock()
     private var state = State()
@@ -79,11 +82,12 @@ public final class YapPhoneSyncE2EETransport: YapSealingTransport, @unchecked Se
     /// do anything else.
     public init(
         base: YapSyncTransport, pins: YapE2EEPinStoring, requireEncryption: Bool = false,
-        now: @escaping @Sendable () -> Date = Date.init
+        identity: YapSyncPeerInfo? = nil, now: @escaping @Sendable () -> Date = Date.init
     ) {
         self.base = base
         self.pins = pins
         self.requireEncryption = requireEncryption
+        self.identity = identity
         self.now = now
     }
 
@@ -125,6 +129,8 @@ public final class YapPhoneSyncE2EETransport: YapSealingTransport, @unchecked Se
     private func send(_ request: YapHTTPRequest, _ exchange: Exchange) async throws -> YapHTTPResponse {
         // Finding a Mac and pairing with it have no key to be sealed with.
         guard let token = Self.bearerToken(of: request) else { return try await deliver(request, exchange) }
+        var request = request
+        if let identity { request.headers.merge(identity.headers) { own, _ in own } }
         let keys = YapPhoneSyncE2EE.Keys(token: token)
         let pinned = try isPinned(keys)
 

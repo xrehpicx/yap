@@ -125,6 +125,9 @@ final class YapVisualCaptureService: ObservableObject {
         mediaSync.isAutoSyncEnabled = { [weak app] in
             app?.settings.autoSyncEnabled ?? true
         }
+        mediaSync.isHeldForUpdate = { [weak app] in
+            app?.sync.peerUpdateRequirement != nil
+        }
         mediaSync.extraHost = { [weak app] in
             app?.sync.extraHost() ?? ""
         }
