@@ -66,6 +66,8 @@ enum YapSettingsRoute: String, Hashable, CaseIterable {
     case shortcuts
     case privacy
     case sounds
+    /// The camera's themes.
+    case camera
 
     /// The pages on the way to this one, ending with it.
     var path: [YapSettingsRoute] {
@@ -86,6 +88,7 @@ enum YapSettingsRoute: String, Hashable, CaseIterable {
         case "speech-models", "storage": self = .models
         case "widgets", "controls", "action-button": self = .shortcuts
         case "sound-effects", "sound-pack": self = .sounds
+        case "camera-theme", "camera-themes": self = .camera
         default:
             guard let route = YapSettingsRoute(rawValue: linkName.lowercased()) else { return nil }
             self = route
@@ -4085,6 +4088,14 @@ final class YapAppModel: ObservableObject {
         settings.hardwareDeckStyle = style
         saveSettings()
         yapLog(.app, "deck.style", ["style": style.rawValue])
+    }
+
+    /// What the camera's controls are drawn as. The camera follows at once, open or not.
+    func setCameraTheme(_ theme: YapCameraThemeID) {
+        guard settings.cameraTheme != theme else { return }
+        settings.cameraTheme = theme
+        saveSettings()
+        yapLog(.app, "camera.theme", ["theme": theme.rawValue])
     }
 
     // MARK: - Sound Effects

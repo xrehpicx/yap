@@ -413,7 +413,10 @@ final class YapVisualCaptureService: ObservableObject {
     }
 
     /// Leave to use a look, from the settings as they are saved now. `nil` under Privacy Lock.
-    private func lookPermit() -> YapLookPermit? {
+    ///
+    /// What the camera takes is kept by it as well: the same one later on means that the lock has not
+    /// been on in between, neither here nor as saved by another process.
+    func lookPermit() -> YapLookPermit? {
         guard app?.settings.privacyLockEnabled == false else { return nil }
         return store.lookPermit(locksSeen: locksSeen)
     }
@@ -621,7 +624,7 @@ final class YapVisualCaptureService: ObservableObject {
         guard isCopied else { return false }
         return await capture(
             clip: YapRecordedClip(url: copy, startedAt: file.capturedAt, hasAudio: false),
-            kind: file.kind, meetingId: file.meetingId, look: file.shutterLook
+            kind: file.kind, meetingId: file.meetingId, look: file.shutterLook, permit: lookPermit()
         ) != nil
     }
 
@@ -799,12 +802,16 @@ final class YapVisualCaptureService: ObservableObject {
     /// - Parameter recordedMeetingId: the meeting that was being recorded as the clip
     ///   began. The clip is that meeting's, also when it has been stopped since.
     /// - Parameter shutterLook: its look, from the moment it began. `nil` is now.
+    /// - Parameter permit: `lookPermit()` from before the clip began. The clip is deleted when Privacy
+    ///   Lock was on at any time from then until it is stored. The locked camera cannot tell, and a
+    ///   clip of its has the one from when it is taken in.
     @discardableResult
     func capture(
         clip: YapRecordedClip,
         kind requestedKind: YapVisualMomentKind,
         meetingId recordedMeetingId: UUID? = nil,
-        look shutterLook: YapCaptureLook? = nil
+        look shutterLook: YapCaptureLook? = nil,
+        permit: YapLookPermit?
     ) async -> YapVisualMoment? {
         let look = shutterLook ?? lookAtShutter()
         // A day's cover is a picture, and the Mac's cover of the day is a photo it was
@@ -825,6 +832,13 @@ final class YapVisualCaptureService: ObservableObject {
         guard let prepared = read else {
             try? FileManager.default.removeItem(at: clip.url)
             yapLog(.app, "camera.capture_failed", ["kind": kind.rawValue, "stage": "prepare", "video": true])
+            return nil
+        }
+        // Reading it can take until Yap is back on screen. Privacy Lock can have come on since it
+        // began, and have gone off again.
+        guard let permit, lookPermit() == permit else {
+            try? FileManager.default.removeItem(at: clip.url)
+            yapLog(.app, "camera.clip_discarded", ["kind": kind.rawValue])
             return nil
         }
         let id = UUID()
@@ -852,6 +866,14 @@ final class YapVisualCaptureService: ObservableObject {
         )
         guard store.addVisualMoment(moment, posterJPEG: prepared.poster.jpegData, movieAt: clip.url) else {
             yapLog(.app, "camera.capture_failed", ["kind": kind.rawValue, "stage": "store", "video": true])
+            return nil
+        }
+        // Yap Keyboard can have saved the lock while the clip was being written. It is nowhere but
+        // here, so that deleting it here is all there is to do.
+        guard lookPermit() == permit else {
+            let isDeleted = store.deleteVisualMoment(id: id)
+            reload()
+            yapLog(.app, "camera.clip_discarded", ["kind": kind.rawValue, "stored": !isDeleted])
             return nil
         }
         reload()

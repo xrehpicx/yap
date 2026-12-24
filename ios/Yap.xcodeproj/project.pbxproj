@@ -158,6 +158,13 @@
 		95C0A2000000000000000001 /* YapQRCodeWatcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = 95C0A1000000000000000001 /* YapQRCodeWatcher.swift */; };
 		95C0A2000000000000000002 /* YapQRCodeLauncher.swift in Sources */ = {isa = PBXBuildFile; fileRef = 95C0A1000000000000000002 /* YapQRCodeLauncher.swift */; };
 		95C0A2000000000000000003 /* YapQRCodeViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 95C0A1000000000000000003 /* YapQRCodeViews.swift */; };
+		CA7E3A200000000000000001 /* YapCameraThemeKit.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA7E3A100000000000000001 /* YapCameraThemeKit.swift */; };
+		CA7E3A200000000000000002 /* YapCameraPlateDeck.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA7E3A100000000000000002 /* YapCameraPlateDeck.swift */; };
+		CA7E3A200000000000000003 /* YapCameraLightMeterDeck.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA7E3A100000000000000003 /* YapCameraLightMeterDeck.swift */; };
+		CA7E3A200000000000000004 /* YapCameraGridDeck.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA7E3A100000000000000004 /* YapCameraGridDeck.swift */; };
+		CA7E3A200000000000000005 /* YapCameraGlassDeck.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA7E3A100000000000000005 /* YapCameraGlassDeck.swift */; };
+		CA7E3A200000000000000006 /* YapCameraDataBackDeck.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA7E3A100000000000000006 /* YapCameraDataBackDeck.swift */; };
+		CA7E3A200000000000000007 /* YapCameraThemePicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA7E3A100000000000000007 /* YapCameraThemePicker.swift */; };
 		CA18A2000000000000000004 /* YapScanSurfaceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA18A1000000000000000004 /* YapScanSurfaceView.swift */; };
 		CA18A2000000000000000005 /* YapScanTextIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA18A1000000000000000005 /* YapScanTextIntent.swift */; };
 		DC12A2000000000000000001 /* YapDeckKit.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC12A1000000000000000001 /* YapDeckKit.swift */; };
@@ -310,6 +317,7 @@
 		E024A2000000000000000002 /* YapLibraryImporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = E024A1000000000000000002 /* YapLibraryImporter.swift */; };
 		E024A2000000000000000003 /* YapSavedMomentViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = E024A1000000000000000003 /* YapSavedMomentViews.swift */; };
 		E024A2000000000000000004 /* YapShareExtensionWiringTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E024A1000000000000000004 /* YapShareExtensionWiringTests.swift */; };
+		CA7E3A200000000000000100 /* YapCameraThemeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA7E3A100000000000000100 /* YapCameraThemeTests.swift */; };
 		E024A2000000000000000005 /* YapShareViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = E024A1000000000000000005 /* YapShareViewController.swift */; };
 		E024A2000000000000000006 /* YapShareIntake.swift in Sources */ = {isa = PBXBuildFile; fileRef = E024A1000000000000000006 /* YapShareIntake.swift */; };
 		E024A2000000000000000007 /* YapCore in Frameworks */ = {isa = PBXBuildFile; productRef = E024A000000000000000000B /* YapCore */; };
@@ -514,6 +522,13 @@
 		95C0A1000000000000000001 /* YapQRCodeWatcher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapQRCodeWatcher.swift"; path = "Yap/Services/YapQRCodeWatcher.swift"; sourceTree = "<group>"; };
 		95C0A1000000000000000002 /* YapQRCodeLauncher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapQRCodeLauncher.swift"; path = "Yap/Services/YapQRCodeLauncher.swift"; sourceTree = "<group>"; };
 		95C0A1000000000000000003 /* YapQRCodeViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapQRCodeViews.swift"; path = "Yap/Views/YapQRCodeViews.swift"; sourceTree = "<group>"; };
+		CA7E3A100000000000000001 /* YapCameraThemeKit.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapCameraThemeKit.swift"; path = "Yap/Views/YapCameraThemeKit.swift"; sourceTree = "<group>"; };
+		CA7E3A100000000000000002 /* YapCameraPlateDeck.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapCameraPlateDeck.swift"; path = "Yap/Views/YapCameraPlateDeck.swift"; sourceTree = "<group>"; };
+		CA7E3A100000000000000003 /* YapCameraLightMeterDeck.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapCameraLightMeterDeck.swift"; path = "Yap/Views/YapCameraLightMeterDeck.swift"; sourceTree = "<group>"; };
+		CA7E3A100000000000000004 /* YapCameraGridDeck.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapCameraGridDeck.swift"; path = "Yap/Views/YapCameraGridDeck.swift"; sourceTree = "<group>"; };
+		CA7E3A100000000000000005 /* YapCameraGlassDeck.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapCameraGlassDeck.swift"; path = "Yap/Views/YapCameraGlassDeck.swift"; sourceTree = "<group>"; };
+		CA7E3A100000000000000006 /* YapCameraDataBackDeck.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapCameraDataBackDeck.swift"; path = "Yap/Views/YapCameraDataBackDeck.swift"; sourceTree = "<group>"; };
+		CA7E3A100000000000000007 /* YapCameraThemePicker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapCameraThemePicker.swift"; path = "Yap/Views/YapCameraThemePicker.swift"; sourceTree = "<group>"; };
 		CA18A1000000000000000004 /* YapScanSurfaceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapScanSurfaceView.swift"; path = "Yap/Views/YapScanSurfaceView.swift"; sourceTree = "<group>"; };
 		CA18A1000000000000000005 /* YapScanTextIntent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapScanTextIntent.swift"; path = "Yap/Intents/YapScanTextIntent.swift"; sourceTree = "<group>"; };
 		DC12A1000000000000000001 /* YapDeckKit.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapDeckKit.swift"; path = "Yap/Views/YapDeckKit.swift"; sourceTree = "<group>"; };
@@ -654,6 +669,7 @@
 		E024A1000000000000000002 /* YapLibraryImporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapLibraryImporter.swift"; path = "Yap/Services/YapLibraryImporter.swift"; sourceTree = "<group>"; };
 		E024A1000000000000000003 /* YapSavedMomentViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapSavedMomentViews.swift"; path = "Yap/Views/YapSavedMomentViews.swift"; sourceTree = "<group>"; };
 		E024A1000000000000000004 /* YapShareExtensionWiringTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapShareExtensionWiringTests.swift"; path = "YapCore/Tests/YapCoreTests/YapShareExtensionWiringTests.swift"; sourceTree = "<group>"; };
+		CA7E3A100000000000000100 /* YapCameraThemeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapCameraThemeTests.swift"; path = "YapCore/Tests/YapCoreTests/YapCameraThemeTests.swift"; sourceTree = "<group>"; };
 		E024A1000000000000000005 /* YapShareViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapShareViewController.swift"; path = "YapShareExtension/YapShareViewController.swift"; sourceTree = "<group>"; };
 		E024A1000000000000000006 /* YapShareIntake.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapShareIntake.swift"; path = "YapShareExtension/YapShareIntake.swift"; sourceTree = "<group>"; };
 		E024A1000000000000000007 /* YapShareExtension_Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = "YapShareExtension_Info.plist"; path = "YapShareExtension/Info.plist"; sourceTree = "<group>"; };
@@ -842,6 +858,13 @@
 				1007A1000000000000000004 /* YapPostcardComposer.swift */,
 				1007A1000000000000000005 /* YapSnapOfferSlot.swift */,
 				1007A1000000000000000006 /* YapLookViews.swift */,
+				CA7E3A100000000000000001 /* YapCameraThemeKit.swift */,
+				CA7E3A100000000000000002 /* YapCameraPlateDeck.swift */,
+				CA7E3A100000000000000003 /* YapCameraLightMeterDeck.swift */,
+				CA7E3A100000000000000004 /* YapCameraGridDeck.swift */,
+				CA7E3A100000000000000005 /* YapCameraGlassDeck.swift */,
+				CA7E3A100000000000000006 /* YapCameraDataBackDeck.swift */,
+				CA7E3A100000000000000007 /* YapCameraThemePicker.swift */,
 				CA18A1000000000000000004 /* YapScanSurfaceView.swift */,
 				95C0A1000000000000000001 /* YapQRCodeWatcher.swift */,
 				95C0A1000000000000000002 /* YapQRCodeLauncher.swift */,
@@ -1014,6 +1037,7 @@
 				616BF518A96EBFE49264397B /* YapDictationRewriterMacTests.swift */,
 				C7A0A1000000000000000006 /* YapVisualCaptureTests.swift */,
 				E024A1000000000000000004 /* YapShareExtensionWiringTests.swift */,
+				CA7E3A100000000000000100 /* YapCameraThemeTests.swift */,
 				D8A0A100000000000000000C /* YapShortcutsAndAmbientControlTests.swift */,
 				D8A0A100000000000000000D /* YapWidgetFoundationTests.swift */,
 				A20B12EC308383A7BD04692E /* YapTypingSessionCoordinatorTests.swift */,
@@ -1456,6 +1480,13 @@
 				1007A2000000000000000004 /* YapPostcardComposer.swift in Sources */,
 				1007A2000000000000000005 /* YapSnapOfferSlot.swift in Sources */,
 				1007A2000000000000000006 /* YapLookViews.swift in Sources */,
+				CA7E3A200000000000000001 /* YapCameraThemeKit.swift in Sources */,
+				CA7E3A200000000000000002 /* YapCameraPlateDeck.swift in Sources */,
+				CA7E3A200000000000000003 /* YapCameraLightMeterDeck.swift in Sources */,
+				CA7E3A200000000000000004 /* YapCameraGridDeck.swift in Sources */,
+				CA7E3A200000000000000005 /* YapCameraGlassDeck.swift in Sources */,
+				CA7E3A200000000000000006 /* YapCameraDataBackDeck.swift in Sources */,
+				CA7E3A200000000000000007 /* YapCameraThemePicker.swift in Sources */,
 				CA18A2000000000000000004 /* YapScanSurfaceView.swift in Sources */,
 				95C0A2000000000000000001 /* YapQRCodeWatcher.swift in Sources */,
 				95C0A2000000000000000002 /* YapQRCodeLauncher.swift in Sources */,
@@ -1595,6 +1626,7 @@
 				9F3C782B0CACCAEF51F01350 /* YapDictationRewriterMacTests.swift in Sources */,
 				C7A0A2000000000000000006 /* YapVisualCaptureTests.swift in Sources */,
 				E024A2000000000000000004 /* YapShareExtensionWiringTests.swift in Sources */,
+				CA7E3A200000000000000100 /* YapCameraThemeTests.swift in Sources */,
 				D8A0A200000000000000000C /* YapShortcutsAndAmbientControlTests.swift in Sources */,
 				D8A0A200000000000000000D /* YapWidgetFoundationTests.swift in Sources */,
 				D8A0A200000000000000000E /* YapWidgetsCaptureSuiteTests.swift in Sources */,

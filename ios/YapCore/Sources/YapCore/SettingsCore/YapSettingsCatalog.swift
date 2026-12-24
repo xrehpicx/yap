@@ -41,6 +41,14 @@ public enum YapSettingsCatalog {
             get: { $0.settings.hardwareDeckStyle },
             set: { $0.selectDeck($1) },
             summary: { $0.settings.hardwareDeckStyle.displayName }
+        ).erased(),
+        // Classic is the deck's own camera, and says nothing the deck's name does not.
+        YapSetting(
+            id: "camera.theme", title: "Camera Theme",
+            keywords: ["viewfinder", "shutter", "themes", "skin", "housing", "camera controls", "camera style"]
+                + YapCameraThemeID.allCases.map(\.displayName),
+            page: .lookAndFeel, keyPath: \State.settings.cameraTheme,
+            summary: { $0.settings.cameraTheme == .classic ? nil : "\($0.settings.cameraTheme.displayName) Camera" }
         ).erased()
     ]
 

@@ -51,8 +51,7 @@ public enum YapPrivacyLock {
         )
     }
 
-    /// The stored photo or clip a screen may show or open: none while the lock is on. The
-    /// camera can still take new ones then, but not lead to what is already there.
+    /// The stored photo or clip a screen may show or open: none while the lock is on.
     public static func storedMedia<Media>(_ media: Media?, isLocked: Bool) -> Media? {
         isLocked ? nil : media
     }

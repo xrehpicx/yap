@@ -326,6 +326,7 @@ final class YapKeyboardSettingsRetryTests: XCTestCase {
             "macCompanionHost": "new.example.ts.net", "macCompanionPort": 50_000, "bridgeKeepWarmMinutes": 15,
             "modelTier": try XCTUnwrap(YapModelTier.allCases.first { $0 != base.modelTier }).rawValue,
             "hardwareDeckStyle": try XCTUnwrap(YapHardwareDeckStyle.allCases.first { $0 != base.hardwareDeckStyle }).rawValue,
+            "cameraTheme": try XCTUnwrap(YapCameraThemeID.allCases.first { $0 != base.cameraTheme }).rawValue,
             "airPodsStemPinchMode": YapAirPodsStemPinchMode.markMoment.rawValue,
             "defaultUPIApp": YapUPIApp.phonePe.rawValue,
             "soundPack": try XCTUnwrap(YapSoundPack.allCases.first { $0 != base.soundPack }).rawValue,
