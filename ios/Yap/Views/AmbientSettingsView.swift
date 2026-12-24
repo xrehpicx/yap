@@ -41,6 +41,16 @@ struct AmbientSettingsView: View {
             }
             .yapSettingRow("ambient_settings_catchup_window")
 
+            Toggle(isOn: model.settingBinding(\.useAppleIntelligence)) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Use Apple Intelligence")
+                    Text(YapCatchUpAppleEngine.statusText)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .yapSettingRow("ambient_settings_apple_intelligence")
+
             Toggle("Auto-Start on App Open", isOn: model.settingBinding(\.autoStartAmbientOnLaunch))
                 .yapSettingRow("ambient_settings_auto_start")
 
@@ -49,7 +59,7 @@ struct AmbientSettingsView: View {
         } header: {
             Text("Capture & Catch-Up")
         } footer: {
-            Text("Quick Catch-Up sums up the last 5, 10 or 15 minutes, here, in Yap Keyboard and in the Live Activity. Ambient Listening waits while you dictate and carries on when you are done. Flip to Pause pauses it while your iPhone lies face down, and never pauses a meeting. With Privacy Lock on, it stays paused until you turn the lock off.")
+            Text("Quick Catch-Up sums up the last 5, 10 or 15 minutes, here, in Yap Keyboard and in the Live Activity. With Apple Intelligence it is written on this iPhone, and nothing leaves it; without, it quotes what was said. Ambient Listening waits while you dictate and carries on when you are done. Flip to Pause pauses it while your iPhone lies face down, and never pauses a meeting. With Privacy Lock on, it stays paused until you turn the lock off.")
         }
     }
 

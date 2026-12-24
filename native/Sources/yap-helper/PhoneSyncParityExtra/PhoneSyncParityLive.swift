@@ -202,8 +202,10 @@ enum PhoneSyncParityLive {
         let snapshot = QuickRecapCollector.makeSnapshot(
             window: window, now: meeting.startedAt.addingTimeInterval(end), turns: turns, lockedAmbientCount: 0,
             ambientIsEnabled: false, activeMeetingSessionId: nil, meetingIsRecording: false)
-        let summarizer = QuickRecapSummarizer(llmComplete: PhoneSyncRemoteRecapEngine.llmComplete)
-        guard case .ready(let summary) = await summarizer.summarize(snapshot, allowCache: false).state else { return [] }
+        let summarizer = QuickRecapSummarizer(localComplete: PhoneSyncRemoteRecapEngine.localComplete)
+        guard case .ready(let summary) = await summarizer.summarize(
+            snapshot, allowCache: false, timeout: PhoneSyncRemoteRecapEngine.answerSeconds
+        ).state else { return [] }
         return summary.bullets
     }
 

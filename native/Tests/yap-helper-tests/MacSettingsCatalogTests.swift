@@ -74,12 +74,12 @@ final class MacSettingsCatalogTests: XCTestCase {
         }
     }
 
-    /// Where each of the 87 rows is. A row that moves has to be moved here too.
+    /// Where each of the 88 rows is. A row that moves has to be moved here too.
     func testEveryRowIsOnItsPage() {
         let expected: [(MacSettingsSection, AppStore.SettingsCategory, [String])] = [
             (.hotkey, .shortcuts, ["hotkey-key"]),
             (.meetingShortcuts, .shortcuts, ["hotkey-meeting", "hotkey-bookmark"]),
-            (.actionShortcuts, .shortcuts, ["hotkey-read", "hotkey-speak-image", "hotkey-catchup", "hotkey-rewrite", "hotkey-scan"]),
+            (.actionShortcuts, .shortcuts, ["hotkey-read", "hotkey-speak-image", "hotkey-catchup", "catchup-apple-intelligence", "hotkey-rewrite", "hotkey-scan"]),
             (.hardwareTriggers, .shortcuts, ["hardware-triggers", "hardware-hid"]),
             (.text, .dictation, ["dictation-deliver", "dictation-live-typing", "dictation-caret-pill", "dictation-space", "dictation-clipboard"]),
             (.cleanup, .dictation, ["dictation-format", "dictation-digits", "dictation-polish", "dictation-system-model"]),
@@ -125,7 +125,7 @@ final class MacSettingsCatalogTests: XCTestCase {
             (.history, .general, ["general-history"]),
             (.app, .general, ["general-app"]),
         ]
-        XCTAssertEqual(MacSettingsCatalog.entries.count, 87)
+        XCTAssertEqual(MacSettingsCatalog.entries.count, 88)
         XCTAssertEqual(expected.flatMap(\.2), MacSettingsCatalog.entries.map(\.id))
         XCTAssertEqual(expected.map(\.0), MacSettingsSection.allCases)
         for (section, page, ids) in expected {
@@ -256,7 +256,7 @@ final class MacSettingsCatalogTests: XCTestCase {
             "hardware deck": "ambient-deck", "hardware set": "ambient-set", "alabaster": "ambient-deck",
             "match deck": "ambient-set", "sound pack": "general-sounds", "walnut": "general-sounds", "sounds": "general-sounds",
             "mac compute": "general-iphone-compute", "iphone sync": "general-iphone", "tailscale": "general-iphone",
-            "catch-up": "hotkey-catchup", "anchor pill": "dictation-caret-pill", "scan to cursor": "hotkey-scan", "retention": "meetings-retention", "reminders": "meetings-reminders",
+            "catch-up": "hotkey-catchup", "use apple intelligence": "catchup-apple-intelligence", "anchor pill": "dictation-caret-pill", "scan to cursor": "hotkey-scan", "retention": "meetings-retention", "reminders": "meetings-reminders",
             "always on": "ambient-recording", "history": "general-history", "login": "general-app",
         ]
         for (query, id) in expected { XCTAssertEqual(first(query), id, query) }

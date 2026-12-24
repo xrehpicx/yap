@@ -896,7 +896,14 @@ final class YapWidgetsCaptureSuiteTests: XCTestCase {
     func testCatchUpTakesTheSpeakersOffEveryBulletAndKeepsWhatItIsAbout() {
         let (store, cleanUp) = makeStore()
         defer { cleanUp() }
-        store.saveTurns(turns())
+        // Enough said for more than two quotes.
+        let story = YapTranscriptTurn(
+            speaker: "Maya",
+            text: "So I was telling them about the trip, and how we walked along the river for hours and hours without seeing anybody at all, only a few ducks and "
+                + "an old man with a red bicycle who waved at us from the other side, and then it began to rain and we ran back to the car as fast as our legs would carry us.",
+            timestamp: now.addingTimeInterval(-9.5 * 60)
+        )
+        store.saveTurns([story] + turns())
         store.setMeetingActive(true, now: now)
 
         let named = YapWidgetSnapshotBuilder.catchUp(store: store, configuredWindow: .tenMinutes, now: now)

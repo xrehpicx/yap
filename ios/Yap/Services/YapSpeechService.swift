@@ -2054,7 +2054,7 @@ final class YapSpeechService: NSObject, ObservableObject {
                 let listening = Task { await Self.detectSounds(in: captured.utterance) }
                 // So does whatever tells the speakers of a meeting apart. Only what the
                 // voice sounded like leaves this loop; the audio goes no further.
-                async let voice = Self.measureVoice(of: captured)
+                async let voice = captured.meetingId == nil ? Self.measureAmbientVoice(of: captured) : Self.measureVoice(of: captured)
                 let text = await self.transcribe(
                     captured.utterance,
                     preferred: preferredEngine(),
@@ -2101,13 +2101,24 @@ final class YapSpeechService: NSObject, ObservableObject {
     }
 
     /// What the voice of an utterance said in a meeting sounded like, measured off the
-    /// main thread. `nil` for Ambient Listening, where the speakers are not told apart.
+    /// main thread. `nil` for Ambient Listening, which has a way of its own.
     private nonisolated static func measureVoice(of captured: YapCapturedUtterance) async -> YapVoiceprint? {
         guard let meeting = captured.meetingId else { return nil }
         return await YapMobileDiarizer.shared.voiceprint(
             samples: captured.utterance.samples,
             speechSeconds: captured.utterance.speechDuration,
             meeting: meeting
+        )
+    }
+
+    /// The same in Ambient Listening, for telling its speakers apart in Quick Catch-Up. With
+    /// Privacy Lock on no voice is measured.
+    private nonisolated static func measureAmbientVoice(of captured: YapCapturedUtterance) async -> YapVoiceprint? {
+        guard captured.meetingId == nil, !YapSharedStore.shared.loadPrivacyLockEnabled() else { return nil }
+        return await YapMobileDiarizer.shared.voiceprint(
+            samples: captured.utterance.samples,
+            speechSeconds: captured.utterance.speechDuration,
+            meeting: YapMobileDiarizer.ambientSession
         )
     }
 

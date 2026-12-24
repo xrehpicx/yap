@@ -386,6 +386,8 @@ public enum YapSettingsCatalog {
             page: .ambientAndMeetings, keyPath: \State.settings.defaultCatchUpWindow,
             summary: { $0.settings.defaultCatchUpWindow.displayTitle }
         ).erased(),
+        toggle("ambient.appleIntelligence", "Use Apple Intelligence", ["catch-up", "recap", "summary", "foundation models", "on-device ai", "opt out"],
+               .ambientAndMeetings, .primary, \.settings.useAppleIntelligence),
         // The words themselves are the user's own, and no reset touches them.
         toggle("ambient.mentionAlerts", "Mention Alerts", ["notifications", "name", "watch words"],
                .ambientAndMeetings, .primary, \.settings.ambientAlerts.mentionAlertsEnabled) {

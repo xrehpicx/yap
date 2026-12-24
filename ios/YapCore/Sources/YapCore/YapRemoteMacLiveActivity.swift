@@ -536,17 +536,20 @@ public extension YapCatchUpSummary {
     ) -> YapCatchUpSummary {
         let hidden = status.hidesWords(privacyLocked: privacyLocked)
         let bullets = hidden ? [] : status.catchUpBullets
+        // A Mac from before there were cards sends the bullets alone.
+        let digest = hidden ? nil : status.catchUp
         return YapCatchUpSummary(
             window: window,
             generatedAt: now,
             headline: "\(status.title) on \(computerName)",
             bullets: bullets,
-            turnCount: 0,
-            speakerCount: 0,
-            speakers: [],
+            turnCount: digest?.turnCount ?? 0,
+            speakerCount: digest?.speakerCount ?? 0,
+            speakers: digest?.speakers.map(\.speaker.displayName) ?? [],
             timeSpanDescription: "Last \(window.displayTitle)",
             engineDescription: "From \(computerName)",
-            isPrivacyLocked: hidden
+            isPrivacyLocked: hidden,
+            digest: digest
         )
     }
 

@@ -767,6 +767,9 @@ actor Transcriber {
         try await transcribe(samples, plan: nil).text
     }
 
+    /// The model that is loaded takes dictation as it is spoken, and can read nothing else.
+    var isStreamingOnly: Bool { streaming != nil && lab == nil }
+
     /// Plain ASR with word times (seconds from the start of `samples`), for Quick Catch-Up's
     /// live tail. Models without token timings return the text and no words. Nil when a
     /// streaming take holds the recognizer, or could take it over halfway through this call.

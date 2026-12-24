@@ -660,6 +660,7 @@ final class YapRemoteMacSessionService {
             status: status
         )
         session.status.catchUpBullets = []
+        session.status.catchUp = nil
         let kept = await poller.note(session, generation: generation)
         // From here on nothing waits, so Privacy Lock is as it is when the words are kept.
         //
@@ -686,7 +687,9 @@ final class YapRemoteMacSessionService {
     /// Quick Catch-Up of what `macID` heard, for when this iPhone is not listening itself.
     /// `nil` when the Mac could not be asked. With Privacy Lock on nothing is asked for and
     /// the summary that comes back says nothing.
-    func catchUp(from macID: UUID, window: YapCatchUpWindow) async -> YapCatchUpSummary? {
+    ///
+    /// - Parameter isQuick: what the Mac has in memory, quoted, without having it write anything.
+    func catchUp(from macID: UUID, window: YapCatchUpWindow, isQuick: Bool = false) async -> YapCatchUpSummary? {
         guard let mac = pairedMacs().first(where: { $0.id == macID }), !mac.token.isEmpty else { return nil }
         // A Mac whose vault is locked has nothing to send, and is not asked for it.
         if let known = sessions.first(where: { $0.macID == macID }), known.status.vaultLocked {
@@ -697,11 +700,17 @@ final class YapRemoteMacSessionService {
             let status = try await api.fetchRemoteStatus(
                 from: mac,
                 windowMinutes: window.minutes,
-                includeCatchUp: true,
+                includeCatchUp: !isQuick,
                 privacyLocked: store.loadPrivacyLockEnabled()
             )
+            // How much and by which engine. Never a word of it, and nobody's name.
             yapLog(.sync, "remote.catch_up", [
                 "bullets": status.catchUpBullets.count,
+                "quick": isQuick,
+                "engine": status.catchUp?.engine.rawValue,
+                "speakers": status.catchUp?.speakerCount,
+                "turns": status.catchUp?.turnCount,
+                "missing_s": status.catchUp.map { Int($0.missingSeconds) },
                 "locked": status.isPrivacyRedacted,
                 "ms": Int(Date().timeIntervalSince(startedAt) * 1000)
             ])

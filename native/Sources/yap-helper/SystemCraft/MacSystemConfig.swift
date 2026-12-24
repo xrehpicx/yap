@@ -28,6 +28,8 @@ struct MacCraftConfig: Codable, Equatable, Sendable {
     var personalVoiceReadBack = false
     /// Trackpad detents while scrubbing, and Force Click on a transcript line.
     var trackpadFeedback = true
+    /// Write Quick Catch-Up with Apple's on-device model. Off, Yap's own local model writes it.
+    var appleIntelligenceForSummaries = true
 
     init() {}
 
@@ -36,6 +38,7 @@ struct MacCraftConfig: Codable, Equatable, Sendable {
         systemLanguageModel = c.tolerant(.systemLanguageModel, default: systemLanguageModel)
         personalVoiceReadBack = c.tolerant(.personalVoiceReadBack, default: personalVoiceReadBack)
         trackpadFeedback = c.tolerant(.trackpadFeedback, default: trackpadFeedback)
+        appleIntelligenceForSummaries = c.tolerant(.appleIntelligenceForSummaries, default: appleIntelligenceForSummaries)
     }
 }
 

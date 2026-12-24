@@ -538,7 +538,8 @@ final class YapWidgetFoundationTests: XCTestCase {
         XCTAssertTrue(snapshot.canCopy)
         XCTAssertTrue(snapshot.canMarkMoment)
         XCTAssertLessThanOrEqual(snapshot.bullets.count, YapCatchUpWidgetSnapshot.bulletLimit)
-        XCTAssertEqual(snapshot.bullets.count, 4)
+        // So few words are worth two quotes, and the photo has its own.
+        XCTAssertEqual(snapshot.bullets.count, 3)
         XCTAssertEqual(snapshot.turnCount, 5)
         XCTAssertEqual(snapshot.speakerCount, 2)
         XCTAssertEqual(snapshot.visualNoteCount, 1)
@@ -569,8 +570,15 @@ final class YapWidgetFoundationTests: XCTestCase {
     }
 
     func testCatchUpTakesTheSpeakersNamesOffWhenToldTo() {
+        // Enough said for more than two quotes.
+        let story = YapTranscriptTurn(
+            speaker: "Maya",
+            text: "So I was telling them about the trip, and how we walked along the river for hours and hours without seeing anybody at all, only a few ducks and "
+                + "an old man with a red bicycle who waved at us from the other side, and then it began to rain and we ran back to the car as fast as our legs would carry us.",
+            timestamp: now.addingTimeInterval(-9.5 * 60)
+        )
         let snapshot = YapWidgetSnapshotBuilder.catchUp(
-            turns: turns(), visualMoments: [whiteboard()], configuredWindow: .tenMinutes,
+            turns: [story] + turns(), visualMoments: [whiteboard()], configuredWindow: .tenMinutes,
             showSpeakers: false, privacyLockEnabled: false, now: now
         )
         XCTAssertEqual(snapshot.speakerCount, 0)

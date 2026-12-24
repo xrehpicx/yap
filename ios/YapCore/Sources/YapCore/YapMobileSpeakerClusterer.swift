@@ -145,6 +145,8 @@ public struct YapMobileSpeakerClusterer: Sendable {
         var vector: [Float]
         var seconds: Double
         var cluster: Int
+        /// It is part of what its speaker sounds like, and not only counted with them.
+        var isAveraged: Bool
     }
 
     struct Cluster: Sendable {
@@ -248,19 +250,25 @@ public struct YapMobileSpeakerClusterer: Sendable {
         let canSeed = seconds >= config.minSeedSeconds
 
         var best: (index: Int, similarity: Float)?
-        for index in clusters.indices {
+        // A speaker with a count of 0 was forgotten, and their place is free.
+        for index in clusters.indices where clusters[index].count > 0 {
             let value = similarity(vector, toCluster: index)
             if best == nil || value > best!.similarity { best = (index, value) }
         }
 
         let chosen: Int
+        var isAveraged = true
         if let best, best.similarity >= config.joinSimilarity {
             chosen = best.index
             clusters[chosen].add(vector, weight: Self.weight(seconds))
-        } else if clusters.isEmpty || (canSeed && clusters.count < config.maxSpeakers) {
+        } else if best == nil || (canSeed && clusters.count(where: { $0.count > 0 }) < config.maxSpeakers) {
             // The first voice, or one that sounds like nobody so far.
-            clusters.append(Cluster(sum: [], weight: 0, count: 0))
-            chosen = clusters.count - 1
+            if let free = clusters.firstIndex(where: { $0.count == 0 }) {
+                chosen = free
+            } else {
+                clusters.append(Cluster(sum: [], weight: 0, count: 0))
+                chosen = clusters.count - 1
+            }
             clusters[chosen].add(vector, weight: Self.weight(seconds))
         } else if let best {
             // Too short to say, or the room is full: whoever it is most like. Between
@@ -273,11 +281,12 @@ public struct YapMobileSpeakerClusterer: Sendable {
                 chosen = best.index
             }
             clusters[chosen].count += 1
+            isAveraged = false
         } else {
             return nil
         }
 
-        observations.append(Observation(turnID: turnID, vector: vector, seconds: seconds, cluster: chosen))
+        observations.append(Observation(turnID: turnID, vector: vector, seconds: seconds, cluster: chosen, isAveraged: isAveraged))
         if observations.count > config.maxObservations {
             observations.removeFirst(observations.count - config.maxObservations)
         }
@@ -288,6 +297,28 @@ public struct YapMobileSpeakerClusterer: Sendable {
     /// Forgets one turn: it was deleted.
     public mutating func remove(turnID: UUID) {
         observations.removeAll { $0.turnID == turnID }
+    }
+
+    /// Forgets one turn and takes its voice out of what its speaker sounds like, worked out again
+    /// from the utterances that are left. Returns the speaker when none is: nothing is known of them
+    /// any more, and the next new voice gets their number.
+    mutating func forget(turnID: UUID) -> Int? {
+        guard let index = observations.first(where: { $0.turnID == turnID })?.cluster else { return nil }
+        remove(turnID: turnID)
+        var left = Cluster(sum: [], weight: 0, count: 0)
+        for observation in observations where observation.cluster == index && observation.isAveraged {
+            left.add(observation.vector, weight: Self.weight(observation.seconds))
+        }
+        guard left.count > 0 else {
+            // What was only counted with them has nobody to belong to.
+            observations.removeAll { $0.cluster == index }
+            clusters[index] = left
+            if lastCluster == index { lastCluster = nil }
+            return index
+        }
+        left.count += observations.count(where: { $0.cluster == index && !$0.isAveraged })
+        clusters[index] = left
+        return nil
     }
 
     /// Everything heard, gone over once more: speakers that turned out to be one voice

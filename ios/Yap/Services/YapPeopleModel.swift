@@ -55,6 +55,8 @@ final class YapPeopleModel: ObservableObject {
 
     /// The turns were changed: the app takes them over from the store.
     var onTurnsChanged: () -> Void = {}
+    /// Somebody's voice was forgotten, or everybody's: who was recognized before that no longer counts.
+    var onVoicesForgotten: () -> Void = {}
     /// Words, transcripts or people were kept or taken back.
     var onSyncDecided: () -> Void = {}
     var recordingMeeting: () -> UUID? = { nil }
@@ -156,6 +158,9 @@ final class YapPeopleModel: ObservableObject {
             return false
         }
     }
+
+    /// Who sounds like this, when Remember Voices is on and it is clear. Nobody under Privacy Lock.
+    func recognize(_ vector: [Float]) -> String? { isLocked ? nil : library.recognize(vector) }
 
     func forget(meeting: UUID) {
         do {
@@ -298,6 +303,8 @@ final class YapPeopleModel: ObservableObject {
         // Or saving what is being recorded would turn it on again.
         if !on { cancelBoost() }
         _ = attempt { try library.setRemembersVoices(on) }
+        // Also when a file could not be written: nobody is to be recognized from here on.
+        if !on { onVoicesForgotten() }
         reload()
     }
 
@@ -313,6 +320,7 @@ final class YapPeopleModel: ObservableObject {
 
     func forget(_ person: YapPersonSummary) {
         _ = attempt { try library.forget(person) }
+        onVoicesForgotten()
         changed()
     }
 

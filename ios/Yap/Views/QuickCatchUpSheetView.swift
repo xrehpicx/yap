@@ -1,12 +1,12 @@
 import SwiftUI
 import YapCore
 
-/// Quick Catch-Up: the last 5, 10 or 15 minutes in a few lines.
+/// Quick Catch-Up: the last 5, 10 or 15 minutes, and who said what in them.
 ///
 ///   Header    the clock badge, what stretch it covers, and the 5m · 10m · 15m switch
-///   Bullets   each with its orange dot, and a tag where it is a decision, a thing to do
-///             or a question
-///   Footer    where the summary came from, and the turns it was made of
+///   Card      For You first, then what just happened, decisions, open threads and who said
+///             what. A line opens the words it is about
+///   Footer    who wrote it and what it does not cover, and the turns it was made of
 ///   Actions   Copy, Read Aloud, Share
 struct QuickCatchUpSheetView: View {
     @EnvironmentObject private var model: YapAppModel
@@ -14,6 +14,9 @@ struct QuickCatchUpSheetView: View {
     @Environment(\.colorScheme) private var scheme
     @State private var copied = false
     @State private var showsTranscript = false
+    @State private var showsEngineReason = false
+    /// The line whose words are open.
+    @State private var openedItem: String?
 
     var body: some View {
         let summary = model.catchUpSummary
@@ -143,25 +146,132 @@ struct QuickCatchUpSheetView: View {
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("catchup_empty")
         } else {
-            Text(summary.headline)
-                .font(.yap(17, .semibold, relativeTo: .headline))
-                .tracking(-0.2)
-                .foregroundStyle(YapEditorialPalette.ink)
-                .fixedSize(horizontal: false, vertical: true)
+            if let digest = summary.digest, !digest.card.isEmpty {
+                card(digest)
+                photos(summary.photoBullets ?? [])
+            } else {
+                Text(summary.headline)
+                    .font(.yap(17, .semibold, relativeTo: .headline))
+                    .tracking(-0.2)
+                    .foregroundStyle(YapEditorialPalette.ink)
+                    .fixedSize(horizontal: false, vertical: true)
 
-            VStack(alignment: .leading, spacing: 12) {
-                ForEach(Array(summary.bullets.enumerated()), id: \.offset) { _, bullet in
-                    bulletRow(bullet)
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(Array(summary.bullets.enumerated()), id: \.offset) { _, bullet in
+                        bulletRow(bullet)
+                    }
                 }
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("catchup_bullets")
             }
-            .accessibilityElement(children: .contain)
-            .accessibilityIdentifier("catchup_bullets")
 
             provenance(summary)
 
             let recent = recentTurns(summary)
             if !recent.isEmpty {
                 transcriptDrawer(recent)
+            }
+        }
+    }
+
+    // MARK: - Card
+
+    @ViewBuilder
+    private func card(_ digest: YapCatchUpDigest) -> some View {
+        let tints = YapSpeakerPalette.tints(for: digest.speakers.map(\.speaker.name))
+        let sections = digest.card.sections
+        VStack(alignment: .leading, spacing: 18) {
+            if digest.card.isThin {
+                Text("Not much was said in the last \(digest.windowMinutes) min.")
+                    .font(.yap(15, relativeTo: .subheadline))
+                    .foregroundStyle(.secondary)
+            }
+            // What is asked of the reader comes before everything else.
+            ForEach(sections.filter { $0.section == .forYou }, id: \.section) { entry in
+                section(entry.section, entry.items, digest, tints)
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        YapEditorialPalette.accent.opacity(scheme == .dark ? 0.16 : 0.09),
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    )
+            }
+            if !digest.card.gist.isEmpty {
+                Text(digest.card.gist)
+                    .font(.yap(17, .semibold, relativeTo: .headline))
+                    .tracking(-0.2)
+                    .lineSpacing(2)
+                    .foregroundStyle(YapEditorialPalette.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                    .accessibilityIdentifier("catchup_gist")
+            }
+            ForEach(sections.filter { $0.section != .forYou }, id: \.section) { entry in
+                section(entry.section, entry.items, digest, tints)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("catchup_bullets")
+    }
+
+    private func section(
+        _ kind: YapCatchUpCard.Section, _ items: [YapCatchUpItem], _ digest: YapCatchUpDigest, _ tints: [String: YapSpeakerTint]
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if !digest.card.isThin {
+                Label(kind.title, systemImage: kind.symbolName)
+                    .font(.yap(12, .semibold, relativeTo: .caption1))
+                    .foregroundStyle(kind == .forYou ? YapEditorialPalette.accent : Color.secondary)
+                    .accessibilityAddTraits(.isHeader)
+            }
+            ForEach(items) { itemRow($0, digest, tints) }
+        }
+    }
+
+    private func itemRow(_ item: YapCatchUpItem, _ digest: YapCatchUpDigest, _ tints: [String: YapSpeakerTint]) -> some View {
+        let isOpen = openedItem == item.id
+        let nameColor = item.speaker.kind == .unidentified
+            ? Color.secondary
+            : YapSpeakerPalette.tint(for: item.speaker.name, in: tints).textColor(scheme)
+        return Button {
+            guard !item.isVerbatim else { return }
+            withAnimation(.snappy(duration: 0.2)) { openedItem = isOpen ? nil : item.id }
+        } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    (Text(item.speaker.displayName).fontWeight(.semibold).foregroundColor(nameColor)
+                        + Text(item.continuesName ? " \(item.text)" : "  \(item.text)").foregroundColor(YapEditorialPalette.ink))
+                        .font(.yap(16, relativeTo: .body))
+                        .lineSpacing(2)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Text(item.agoLabel(now: Date(timeIntervalSince1970: digest.generatedAt)))
+                        .font(.yap(11, mono: true, relativeTo: .caption2, limit: 1.2))
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+                }
+                if isOpen {
+                    Text("“\(item.quote)”")
+                        .font(.yap(14, relativeTo: .footnote))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .transition(.opacity)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityHint(item.isVerbatim ? "" : (isOpen ? "Hides what was said" : "Shows what was said"))
+    }
+
+    @ViewBuilder
+    private func photos(_ bullets: [String]) -> some View {
+        if !bullets.isEmpty {
+            VStack(alignment: .leading, spacing: 12) {
+                ForEach(Array(bullets.enumerated()), id: \.offset) { _, bullet in bulletRow(bullet) }
             }
         }
     }
@@ -189,37 +299,71 @@ struct QuickCatchUpSheetView: View {
         .accessibilityElement(children: .combine)
     }
 
-    /// Where the summary came from: rewritten by the on-device model, picked out of what
-    /// was said, or sent by a paired Mac.
+    /// Who wrote the summary, or that it is still being written, and what it does not cover.
     private func provenance(_ summary: YapCatchUpSummary) -> some View {
-        let fromModel = summary.engineDescription.localizedCaseInsensitiveContains("Foundation Models")
         let fromMac = summary.engineDescription.hasPrefix("From ")
-        let title = fromMac ? summary.engineDescription : (fromModel ? "On-device AI" : "Key highlights")
-        var parts = [title]
+        let digest = summary.digest
+        let reason = digest?.engineExplanation
+        var parts = [digest?.engineLabel(on: fromMac ? "your Mac" : "this iPhone") ?? (fromMac ? summary.engineDescription : "Key highlights")]
+        if fromMac, digest != nil { parts.append(summary.engineDescription) }
         if summary.turnCount > 0 { parts.append(VibeFormat.count(summary.turnCount, "turn")) }
-        if let names = YapEditorialFormat.namedSpeakers(summary.speakers) { parts.append(names) }
-        return HStack(spacing: 6) {
-            Image(systemName: fromMac ? "desktopcomputer" : (fromModel ? "sparkles" : "text.quote"))
-                .imageScale(.small)
-            Text(parts.joined(separator: " · "))
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
+        if summary.speakerCount > 1 { parts.append(VibeFormat.count(summary.speakerCount, "speaker")) }
+        return VStack(alignment: .leading, spacing: 6) {
+            if model.isImprovingCatchUp {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.mini)
+                    Text(fromMac ? "Your Mac is writing a summary…" : "Writing a summary…")
+                }
+                .accessibilityIdentifier("catchup_improving")
+            } else {
+                Button {
+                    withAnimation(.snappy(duration: 0.2)) { showsEngineReason.toggle() }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: engineSymbol(digest, fromMac: fromMac))
+                            .imageScale(.small)
+                        Text(parts.joined(separator: " · "))
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                        if reason != nil { Image(systemName: "info.circle").imageScale(.small) }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .allowsHitTesting(reason != nil)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("catchup_provenance")
+                if showsEngineReason, let reason {
+                    Text(reason).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            ForEach(digest?.coverageLines ?? [], id: \.self) { line in
+                Text(line).fixedSize(horizontal: false, vertical: true)
+            }
         }
         .font(.yap(12, relativeTo: .caption1))
         .foregroundStyle(.secondary)
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("catchup_provenance")
     }
 
-    /// The turns the summary was made of. Only this iPhone's own: a paired Mac's summary
-    /// comes without the turns behind it.
-    private func recentTurns(_ summary: YapCatchUpSummary) -> [YapTranscriptTurn] {
-        guard model.catchUpSource == .thisDevice else { return [] }
+    /// The symbol for Apple Intelligence came with iOS 18.1.
+    private func engineSymbol(_ digest: YapCatchUpDigest?, fromMac: Bool) -> String {
+        guard let name = digest?.engineSymbolName else { return fromMac ? "desktopcomputer" : "text.quote" }
+        return UIImage(systemName: name) == nil ? "sparkles" : name
+    }
+
+    /// The turns the summary was made of: this iPhone's own, or those a paired Mac sent with its
+    /// summary. A Mac from before that sends none.
+    private func recentTurns(_ summary: YapCatchUpSummary) -> [YapCatchUpDigest.SourceTurn] {
+        guard model.catchUpSource == .thisDevice else { return summary.digest?.turns ?? [] }
         let from = summary.generatedAt.addingTimeInterval(-summary.window.seconds)
-        return model.turns.withoutOneRoomDuplicates(from: from, through: summary.generatedAt)
+        return model.turns.withoutOneRoomDuplicates(from: from, through: summary.generatedAt).map {
+            YapCatchUpDigest.SourceTurn(
+                id: $0.id.uuidString, speaker: .resolving(label: $0.speaker), text: $0.text, at: $0.timestamp.timeIntervalSince1970
+            )
+        }
     }
 
-    private func transcriptDrawer(_ turns: [YapTranscriptTurn]) -> some View {
+    private func transcriptDrawer(_ turns: [YapCatchUpDigest.SourceTurn]) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             Button {
                 withAnimation(.snappy(duration: 0.22)) { showsTranscript.toggle() }
@@ -244,10 +388,10 @@ struct QuickCatchUpSheetView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(turns) { turn in
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Text(turn.timestamp.formatted(date: .omitted, time: .shortened))
+                            Text(turn.date.formatted(date: .omitted, time: .shortened))
                                 .foregroundStyle(.tertiary)
                                 .fixedSize()
-                            (Text(turn.speaker + "  ").fontWeight(.semibold) + Text(turn.text))
+                            (Text(turn.speaker.displayName + "  ").fontWeight(.semibold) + Text(turn.text))
                                 .foregroundStyle(YapEditorialPalette.ink.opacity(0.86))
                                 .fixedSize(horizontal: false, vertical: true)
                         }
