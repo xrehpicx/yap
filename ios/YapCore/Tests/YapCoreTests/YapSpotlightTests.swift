@@ -31,6 +31,8 @@ final class YapSpotlightTests: XCTestCase {
 
         func fail(_ call: String, _ fails: Bool) { if fails { failures.insert(call) } else { failures.remove(call) } }
         func holdNextAdd() { isHeld = true }
+        private var isClearingHeld = false
+        func holdNextClearing() { isClearingHeld = true }
         func whenAdding(_ body: @escaping @Sendable () -> Void) { beforeAdding = body }
         var isWaiting: Bool { gate != nil }
         func letGo() {
@@ -62,6 +64,10 @@ final class YapSpotlightTests: XCTestCase {
 
         func removeAll() async throws {
             try note("removeAll")
+            if isClearingHeld {
+                isClearingHeld = false
+                await withCheckedContinuation { gate = $0 }
+            }
             if isSilent { throw YapSpotlightNoAnswer() }
             items = [:]
         }
@@ -213,6 +219,86 @@ final class YapSpotlightTests: XCTestCase {
         await settle { await index.items.count == 1 }
     }
 
+    private var left: YapSpotlightItem {
+        YapSpotlightIndexPolicy.directive(
+            meetings: [.init(id: UUID(), title: "Left", startedAt: now)],
+            isPrivacyLocked: false, isVaultLocked: false, spotlightIndexingEnabled: true
+        ).items[0]
+    }
+
+    /// With the lock off and nothing to add, a Spotlight that does not answer is let be. That it is
+    /// empty has not been said, and once the lock is on it is asked until it says so.
+    func testAnIndexThatNeverSaidItIsEmptyIsClearedWhenTheLockComesOn() async {
+        for isFoundOut in [false, true] {
+            let index = Index(), lock = Lock(), indexer = YapSpotlightIndexer(index: index) { lock.isOn }
+            await index.leave(left)
+            await index.fallSilent(true)
+            await indexer.update(YapSpotlightContent())
+            var items = await index.items
+            XCTAssertEqual(items.count, 1)
+            await index.fallSilent(false)
+            lock.isOn = true
+            // Told of the lock, or finding it on with the next change.
+            if isFoundOut { await indexer.update(YapSpotlightContent()) } else { await indexer.purge() }
+            items = await index.items
+            XCTAssertTrue(items.isEmpty)
+            // Now it has said so: asked once, and not each time Yap comes forward.
+            await indexer.purge()
+            var calls = await index.calls
+            XCTAssertEqual(calls, ["removeAll", "removeAll"], "and never for no names at all")
+            // Unless there is reason to think that it is not.
+            await index.leave(left)
+            await indexer.purge(again: true)
+            items = await index.items
+            XCTAssertTrue(items.isEmpty)
+            calls = await index.calls
+            XCTAssertEqual(calls.count, 3)
+        }
+    }
+
+    /// Something was added and taken out by name since: what is in there is not known to be nothing.
+    func testAnIndexThatWasWrittenToIsNoLongerConfirmedEmpty() async {
+        let index = Index(), lock = Lock(), indexer = YapSpotlightIndexer(index: index) { lock.isOn }
+        await indexer.update(content([meetingID: "Design Review"]))
+        await indexer.update(YapSpotlightContent())
+        lock.isOn = true
+        await indexer.purge()
+        let calls = await index.calls
+        XCTAssertEqual(calls, ["removeAll", "add", "remove", "removeAll"])
+    }
+
+    /// The lock comes on while the first clearing is under way: the second does not wait behind a
+    /// removal of nothing.
+    func testALockDuringTheFirstClearingGoesStraightToClearing() async {
+        let index = Index(), lock = Lock(), indexer = YapSpotlightIndexer(index: index) { lock.isOn }
+        await index.holdNextClearing()
+        let words = content([meetingID: "Design Review"])
+        let writing = Task { await indexer.update(words) }
+        await settle { await index.isWaiting }
+        lock.isOn = true
+        await indexer.purge()
+        var calls = await index.calls
+        XCTAssertEqual(calls, ["removeAll", "removeAll"])
+        await index.letGo()
+        await writing.value
+        calls = await index.calls
+        XCTAssertFalse(calls.contains("add"))
+        XCTAssertFalse(calls.contains("remove"))
+    }
+
+    func testANewTryTakesThePlaceOfTheOneThatWaits() async {
+        let index = Index(), lock = Lock(), indexer = YapSpotlightIndexer(index: index, retryDelay: 600) { lock.isOn }
+        await index.fail("removeAll", true)
+        await indexer.update(content([meetingID: "Design Review"]))
+        var waits = await indexer.isRetryPending
+        XCTAssertTrue(waits)
+        await index.fail("removeAll", false)
+        lock.isOn = true
+        await indexer.purge()
+        waits = await indexer.isRetryPending
+        XCTAssertFalse(waits)
+    }
+
     // MARK: - What Is Handed Over
 
     func testTheContentIsWhatWasRecordedHereAndIsNoSecret() throws {
@@ -323,27 +409,72 @@ final class YapSpotlightTests: XCTestCase {
         XCTAssertTrue(links.contains("case \"moment\":\n            openMoment(YapSpotlightLink.momentID(for: url))"))
         let open = try body("func open(_ place: YapSpotlightLink.Destination) {", in: bridge)
         XCTAssertTrue(open.contains("route: .meeting(YapMeetingLibrary.localID(place.meetingID))"))
-        // Under Privacy Lock there is no place in it, and no moment.
-        XCTAssertTrue(open.contains("settings.privacyLockEnabled || store.loadPrivacyLockEnabled()"))
-        XCTAssertTrue(try body("private func openMoment(_ id: UUID?) {", in: bridge)
-            .contains("settings.privacyLockEnabled || store.loadPrivacyLockEnabled() ? nil"))
+        // Under Privacy Lock no meeting's page is opened, nor the one being recorded, and no moment.
+        let locked = try XCTUnwrap(open.range(of: """
+                    guard !isPrivacyLockOnOrUnknown else {
+                        linkedPlace = nil
+                        showMeetingsTab(.meetings)
+                        return
+                    }
+            """))
+        for page in ["activeMeeting", "route: .live", "route: .meeting("] {
+            XCTAssertLessThan(locked.upperBound, try XCTUnwrap(open.range(of: page), page).lowerBound)
+        }
+        XCTAssertTrue(try body("private func openMoment(_ id: UUID?) {", in: bridge).contains("isPrivacyLockOnOrUnknown ? nil"))
+        XCTAssertTrue(try body("var isPrivacyLockOnOrUnknown: Bool {", in: bridge)
+            .contains("settings.privacyLockEnabled || store.loadPrivacyLockEnabled() || store.isPrivacyLockOnOrUnknown"))
         XCTAssertTrue(try body("private func goToLinkedPlace(", in: "Yap/Views/MeetingDetailView.swift").contains("playback.seek(to:"))
         // The strip over the rail has none of the rows' ids, or the page would scroll to the strip.
         let rows = try String(contentsOf: ios.appendingPathComponent("Yap/Views/AmbientTimelineRows.swift"), encoding: .utf8)
         XCTAssertFalse(rows.contains("ForEach(items) {"))
         let app = try String(contentsOf: ios.appendingPathComponent("Yap/YapApp.swift"), encoding: .utf8)
-        XCTAssertTrue(app.contains(".onContinueUserActivity(CSSearchableItemActionType)"))
+        // An entry that is still there under the lock opens nothing, whatever it is of.
+        let tap = app[try XCTUnwrap(app.range(of: ".onContinueUserActivity(CSSearchableItemActionType)")).upperBound...]
+        let gate = try XCTUnwrap(tap.range(of: """
+                                guard !model.isPrivacyLockOnOrUnknown else {
+                                    return YapSpotlightService.shared.setPrivacyLocked(true)
+                                }
+            """))
+        XCTAssertLessThan(gate.upperBound, try XCTUnwrap(tap.range(of: "handleIncomingURL(")).lowerBound)
     }
 
     func testTheLockReachesSpotlightInTheSameTurn() throws {
         XCTAssertTrue(try body("private func applyPrivacyLockEffects(", in: "Yap/Services/YapDictationBridge.swift")
             .contains("YapSpotlightService.shared.setPrivacyLocked(settings.privacyLockEnabled)"))
         let service = "Yap/Services/YapSpotlightService.swift"
-        XCTAssertTrue(try body("func setPrivacyLocked(_ isLocked: Bool) {", in: service).contains("if isLocked { purge() }"))
+        XCTAssertTrue(try body("func setPrivacyLocked(_ isLocked: Bool) {", in: service).contains("if isLocked { purge(again: true) }"))
         XCTAssertTrue(try body("func attach(to app: YapAppModel) {", in: service).contains("if lock.isLocked { purge() }"))
         let text = try String(contentsOf: ios.appendingPathComponent(service), encoding: .utf8)
-        XCTAssertTrue(text.contains("store.loadPrivacyLockEnabled() || store.isPrivacyLockOnOrUnknown"))
+        XCTAssertTrue(text.contains("private let lock = YapPrivacyLockState()"))
         XCTAssertFalse(text.contains("yapLog"))
+    }
+
+    /// What Spotlight, the voices and Sync History go by.
+    func testTheLockIsOnWhenEitherSaysSoOrThereIsNoTelling() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("yap-lock-\(UUID())")
+        let suite = "yap-lock-\(UUID())", defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer {
+            try? FileManager.default.removeItem(at: folder)
+            defaults.removePersistentDomain(forName: suite)
+        }
+        let store = YapSharedStore(customContainerURL: folder, customDefaults: defaults, enableDarwinNotifications: false)
+        let lock = YapPrivacyLockState()
+        XCTAssertTrue(lock.isLocked)
+        lock.set(false)
+        XCTAssertTrue(lock.isLocked, "there is nothing to read yet")
+        lock.attach(store)
+        XCTAssertFalse(lock.isLocked, "a new install")
+        lock.set(true)
+        XCTAssertTrue(lock.isLocked, "not saved yet")
+        lock.set(false)
+
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: true)))
+        XCTAssertTrue(lock.isLocked, "saved, and nobody has said so here")
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true))
+        XCTAssertFalse(lock.isLocked)
+        XCTAssertFalse(YapPrivacyLockState(store: store, isLocked: false).isLocked)
+        try Data("{".utf8).write(to: folder.appendingPathComponent("yap.shared.settings.v1.json"))
+        XCTAssertTrue(lock.isLocked, "there is no telling")
     }
 
     /// CoreSpotlight is the app's alone: in one file of its, and in no extension nor in what they link.

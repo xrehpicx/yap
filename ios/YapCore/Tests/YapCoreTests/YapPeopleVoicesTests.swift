@@ -1147,7 +1147,13 @@ final class YapPeopleVoicesTests: XCTestCase {
         XCTAssertLessThan(try XCTUnwrap(lock.range(of: "isLocked = locked\n        // Read again")).lowerBound, unlocked.lowerBound)
         XCTAssertTrue(lock.contains("syncs = []"))
         let read = try body("func reloadSyncs(quietly: Bool = false) {", until: "\n    }\n", in: model)
-        XCTAssertTrue(read.hasPrefix("\n        guard !isLocked else { return }\n"))
+        // Also under one that is saved and has not been said here, or that cannot be read.
+        XCTAssertTrue(read.hasPrefix("\n        guard !isLocked, !lock.isLocked else {\n            if !syncs.isEmpty { syncs = [] }\n            return\n"))
+        XCTAssertTrue(try body("init(store: YapSharedStore, isLocked: Bool", until: "\n    }\n", in: model)
+            .contains("let lock = YapPrivacyLockState(store: store, isLocked: isLocked)"))
+        // An unlock that could be saved only later.
+        XCTAssertTrue(try body("private func settingsWereSaved() {", until: "\n    }\n", in: "Yap/Services/YapDictationBridge.swift")
+            .contains("people.reloadSyncs(quietly: true)"))
         let merged = try body("sync.onDataMerged = { [weak self] in", until: "\n        }\n", in: "Yap/Services/YapDictationBridge.swift")
         XCTAssertTrue(merged.contains("if !self.settings.privacyLockEnabled { self.people.reloadSyncs(quietly: true) }"))
         // The settings as they are saved are taken over first, and the lock with them.

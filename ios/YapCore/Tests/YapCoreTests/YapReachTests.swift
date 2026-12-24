@@ -110,6 +110,31 @@ final class YapReachTests: XCTestCase {
         for outcome in [outcome, .declined(.sensitiveText)] { XCTAssertFalse(outcome.logValue.contains("Ship")) }
     }
 
+    // MARK: - Never in the Clear
+
+    private struct NoPins: YapE2EEPinStoring {
+        func hasPin(_ id: UUID) throws -> Bool { false }
+        func savePin(_ id: UUID) throws {}
+    }
+
+    /// A Mac that is not known to encrypt, on the same Wi-Fi: everything else may go to it as it
+    /// always did, and what is selected on it is not asked for.
+    func testTheSelectionIsNeverAskedForInTheClear() async throws {
+        let old = Mac("{}", status: 404)
+        let api = YapRemoteMacAPI(transport: YapPhoneSyncE2EETransport(base: old, pins: NoPins()))
+        do {
+            _ = try await api.fetchSelection(on: studio, isPrivacyLocked: { false })
+            XCTFail("asked")
+        } catch {
+            XCTAssertEqual(error as? YapComputeFailure, YapMacComputeAPI.failure(for: YapPhoneSyncE2EETransport.noLongerSealed))
+        }
+        XCTAssertEqual(Set(old.requests.map(\.path)), [YapPhoneSyncE2EE.helloPath])
+        XCTAssertFalse(old.requests.contains { $0.headers["Authorization"]?.contains("studio-token") == true })
+        // The same Mac, and something that may.
+        _ = try? await api.fetchRemoteStatus(from: studio)
+        XCTAssertTrue(old.requests.contains { $0.path.hasPrefix(YapRemoteMacAPI.statusPath) })
+    }
+
     /// The sync manager: the lock as it is saved, and the store cleared with it.
     func testTheAppGoesByTheSavedLockAndClearsWhatIsKept() throws {
         var ios = URL(fileURLWithPath: #filePath)
@@ -126,6 +151,10 @@ final class YapReachTests: XCTestCase {
         let again = try XCTUnwrap(fetch.range(of: "guard lockCount == locks, isPrivacyLocked != true, !isLocked()"))
         let save = try XCTUnwrap(fetch.range(of: "kept.save("))
         XCTAssertEqual([clear, gate, ask, again, save].map(\.lowerBound), [clear, gate, ask, again, save].map(\.lowerBound).sorted())
+        // What the log says is what came of it, also when the lock came on meanwhile.
+        let logged = try XCTUnwrap(fetch.range(of: "[\"answer\": outcome.logValue]"))
+        XCTAssertLessThan(again.upperBound, logged.lowerBound)
+        XCTAssertTrue(fetch[again.upperBound..<logged.lowerBound].contains("YapReachSelectionOutcome.privacyLocked.logValue"))
         XCTAssertTrue(fetch.contains("store.loadPrivacyLockEnabled() || store.isPrivacyLockOnOrUnknown"))
         XCTAssertTrue(try body("func setPrivacyLocked(_ isLocked: Bool) {").contains("YapVoiceMagicStorage.clearAll(in: store)"))
     }

@@ -1439,17 +1439,21 @@ final class YapAppModel: ObservableObject {
 
     /// Goes to a meeting recorded on this iPhone, and with `seconds` has its playhead put there.
     /// Nothing starts to play. The place is left in `linkedPlace` for the meeting's page, which
-    /// may not have been drawn yet. Under Privacy Lock there is nothing to play, so no place either:
-    /// the page says that it is locked.
+    /// may not have been drawn yet. Under Privacy Lock no meeting's page is opened, the one being
+    /// recorded included: the page has its title and its cover. The link leads to the list.
     func open(_ place: YapSpotlightLink.Destination) {
         isShowingCatchUpSheet = false
+        guard !isPrivacyLockOnOrUnknown else {
+            linkedPlace = nil
+            showMeetingsTab(.meetings)
+            return
+        }
         guard activeMeeting?.id != place.meetingID else {
             linkedPlace = nil
             showMeetingsTab(.meetings, route: .live)
             return
         }
-        let isLocked = settings.privacyLockEnabled || store.loadPrivacyLockEnabled()
-        linkedPlace = place.seconds == nil || isLocked ? nil : place
+        linkedPlace = place.seconds == nil ? nil : place
         showMeetingsTab(.meetings, route: .meeting(YapMeetingLibrary.localID(place.meetingID)))
     }
 
@@ -1458,7 +1462,7 @@ final class YapAppModel: ObservableObject {
     private func openMoment(_ id: UUID?) {
         isShowingCatchUpSheet = false
         linkedMoment = nil
-        let place = settings.privacyLockEnabled || store.loadPrivacyLockEnabled() ? nil : id.flatMap {
+        let place = isPrivacyLockOnOrUnknown ? nil : id.flatMap {
             YapMomentPlace(of: $0, bookmarks: bookmarks, meetings: Set(meetings.map(\.id)), timeline: library.ambient)
         }
         switch place {
@@ -5213,6 +5217,12 @@ final class YapAppModel: ObservableObject {
 
     // MARK: - Privacy Lock
 
+    /// On here, on by what is saved, or no telling. For what comes from outside Yap, which may
+    /// arrive before a lock that was saved elsewhere is taken over here.
+    var isPrivacyLockOnOrUnknown: Bool {
+        settings.privacyLockEnabled || store.loadPrivacyLockEnabled() || store.isPrivacyLockOnOrUnknown
+    }
+
     /// The one way Privacy Lock is switched. Turning it on takes effect at once: a summary
     /// being read aloud stops, summaries still being worked out are dropped, and Live
     /// Activities are redrawn without what was said.
@@ -5352,6 +5362,11 @@ final class YapAppModel: ObservableObject {
         // The store saved Privacy Lock as on, although it is off here: the saved copies did not
         // agree, and nobody turned it off. Then it is on here as well.
         if !wasUnlocked, !settings.privacyLockEnabled, store.loadSettings().privacyLockEnabled { adoptStoredSettings() }
+        // They go by what is saved, and may have been asked before this was.
+        if wasUnlocked, !settings.privacyLockEnabled {
+            people.reload()
+            people.reloadSyncs(quietly: true)
+        }
     }
 
     // MARK: - Yap Keyboard Preferences

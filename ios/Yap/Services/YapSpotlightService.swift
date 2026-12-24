@@ -18,28 +18,11 @@ final class YapSpotlightService {
     /// Meetings change many times while one is saved, named and summed up.
     private static let settleTime: TimeInterval = 2
 
-    private let lock = LockState()
+    private let lock = YapPrivacyLockState()
     private var indexer: YapSpotlightIndexer?
     private weak var app: YapAppModel?
     private var changes: AnyCancellable?
     private var last: YapSpotlightContent?
-
-    /// The lock as this app was told, and as it is saved: either one counts.
-    private final class LockState: @unchecked Sendable {
-        private let lock = NSLock()
-        private var isLockedHere = true
-        private var store: YapSharedStore?
-
-        func attach(_ store: YapSharedStore) { lock.withLock { self.store = store } }
-        func set(_ isLocked: Bool) { lock.withLock { isLockedHere = isLocked } }
-
-        var isLocked: Bool {
-            let (isLockedHere, store) = lock.withLock { (self.isLockedHere, self.store) }
-            guard !isLockedHere, let store else { return true }
-            // The second also has it on when the saved copies do not agree.
-            return store.loadPrivacyLockEnabled() || store.isPrivacyLockOnOrUnknown
-        }
-    }
 
     func attach(to app: YapAppModel) {
         guard CSSearchableIndex.isIndexingAvailable() else { return }
@@ -61,13 +44,15 @@ final class YapSpotlightService {
     /// In the turn the lock changes. Coming on, everything goes at once.
     func setPrivacyLocked(_ isLocked: Bool) {
         lock.set(isLocked)
-        if isLocked { purge() } else { refresh() }
+        if isLocked { purge(again: true) } else { refresh() }
     }
 
     /// Yap came forward. Spotlight cannot be written to while the iPhone is locked, so what could not
     /// be done then is done now.
     func becameActive() {
         last = nil
+        // A tap on an entry that should not have been there switched it on here alone.
+        if let app { lock.set(app.settings.privacyLockEnabled) }
         refresh()
     }
 
@@ -87,10 +72,10 @@ final class YapSpotlightService {
         inBackground { await indexer.update(content) }
     }
 
-    private func purge() {
+    private func purge(again: Bool = false) {
         guard let indexer else { return }
         last = nil
-        inBackground { await indexer.purge() }
+        inBackground { await indexer.purge(again: again) }
     }
 
     /// The user may leave Yap right after switching the lock on, or deleting something.

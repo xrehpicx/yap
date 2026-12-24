@@ -58,6 +58,12 @@ final class YapSyncManagerPairingTests: XCTestCase {
             set { lock.withLock { _selection = newValue } }
         }
         private var _selection: Data?
+        /// A Mac from before sync was encrypted: it says nothing of it, and takes what is in the clear.
+        var cannotSeal: Bool {
+            get { lock.withLock { _cannotSeal } }
+            set { lock.withLock { _cannotSeal = newValue } }
+        }
+        private var _cannotSeal = false
         /// Takes a sync, and is gone before it has answered.
         var breaksOff: Bool {
             get { lock.withLock { _breaksOff } }
@@ -134,6 +140,10 @@ final class YapSyncManagerPairingTests: XCTestCase {
         func send(_ request: YapHTTPRequest, to endpoint: YapSyncEndpoint, timeout: TimeInterval) async throws -> YapHTTPResponse {
             lock.withLock { _requests.append(request) }
             if let answer = try pairing(request) { return answer }
+            if cannotSeal {
+                guard request.path == YapRemoteMacAPI.selectionPath, let selection else { return YapHTTPResponse(status: 404) }
+                return YapHTTPResponse(status: 200, body: selection)
+            }
             let says = ["x-yap-e2ee": "2"]
             guard case .sealed = mood else { return YapHTTPResponse(status: 401, headers: says) }
             guard let raw = E2EE.Header.raw(inAuthorization: request.headers["Authorization"]) else {
@@ -981,6 +991,22 @@ final class YapSyncManagerPairingTests: XCTestCase {
         outcome = try await manager.fetchSelection()
         XCTAssertEqual(outcome, .privacyLocked)
         XCTAssertEqual(count(YapRemoteMacAPI.selectionPath), asked)
+    }
+
+    /// A pairing that was never sealed, with a Mac that cannot: it still syncs, and what is selected
+    /// on it is not asked for.
+    func testTheSelectionIsNotAskedOfAMacThatCannotEncrypt() async throws {
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true))
+        let (manager, _) = launch()
+        manager.setPrivacyLocked(false)
+        mac.selection = selected("Ship the beta")
+        mac.cannotSeal = true
+        do {
+            let outcome = try await manager.fetchSelection()
+            XCTFail("\(outcome)")
+        } catch { XCTAssertTrue(error is YapComputeFailure, "\(error)") }
+        XCTAssertEqual(count(YapRemoteMacAPI.selectionPath), 0)
+        XCTAssertNil(YapVoiceMagicStore<YapReachSelectionPayload>(store: store).load(isPrivacyLocked: false))
     }
 
     // MARK: - Settings that cannot be saved

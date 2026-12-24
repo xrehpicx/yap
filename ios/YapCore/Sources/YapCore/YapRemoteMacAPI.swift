@@ -52,11 +52,15 @@ public enum YapRemoteMacTiming {
 /// The HTTP side of a paired Mac's remote session and of streaming compute.
 public struct YapRemoteMacAPI: Sendable {
     private let transport: YapSyncTransport
+    /// For what is never sent in the clear, whichever Mac it is: what is selected on it.
+    private let sealed: YapSyncTransport
     private let connectTimeout: TimeInterval
     private let routes = RouteMemory()
 
     public init(transport: YapSyncTransport, connectTimeout: TimeInterval = YapRemoteMacTiming.connectTimeout) {
         self.transport = transport
+        // Anything else is a test's, which stands in for the Mac itself.
+        sealed = (transport as? YapPhoneSyncE2EETransport)?.requiringEncryption ?? transport
         self.connectTimeout = connectTimeout
     }
 
@@ -188,7 +192,8 @@ public struct YapRemoteMacAPI: Sendable {
     /// `GET /v1/remote/selection`: the text selected on `mac` right now.
     ///
     /// A Mac that hands none over says why, and that is an answer (`.declined`). What is thrown is a
-    /// `YapComputeFailure`: `.unsupported` is a Mac from before Reach.
+    /// `YapComputeFailure`: `.unsupported` is a Mac from before Reach. A Mac that cannot encrypt is
+    /// not asked at all, also when everything else still goes to it in the clear.
     ///
     /// - Parameter isPrivacyLocked: this iPhone's Privacy Lock, read from the store each time. It is
     ///   asked before the Mac is, and again before anything in the answer is decoded.
@@ -200,7 +205,7 @@ public struct YapRemoteMacAPI: Sendable {
         guard !isPrivacyLocked() else { return .privacyLocked }
         let askedAt = now()
         let request = Self.selectionRequest(token: mac.token)
-        let response = try await exchange(request, with: mac, timeout: YapRemoteMacTiming.actionTimeout)
+        let response = try await exchange(request, with: mac, over: sealed, timeout: YapRemoteMacTiming.actionTimeout)
         guard !isPrivacyLocked() else { return .privacyLocked }
         return try Self.answer(YapReachSelectionResponse.self, in: response).outcome(from: mac, askedAt: askedAt)
     }
@@ -299,8 +304,10 @@ public struct YapRemoteMacAPI: Sendable {
     private func exchange(
         _ request: YapHTTPRequest,
         with mac: YapPairedMac,
+        over other: YapSyncTransport? = nil,
         timeout: TimeInterval
     ) async throws -> YapHTTPResponse {
+        let transport = other ?? transport
         guard !mac.token.isEmpty else { throw YapComputeFailure.unauthorized }
         let candidates = candidates(for: mac)
         guard !candidates.isEmpty else { throw YapComputeFailure.unreachable }

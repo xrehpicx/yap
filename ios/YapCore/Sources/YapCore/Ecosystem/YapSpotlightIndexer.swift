@@ -77,6 +77,9 @@ public actor YapSpotlightIndexer {
     private var indexed: [String: YapSpotlightItem] = [:]
     private var waiting: YapSpotlightContent?
     private var mustPurge = true
+    /// Spotlight itself has said that nothing is in there, and nothing was added since. Having been
+    /// told to empty itself is not that: `indexed` only knows what this run put there.
+    private var isConfirmedEmpty = false
     private var isRunning = false
     private var retry: Task<Void, Never>?
     /// Since the last time that something worked.
@@ -106,9 +109,12 @@ public actor YapSpotlightIndexer {
     }
 
     /// Privacy Lock came on: everything goes, now.
-    public func purge() async {
-        // Nobody but this writes to it: an index that is known to be empty is.
-        guard isRunning || mustPurge || !indexed.isEmpty else { return }
+    ///
+    /// - Parameter again: also when Spotlight has said that nothing is left. It can go on showing
+    ///   what it has let go of.
+    public func purge(again: Bool = false) async {
+        // Nobody but this writes to it: an index that said it is empty still is.
+        guard again || isRunning || mustPurge || !indexed.isEmpty || !isConfirmedEmpty else { return }
         mustPurge = true
         // What failed before is no reason to wait longer with this.
         failures = 0
@@ -116,8 +122,9 @@ public actor YapSpotlightIndexer {
         if isPrivacyLocked() { waiting = nil }
         guard isRunning else { return await run() }
         // Something is being written, and may take its time. The index is not left as it is for that
-        // long; whatever still comes through is taken out behind it.
-        try? await index.remove(indexed.keys.sorted())
+        // long; whatever still comes through is taken out behind it, so this confirms nothing.
+        let known = indexed.keys.sorted()
+        if !known.isEmpty { try? await index.remove(known) }
         try? await index.removeAll()
     }
 
@@ -125,6 +132,9 @@ public actor YapSpotlightIndexer {
         guard !isRunning else { return }
         isRunning = true
         defer { isRunning = false }
+        // This is that try. If it fails too, it says itself when the next one is.
+        retry?.cancel()
+        retry = nil
         while true {
             if mustPurge {
                 mustPurge = false
@@ -144,7 +154,7 @@ public actor YapSpotlightIndexer {
             )
             switch directive {
             case .purgeAll:
-                if !indexed.isEmpty { mustPurge = true }
+                if !indexed.isEmpty || !isConfirmedEmpty { mustPurge = true }
             case .update(let items, let removing):
                 switch await write(items, removing: removing) {
                 case .written:
@@ -169,6 +179,7 @@ public actor YapSpotlightIndexer {
         }
         do {
             try await index.removeAll()
+            isConfirmedEmpty = true
         } catch is YapSpotlightNoAnswer {
             guard indexed.isEmpty, !isPrivacyLocked() else { return false }
         } catch {
@@ -190,6 +201,7 @@ public actor YapSpotlightIndexer {
                 let batch = Array(changed[start..<min(start + Self.batchSize, changed.count)])
                 // Counted as in there before it is known to be: half of it may be.
                 batch.forEach { indexed[$0.uniqueIdentifier] = $0 }
+                isConfirmedEmpty = false
                 try await index.add(batch)
             }
             return isPrivacyLocked() ? .locked : .written
@@ -197,6 +209,9 @@ public actor YapSpotlightIndexer {
             return .failed
         }
     }
+
+    /// For tests.
+    var isRetryPending: Bool { retry != nil }
 
     /// Later each time, up to half an hour.
     private func retryLater() {

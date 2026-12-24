@@ -2034,8 +2034,11 @@ extension YapSyncManager {
         // One of the two is too old to talk to the other.
         guard !mac.isPrimarySync || peerUpdateRequirement == nil else { throw YapComputeFailure.unsupported }
         let outcome = try await remoteAPI.fetchSelection(on: mac, isPrivacyLocked: isLocked)
+        guard lockCount == locks, isPrivacyLocked != true, !isLocked() else {
+            yapLog(.sync, "reach", ["answer": YapReachSelectionOutcome.privacyLocked.logValue])
+            return .privacyLocked
+        }
         yapLog(.sync, "reach", ["answer": outcome.logValue])
-        guard lockCount == locks, isPrivacyLocked != true, !isLocked() else { return .privacyLocked }
         guard case .selection(let payload) = outcome else { return outcome }
         // Another question was asked meanwhile, or that Mac is no longer paired.
         guard asked == selectionRequests, state.pairedMac(id: mac.id) != nil else { throw CancellationError() }

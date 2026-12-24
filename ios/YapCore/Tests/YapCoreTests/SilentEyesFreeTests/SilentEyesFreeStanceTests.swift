@@ -149,6 +149,12 @@ final class SilentEyesFreeStanceTests: XCTestCase {
             ("Can you send your report?", "I still have to finish the report", "my report"),
             ("Did you get my tickets?", "the ticket is on the kitchen table", "your tickets"),
             ("Is the new office ready?", "the office opens on Monday", "the new office"),
+            // A name in front of it keeps its capital.
+            ("How was the Paris trip?", "Book the hotel for the trip", "the Paris trip"),
+            ("How was the Paris trip?", "She loved the Paris trip", "the Paris trip"),
+            ("How was the Paris trip?", "He lives in Paris", nil),
+            ("Is the Marriott ready?", "We stay at the Marriott", "the Marriott"),
+            ("Is your Notion page ready?", "I will write the page tonight", "my Notion page"),
             ("How did the launch review go?", "Move the launch review to Thursday", "the launch review"),
             ("Is Priya coming?", "I think Priya said she is late", "Priya"),
             ("Is Priya Sharma coming?", "I think Priya said she is late", "Priya Sharma"),

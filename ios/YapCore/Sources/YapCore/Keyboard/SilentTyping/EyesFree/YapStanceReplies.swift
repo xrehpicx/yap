@@ -151,15 +151,18 @@ enum YapStanceTopic {
             // A capital in the middle of a sentence, in both: somebody, or somewhere.
             if let before, !isMark(before), isCapital(token), isName(token, in: heard) {
                 let rest = tokens[(index + 1)...].prefix(2).prefix { isCapital($0) && $0.allSatisfy(\.isLetter) }
+                // "The Paris trip" is about the trip, and never about "the Paris".
+                let after = tokens.dropFirst(index + 1 + rest.count).first?.lowercased()
+                if determiners[before] != nil, !endsAThing(after) { continue }
                 return ([determiners[before], token].compactMap { $0 } + rest).joined(separator: " ")
             }
             guard endsAThing(next) else { continue }
             if let before, let determiner = determiners[before] { return "\(determiner) \(token)" }
-            // "The new report", where "new" says which one.
+            // "The new report", where "new" says which one. As it was written: "the Paris trip".
             if index > 1, let before, before.allSatisfy(\.isLetter), !prepositions.contains(before), !followers.contains(before),
                (!verbs.contains(before) && !verbs.contains(word)) || heard.lowercased().contains("\(before) \(word)"),
                let determiner = determiners[tokens[index - 2].lowercased()] {
-                return "\(determiner) \(before) \(token)"
+                return "\(determiner) \(tokens[index - 1]) \(token)"
             }
             // Without a "the" it may as well be something to do: "Cancel, please", "for pay".
             guard !verbs.contains(word) else { continue }

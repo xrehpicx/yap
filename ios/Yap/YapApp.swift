@@ -36,6 +36,11 @@ struct YapApp: App {
                 }
                 // Tapped in Spotlight.
                 .onContinueUserActivity(CSSearchableItemActionType) { activity in
+                    // An entry that Spotlight has not let go of yet leads nowhere under Privacy
+                    // Lock, a photo's no more than a meeting's, and is asked for back again.
+                    guard !model.isPrivacyLockOnOrUnknown else {
+                        return YapSpotlightService.shared.setPrivacyLocked(true)
+                    }
                     if let url = YapSpotlightService.link(of: activity) { model.handleIncomingURL(url) }
                 }
                 .onContinueUserActivity(YapLockedCameraHandoff.activityType) { _ in

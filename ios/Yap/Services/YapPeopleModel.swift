@@ -41,7 +41,8 @@ final class YapPeopleModel: ObservableObject {
 
     let journal: YapSyncJournal
     private let library: YapPeopleLibrary
-    private let lock = LockState()
+    /// Read by the library and the journal wherever they run.
+    private let lock: YapPrivacyLockState
     private let player = YapVoiceClipPlayer()
     private var recorder: YapVoiceBoostRecorder?
     private var boostTask: Task<Void, Never>?
@@ -74,20 +75,10 @@ final class YapPeopleModel: ObservableObject {
         }
     }
 
-    /// Read by the library and the journal wherever they run.
-    private final class LockState: @unchecked Sendable {
-        private let lock = NSLock()
-        private var value = true
-        var isLocked: Bool {
-            get { lock.withLock { value } }
-            set { lock.withLock { value = newValue } }
-        }
-    }
-
     init(store: YapSharedStore, isLocked: Bool, directory: URL? = nil) {
         self.isLocked = isLocked
-        let lock = lock
-        lock.isLocked = isLocked
+        let lock = YapPrivacyLockState(store: store, isLocked: isLocked)
+        self.lock = lock
         // The app's own container: the keyboard and the widgets have no use for a voice.
         let root = directory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("YapPeople", isDirectory: true)
@@ -104,7 +95,7 @@ final class YapPeopleModel: ObservableObject {
     }
 
     func setPrivacyLocked(_ locked: Bool) {
-        lock.isLocked = locked
+        lock.set(locked)
         if locked {
             lockCount += 1
             player.unload()
@@ -522,8 +513,14 @@ final class YapPeopleModel: ObservableObject {
 
     /// - Parameter quietly: after a sync, which nobody here asked for: what the page says went wrong
     ///   stays as it is.
+    ///
+    /// The lock is read from the store here too: one that was saved and has not got here yet, or
+    /// that cannot be read, takes away what the page has.
     func reloadSyncs(quietly: Bool = false) {
-        guard !isLocked else { return }
+        guard !isLocked, !lock.isLocked else {
+            if !syncs.isEmpty { syncs = [] }
+            return
+        }
         let read = quietly ? try? journal.receipts() : attempt { try journal.receipts() }
         if let read, read != syncs { syncs = read }
     }
