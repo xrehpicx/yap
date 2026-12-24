@@ -410,6 +410,8 @@ public struct YapMeetingSpeakerSession: Sendable {
     public var engine: YapSpeakerEngine? { clusterer?.engine }
     public var speakerCount: Int { clusterer?.speakerCount ?? 0 }
     public var hasVoiceprints: Bool { !(clusterer?.isEmpty ?? true) }
+    /// The turns whose voice is counted.
+    var measuredTurns: Set<UUID> { Set(clusterer?.observations.map(\.turnID) ?? []) }
 
     private func label(_ speaker: Int) -> String {
         names[speaker] ?? YapSpeakerLabel.generated(speaker)
@@ -476,6 +478,43 @@ public struct YapMeetingSpeakerSession: Sendable {
                 conversationID: meetingID, turnIDs: sum.turns, engine: clusterer.engine, vector: sum.cluster.centroid,
                 speechSeconds: sum.seconds, heardAt: heardAt
             )
+        }
+    }
+
+    /// `refinedAssignments`, off the main thread, for the turns that are still there afterwards.
+    ///
+    /// The session is a value, and a turn can be taken out of it (`remove`) while this is away: it
+    /// is asked for again after every wait, and `nil` ends it.
+    ///
+    /// - Parameter current: the session as it is now.
+    @MainActor
+    public static func settledAssignments(
+        of current: @MainActor () async -> YapMeetingSpeakerSession?
+    ) async -> [YapMobileSpeakerClusterer.Assignment]? {
+        await settled(current) { $0.refinedAssignments() }
+    }
+
+    /// `heardVoices` in the same way: no voice is worked out with a turn that has been taken out.
+    @MainActor
+    public static func settledVoices(
+        _ assignments: [YapMobileSpeakerClusterer.Assignment], heardAt: Date,
+        of current: @MainActor () async -> YapMeetingSpeakerSession?
+    ) async -> [YapHeardVoice]? {
+        await settled(current) { $0.heardVoices(assignments, heardAt: heardAt) }
+    }
+
+    @MainActor
+    private static func settled<Result: Sendable>(
+        _ current: @MainActor () async -> YapMeetingSpeakerSession?,
+        _ work: @escaping @Sendable (YapMeetingSpeakerSession) -> Result
+    ) async -> Result? {
+        guard var session = await current() else { return nil }
+        while true {
+            let asked = session
+            let result = await Task.detached(priority: .userInitiated) { work(asked) }.value
+            guard let now = await current() else { return nil }
+            if now.measuredTurns == asked.measuredTurns { return result }
+            session = now
         }
     }
 

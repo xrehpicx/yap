@@ -93,6 +93,22 @@ public struct YapUtterance: Equatable, Sendable {
     public var duration: TimeInterval {
         Double(samples.count) / sampleRate
     }
+
+    /// The first `seconds` of it, or nil when there is too little speech in them to be read.
+    func cut(after seconds: TimeInterval) -> YapUtterance? {
+        let config = YapUtteranceSegmenterConfig(sampleRate: sampleRate)
+        var cut = self
+        cut.samples = Array(samples.prefix(max(0, Int((seconds * sampleRate).rounded(.down)))))
+        cut.reason = .endOfStream
+        var loud = 0
+        for start in stride(from: 0, to: cut.samples.count, by: config.frameLength) {
+            let frame = cut.samples[start..<min(start + config.frameLength, cut.samples.count)]
+            let power = frame.reduce(Float(0)) { $0 + $1 * $1 } / Float(frame.count)
+            if power.squareRoot() > config.speechThreshold { loud += 1 }
+        }
+        cut.speechDuration = min(speechDuration, Double(loud) * config.frameDuration)
+        return cut.speechDuration >= config.minSpeech ? cut : nil
+    }
 }
 
 /// Energy-based voice activity detection with utterance segmentation.

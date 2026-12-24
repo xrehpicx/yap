@@ -122,7 +122,8 @@ public struct YapMeetingAudioDelay: Sendable {
     public static let standard = YapGhostWindowEngine.reach
 
     private var pieces: [Piece] = []
-    public let seconds: TimeInterval
+    /// Zero writes everything as it comes: nobody is listened for.
+    public var seconds: TimeInterval
     private let sampleRate: Double
 
     public init(seconds: TimeInterval = Self.standard, sampleRate: Double = YapMeetingAudioFiles.sampleRate) {
@@ -139,6 +140,7 @@ public struct YapMeetingAudioDelay: Sendable {
 
     /// What is old enough to be written, oldest first.
     public mutating func due(at now: Date) -> [Piece] {
+        guard seconds > 0 else { return takeAll() }
         let count = pieces.prefix { now.timeIntervalSince($0.endingAt) >= seconds }.count
         defer { pieces.removeFirst(count) }
         return Array(pieces.prefix(count))

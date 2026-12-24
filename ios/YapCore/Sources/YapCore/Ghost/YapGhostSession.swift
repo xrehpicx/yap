@@ -76,6 +76,8 @@ public protocol YapGhostTransport: AnyObject {
     /// Whether anybody can be reached at all: there is a radio, it is on, and Yap may use it.
     /// Ghost Mode is only offered, and only says that it is announcing, while this holds.
     var isAvailable: Bool { get }
+    /// `isAvailable` may be another now.
+    var onAvailabilityChange: (() -> Void)? { get set }
     var onSignal: ((YapGhostSignal) -> Void)? { get set }
     /// `serve` makes one frame, and is called again for every one that is read or written: none
     /// is ever used twice. Nil stops announcing.
@@ -86,7 +88,8 @@ public protocol YapGhostTransport: AnyObject {
 /// A transport that reaches as far as the test it is in, or the other fake ones it is told of.
 @MainActor
 public final class YapGhostFakeTransport: YapGhostTransport {
-    public var isAvailable = true
+    public var isAvailable = true { didSet { onAvailabilityChange?() } }
+    public var onAvailabilityChange: (() -> Void)?
     public var onSignal: ((YapGhostSignal) -> Void)?
     public private(set) var isListening = false
     public private(set) var serve: (@MainActor () -> Data)?
@@ -137,6 +140,7 @@ public final class YapGhostSession {
         self.save = save
         self.now = now
         state = YapGhostState()
+        transport?.onAvailabilityChange = { [weak self] in self?.onChange?() }
         guard let stored, stored.active else { return }
         if stored.isOn(at: now()) {
             state = stored
@@ -199,6 +203,29 @@ public final class YapGhostSession {
 }
 
 // MARK: - The Receiver
+
+/// Shut while it is being found out whose beacon is near. What would read, send or keep something
+/// that was heard waits here first, and then asks whether it still may.
+@MainActor
+public final class YapGhostGate {
+    public private(set) var isHeld = false
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+
+    public init() {}
+
+    public func set(_ isHeld: Bool) {
+        self.isHeld = isHeld
+        guard !isHeld else { return }
+        let resumed = waiting
+        waiting = []
+        for one in resumed { one.resume() }
+    }
+
+    /// Returns once nothing is held. That takes `YapGhostWindowEngine.holdLimit` at most, each time.
+    public func settled() async {
+        while isHeld { await withCheckedContinuation { waiting.append($0) } }
+    }
+}
 
 /// What this device is recording, as far as Ghost Mode has a hand in it. `dropWindow` is the
 /// only thing here that takes anything away, and it takes it from this device's own recording:

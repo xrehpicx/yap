@@ -495,6 +495,23 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
         return quarantine.contains(date)
     }
 
+    /// `captured` without what is not to be kept, or nil when that is all of it.
+    func kept(of captured: YapCapturedUtterance) -> YapCapturedUtterance? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let utterance = quarantine.kept(of: captured.utterance, startedAt: captured.startedAt) else { return nil }
+        var kept = captured
+        kept.utterance = utterance
+        return kept
+    }
+
+    /// Hands `captured` over once more, behind whatever is waiting: what may be kept of it is less now.
+    func readAgain(_ captured: YapCapturedUtterance) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let continuation { handOver(captured, to: continuation) }
+    }
+
     /// A meeting recording started (`id`) or stopped (`nil`). What was being said is cut
     /// here and handed over under the meeting it was said in.
     func setMeeting(_ id: UUID?) {
@@ -572,10 +589,14 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
         to continuation: AsyncStream<YapCapturedUtterance>.Continuation?
     ) {
         guard let captured, let continuation else { return }
-        drains.begin(captured.meetingId)
         let stamped = stamp(captured)
         trail.note(stamped.utterance, meetingId: stamped.meetingId, startedAt: stamped.startedAt)
-        switch continuation.yield(stamped) {
+        handOver(stamped, to: continuation)
+    }
+
+    private func handOver(_ captured: YapCapturedUtterance, to continuation: AsyncStream<YapCapturedUtterance>.Continuation) {
+        drains.begin(captured.meetingId)
+        switch continuation.yield(captured) {
         case .enqueued:
             break
         case .dropped(let lost):

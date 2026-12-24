@@ -99,7 +99,7 @@ final class YapGhostLeakTests: XCTestCase {
         let sources = try ghostFiles().map { ($0, try text($0)) } + [
             ("the iPhone's capture", try body("extension YapAppModel: YapGhostCapture {", in: model)),
             ("its clock", try body("    private func holdMeetingClockForGhost(", in: model)),
-            ("its microphone", try body("    func dropAmbientWindow(from cutoff: Date) {", in: speech)),
+            ("its microphone", try body("    func dropAmbientWindow(from cutoff: Date) -> [UUID] {", in: speech)),
             ("the Mac's capture", try body("    func dropWindow(from cutoff: Date) {", in: ambient)),
         ]
         for (name, source) in sources {
@@ -120,11 +120,11 @@ final class YapGhostLeakTests: XCTestCase {
         let drop = try body("    func dropWindow(from cutoff: Date) {", in: try body("extension YapAppModel: YapGhostCapture {", in: model))
         for step in [
             "speechService.dropAmbientWindow(from: cutoff)", "YapMeetingAudioRecorder.shared.dropWindow(from: cutoff)",
-            "YapGhostQuarantine.taken(from: store.loadTurns(), since: cutoff)", "speakerSessions[meeting]?.remove(turnID: turn.id)",
+            "YapGhostQuarantine.taken(from: saved, since: cutoff)", "heard.contains($0.id)", "speakerSessions[meeting]?.remove(turnID: turn.id)",
             "privacyShutter.reset()", "summaryTickets.invalidate()", "notifier.withdraw(since: cutoff)", "deleteTurns(gone)",
         ] { XCTAssertTrue(drop.contains(step), step) }
         let append = try body("    private func appendCapturedTurn(", in: model)
-        let refusal = try XCTUnwrap(append.range(of: "guard !speechService.isQuarantined(saidAt) else { return }"))
+        let refusal = try XCTUnwrap(append.range(of: "guard !speechService.isQuarantined(saidAt) else { return nil }"))
         XCTAssertLessThan(refusal.upperBound, try XCTUnwrap(append.range(of: "recordTurn(")).lowerBound)
         XCTAssertTrue(try text("ios/Yap/Services/YapSyncManager.swift").contains("settledBefore: settledBefore"))
         // A meeting is only saved once it is known what of it may be.
@@ -136,6 +136,54 @@ final class YapGhostLeakTests: XCTestCase {
         for opening in ["    func startDictation(", "    func stopDictation("] {
             XCTAssertFalse(try body(opening, in: try text("ios/Yap/Services/YapSpeechService.swift")).contains("isQuarantined"))
         }
+    }
+
+    /// While it is being found out whose beacon it is, nothing is read, sent to a Mac or measured,
+    /// and Ambient Listening does not hand its last words over before it is.
+    func testNothingIsReadOrMeasuredWhileItIsBeingFoundOut() throws {
+        let speech = try text("ios/Yap/Services/YapSpeechService.swift")
+        let read = try body("    private func read(\n        _ first: YapCapturedUtterance,", in: speech)
+        let steps = read.components(separatedBy: "await ambientWindow.settled()")
+        XCTAssertEqual(steps.count, 3, "before it is read, and before it is handed over")
+        for call in ["transcribe(", "measureVoice(", "detectSounds("] {
+            XCTAssertFalse(steps[0].contains(call), call)
+            XCTAssertTrue(steps[1].contains(call), call)
+            XCTAssertFalse(steps[2].contains(call), call)
+        }
+        XCTAssertTrue(steps[1].contains("guard let kept = ambientBox.kept(of: captured) else { return }"))
+        XCTAssertTrue(steps[2].contains("guard let still = ambientBox.kept(of: captured) else { return }"))
+        for call in ["onTurn(", "onSound("] {
+            XCTAssertFalse(steps[1].contains(call), call)
+            XCTAssertTrue(steps[2].contains(call), call)
+        }
+        XCTAssertFalse(steps[2].contains("await "), "nobody turns up in between")
+        // Those three are called from nowhere else that Ambient Listening has.
+        XCTAssertEqual(speech.components(separatedBy: "Self.measureVoice(").count, 2)
+        XCTAssertEqual(speech.components(separatedBy: "await transcribeOnPairedMac(").count, 2)
+
+        let model = try text("ios/Yap/Services/YapDictationBridge.swift")
+        let end = try body("    private func endAmbientListening() {", in: model)
+        XCTAssertLessThan(
+            try XCTUnwrap(end.range(of: "if activeMeeting == nil { ghost.settleHold() }")).lowerBound,
+            try XCTUnwrap(end.range(of: "isAmbientListening = false")).lowerBound)
+        let capture = try body("extension YapAppModel: YapGhostCapture {", in: model)
+        XCTAssertTrue(try body("    func holdWindow() {", in: capture).contains("ambientWindow.set(true)"))
+        XCTAssertTrue(try body("    func releaseWindow() {", in: capture).contains("ambientWindow.set(false)"))
+        XCTAssertTrue(try body("    func dropAmbientWindow(from cutoff: Date) -> [UUID] {", in: speech).contains("ambientWindow.set(false)"))
+    }
+
+    /// Without a transport nothing is held back: not on its way to a file, nor to a Mac.
+    func testNothingWaitsWithoutARadio() throws {
+        let model = try text("ios/Yap/Services/YapDictationBridge.swift")
+        let setup = try body("    private func setupGhostMode() {", in: model)
+        for line in [
+            "setWriteDelay(ghost.isWatching ? YapMeetingAudioDelay.standard : 0)",
+            "sync.settleTime = ghost.isWatching ? YapGhostQuarantine.settleTime : 0",
+            "keepsAmbientAudioForGhost = ghost.isWatching",
+        ] { XCTAssertTrue(setup.contains(line), line) }
+        XCTAssertTrue(try text("ios/Yap/Services/YapGhostService.swift").contains("isWatching = transport != nil"))
+        XCTAssertTrue(try text("ios/Yap/Services/YapMeetingAudio.swift").contains("writeDelay: TimeInterval = 0\n"))
+        XCTAssertTrue(try text("ios/Yap/Services/YapSyncManager.swift").contains("var settleTime: TimeInterval = 0\n"))
     }
 
     /// Until there is a radio, a switch would be a promise nobody around is told of.

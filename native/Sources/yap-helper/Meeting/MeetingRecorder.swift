@@ -1124,7 +1124,8 @@ final class MeetingRecorder: @unchecked Sendable {
         var level: Float = 0
         /// Where this recording begins: before it is what a resumed meeting already had.
         let firstSample: Int64
-        /// The last few chunks that were closed, for `dropWindow`.
+        /// The chunks that were closed last, for `dropWindow`: as many as hold twice what a window can
+        /// reach, however short a sleep or a pause has made them.
         private var closedChunks: [(url: URL, frames: Int64)] = []
         /// Microphone only: how loudly people talk here, for the meter. Starts from how the user talks
         /// and follows whoever is in the room, so it is never saved.
@@ -1283,7 +1284,13 @@ final class MeetingRecorder: @unchecked Sendable {
                 sampleRate: MeetingRecorder.targetSampleRate,
                 anchors: chunkAnchors
             )
-            closedChunks = closedChunks.suffix(3) + [(file.url, frames)]
+            closedChunks.append((file.url, frames))
+            let reach = Int64(2 * GhostWindowEngine.reach * MeetingRecorder.targetSampleRate)
+            var held = closedChunks.reduce(0) { $0 + $1.frames }
+            while let first = closedChunks.first, held - first.frames >= reach {
+                held -= first.frames
+                closedChunks.removeFirst()
+            }
             try MeetingStore.appendManifestEvent(.chunkClosed(record), in: sessionDir)
             chunkIndex += 1
             chunkAnchors.removeAll(keepingCapacity: true)
@@ -1497,7 +1504,10 @@ final class MeetingRecorder: @unchecked Sendable {
         writerQueue.async { [self] in
             // Held, or on its way when it was paused.
             _ = micRing.drain(into: &scratchDrain)
+            for index in scratchDrain.indices { scratchDrain[index] = 0 }
             if sysWriter != nil { _ = sysRing.drain(into: &scratchDrain) }
+            for index in scratchDrain.indices { scratchDrain[index] = 0 }
+            scratchDrain.removeAll(keepingCapacity: true)
             for writer in [micWriter, sysWriter].compactMap({ $0 }) { writer.silenceTail(seconds: written, sessionDir: dir) }
             guard length > 0 else { return }
             try? MeetingStore.appendManifestEvent(
@@ -1716,6 +1726,7 @@ final class MeetingRecorder: @unchecked Sendable {
         startHostTime = nowHost
         preRollSeconds = preRollSec
         pausedAtUptime = nil
+        recentPauses = []
         accumulatedPausedSeconds = 0
         pausedAtHostTime = nil
         accumulatedPausedHostSeconds = 0
@@ -1869,6 +1880,7 @@ final class MeetingRecorder: @unchecked Sendable {
         startHostTime = nowHost
         preRollSeconds = info.baseSeconds
         pausedAtUptime = nil
+        recentPauses = []
         accumulatedPausedSeconds = 0
         pausedAtHostTime = nil
         accumulatedPausedHostSeconds = 0
@@ -1956,6 +1968,7 @@ final class MeetingRecorder: @unchecked Sendable {
         heldSinceUptime = nil
         pausedAtUptime = nil
         pausedAtHostTime = nil
+        recentPauses = []
         accumulatedPausedSeconds = 0
         accumulatedPausedHostSeconds = 0
         let micCap = micCapture

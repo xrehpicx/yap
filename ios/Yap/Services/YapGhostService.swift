@@ -15,6 +15,9 @@ final class YapGhostService: ObservableObject {
     /// Somebody could hear it. Without a transport Ghost Mode is not offered anywhere: a switch
     /// that nobody around is told of would be a promise that is not kept.
     @Published private(set) var isAvailable = false
+    /// Somebody could be noticed. Without a transport nobody ever is, and nothing that is recorded
+    /// has to wait for it: not on its way to a file, nor to a Mac.
+    let isWatching: Bool
 
     private let session: YapGhostSession
     private let receiver: YapGhostReceiver
@@ -27,6 +30,7 @@ final class YapGhostService: ObservableObject {
     init(store: YapSharedStore, keyring: @escaping @MainActor () -> YapGhostKeyring, capture: YapGhostCapture) {
         self.store = store
         let transport = Self.makeTransport()
+        isWatching = transport != nil
         session = YapGhostSession(
             stored: store.loadGhostState(), transport: transport, keyring: keyring,
             save: { store.saveGhostState($0) })
@@ -37,6 +41,8 @@ final class YapGhostService: ObservableObject {
         receiver.onHeard = { [weak self] in self?.schedule() }
         schedule()
     }
+
+    deinit { timer?.invalidate() }
 
     /// Bluetooth, once it is built. Until then only a debug build that asks for it has a transport,
     /// which reaches nobody: `-YapGhostRehearsal YES` shows the switch, and `-YapGhostVisitor YES`
@@ -67,6 +73,7 @@ final class YapGhostService: ObservableObject {
 
     private func sessionChanged() {
         state = session.state
+        if isAvailable != session.isAvailable { isAvailable = session.isAvailable }
         schedule()
         reloadControl()
     }

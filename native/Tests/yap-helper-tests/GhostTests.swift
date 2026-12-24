@@ -64,6 +64,59 @@ final class GhostTests: XCTestCase {
             try vectors(URL(fileURLWithPath: #filePath)))
     }
 
+    // MARK: The Window
+
+    private func at(_ seconds: TimeInterval) -> Date { Date(timeIntervalSince1970: 1_800_000_000 + seconds) }
+
+    /// They turned it off, and on again. Their beacon was seen all the while.
+    @MainActor
+    func testOneThatEndedAndIsTurnedOnAgainIsNotOverlooked() {
+        func ended() -> (GhostWindowEngine, UUID) {
+            var engine = GhostWindowEngine()
+            let ghost = UUID()
+            _ = engine.sighted(ghost, rssi: -60, at: at(0))
+            _ = engine.read(ghost, .other(isActive: true), at: at(1))
+            _ = engine.read(ghost, .other(isActive: false), at: at(10))
+            XCTAssertEqual(engine.tick(at: at(15)), [.close])
+            return (engine, ghost)
+        }
+        // Said to be on, and not to be read.
+        for reading in [GhostWindowEngine.Reading.other(isActive: true), .unreadable] {
+            var (engine, ghost) = ended()
+            XCTAssertEqual(engine.sighted(ghost, rssi: -60, at: at(18)), [], "it may still say that it is ending")
+            XCTAssertEqual(engine.read(ghost, reading, at: at(19)), [.open(cutoff: at(-1))])
+            XCTAssertEqual(engine.phase, .ghosted)
+        }
+        // Never read again: being seen does not keep it known as one that has ended.
+        var (engine, ghost) = ended()
+        var effects: [GhostWindowEngine.Effect] = []
+        for second in stride(from: 16.0, through: 30, by: 1) { effects += engine.sighted(ghost, rssi: -60, at: at(second)) }
+        XCTAssertEqual(effects, [.hold, .open(cutoff: at(5))])
+        // While it says that it is ending, that is all it is.
+        (engine, ghost) = ended()
+        for second in stride(from: 16.0, to: 10 + GhostSession.endingServe, by: 0.5) {
+            XCTAssertEqual(engine.sighted(ghost, rssi: -60, at: at(second)), [])
+            XCTAssertEqual(engine.read(ghost, .other(isActive: false), at: at(second)), [])
+        }
+        XCTAssertGreaterThan(GhostWindowEngine.endedMemory, GhostSession.endingServe)
+        XCTAssertLessThan(GhostWindowEngine.endedMemory, GhostWindowEngine.preRoll)
+    }
+
+    /// A new beacon every few milliseconds, and none of them ever read.
+    func testAFloodOfUnreadBeaconsIsNotHeldForForever() {
+        var engine = GhostWindowEngine()
+        var effects: [GhostWindowEngine.Effect] = []
+        for index in 0..<65 { effects += engine.sighted(UUID(), rssi: -60, at: at(Double(index) / 100)) }
+        XCTAssertEqual(effects, [.hold, .open(cutoff: at(-20))])
+        XCTAssertEqual(engine.phase, .ghosted)
+        for index in 65..<2_000 { XCTAssertEqual(engine.sighted(UUID(), rssi: -60, at: at(Double(index) / 100)), []) }
+        // Read as somebody's own, one more changes nothing about the rest.
+        engine = GhostWindowEngine()
+        for _ in 0..<64 { _ = engine.sighted(UUID(), rssi: -60, at: at(0)) }
+        XCTAssertEqual(engine.read(UUID(), .own, at: at(1)), [.open(cutoff: at(-20))])
+        XCTAssertEqual(engine.tick(at: at(20)), [.close])
+    }
+
     // MARK: The Open Slice
 
     private let chunkSeconds = Double(TwoStageSpeechGate.chunkSamples) / 16_000
@@ -355,7 +408,40 @@ final class GhostTests: XCTestCase {
         XCTAssertTrue(all.allSatisfy { $0 == 0 })
     }
 
+    /// Slept and woke again and again: the chunks are short, and there are many of them.
+    func testShortChunksAreSilencedAsFarBackAsLongOnes() throws {
+        let dir = tmp.appendingPathComponent("mic", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let writer = MeetingRecorder.ChannelWriter(channel: .mic, directory: dir)
+        for second in 0..<80 {
+            try writer.append(
+                samples16k: [Float](repeating: 0.3, count: 16_000), firstHostTime: 0,
+                anchorSessionSeconds: Double(second), sessionDir: tmp)
+            if second % 2 == 1 { try writer.rotateChunk(sessionDir: tmp) }
+        }
+        writer.silenceTail(seconds: 30, sessionDir: tmp)
+        let names = try FileManager.default.contentsOfDirectory(atPath: dir.path).sorted()
+        let all = try names.flatMap { try PCM16WAVFile.readFloats(from: dir.appendingPathComponent($0)) }
+        XCTAssertEqual(all.count, 80 * 16_000)
+        XCTAssertTrue(all[(50 * 16_000)...].allSatisfy { $0 == 0 })
+        XCTAssertTrue(all[..<(50 * 16_000)].allSatisfy { $0 > 0.2 })
+    }
+
     // MARK: The App
+
+    @MainActor
+    func testTheSwitchComesAndGoesWithTheRadio() {
+        let radio = GhostFakeTransport()
+        radio.isAvailable = false
+        let service = GhostService(
+            ambient: makeController(), meeting: MeetingController(), transport: radio, tokenHashes: { [] },
+            file: tmp.appendingPathComponent("ghost.json"))
+        XCTAssertFalse(service.isAvailable)
+        radio.isAvailable = true
+        XCTAssertTrue(service.isAvailable)
+        radio.isAvailable = false
+        XCTAssertFalse(service.isAvailable)
+    }
 
     @MainActor
     func testTheServiceStopsAmbientForAStrangerAndNotForAnIPhoneOfOnesOwn() throws {

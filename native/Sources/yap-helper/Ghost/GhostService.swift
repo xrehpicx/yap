@@ -13,7 +13,7 @@ final class GhostService: ObservableObject {
     @Published private(set) var isPausedNearby = false
     @Published private(set) var isMeetingPaused = false
     /// Somebody could hear it. Without a transport Ghost Mode is not offered anywhere.
-    let isAvailable: Bool
+    @Published private(set) var isAvailable = false
 
     private let session: GhostSession
     private let receiver: GhostReceiver
@@ -45,13 +45,17 @@ final class GhostService: ObservableObject {
         state = session.state
         ambient.setGhostWatched(transport != nil)
         session.onChange = { [weak self] in
-            self?.state = self?.session.state ?? GhostState()
-            self?.schedule()
+            guard let self else { return }
+            self.state = self.session.state
+            if self.isAvailable != self.session.isAvailable { self.isAvailable = self.session.isAvailable }
+            self.schedule()
         }
         receiver.onChange = { [weak self] in self?.publishPause() }
         receiver.onHeard = { [weak self] in self?.schedule() }
         schedule()
     }
+
+    deinit { timer?.invalidate() }
 
     // MARK: - The Switch
 

@@ -31,8 +31,9 @@ import YapCore
 /// copies the samples; the file is written on a queue of its own, so the microphone never
 /// waits for the disk.
 ///
-/// What is written is always `YapMeetingAudioDelay.standard` behind, so that `dropWindow` finds
-/// what it takes away in memory. A meeting that is stopped is written to its end at once.
+/// While Yap looks out for Ghost Mode, what is written is `YapMeetingAudioDelay.standard` behind
+/// (`setWriteDelay`), so that `dropWindow` finds what it takes away in memory. A meeting that is
+/// stopped is written to its end at once.
 final class YapMeetingAudioRecorder: @unchecked Sendable {
     static let shared = YapMeetingAudioRecorder()
 
@@ -42,6 +43,8 @@ final class YapMeetingAudioRecorder: @unchecked Sendable {
     /// The meeting whose audio is being kept. Read as audio comes in. Not one whose
     /// audio could not be: it is given up as soon as that is known.
     private var recording: UUID?
+    /// The meetings that have been stopped and are still on their way to their files. Under `lock`.
+    private var finishing: Set<UUID> = []
     // Everything below is only touched on `queue`.
     private var file: AVAudioFile?
     private var fileMeeting: UUID?
@@ -61,10 +64,19 @@ final class YapMeetingAudioRecorder: @unchecked Sendable {
     /// - Parameter store: the app's own, unless a test brings one.
     init(
         store: @escaping @Sendable () -> YapMeetingAudioStore? = { YapMeetingAudioRecorder.store },
-        writeDelay: TimeInterval = YapMeetingAudioDelay.standard
+        writeDelay: TimeInterval = 0
     ) {
         self.store = store
         delay = YapMeetingAudioDelay(seconds: writeDelay)
+    }
+
+    /// How long what is recorded stays in memory before it is written: zero unless a window can
+    /// take it back.
+    func setWriteDelay(_ seconds: TimeInterval) {
+        queue.async { [self] in
+            delay.seconds = seconds
+            writeDue()
+        }
     }
 
     /// Where the audio is kept. `nil` when the app has no Application Support directory.
@@ -75,9 +87,18 @@ final class YapMeetingAudioRecorder: @unchecked Sendable {
     }
 
     /// The audio of `meeting` and when each stretch of it was recorded, once the meeting
-    /// has been stopped. `nil` when none was kept.
+    /// has been stopped. `nil` when none was kept. One that was stopped a moment ago is waited
+    /// for: its last seconds are being written.
     static func stored(for meeting: UUID) -> (url: URL, timeline: YapMeetingAudioTimeline)? {
-        store?.stored(for: meeting)
+        shared.waitUntilWritten(meeting)
+        return store?.stored(for: meeting)
+    }
+
+    private func waitUntilWritten(_ meeting: UUID) {
+        lock.lock()
+        let isFinishing = finishing.contains(meeting)
+        lock.unlock()
+        if isFinishing { queue.sync {} }
     }
 
     /// The meeting whose audio is being written right now.
@@ -102,8 +123,17 @@ final class YapMeetingAudioRecorder: @unchecked Sendable {
     /// The meeting has stopped: what is still on its way to the file is written, and the
     /// file is closed. Nothing delivered after this is kept.
     func end(meeting: UUID) {
-        giveUp(meeting)
+        lock.lock()
+        // In one step: whoever sees that it is no longer recorded sees that it is being written.
+        finishing.insert(meeting)
+        if recording == meeting { recording = nil }
+        lock.unlock()
         queue.async { [self] in
+            defer {
+                lock.lock()
+                finishing.remove(meeting)
+                lock.unlock()
+            }
             guard fileMeeting == meeting else { return }
             for piece in delay.takeAll() { write(piece) }
             closeFile()

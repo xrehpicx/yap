@@ -99,6 +99,9 @@ final class YapSyncManager: ObservableObject {
     private var resumesBrowsing = false
     private var pendingAutoSync: Task<Void, Never>?
     private var leftOverSync: Task<Void, Never>?
+    /// How old a turn has to be before it is sent: zero unless somebody in Ghost Mode can take it
+    /// back until then (`YapGhostQuarantine.settleTime`).
+    var settleTime: TimeInterval = 0
     /// Settings the primary's away host could not be saved to: see `retryAwayHost`.
     private var awayHostRetry: Task<Void, Never>?
     private var isSyncing = false
@@ -473,6 +476,7 @@ final class YapSyncManager: ObservableObject {
         var settingsChanged = false
         if mac.isPrimarySync {
             pendingAutoSync?.cancel()
+            leftOverSync?.cancel()
             partialVibesFollowUp?.cancel()
             warmUp?.cancel()
             warmEndpoint = nil
@@ -504,6 +508,7 @@ final class YapSyncManager: ObservableObject {
         guard next.setPrimarySyncMac(id: macID) else { return }
         yapLog(.sync, "primary.changed", ["macs": next.macs.count])
         pendingAutoSync?.cancel()
+        leftOverSync?.cancel()
         partialVibesFollowUp?.cancel()
         warmUp?.cancel()
         warmEndpoint = nil
@@ -654,14 +659,28 @@ final class YapSyncManager: ObservableObject {
         }
     }
 
-    /// Sends what was too recent for the sync that has just ended. Apart from `requestAutoSync`, so
-    /// that a dictation made meanwhile is not kept waiting for it.
-    private func syncLeftOver() {
+    /// Sends what was too recent for the sync that has just ended, as soon as the first of it is old
+    /// enough. Apart from `requestAutoSync`, so that a dictation made meanwhile is not kept waiting
+    /// for it. With Auto Sync off that is what there was when the user asked for a sync, and no more.
+    private func syncLeftOver(_ turns: [YapTranscriptTurn], askedAt: Date) {
         leftOverSync?.cancel()
+        leftOverSync = nil
+        let isAutomatic = isAutoSyncEnabled()
+        let owed = isAutomatic ? turns : turns.filter { $0.timestamp <= askedAt }
+        guard let wait = YapGhostQuarantine.wait(for: owed, settleTime: settleTime, at: Date()) else { return }
+        // Yap may be sent to the background meanwhile, and is given a little time there. When that
+        // is not enough, it goes once Yap is running again.
+        let background = YapBackgroundHold(name: "YapSyncLeftOver")
         leftOverSync = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(YapGhostWindowEngine.reach + 1))
-            guard !Task.isCancelled else { return }
-            self?.requestAutoSync(after: 0)
+            defer { background.end() }
+            try? await Task.sleep(for: .seconds(wait))
+            guard !Task.isCancelled, let self else { return }
+            // No longer waiting: the sync it begins looks for what is left over once more, and does
+            // not call itself off.
+            self.leftOverSync = nil
+            // Auto Sync was turned off meanwhile.
+            guard !isAutomatic || self.isAutoSyncEnabled() else { return }
+            await self.syncNow(full: false, askedAt: askedAt)
         }
     }
 
@@ -670,8 +689,10 @@ final class YapSyncManager: ObservableObject {
         YapGhostKeyring(tokens: state.macs.compactMap { token(for: $0) })
     }
 
-    /// - Parameter full: send every local record and ask the Mac for everything ("Sync Now").
-    func syncNow(full: Bool) async {
+    /// - Parameters:
+    ///   - full: send every local record and ask the Mac for everything ("Sync Now").
+    ///   - askedAt: when the sync that this one finishes was asked for (`syncLeftOver`).
+    func syncNow(full: Bool, askedAt: Date? = nil) async {
         guard state.isPaired, state.endpoint != nil else { return }
         guard let token = primaryToken else {
             markNeedsPairing("Pair again to keep syncing.")
@@ -721,8 +742,8 @@ final class YapSyncManager: ObservableObject {
         let snapshot = localSnapshot()
         // Somebody in Ghost Mode may turn up and take the last moments with them. What a Mac has
         // been sent cannot be taken back, so those go with the sync after this one.
-        let settledBefore = builtAt.addingTimeInterval(-YapGhostWindowEngine.reach)
-        let isLeftOver = !YapSyncMerger.unsettled(snapshot.turns, settledBefore: settledBefore).isEmpty
+        let settledBefore = settleTime > 0 ? builtAt.addingTimeInterval(-settleTime) : .distantFuture
+        let leftOver = YapSyncMerger.unsettled(snapshot.turns, settledBefore: settledBefore)
         let payload = YapSyncMerger.makePayload(
             deviceId: cursor.deviceId,
             deviceName: deviceName,
@@ -824,7 +845,7 @@ final class YapSyncManager: ObservableObject {
                 "got_learned": response.learnedCorrections?.count
             ])
             apply(response, builtAt: builtAt, reached: reached)
-            if isLeftOver { syncLeftOver() }
+            syncLeftOver(leftOver, askedAt: askedAt ?? builtAt)
             // Held meanwhile: nothing more goes there.
             guard peerUpdateRequirement == nil else { return }
             if logs.hasMore, status == 200 {
@@ -1523,6 +1544,7 @@ final class YapSyncManager: ObservableObject {
     /// Its Vibes go with it. What Privacy Lock hides among the covers it made from private
     /// photos is kept: pairing with that Mac again brings the same covers back.
     private func markNeedsPairing(_ message: String) {
+        leftOverSync?.cancel()
         var next = store.loadSyncState()
         next.reconcilePairedMacs()
         var settingsChanged = false

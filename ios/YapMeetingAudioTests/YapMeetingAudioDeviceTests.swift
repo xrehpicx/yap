@@ -1060,7 +1060,35 @@ final class YapMeetingAudioDeviceTests: XCTestCase {
         return try XCTUnwrap(FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int)
     }
 
+    /// Nobody can be noticed, so nothing waits.
+    func testWithoutARadioAMeetingIsWrittenAsItComes() throws {
+        let meeting = UUID()
+        recorder.begin(meeting: meeting)
+        recorder.waitForFiles()
+        let empty = try bytes(meeting)
+        feed(meeting, seconds: 6)
+        recorder.waitForFiles()
+        XCTAssertGreaterThan(try bytes(meeting), empty)
+        recorder.end(meeting: meeting)
+    }
+
+    /// Its page is opened the moment it is stopped, with half a minute of it still to be written.
+    func testAMeetingThatWasJustStoppedHasItsAudio() throws {
+        recorder.setWriteDelay(YapMeetingAudioDelay.standard)
+        addTeardownBlock { [recorder] in recorder.setWriteDelay(0) }
+        for _ in 0..<5 {
+            let meeting = UUID()
+            recorder.begin(meeting: meeting)
+            feed(meeting, seconds: 25)
+            recorder.end(meeting: meeting)
+            XCTAssertNil(recorder.recordingMeeting)
+            XCTAssertEqual(try XCTUnwrap(YapMeetingAudioRecorder.stored(for: meeting)).timeline.duration, 25, accuracy: 0.05)
+        }
+    }
+
     func testTheLastMomentsOfAMeetingAreNotOnDiskYetAndCanGo() throws {
+        recorder.setWriteDelay(YapMeetingAudioDelay.standard)
+        addTeardownBlock { [recorder] in recorder.setWriteDelay(0) }
         let meeting = UUID()
         recorder.begin(meeting: meeting)
         recorder.waitForFiles()

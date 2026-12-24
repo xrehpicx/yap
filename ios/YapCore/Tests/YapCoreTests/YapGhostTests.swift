@@ -199,6 +199,144 @@ final class YapGhostTests: XCTestCase {
         XCTAssertEqual(engine, Engine())
     }
 
+    /// They turned it off, and on again. Their beacon was seen all the while.
+    func testOneThatEndedAndIsTurnedOnAgainIsNotOverlooked() {
+        func ended() -> (Engine, UUID) {
+            var engine = Engine()
+            let ghost = UUID()
+            _ = engine.sighted(ghost, rssi: -60, at: at(0))
+            _ = engine.read(ghost, .other(isActive: true), at: at(1))
+            _ = engine.read(ghost, .other(isActive: false), at: at(10))
+            XCTAssertEqual(engine.tick(at: at(15)), [.close])
+            return (engine, ghost)
+        }
+        // Said to be on, and not to be read.
+        for reading in [Engine.Reading.other(isActive: true), .unreadable] {
+            var (engine, ghost) = ended()
+            XCTAssertEqual(engine.sighted(ghost, rssi: -60, at: at(18)), [], "it may still say that it is ending")
+            XCTAssertEqual(engine.read(ghost, reading, at: at(19)), [.open(cutoff: at(-1))])
+            XCTAssertEqual(engine.phase, .ghosted)
+        }
+        // Never read again: being seen does not keep it known as one that has ended.
+        var (engine, ghost) = ended()
+        var effects: [Engine.Effect] = []
+        for second in stride(from: 16.0, through: 30, by: 1) { effects += engine.sighted(ghost, rssi: -60, at: at(second)) }
+        XCTAssertEqual(effects, [.hold, .open(cutoff: at(5))])
+        // While it says that it is ending, that is all it is.
+        (engine, ghost) = ended()
+        for second in stride(from: 16.0, to: 10 + YapGhostSession.endingServe, by: 0.5) {
+            XCTAssertEqual(engine.sighted(ghost, rssi: -60, at: at(second)), [])
+            XCTAssertEqual(engine.read(ghost, .other(isActive: false), at: at(second)), [])
+        }
+        XCTAssertGreaterThan(Engine.endedMemory, YapGhostSession.endingServe)
+        XCTAssertLessThan(Engine.endedMemory, Engine.preRoll)
+    }
+
+    /// A new beacon every few milliseconds, and none of them ever read.
+    func testAFloodOfUnreadBeaconsIsNotHeldForForever() {
+        var engine = Engine()
+        var effects: [Engine.Effect] = []
+        for index in 0..<65 { effects += engine.sighted(UUID(), rssi: -60, at: at(Double(index) / 100)) }
+        XCTAssertEqual(effects, [.hold, .open(cutoff: at(-20))])
+        XCTAssertEqual(engine.phase, .ghosted)
+        for index in 65..<2_000 { XCTAssertEqual(engine.sighted(UUID(), rssi: -60, at: at(Double(index) / 100)), []) }
+        // Read as somebody's own, one more changes nothing about the rest.
+        engine = Engine()
+        for _ in 0..<64 { _ = engine.sighted(UUID(), rssi: -60, at: at(0)) }
+        XCTAssertEqual(engine.read(UUID(), .own, at: at(1)), [.open(cutoff: at(-20))])
+        XCTAssertEqual(engine.tick(at: at(20)), [.close])
+    }
+
+    // MARK: What Waits
+
+    func testWhatWaitsGoesOnOnceNothingIsHeld() async {
+        let gate = YapGhostGate()
+        await gate.settled()
+        gate.set(true)
+        var passed = 0
+        let waiting = (0..<3).map { _ in Task { @MainActor in
+            await gate.settled()
+            XCTAssertFalse(gate.isHeld)
+            passed += 1
+        } }
+        for _ in 0..<20 { await Task.yield() }
+        XCTAssertEqual(passed, 0)
+        gate.set(false)
+        // Somebody else turns up before any of them has gone on.
+        gate.set(true)
+        for _ in 0..<20 { await Task.yield() }
+        XCTAssertEqual(passed, 0)
+        gate.set(false)
+        for one in waiting { await one.value }
+        XCTAssertEqual(passed, 3)
+    }
+
+    /// Eighteen seconds without a pause, the cutoff in the middle of them.
+    func testASentenceIsKeptUpToTheCutoffAndNoFurther() throws {
+        var quarantine = YapGhostQuarantine()
+        let samples = (0..<(18 * 16_000)).map { Float($0 % 2 == 0 ? 0.2 : -0.2) * (1 + Float($0) / 1e6) }
+        let whole = YapUtterance(samples: samples, startOffset: 7, speechDuration: 17, reason: .maxDuration)
+        XCTAssertEqual(quarantine.kept(of: whole, startedAt: at(-25)), whole)
+        quarantine.open(from: at(-20), at: at(0))
+        let kept = try XCTUnwrap(quarantine.kept(of: whole, startedAt: at(-25)))
+        XCTAssertEqual(kept.samples, Array(samples.prefix(5 * 16_000)))
+        XCTAssertEqual(kept.startOffset, 7)
+        XCTAssertEqual(kept.speechDuration, 5, accuracy: 0.03)
+        XCTAssertEqual(quarantine.kept(of: kept, startedAt: at(-25)), kept, "and no less the second time")
+        // Over before it, from inside it, and after the window.
+        XCTAssertEqual(quarantine.kept(of: whole, startedAt: at(-38)), whole)
+        XCTAssertNil(quarantine.kept(of: whole, startedAt: at(-20)))
+        XCTAssertNil(quarantine.kept(of: whole, startedAt: at(-3)))
+        XCTAssertEqual(quarantine.kept(of: whole, startedAt: at(1)), whole)
+        // Nothing but quiet, or a syllable, was said before it.
+        var late = whole
+        late.samples.replaceSubrange(0..<(5 * 16_000), with: repeatElement(0.001, count: 5 * 16_000))
+        XCTAssertNil(quarantine.kept(of: late, startedAt: at(-25)))
+        XCTAssertNil(quarantine.kept(of: whole, startedAt: at(-20.2)))
+    }
+
+    /// Turns are taken out of a meeting while its speakers are being worked out.
+    func testNoVoiceIsWorkedOutWithATurnThatIsGone() async throws {
+        let meeting = UUID(), kept = (0..<6).map { _ in UUID() }, late = [UUID(), UUID()]
+        var session = YapMeetingSpeakerSession(meetingID: meeting)
+        for (take, turn) in kept.enumerated() {
+            _ = session.speaker(for: YapVoiceFingerprint.scripted(voice: take % 2, take: take), turnID: turn)
+        }
+        let without = session
+        for (take, turn) in late.enumerated() {
+            _ = session.speaker(for: YapVoiceFingerprint.scripted(voice: 2, take: take), turnID: turn)
+        }
+        XCTAssertEqual(Set(session.refinedAssignments().map(\.turnID)), Set(kept + late))
+
+        // The second time it is asked for, the window has opened.
+        for isDeleted in [false, true] {
+            var current: YapMeetingSpeakerSession? = session, asked = 0
+            let ask: @MainActor () async -> YapMeetingSpeakerSession? = {
+                asked += 1
+                if asked == 2 {
+                    late.forEach { current?.remove(turnID: $0) }
+                    if isDeleted { current = nil }
+                }
+                return current
+            }
+            let assignments = await YapMeetingSpeakerSession.settledAssignments(of: ask)
+            XCTAssertEqual(assignments, isDeleted ? nil : without.refinedAssignments())
+        }
+
+        let assignments = session.refinedAssignments()
+        var current = session, asked = 0
+        let answer = await YapMeetingSpeakerSession.settledVoices(assignments, heardAt: start) {
+            asked += 1
+            if asked == 2 { late.forEach { current.remove(turnID: $0) } }
+            return current
+        }
+        let voices = try XCTUnwrap(answer)
+        XCTAssertEqual(asked, 3)
+        XCTAssertEqual(Set(voices.flatMap(\.turnIDs)), Set(kept))
+        XCTAssertEqual(voices.count, 2, "the third was only ever heard in the window")
+        XCTAssertEqual(voices.map(\.vector), without.heardVoices(assignments, heardAt: start).map(\.vector))
+    }
+
     // MARK: The Switch
 
     private final class Clock { var now = Date(timeIntervalSince1970: 1_800_000_000) }
@@ -466,6 +604,22 @@ final class YapGhostTests: XCTestCase {
 
     // MARK: What Leaves The Device
 
+    /// From the oldest that waits, however often somebody syncs in between.
+    func testWhatIsLeftOverWaitsForTheOldestOfItAndNoLonger() throws {
+        let settle = YapGhostQuarantine.settleTime
+        // The longest sentence that a window can still cut into, and within a sync's look back.
+        XCTAssertGreaterThanOrEqual(settle, Engine.reach + YapUtteranceSegmenterConfig().maxUtterance)
+        XCTAssertLessThan(settle, 60)
+        let turns = [30.0, 0, 20].map { YapTranscriptTurn(speaker: "You", text: "a", timestamp: at($0)) }
+        XCTAssertNil(YapGhostQuarantine.wait(for: [], settleTime: settle, at: at(0)))
+        for second in stride(from: 0.0, to: settle - 1, by: 5) {
+            let wait = try XCTUnwrap(YapGhostQuarantine.wait(for: turns, settleTime: settle, at: at(second)))
+            XCTAssertEqual(second + wait, settle, accuracy: 0.2)
+        }
+        XCTAssertEqual(YapGhostQuarantine.wait(for: turns, settleTime: settle, at: at(500)), 1)
+        XCTAssertEqual(YapGhostQuarantine.wait(for: turns, settleTime: settle, at: at(-5_000)), settle + 1)
+    }
+
     func testTheLastMomentsAreNotSentYet() {
         let snapshot = YapSyncSnapshot(turns: turns(speakers: ["You"]))
         func sent(settledBefore: Date, changedAfter: Date? = nil) -> Int {
@@ -494,6 +648,11 @@ final class YapGhostTests: XCTestCase {
         XCTAssertEqual(rest.last?.endingAt, at(20.5))
         XCTAssertTrue(delay.isEmpty)
         XCTAssertGreaterThanOrEqual(YapMeetingAudioDelay().seconds, 25)
+        // Nobody is listened for: written as it comes, whatever the clock says.
+        delay.seconds = 0
+        delay.append(.init(samples: [1], endingAt: at(500)))
+        XCTAssertEqual(delay.due(at: at(0)).count, 1)
+        XCTAssertTrue(delay.isEmpty)
     }
 
     func testATimelineIsCutWithItsAudio() {

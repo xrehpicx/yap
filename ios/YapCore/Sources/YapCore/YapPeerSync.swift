@@ -861,7 +861,7 @@ public enum YapSyncMerger {
     }
 
     /// What was heard on this iPhone so lately that it may yet have to go: somebody in Ghost Mode
-    /// who turns up now takes the last moments with them (`YapGhostWindowEngine.reach`). What a Mac
+    /// who turns up now takes the last moments with them (`YapGhostQuarantine.settleTime`). What a Mac
     /// sent is not among it.
     public static func unsettled(_ turns: [YapTranscriptTurn], settledBefore: Date) -> [YapTranscriptTurn] {
         turns.filter { $0.origin == nil && $0.timestamp > settledBefore }

@@ -50,9 +50,13 @@ struct GhostWindowEngine: Equatable, Sendable {
 
     /// Unseen for this long, a beacon is fading.
     private static let fadeAfter: TimeInterval = 10
-    /// An own device, and one that has ended, is remembered this long after it was last seen, so
-    /// that it is not held for again.
+    /// An own device is remembered this long after it was last seen, so that it is not held for again.
     private static let memory: TimeInterval = 60
+    /// One that has ended is remembered for as long as it goes on saying so
+    /// (`GhostSession.endingServe`) and a little longer, however often it is seen. After that it
+    /// is somebody new: they may have turned it on again. Less than `preRoll`, so that nothing
+    /// said meanwhile is out of reach.
+    static let endedMemory: TimeInterval = 15
     private static let sourceLimit = 64
 
     private enum Standing: Equatable, Sendable {
@@ -81,9 +85,10 @@ struct GhostWindowEngine: Equatable, Sendable {
         if sources[source] != nil {
             if isHeard, rssi >= Self.exitRSSI { sources[source]?.lastSeen = now }
         } else if isHeard, rssi >= Self.enterRSSI {
-            makeRoom()
+            let crowdedOut = makeRoom()
             let isFirst = !hasUnread
             sources[source] = Source(standing: .unread(since: now), lastSeen: now)
+            if let crowdedOut { effects += settle(opener: crowdedOut, wasHolding: false, at: now) }
             if !isOpen, isFirst { effects.append(.hold) }
         }
         updatePhase(at: now)
@@ -99,7 +104,7 @@ struct GhostWindowEngine: Equatable, Sendable {
         if case .unread(let first)? = before { since = first }
         var opener: Date?
 
-        if before == nil { makeRoom() }
+        let crowdedOut = before == nil ? makeRoom() : nil
         func note(_ standing: Standing) { sources[source] = Source(standing: standing, lastSeen: now) }
         switch (reading, before) {
         case (.own, _):
@@ -114,12 +119,14 @@ struct GhostWindowEngine: Equatable, Sendable {
         case (.other(isActive: false), _):
             note(.ended(at: now))
             opener = since
-        case (.unreadable, nil), (.unreadable, .unread?):
+        case (.unreadable, nil), (.unreadable, .unread?), (.unreadable, .ended?):
+            // One that has ended may have been turned on again.
             note(.ghost)
             opener = since
-        case (.unreadable, _):
+        case (.unreadable, .own?), (.unreadable, .ghost?):
             break // It is known already.
         }
+        if let crowdedOut { opener = min(opener ?? crowdedOut, crowdedOut) }
         effects += settle(opener: opener, wasHolding: before.map(Self.isUnread) ?? false, at: now)
         return effects
     }
@@ -203,7 +210,8 @@ struct GhostWindowEngine: Equatable, Sendable {
             switch source.standing {
             case .unread: return true
             case .ghost: return unseen < Self.sightingGrace
-            case .own, .ended: return unseen < Self.memory
+            case .own: return unseen < Self.memory
+            case .ended(let at): return now.timeIntervalSince(at) < Self.endedMemory
             }
         }
         var effects: [Effect] = []
@@ -241,9 +249,21 @@ struct GhostWindowEngine: Equatable, Sendable {
         phase = isNear ? .ghosted : .tail
     }
 
-    /// Somebody could make up any number of beacons. The ones that hold nothing go first.
-    private mutating func makeRoom() {
-        guard sources.count >= Self.sourceLimit else { return }
+    /// Somebody could make up any number of beacons. The ones that hold nothing go first. When every
+    /// one of them is still unread there is no telling whose they are in time, and forgetting one
+    /// would only begin its wait again: they are all taken for strangers'.
+    ///
+    /// - Returns: when the first of those was seen, which is an opener for `settle`.
+    private mutating func makeRoom() -> Date? {
+        guard sources.count >= Self.sourceLimit else { return nil }
+        var opener: Date?
+        if sources.values.allSatisfy({ Self.isUnread($0.standing) }) {
+            for (id, source) in sources {
+                guard case .unread(let since) = source.standing else { continue }
+                sources[id]?.standing = .ghost
+                opener = min(opener ?? since, since)
+            }
+        }
         func rank(_ standing: Standing) -> Int {
             switch standing {
             case .ended: return 0
@@ -254,5 +274,6 @@ struct GhostWindowEngine: Equatable, Sendable {
         }
         let first = sources.min { (rank($0.value.standing), $0.value.lastSeen) < (rank($1.value.standing), $1.value.lastSeen) }
         if let first { sources[first.key] = nil }
+        return opener
     }
 }

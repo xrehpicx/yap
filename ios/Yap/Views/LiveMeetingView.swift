@@ -440,7 +440,7 @@ struct LiveMeetingView: View {
                                     lit: !model.isMeetingHeld
                                 )
                             }
-                            Text("\(Text(model.isMeetingHeld ? (model.isMeetingMicMuted ? "Muted" : "Paused") : (turns.isEmpty ? "Listening. What's said shows up here." : "Listening")).foregroundStyle(deck.ink2))\(Text(model.isMeetingPaused ? "" : " ▍").foregroundStyle(YapDeckInk.orange))")
+                            Text("\(Text(model.isMeetingHeld ? (model.isMeetingMicMuted ? "Muted" : "Paused") : (turns.isEmpty ? "Listening. What's said shows up here." : "Listening")).foregroundStyle(deck.ink2))\(Text(model.isMeetingHeld ? "" : " ▍").foregroundStyle(YapDeckInk.orange))")
                                 .font(.yap(14.5, relativeTo: .subheadline, limit: 1.25))
                                 .fixedSize(horizontal: false, vertical: true)
                         }
