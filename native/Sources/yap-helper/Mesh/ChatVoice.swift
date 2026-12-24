@@ -68,8 +68,8 @@ final class ChatVoice: YapMeshMicrophone {
     }
 }
 
-/// Plays a voice note or a clip, from memory. One at a time.
-final class ChatPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
+/// Plays a voice note or a clip, from memory. One at a time. On the main thread.
+final class ChatPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate, @unchecked Sendable {
     static let rates: [Float] = [1, 1.5, 2]
     @Published private(set) var current: Data?
     @Published private(set) var isPlaying = false
