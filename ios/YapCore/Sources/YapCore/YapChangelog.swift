@@ -210,6 +210,17 @@ public enum YapChangelog {
     public static let entries: [YapChangelogEntry] = [
         YapChangelogEntry(
             version: "0.1.87",
+            build: 24,
+            date: "2026-12-24",
+            headline: "Ghost Mode live Bluetooth radio, Control Center toggle & Ambient pause states, plus the encrypted YapMesh offline chat core foundation.",
+            highlights: [
+                YapChangelogHighlight("Ghost Mode Bluetooth Radio & Controls", "Broadcasts anonymous zero-identity Ghost Mode tokens over Bluetooth, pauses nearby Ambient Listening cleanly with clear status pills, and adds a live Control Center switch.", category: .privacy),
+                YapChangelogHighlight("Fail-Closed Bluetooth & Privacy Lock Parity", "Stops advertising and clears pending frames immediately on Privacy Lock or Bluetooth off, with clean background state restoration.", category: .ambient),
+                YapChangelogHighlight("Offline E2EE Chat Core Foundation", "Ships the local-first encrypted YapMesh protocol core, Double Ratchet sessions, and sealed local storage behind a rehearsal gate ahead of Chats.", category: .sync)
+            ]
+        ),
+        YapChangelogEntry(
+            version: "0.1.87",
             build: 23,
             date: "2026-12-23",
             headline: "Global & All-Days Ambient Search, 20 Keyboard Themes with Glide Trails & Per-Button Function Keys, Native iOS 26 Gallery & Media Viewer, Ghost Mode Foundation, and Spotlight & Deep-Link Wiring.",

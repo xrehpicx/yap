@@ -2650,8 +2650,8 @@ final class YapBuild8IntegrationTests: XCTestCase {
         // Yap, Yap Keyboard, the widget extension, the tests, since Build 9 the locked camera
         // extension, and the share extension, Debug and Release.
         XCTAssertEqual(values(of: "MARKETING_VERSION"), Array(repeating: "0.1.87", count: 12))
-        XCTAssertEqual(values(of: "CURRENT_PROJECT_VERSION"), Array(repeating: "23", count: 12))
-        XCTAssertEqual(YapChangelog.latest?.label, "0.1.87 (23)")
+        XCTAssertEqual(values(of: "CURRENT_PROJECT_VERSION"), Array(repeating: "24", count: 12))
+        XCTAssertEqual(YapChangelog.latest?.label, "0.1.87 (24)")
 
         // Each target by its name, Debug and Release: none is left a build behind.
         for target in ["Yap", "YapKeyboard", "YapLiveActivity", "YapShareExtension", "YapLockedCameraCapture", "YapCoreTests"] {
@@ -2672,7 +2672,7 @@ final class YapBuild8IntegrationTests: XCTestCase {
                 let settings = String(project[start.upperBound..<close.lowerBound])
                 XCTAssertTrue(settings.contains("isa = XCBuildConfiguration;"), "\(target) \(id)")
                 XCTAssertTrue(settings.contains("MARKETING_VERSION = 0.1.87;"), "\(target) \(id)")
-                XCTAssertTrue(settings.contains("CURRENT_PROJECT_VERSION = 23;"), "\(target) \(id)")
+                XCTAssertTrue(settings.contains("CURRENT_PROJECT_VERSION = 24;"), "\(target) \(id)")
             }
         }
         XCTAssertFalse(project.contains("CURRENT_PROJECT_VERSION = 8;"))

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.94 · Dec 24, 2026
+
+- **Ghost Mode Pack B — Live BLE Nearby "Don't Record Me" Radio & Controls (macOS + iOS):** Broadcasts and detects anonymous 50-byte rotating Ghost Mode tokens over CoreBluetooth BLE with zero identity in advertisements, fresh per-read GATT frames, Control Center and live inline Bluetooth status controls, paused Ambient Listening state & status pill, and synchronous fail-closed teardown on Privacy Lock / Privacy Mute.
+- **YapMesh Pack 1 — Offline E2EE Chat Core & 1:1 Local Transport Foundation (macOS + iOS):** Adds the cryptographic offline chat engine (`Noise_XXpsk0` peer links, pairwise Double Ratchet, sealed SQLite store with column AAD and `secure_delete`, store-and-forward carry routing, deterministic convergence, and cross-platform Bonjour/AWDL transport), gated behind a rehearsal flag ahead of the Chats UI, with strict fail-closed Privacy Lock & Ghost Mode silence and zero iOS extension leakage.
+- **Yap for iOS `0.1.87` (Build 24):**
+  - Includes Ghost Mode Pack B live CoreBluetooth radio, Control Center toggle, and paused Ambient Listening indicators.
+  - Includes the YapMesh Pack 1 encrypted offline chat core and transport foundation (rehearsal-gated).
+
 ## 0.1.93 · Dec 23, 2026
 
 - **Insane-Fast Global & All-Days Ambient Search (macOS + iOS):** Full-text FTS5 search across every day of Ambient Listening, meetings, dictations, photos, and notes with millisecond latency (⌘K global palette and ⌘F all-days Ambient search on Mac; dedicated search across tabs on iPhone), strict fail-closed Privacy Lock & screen-lock enforcement, and zero extension leaks.
