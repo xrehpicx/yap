@@ -586,7 +586,7 @@ private struct YapDeckKeyButton<Label: View>: View {
             LongPressGesture(minimumDuration: 0.45).onEnded { _ in
                 guard key.isEnabled, let hold = key.holdAction else { return }
                 wasHeld = true
-                YapHaptics.medium()
+                if key.hasHaptics { YapHaptics.medium() }
                 hold()
             }
         )

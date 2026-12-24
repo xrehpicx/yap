@@ -2892,7 +2892,8 @@ struct YapCameraCaptureView: View {
                 show(.saved(id: moment.id, destination: destination), for: seconds)
                 layFlat(moment)
                 AccessibilityNotification.Announcement(moment.page == nil ? "Photo saved" : "Page saved").post()
-            } else {
+            } else if !isLockedNow() {
+                // One that Privacy Lock came on over did not fail, and nothing is said.
                 failureMessage = "That photo couldn't be saved."
                 YapHaptics.warning()
             }
@@ -2958,7 +2959,7 @@ struct YapCameraCaptureView: View {
             if kept == pages.count {
                 YapHaptics.success()
                 show(hint: kept == 1 ? "1 page saved to Ambient" : "\(kept) pages saved to Ambient")
-            } else {
+            } else if !isLockedNow() {
                 failureMessage = kept == 0 ? "Those pages couldn't be saved." : "\(pages.count - kept) of \(pages.count) pages couldn't be saved."
                 YapHaptics.warning()
             }

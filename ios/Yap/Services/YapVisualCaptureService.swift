@@ -224,6 +224,17 @@ final class YapVisualCaptureService: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.cameraChanged() }
             .store(in: &subscriptions)
+        // What the locked camera took while Privacy Lock was on waits in its folder until it is off.
+        app.$settings
+            .map(\.privacyLockEnabled)
+            .combineLatest($isPrivacyLocked)
+            .map { $0 || $1 }
+            .removeDuplicates()
+            .dropFirst()
+            .filter { !$0 }
+            .receive(on: DispatchQueue.main)
+            .sink { _ in YapLockedCameraHandoff.importPending() }
+            .store(in: &subscriptions)
         // The capture intent asks here. One that ran before this line is answered now.
         YapCameraLaunchRequests.shared.install { [weak self] in
             self?.openCamera(from: .intent, surface: YapCameraLaunchRequests.shared.requestedSurface)
@@ -529,6 +540,8 @@ final class YapVisualCaptureService: ObservableObject {
     /// - Parameter capturedWhileLocked: it is from the locked camera, and says so for good.
     /// - Parameter isFromLibrary: it is in the user's photo library already (`importFromLibrary`),
     ///   and is never copied to it, whatever "Save Snaps to Photos" says.
+    /// Returns `nil`, with nothing kept, under Privacy Lock.
+    ///
     /// - Parameter undoFor: how long "Saved · Undo · Lock" will be up for it. The photo goes
     ///   nowhere until `releaseCapture`. `nil`, for a photo with no pill, holds nothing.
     @discardableResult
@@ -545,6 +558,7 @@ final class YapVisualCaptureService: ObservableObject {
         isFromLibrary: Bool = false,
         undoFor: TimeInterval? = nil
     ) async -> YapVisualMoment? {
+        guard !isLockedNow() else { return nil }
         let startedAt = Date()
         let looksForPage = flattensPage ?? requestedKind.isMeetingMaterial
         // What is kept on Scan was there to be read. As the lamp is while the shutter is pressed.
@@ -562,6 +576,13 @@ final class YapVisualCaptureService: ObservableObject {
         guard let prepared else {
             abandonPhotoSave(photoSave)
             yapLog(.app, "camera.capture_failed", ["kind": requestedKind.rawValue, "stage": "prepare"])
+            return nil
+        }
+        // Privacy Lock came on while the photo was being prepared: nothing is kept. One from the locked
+        // camera is still in its folder, and comes in once the lock is off.
+        guard !isLockedNow() else {
+            abandonPhotoSave(photoSave)
+            yapLog(.app, "camera.capture_failed", ["kind": requestedKind.rawValue, "stage": "locked"])
             return nil
         }
         let photo = prepared.photo
@@ -672,6 +693,8 @@ final class YapVisualCaptureService: ObservableObject {
     /// Takes in a clip from the locked camera. Copied and not moved: its folder is the
     /// system's, and the file is deleted there once this has it.
     private func takeIn(lockedClip url: URL, _ file: YapLockedCaptureFile) async -> Bool {
+        // From before it is read: a lock that comes on from here on keeps the clip in its folder.
+        guard !isLockedNow(), let permit = lookPermit() else { return false }
         let copy = FileManager.default.temporaryDirectory.appendingPathComponent("yap-clip-\(UUID().uuidString).mov")
         let isCopied = await Task.detached(priority: .utility) {
             (try? FileManager.default.copyItem(at: url, to: copy)) != nil
@@ -680,7 +703,7 @@ final class YapVisualCaptureService: ObservableObject {
         return await capture(
             clip: YapRecordedClip(url: copy, startedAt: file.capturedAt, hasAudio: false),
             kind: file.kind, meetingId: file.meetingId, look: file.shutterLook, capturedWhileLocked: file.capturedWhileLocked,
-            permit: lookPermit()
+            permit: permit
         ) != nil
     }
 

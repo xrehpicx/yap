@@ -1524,7 +1524,8 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
         XCTAssertTrue(app.contains("YapLockedCameraHandoffActivity.type"))
         let handoff = block(in: app, from: "static func continueInApp() {")
         XCTAssertTrue(handoff.contains("YapVisualCaptureService.shared.openCamera(from: .lockedCamera)"))
-        XCTAssertTrue(handoff.contains("await YapLockedCaptureImporter.shared.importPending()"))
+        XCTAssertTrue(handoff.contains("importPending()"))
+        XCTAssertTrue(block(in: app, from: "static func importPending() {").contains("await YapLockedCaptureImporter.shared.importPending()"))
 
         let importer = code(try source("Yap/Services/YapLockedCaptureImporter.swift"))
         XCTAssertTrue(importer.contains("for await update in LockedCameraCaptureManager.shared.sessionContentUpdates {"))
@@ -1714,6 +1715,7 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
         init(_ photos: [YapLockedCaptureFile], extra: [String] = []) {
             onDisk = photos.map(\.fileName) + extra
             intake = YapLockedCaptureIntake(
+                mayImport: { true },
                 listing: { [unowned self] _ in self.onDisk },
                 take: { [unowned self] url, file in
                     self.events.append("read began")

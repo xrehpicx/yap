@@ -1014,6 +1014,7 @@ final class YapVisualCaptureSurfacesTests: XCTestCase {
         var onDisk = [photo.fileName, clip.fileName]
         var photos: [UUID] = [], clips: [UUID] = [], handedBack = 0
         let intake = YapLockedCaptureIntake(
+            mayImport: { true },
             listing: { _ in onDisk },
             take: { _, file in photos.append(file.id); return true },
             remove: { url in onDisk.removeAll { $0 == url.lastPathComponent } },

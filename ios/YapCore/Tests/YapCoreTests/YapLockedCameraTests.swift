@@ -52,7 +52,7 @@ final class YapLockedCameraTests: XCTestCase {
         XCTAssertEqual(old.aspectRatio, .native)
         XCTAssertTrue(old.hapticsEnabled)
         XCTAssertEqual(old.clipQuality, .hd1080)
-        XCTAssertFalse(old.isPrivacyLocked)
+        XCTAssertTrue(old.isPrivacyLocked, "it said nothing of a lock")
     }
 
     func testOneFieldThatCannotBeReadCostsNoneOfTheOthers() throws {
@@ -60,11 +60,15 @@ final class YapLockedCameraTests: XCTestCase {
             {"selectedThemeID":"hologram","deckStyle":7,"opticsNatural":true,"aspectRatio":"3:7","hapticsEnabled":"no",
              "clipQuality":"8K","isPrivacyLocked":false,"somethingNew":1}
             """)
-        XCTAssertEqual(odd, YapCameraCaptureContext(opticsNatural: true))
+        XCTAssertEqual(odd, YapCameraCaptureContext(opticsNatural: true, isPrivacyLocked: false))
         XCTAssertEqual(try context(#"{"selectedThemeID":"dataBack","clipQuality":"8K"}"#).selectedThemeID, .dataBack)
     }
 
-    func testAPrivacyLockThatCannotBeReadIsOn() throws {
+    func testAPrivacyLockNobodySaidIsOffIsOn() throws {
+        XCTAssertTrue(YapCameraCaptureContext().isPrivacyLocked)
+        XCTAssertTrue(YapCameraCaptureContext(activeMeetingId: meeting).isPrivacyLocked)
+        XCTAssertTrue(YapCameraCaptureContext(activeMeetingId: nil).isPrivacyLocked)
+        XCTAssertTrue(try context("{}").isPrivacyLocked)
         for value in ["\"no\"", "null", "0.5", "{}"] {
             XCTAssertTrue(try context("{\"isPrivacyLocked\":\(value)}").isPrivacyLocked, value)
         }
@@ -176,7 +180,7 @@ final class YapLockedCameraTests: XCTestCase {
         YapLockedCaptureIntake.takeClip = take
         var names = files.map(\.fileName)
         let intake = YapLockedCaptureIntake(
-            listing: { _ in names }, take: take, remove: { url in names.removeAll { $0 == url.lastPathComponent } }, handBack: { _ in })
+            mayImport: { true }, listing: { _ in names }, take: take, remove: { url in names.removeAll { $0 == url.lastPathComponent } }, handBack: { _ in })
         await intake.importSession(at: folder)
         XCTAssertTrue(store.addVisualMoment(YapVisualMoment(capturedAt: taken.addingTimeInterval(2), kind: .ambientPhoto), jpegData: Data("photo".utf8)))
 
@@ -184,6 +188,138 @@ final class YapLockedCameraTests: XCTestCase {
         let moments = other.loadVisualMoments().sorted { $0.capturedAt < $1.capturedAt }
         XCTAssertEqual(moments.map(\.capturedWhileLocked), [true, true, false])
         XCTAssertEqual(YapMomentScope.whileLocked.ordered(moments, calendar: .current), moments.prefix(2).map(\.id))
+    }
+
+    // MARK: - Privacy Lock Over an Import
+
+    /// A session folder with a store behind it, and the lock as it is saved.
+    @MainActor
+    private final class Import {
+        var isLocked = false
+        var onDisk: [String]
+        var began: [UUID] = [], kept: [UUID] = []
+        var handedBack = 0
+        /// Runs in the middle of each reading, as another process or a switch in Settings would.
+        var whileReading: (Import) -> Void = { _ in }
+        /// Runs as a file that is in is deleted.
+        var whileRemoving: (Import) -> Void = { _ in }
+        private(set) var intake: YapLockedCaptureIntake!
+
+        init(_ files: [YapLockedCaptureFile]) {
+            onDisk = files.map(\.fileName)
+            intake = YapLockedCaptureIntake(
+                mayImport: { [unowned self] in !self.isLocked },
+                listing: { [unowned self] _ in self.onDisk },
+                take: { [unowned self] _, file in await self.take(file) },
+                remove: { [unowned self] url in
+                    self.onDisk.removeAll { $0 == url.lastPathComponent }
+                    self.whileRemoving(self)
+                },
+                handBack: { [unowned self] _ in self.handedBack += 1 }
+            )
+        }
+
+        /// As the app does: asked before it is read, and again before it is kept.
+        func take(_ file: YapLockedCaptureFile) async -> Bool {
+            began.append(file.id)
+            await Task.yield()
+            whileReading(self)
+            guard !isLocked else { return false }
+            kept.append(file.id)
+            return true
+        }
+    }
+
+    private var three: [YapLockedCaptureFile] {
+        (0..<3).map { YapLockedCaptureFile(kind: .ambientPhoto, capturedAt: taken.addingTimeInterval(Double($0)), isClip: $0 == 1) }
+    }
+
+    @MainActor
+    func testNothingComesInUnderPrivacyLockAndAllOfItOnceItIsOff() async {
+        let files = three
+        let rig = Import(files)
+        let before = YapLockedCaptureIntake.takeClip
+        defer { YapLockedCaptureIntake.takeClip = before }
+        YapLockedCaptureIntake.takeClip = { _, file in await rig.take(file) }
+
+        rig.isLocked = true
+        await rig.intake.importSession(at: folder)
+        XCTAssertEqual(rig.began, [], "not even read")
+        XCTAssertEqual(rig.onDisk, files.map(\.fileName))
+        XCTAssertEqual(rig.handedBack, 0, "iOS deletes a folder that is handed back")
+        XCTAssertFalse(rig.intake.isImporting(folder))
+
+        rig.isLocked = false
+        await rig.intake.importSession(at: folder)
+        XCTAssertEqual(rig.kept, files.map(\.id))
+        XCTAssertEqual(rig.onDisk, [])
+        XCTAssertEqual(rig.handedBack, 1)
+    }
+
+    @MainActor
+    func testALockThatComesOnMidwayKeepsTheRestInTheirFolder() async {
+        let files = three
+        let rig = Import(files)
+        let before = YapLockedCaptureIntake.takeClip
+        defer { YapLockedCaptureIntake.takeClip = before }
+        YapLockedCaptureIntake.takeClip = { _, file in await rig.take(file) }
+
+        // While the second, a clip, is being read.
+        rig.whileReading = { if $0.began.count == 2 { $0.isLocked = true } }
+        await rig.intake.importSession(at: folder)
+        XCTAssertEqual(rig.kept, [files[0].id])
+        XCTAssertEqual(rig.began, files.prefix(2).map(\.id), "the third is not opened")
+        XCTAssertEqual(rig.onDisk, files.suffix(2).map(\.fileName))
+        XCTAssertEqual(rig.handedBack, 0)
+
+        rig.isLocked = false
+        rig.whileReading = { _ in }
+        await rig.intake.importSession(at: folder)
+        XCTAssertEqual(rig.kept, files.map(\.id), "each once")
+        XCTAssertEqual(rig.handedBack, 1)
+    }
+
+    @MainActor
+    func testALockThatComesOnAfterTheLastOneStillGivesTheFolderBackLater() async {
+        let file = YapLockedCaptureFile(kind: .ambientPhoto, capturedAt: taken)
+        let rig = Import([file])
+        rig.whileRemoving = { $0.isLocked = true }
+        await rig.intake.importSession(at: folder)
+        XCTAssertEqual(rig.kept, [file.id])
+        XCTAssertEqual(rig.handedBack, 0)
+        rig.isLocked = false
+        await rig.intake.importSession(at: folder)
+        XCTAssertEqual(rig.kept, [file.id])
+        XCTAssertEqual(rig.handedBack, 1)
+    }
+
+    /// The app asks the saved settings at every door, and comes back for what waited.
+    func testTheAppAsksForTheLockBeforeAndAfterItReadsAPhoto() throws {
+        let importer = try code("Yap/Services/YapLockedCaptureImporter.swift")
+        XCTAssertTrue(importer.contains("mayImport: { !YapVisualCaptureService.shared.isLockedNow() },"))
+        let locked = "!YapVisualCaptureService.shared.isLockedNow() else { return"
+        try assertInOrder(["take: { url, file in", "guard \(locked) false }", "Self.read(url, file)", "guard let data, \(locked) false }", ".capture("], in: importer)
+        try assertInOrder(["func importPending() async {", "guard \(locked) }", "sessionContentURLs"], in: importer)
+        try assertInOrder(["private func importSession(at directory: URL) async {", "guard \(locked) }", "intake.importSession("], in: importer)
+
+        let service = try code("Yap/Services/YapVisualCaptureService.swift")
+        try assertInOrder([
+            "        undoFor: TimeInterval? = nil\n    ) async -> YapVisualMoment? {\n        guard !isLockedNow() else { return nil }",
+            "await Self.prepare(photoData", "guard !isLockedNow() else {\n            abandonPhotoSave(photoSave)", "return nil", "store.addVisualMoment("
+        ], in: service)
+        try assertInOrder([
+            "private func takeIn(lockedClip url: URL", "guard !isLockedNow(), let permit = lookPermit() else { return false }", "copyItem(at: url", "permit: permit"
+        ], in: service)
+        try assertInOrder([".map { $0 || $1 }", ".filter { !$0 }", "YapLockedCameraHandoff.importPending()"], in: service)
+        try assertInOrder(["if phase == .active {", "YapLockedCameraHandoff.importPending()", "if phase != .active {"], in: code("Yap/YapApp.swift"))
+    }
+
+    /// One behind Face ID does not say where it is from, in the pager no more than in the grid.
+    func testTheViewerOfThoseTakenWhileLockedLeavesOutTheOnesBehindFaceID() {
+        let (locked, others) = moments()
+        let ordered = YapMomentScope.whileLocked.ordered(locked + others, calendar: .current)
+        XCTAssertEqual(ordered, locked.reversed().map(\.id))
+        XCTAssertEqual(YapMomentScope.all.ordered(locked + others, calendar: .current).count, 4, "it is in All Photos still, covered")
     }
 
     /// The app's side of the same: a photo and a clip, each with what its name says.
@@ -221,12 +357,45 @@ final class YapLockedCameraTests: XCTestCase {
         XCTAssertEqual(camera.components(separatedBy: "camera.start()").count - 1, 1, "one way to start it")
         XCTAssertTrue(camera.contains("guard let context = said, !context.isPrivacyLocked else {"))
         XCTAssertTrue(camera.contains("guard !self.isHeld else { return }\n                self.session.startRunning()"))
-        XCTAssertTrue(camera.contains("guard !isHeld else { return false }"), "nor is a photo written")
-        XCTAssertTrue(camera.contains("guard isWhole, !self.isHeld,"), "nor a clip kept")
+        XCTAssertTrue(camera.contains("guard !refusesFiles else { return false }"), "nor is a photo written")
+        XCTAssertTrue(camera.contains("guard isWhole, !self.refusesFiles,"), "nor a clip kept")
         // What was taken is out of sight in the same turn.
-        let hold = try XCTUnwrap(camera.range(of: "func hold(_ held: Bool) {"))
-        let held = camera[hold.upperBound...].prefix(600)
-        for gone in ["lastSaved = nil", "latestThumbnail = nil", "captures = []", "status = .held"] { XCTAssertTrue(held.contains(gone), gone) }
+        try assertInOrder(["func hold(_ held: Bool) {", "isShut = held", "isPaused = false", "stop()", "forgetSession()", "status = .held"], in: camera)
+        let forget = try XCTUnwrap(camera.range(of: "private func forgetSession() {"))
+        let forgotten = camera[forget.upperBound...].prefix(220)
+        for gone in ["lastSaved = nil", "latestThumbnail = nil", "captures = []", "savedCount = 0", "lastSaveFailed = false"] {
+            XCTAssertTrue(forgotten.contains(gone), gone)
+        }
+        XCTAssertTrue(camera.contains("if hasCamera, camera.savedCount > 0 { savedCount }"))
+        XCTAssertTrue(camera.contains("} else if camera.lastSaveFailed, hasCamera {"))
+    }
+
+    /// Privacy Lock can be turned on while the camera is away, so it comes back shut, and only the
+    /// newest answer opens it.
+    func testLeavingItShutsItUntilYapHasBeenAskedAgain() throws {
+        let camera = try code("YapLockedCameraCapture/YapLockedCameraCaptureExtension.swift")
+        try assertInOrder(["func pause() {", "isShut = true", "stop()", "forgetSession()"], in: camera)
+        try assertInOrder(["case .active:", "readAgain()", "case .background:", "adoption?.cancel()", "clearScreen()", "camera.pause()"], in: camera)
+        try assertInOrder(["private func readAgain() {", "adoption?.cancel()", "adoption = Task { await adoptAppContext() }"], in: camera)
+        XCTAssertEqual(camera.components(separatedBy: "await adoptAppContext()").count - 1, 1, "no other way to ask")
+        try assertInOrder([
+            "private func adoptAppContext() async {", "await readContext()", "guard !Task.isCancelled else { return }", "camera.hold(true)",
+            "guard scenePhase != .background else { return }", "camera.hold(false)", "camera.start()"
+        ], in: camera)
+        XCTAssertEqual(camera.components(separatedBy: "camera.hold(false)").count - 1, 1)
+        XCTAssertTrue(camera.contains("guard let self, !self.isHeld, self.status != status else { return }"), "nor does a late word that it runs")
+    }
+
+    func testScanAndPagesTakePhotosOnlyHoweverTheyAreAsked() throws {
+        let camera = try code("YapLockedCameraCapture/YapLockedCameraCaptureExtension.swift")
+        XCTAssertTrue(camera.contains("recordHandsFree: { if mode == .snap, isOperable, !camera.isRecording {"))
+        XCTAssertTrue(camera.contains("guard mode == .snap || press.isLocked else { return }"))
+    }
+
+    func testAKeyThatIsToBeStillIsStillWhenHeldToo() throws {
+        let deck = try code("Yap/Views/YapDeckKit.swift")
+        XCTAssertTrue(deck.contains("if key.hasHaptics { YapHaptics.medium() }"))
+        XCTAssertEqual(deck.components(separatedBy: "YapHaptics.").count, deck.components(separatedBy: "if key.hasHaptics { YapHaptics.").count)
     }
 
     /// It has the one folder iOS lends it, and no way to anything else of Yap's.
@@ -424,6 +593,15 @@ final class YapLockedCameraTests: XCTestCase {
     }
 
     // MARK: - Helpers
+
+    /// Each part after the one before it.
+    private func assertInOrder(_ parts: [String], in text: String, line: UInt = #line) throws {
+        var rest = text[...]
+        for part in parts {
+            guard let found = rest.range(of: part) else { return XCTFail("\(part) is missing, or too early", line: line) }
+            rest = rest[found.upperBound...]
+        }
+    }
 
     private var ios: URL {
         (0..<4).reduce(URL(fileURLWithPath: #filePath)) { url, _ in url.deletingLastPathComponent() }

@@ -60,6 +60,8 @@ struct YapApp: App {
                 model.mesh?.sceneDidBecomeActive()
                 YapShareInboxCoordinator.shared.refresh()
                 YapSpotlightService.shared.becameActive()
+                // What could not come in while Privacy Lock was on, or could not be asked.
+                YapLockedCameraHandoff.importPending()
             }
             if phase != .active {
                 // What was typed in the last moment. Once the iPhone is locked, the notes'
@@ -90,6 +92,10 @@ enum YapLockedCameraHandoff {
 
     static func continueInApp() {
         YapVisualCaptureService.shared.openCamera(from: .lockedCamera)
+        importPending()
+    }
+
+    static func importPending() {
         guard #available(iOS 18.0, *) else { return }
         Task {
             await YapLockedCaptureImporter.shared.importPending()

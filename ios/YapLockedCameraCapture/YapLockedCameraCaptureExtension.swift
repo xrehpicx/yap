@@ -149,8 +149,11 @@ final class YapLockedCamera: NSObject, ObservableObject, @unchecked Sendable {
     /// of the system's choosing, so it is read under a lock.
     private let pendingLock = NSLock()
     private var pendingShots: [Int64: Shot] = [:]
-    /// Privacy Lock is on, or there is no telling. Read under `pendingLock`: nothing is written then.
+    /// Privacy Lock is on, or there is no telling. Read under `pendingLock`: nothing is started or shown.
     private var isShut = true
+    /// It was open, and is shut only until Yap's word has been read again. What was being taken as Yap's
+    /// camera was left is still written. Read under `pendingLock`.
+    private var isPaused = false
 
     private func remember(_ shot: Shot, for id: Int64) {
         pendingLock.lock()
@@ -177,11 +180,19 @@ final class YapLockedCamera: NSObject, ObservableObject, @unchecked Sendable {
         return isShut
     }
 
+    /// Privacy Lock was found on: nothing more is written, not even what was being taken.
+    private var refusesFiles: Bool {
+        pendingLock.lock()
+        defer { pendingLock.unlock() }
+        return isShut && !isPaused
+    }
+
     /// What Yap last said of Privacy Lock. With it on the camera stops, nothing more is written, and
     /// no picture of what was taken is left in memory. The files stay, for Yap. Main thread.
     func hold(_ held: Bool) {
         pendingLock.lock()
         isShut = held
+        isPaused = false
         pendingLock.unlock()
         guard held else {
             if status == .held { status = .starting }
@@ -189,10 +200,30 @@ final class YapLockedCamera: NSObject, ObservableObject, @unchecked Sendable {
             return
         }
         stop()
+        forgetSession()
+        status = .held
+    }
+
+    /// The camera was left. It stays off, with nothing of what was taken on screen or in memory, until
+    /// `hold(false)`: Privacy Lock can be turned on meanwhile. A photo or a clip that was being taken is
+    /// still finished, as the lock button is how many of them end. Main thread.
+    func pause() {
+        pendingLock.lock()
+        let wasOpen = !isShut
+        isShut = true
+        if wasOpen { isPaused = true }
+        pendingLock.unlock()
+        stop()
+        forgetSession()
+        if wasOpen { status = .starting }
+    }
+
+    private func forgetSession() {
         lastSaved = nil
         latestThumbnail = nil
         captures = []
-        status = .held
+        savedCount = 0
+        lastSaveFailed = false
     }
 
     // MARK: Lifecycle
@@ -391,7 +422,8 @@ final class YapLockedCamera: NSObject, ObservableObject, @unchecked Sendable {
 
     private func publish(_ status: Status) {
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.status != status else { return }
+            // Said before it was shut, and heard after.
+            guard let self, !self.isHeld, self.status != status else { return }
             self.status = status
         }
     }
@@ -572,7 +604,7 @@ final class YapLockedCamera: NSObject, ObservableObject, @unchecked Sendable {
     /// half a file, or a photo without its meeting.
     private func save(_ data: Data, shot: Shot) -> Bool {
         // Privacy Lock was found on while the photo was being taken.
-        guard !isHeld else { return false }
+        guard !refusesFiles else { return false }
         let file = YapLockedCaptureFile(kind: shot.kind, meetingId: shot.meetingId, setup: shot.setup)
         do {
             try FileManager.default.createDirectory(at: contentURL, withIntermediateDirectories: true)
@@ -727,7 +759,7 @@ extension YapLockedCamera: AVCaptureFileOutputRecordingDelegate {
                 kind: shot.kind, capturedAt: self.clipStartedAt ?? Date(), meetingId: shot.meetingId, isClip: true
             )
             // Nor is one kept that Privacy Lock was found on over.
-            guard isWhole, !self.isHeld, length.isFinite, length >= YapClipAudio.minimumSeconds,
+            guard isWhole, !self.refusesFiles, length.isFinite, length >= YapClipAudio.minimumSeconds,
                   (try? FileManager.default.moveItem(
                       at: outputFileURL, to: self.contentURL.appendingPathComponent(file.fileName)
                   )) != nil else {
@@ -1008,6 +1040,8 @@ struct YapLockedCameraScreen: View {
     @State private var showsUndone = false
     /// Takes the "Saved" or "Undone" pill away again. Cancelled by Undo and the next photo.
     @State private var pillDismissal: Task<Void, Never>?
+    /// Yap's word being read. One at a time: an older answer must not open what a newer one shut.
+    @State private var adoption: Task<Void, Never>?
     @Environment(\.scenePhase) private var scenePhase
 
     private var hasCamera: Bool { camera.status == .running || camera.status == .starting }
@@ -1054,13 +1088,14 @@ struct YapLockedCameraScreen: View {
         .tint(.white)
         .task {
             // Not before Yap's word on Privacy Lock has been read.
-            await adoptAppContext()
+            readAgain()
         }
         .onAppear {
             camera.onAccepted = blink
         }
         .onDisappear {
             holdTimer?.cancel()
+            adoption?.cancel()
             camera.stop()
             pillDismissal?.cancel()
             hintDismissal?.cancel()
@@ -1100,11 +1135,13 @@ struct YapLockedCameraScreen: View {
             switch phase {
             case .active:
                 // Back from somewhere a meeting can be started or ended, and Privacy Lock turned on.
-                Task { await adoptAppContext() }
+                readAgain()
             case .background:
+                // Off, and with nothing to see, until that has been read again.
+                adoption?.cancel()
                 shutter(.cancelled)
-                isReviewing = false
-                camera.stop()
+                clearScreen()
+                camera.pause()
             default:
                 shutter(.cancelled)
             }
@@ -1224,7 +1261,8 @@ struct YapLockedCameraScreen: View {
     private var deckActions: YapCameraDeckActions {
         YapCameraDeckActions(
             shutter: { shutter($0) },
-            recordHandsFree: { if isOperable, !camera.isRecording { perform(press.startLocked()) } },
+            // A page is a photo, for VoiceOver too.
+            recordHandsFree: { if mode == .snap, isOperable, !camera.isRecording { perform(press.startLocked()) } },
             toggleSound: {
                 feel(.light)
                 show(hint: YapClipSound.lockedCamera(isMeetingActive: meetingId != nil).label)
@@ -1272,7 +1310,7 @@ struct YapLockedCameraScreen: View {
                 }
                 Spacer(minLength: 0)
                 if !camera.isRecording {
-                    if camera.savedCount > 0 { savedCount }
+                    if hasCamera, camera.savedCount > 0 { savedCount }
                     openButton
                 }
             }
@@ -1395,7 +1433,7 @@ struct YapLockedCameraScreen: View {
             }
         } else if camera.lastSaved != nil || showsUndone {
             savedPill
-        } else if camera.lastSaveFailed {
+        } else if camera.lastSaveFailed, hasCamera {
             word("Couldn’t save that one", symbol: "exclamationmark.circle.fill")
         } else if let hint, hasCamera {
             word(hint, symbol: nil)
@@ -1572,14 +1610,12 @@ struct YapLockedCameraScreen: View {
     /// has set here since is theirs.
     private func adoptAppContext() async {
         let said = await readContext()
+        // The camera was left meanwhile, or Yap is being asked again.
+        guard !Task.isCancelled else { return }
         guard let context = said, !context.isPrivacyLocked else {
             // Privacy Lock is on, or there is no telling.
             self.context = said
-            isReviewing = false
-            isOpticsOpen = false
-            pillDismissal?.cancel()
-            showsUndone = false
-            show(hint: nil)
+            clearScreen()
             camera.hold(true)
             return
         }
@@ -1592,10 +1628,25 @@ struct YapLockedCameraScreen: View {
         self.context = context
         kind = context.lockedKind
         meetingId = context.meetingId
-        camera.hold(false)
-        // Yap may have been left again while that was read.
+        // Yap may have been left again while that was read: it stays off.
         guard scenePhase != .background else { return }
+        camera.hold(false)
         camera.start()
+    }
+
+    private func readAgain() {
+        adoption?.cancel()
+        adoption = Task { await adoptAppContext() }
+    }
+
+    /// Nothing is left on screen of what was being done here.
+    private func clearScreen() {
+        isReviewing = false
+        isOpticsOpen = false
+        pillDismissal?.cancel()
+        showsUndone = false
+        pageCount = 0
+        show(hint: nil)
     }
 
     /// Hands over to Yap's own camera. iOS asks for the passcode or a glance first; the

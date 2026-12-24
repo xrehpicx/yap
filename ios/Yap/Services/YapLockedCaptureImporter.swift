@@ -25,12 +25,15 @@ final class YapLockedCaptureImporter {
     private var publishing: Task<Void, Never>?
 
     private lazy var intake = YapLockedCaptureIntake(
+        mayImport: { !YapVisualCaptureService.shared.isLockedNow() },
         listing: { directory in
             (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
         },
         take: { url, file in
+            guard !YapVisualCaptureService.shared.isLockedNow() else { return false }
             let data = await Task.detached(priority: .utility) { Self.read(url, file) }.value
-            guard let data else { return false }
+            // Asked again: Privacy Lock may have come on while it was being read.
+            guard let data, !YapVisualCaptureService.shared.isLockedNow() else { return false }
             // Through the same door as a photo from Yap's own camera, at the time it was
             // taken and for the meeting it was taken in: that meeting may have ended since.
             return await YapVisualCaptureService.shared.capture(
@@ -102,14 +105,17 @@ final class YapLockedCaptureImporter {
         }
     }
 
-    /// The locked camera handed over to Yap ("Open Yap"): take in what it has, now.
+    /// Takes in what is waiting, now: the locked camera handed over to Yap ("Open Yap"), or Privacy
+    /// Lock, under which nothing comes in, is off again.
     func importPending() async {
+        guard !YapVisualCaptureService.shared.isLockedNow() else { return }
         for url in LockedCameraCaptureManager.shared.sessionContentURLs {
             await importSession(at: url)
         }
     }
 
     private func importSession(at directory: URL) async {
+        guard !YapVisualCaptureService.shared.isLockedNow() else { return }
         await intake.importSession(at: directory)
     }
 }

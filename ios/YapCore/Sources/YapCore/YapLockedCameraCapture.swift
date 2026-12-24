@@ -30,8 +30,8 @@ public struct YapCameraCaptureContext: Codable, Equatable, Sendable {
     public var hapticsEnabled: Bool
     /// The sharpest a clip is to be.
     public var clipQuality: YapCameraReadout.VideoQuality
-    /// Privacy Lock is on, and the locked camera is off, as Yap's own is. One that is there and cannot
-    /// be read is on. A build from before it said nothing of a lock, and reads as off.
+    /// Privacy Lock is on, and the locked camera is off, as Yap's own is. Off only when Yap has said so:
+    /// one that is missing, as from a build before it, or that cannot be read, is on.
     public var isPrivacyLocked: Bool
 
     public init(
@@ -44,7 +44,7 @@ public struct YapCameraCaptureContext: Codable, Equatable, Sendable {
         aspectRatio: YapCameraAspectRatio = .native,
         hapticsEnabled: Bool = true,
         clipQuality: YapCameraReadout.VideoQuality = .hd1080,
-        isPrivacyLocked: Bool = false
+        isPrivacyLocked: Bool = true
     ) {
         self.preferredKind = preferredKind
         self.isMeetingActive = isMeetingActive
@@ -83,13 +83,8 @@ public struct YapCameraCaptureContext: Codable, Equatable, Sendable {
         aspectRatio = (try? container?.decodeIfPresent(YapCameraAspectRatio.self, forKey: .aspectRatio)) ?? .native
         hapticsEnabled = (try? container?.decodeIfPresent(Bool.self, forKey: .hapticsEnabled)) ?? true
         clipQuality = (try? container?.decodeIfPresent(YapCameraReadout.VideoQuality.self, forKey: .clipQuality)) ?? .hd1080
-        if let container {
-            isPrivacyLocked = container.contains(.isPrivacyLocked)
-                ? (try? container.decode(Bool.self, forKey: .isPrivacyLocked)) ?? true : false
-        } else {
-            // Not a context at all: there is no telling.
-            isPrivacyLocked = true
-        }
+        // Missing, `null`, of another type, or no context at all: there is no telling, and it is on.
+        isPrivacyLocked = (try? container?.decodeIfPresent(Bool.self, forKey: .isPrivacyLocked)) ?? true
     }
 
     /// The kinds the locked camera offers. A day's cover is chosen in Yap, with the day in
@@ -392,6 +387,7 @@ public final class YapLockedCaptureIntake {
         }
     }
 
+    private let mayImport: @MainActor () -> Bool
     private let listing: @MainActor (URL) -> [String]
     private let take: @MainActor (URL, YapLockedCaptureFile) async -> Bool
     private let remove: @MainActor (URL) -> Void
@@ -400,6 +396,8 @@ public final class YapLockedCaptureIntake {
 
     private var ledger = YapLockedCaptureLedger()
     private var gate = YapLockedCaptureSessionGate()
+    /// Folders with everything in that Privacy Lock came on over before they were handed back.
+    private var owed: Set<String> = []
 
     /// Takes in a clip: moves the movie out of the folder and stores it. A clip is far too
     /// large to be read into memory as a photo is, so it never goes through `take`. Installed
@@ -408,18 +406,22 @@ public final class YapLockedCaptureIntake {
     public static var takeClip: (@MainActor (URL, YapLockedCaptureFile) async -> Bool)?
 
     /// - Parameters:
+    ///   - mayImport: Privacy Lock is off, as saved right now. Asked before each file and before a folder
+    ///     is handed back: while it is on everything stays where it is, for a later import.
     ///   - listing: the names of the files in a folder; none when it cannot be read.
     ///   - take: reads one photo and stores it. `false` when either failed.
     ///   - remove: deletes a photo that is in.
     ///   - handBack: gives the folder back to the system.
     ///   - report: called after each pass that found anything in the folder.
     public init(
+        mayImport: @escaping @MainActor () -> Bool,
         listing: @escaping @MainActor (URL) -> [String],
         take: @escaping @MainActor (URL, YapLockedCaptureFile) async -> Bool,
         remove: @escaping @MainActor (URL) -> Void,
         handBack: @escaping @MainActor (URL) async -> Void,
         report: @escaping @MainActor (Pass) -> Void = { _ in }
     ) {
+        self.mayImport = mayImport
         self.listing = listing
         self.take = take
         self.remove = remove
@@ -435,11 +437,12 @@ public final class YapLockedCaptureIntake {
     /// Imports what is in `directory`. While an import of the same folder is under way
     /// this returns at once, and that import goes through the folder again.
     public func importSession(at directory: URL) async {
+        guard mayImport() else { return }
         let key = YapLockedCaptureSessionGate.key(for: directory)
         guard gate.begin(key) else { return }
         // Whether there has been anything in the folder since it was last handed back. An
         // empty folder is left alone.
-        var found = false
+        var found = owed.remove(key) != nil
         var again = true
         while again {
             let pass = await importOnce(at: directory)
@@ -449,6 +452,10 @@ public final class YapLockedCaptureIntake {
             if found, pass.failed == 0 {
                 // A photo written since the folder was listed goes in first.
                 if hasUnclaimedPhoto(in: directory) { continue }
+                guard mayImport() else {
+                    owed.insert(key)
+                    break
+                }
                 await handBack(directory)
                 found = false
             }
@@ -468,6 +475,11 @@ public final class YapLockedCaptureIntake {
         let files = YapLockedCaptureFile.photos(inDirectoryListing: names)
         var pass = Pass(files: names.count)
         for file in files {
+            // Privacy Lock came on: this one and the rest wait in the folder.
+            guard mayImport() else {
+                pass.failed += 1
+                break
+            }
             // Already in, with a file that would not delete.
             guard ledger.claim(file) else { continue }
             let url = directory.appendingPathComponent(file.fileName)
