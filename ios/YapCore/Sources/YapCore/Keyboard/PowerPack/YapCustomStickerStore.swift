@@ -328,6 +328,22 @@ public struct YapCustomStickerStore: Sendable {
         }
     }
 
+    /// Takes back a sticker that was only just added, because Privacy Lock came on while it was being
+    /// saved. Works with the lock on: it shows nothing. The picture goes first, and so it is gone also
+    /// when the list cannot be changed.
+    func withdraw(_ sticker: YapCustomSticker) throws {
+        do {
+            _ = try file.folder.withLock(creating: false) { directory in
+                if let name = sticker.imageFilename { try directory.remove(name) }
+                guard var stickers = try file.value(in: directory), stickers.contains(where: { $0.id == sticker.id }) else { return }
+                stickers.removeAll { $0.id == sticker.id }
+                try file.save(stickers, in: directory)
+            }
+        } catch let error as YapDrawerStorageError {
+            throw YapCustomStickerError.storage(error)
+        }
+    }
+
     /// Deletes every sticker and every picture, also when the list cannot be read. Works
     /// with Privacy Lock on as well: it shows nothing.
     public func deleteAll() throws {

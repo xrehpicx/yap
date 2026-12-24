@@ -3,11 +3,12 @@ import SwiftUI
 import YapCore
 import YapSemantics
 
-/// What a link asked of the Ambient tab: a photo to open, and how many times the tab was
-/// asked for from its top (`YapTabNavigation.rootResetToken`).
+/// What a link asked of the Ambient tab: a photo to open, a moment an answer of Ask the Tape comes
+/// from, and how many times the tab was asked for from its top (`YapTabNavigation.rootResetToken`).
 private struct AmbientLinkRequest: Equatable {
     var destination: YapWidgetLink.Destination?
     var reset: Int
+    var tape: YapTapeCitation?
 }
 
 /// The Ambient tab: what is being heard right now, one day of what was heard, and the keys.
@@ -98,8 +99,19 @@ struct AmbientTabView: View {
                     // before the tab did. One handler for the link and for the tab being
                     // asked for from its top, so which comes first is never left to chance.
                     .onChange(of: AmbientLinkRequest(
-                        destination: model.widgetDestination, reset: model.ambientNavigation.rootResetToken
+                        destination: model.widgetDestination, reset: model.ambientNavigation.rootResetToken, tape: model.tapeDestination
                     ), initial: true) { before, request in
+                        if let citation = request.tape, citation.kind == .moment {
+                            model.tapeDestination = nil
+                            openedPhoto = nil
+                            openedSaved = nil
+                            guard !isPrivacyLocked else { return }
+                            // The day it is a row of, which for words said after midnight is the one before.
+                            let day = library.ambient.dayKey(ofItem: citation.documentID)
+                                ?? YapVibesDates.dayKey(for: citation.at, calendar: .current)
+                            reveal(citation.documentID, on: day, scroller: scroller)
+                            return
+                        }
                         guard case .visualNotes(let id) = request.destination else {
                             // `yap://ambient`: the timeline, not a photo opened earlier.
                             if request.reset != before.reset {
@@ -248,6 +260,7 @@ struct AmbientTabView: View {
                 if isSearching {
                     searchField
                         .padding(.top, 14)
+                    if !isPrivacyLocked { YapAskTheTapeRow(question: library.ambient.query) }
                 }
 
                 filterBar(day, scroller: scroller)
@@ -665,13 +678,17 @@ struct AmbientTabView: View {
 
     /// A related moment is shown open, in its own day.
     private func show(_ moment: YapRelatedMoment, scroller: ScrollViewProxy) {
+        reveal(moment.itemID, on: moment.day, scroller: scroller)
+    }
+
+    private func reveal(_ itemID: String, on day: String, scroller: ScrollViewProxy) {
         endSearch()
         filter = .all
-        select(day: moment.day)
-        expanded.insert(moment.itemID)
+        select(day: day)
+        expanded.insert(itemID)
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(120))
-            withAnimation { scroller.scrollTo(moment.itemID, anchor: .top) }
+            withAnimation { scroller.scrollTo(itemID, anchor: .top) }
         }
     }
 
@@ -782,6 +799,14 @@ struct AmbientTabView: View {
                 } label: {
                     Label("Go to Today", systemImage: "calendar")
                 }
+            }
+            if hasTimeline, !isPrivacyLocked, YapAskTheTapeRow.isOffered {
+                Button {
+                    YapAskTheTapeService.shared.present()
+                } label: {
+                    Label("Ask the Tape", systemImage: "text.magnifyingglass")
+                }
+                .accessibilityIdentifier("ambient_ask_the_tape")
             }
             Section {
                 Toggle(isOn: Binding(

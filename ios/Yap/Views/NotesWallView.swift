@@ -34,6 +34,7 @@ struct NotesWallView: View {
     let open: (UUID) -> Void
 
     @State private var query = ""
+    @ObservedObject private var tagger = YapShelfTaggerService.shared
     @FocusState private var searchFocused: Bool
     @Environment(\.dynamicTypeSize) private var typeSize
 
@@ -44,6 +45,7 @@ struct NotesWallView: View {
         guard !needle.isEmpty else { return notes.notes }
         return notes.notes.filter {
             $0.text.range(of: needle, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+                || YapMeetingLibrary.tagged(tagger.shelf.words(for: YapShelfDocument.noteID($0.id)), needle) != nil
         }
     }
 

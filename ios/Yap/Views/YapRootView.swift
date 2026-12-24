@@ -92,6 +92,9 @@ struct YapRootView: View {
         .modifier(YapCameraCaptureHost())
         // Silent Lip-Reading, from Dictation or asked for by Yap Keyboard.
         .modifier(YapLipReadingHost())
+        // "Keep this?", for a nod. Only with Nod to Keep on and AirPods in.
+        .modifier(YapNodToKeepHost())
+        .modifier(YapAskTheTapeHost())
     }
 }
 

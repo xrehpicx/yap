@@ -35,6 +35,7 @@ private enum VibeAnchor: Hashable {
 
 private struct VibesScreen: View {
     @ObservedObject var vibes: YapVibesModel
+    @ObservedObject private var tagger = YapShelfTaggerService.shared
     @EnvironmentObject private var model: YapAppModel
     @EnvironmentObject private var sync: YapSyncManager
     @EnvironmentObject private var library: YapEditorialLibraryModel
@@ -177,6 +178,8 @@ private struct VibesScreen: View {
                 .padding(.horizontal, YapEditorialPalette.margin)
                 .id(VibeAnchor.trends)
 
+            circlingSection
+
             if !snapshot.days.isEmpty {
                 daysSection
             }
@@ -210,6 +213,28 @@ private struct VibesScreen: View {
         } else {
             VibeTodayHero(day: today, snapshot: snapshot)
                 .accessibilityIdentifier("vibes_today_hero")
+        }
+    }
+
+    /// The topics of more than one moment, meeting or note this week. Nothing at all when there are
+    /// none, and nothing under Privacy Lock.
+    @ViewBuilder
+    private var circlingSection: some View {
+        let topics = model.settings.privacyLockEnabled ? [] : tagger.shelf.circling(now: Date())
+        if !topics.isEmpty {
+            VStack(alignment: .leading, spacing: 14) {
+                VibeSectionHeader("What You Kept Circling")
+                VibeFlowLayout(spacing: 8, lineSpacing: 8) {
+                    ForEach(topics) { item in
+                        YapEditorialTag(title: "\(item.topic) · \(item.count)")
+                            .accessibilityElement(children: .ignore)
+                            .accessibilityLabel("\(item.topic), \(item.count) times this week")
+                    }
+                }
+            }
+            .padding(.horizontal, YapEditorialPalette.margin)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("vibes_circling")
         }
     }
 

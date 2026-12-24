@@ -132,6 +132,20 @@ final class YapEditorialLibraryModel: ObservableObject {
             .sink { [weak self] next in self?.updateAmbient { $0.update(gaps: next) } }
             .store(in: &subscriptions)
 
+        // A moment is found by what it is tagged with too.
+        YapShelfTaggerService.shared.$shelf.map { shelf in shelf.records.mapValues(\.tags.words) }
+            .combineLatest(privacyLock)
+            .map { $1 ? [:] : $0 }
+            .removeDuplicates()
+            .sink { [weak self] tags in
+                // Kept also when nothing is searched for, and so no row is different.
+                guard let self else { return }
+                var next = self.ambient
+                next.update(tags: tags)
+                if next != self.ambient { self.ambient = next }
+            }
+            .store(in: &subscriptions)
+
         let trace = YapTraceService.shared
         trace.$events.combineLatest(trace.$settings, privacyLock)
             .map {

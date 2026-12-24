@@ -574,7 +574,8 @@ public enum YapMeetingLibrary {
     public static func filtered(
         _ entries: [YapMeetingLibraryEntry],
         filter: YapMeetingLibraryFilter = .all,
-        query: String = ""
+        query: String = "",
+        tags: (String) -> [String] = { _ in [] }
     ) -> [YapMeetingLibraryEntry] {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
         return entries.filter { entry in
@@ -585,7 +586,7 @@ public enum YapMeetingLibrary {
             case .fromMac: guard entry.source == .mac else { return false }
             case .hasActions: guard !entry.brief.actions.isEmpty else { return false }
             }
-            return needle.isEmpty || matches(entry, needle)
+            return needle.isEmpty || matches(entry, needle) || (!entry.isLocked && tagged(tags(entry.id), needle) != nil)
         }
     }
 
@@ -601,6 +602,13 @@ public enum YapMeetingLibrary {
         if (entry.vibes?.highlights ?? []).contains(where: has) { return true }
         if entry.speakers.contains(where: has) { return true }
         return entry.turns.contains { has($0.text) }
+    }
+
+    /// The first of a meeting's tags (`YapShelfTags.words`) that has what is searched for.
+    public static func tagged(_ tags: [String], _ query: String) -> String? {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty else { return nil }
+        return tags.first { $0.range(of: needle, options: [.caseInsensitive, .diacriticInsensitive]) != nil }
     }
 
     /// The first line of what matched, when it was not the title: shown under the row.

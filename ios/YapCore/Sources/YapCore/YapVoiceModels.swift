@@ -671,6 +671,9 @@ public struct YapSettings: Codable, Equatable, Sendable {
     public var airPodsStemPinchEnabled: Bool
     /// What that squeeze does.
     public var airPodsStemPinchMode: YapAirPodsStemPinchMode
+    /// Nod to Keep: with AirPods in, a nod marks something to do that was just said. Off unless it
+    /// is switched on: until then Yap never reads head motion.
+    public var nodToKeepEnabled: Bool
     /// Play a sound when a dictation or a meeting starts and stops.
     public var soundEffectsEnabled: Bool
     /// Which sounds those are.
@@ -740,6 +743,7 @@ public struct YapSettings: Codable, Equatable, Sendable {
         keepMeetingAudio: Bool = true,
         airPodsStemPinchEnabled: Bool = false,
         airPodsStemPinchMode: YapAirPodsStemPinchMode = .privacyMute,
+        nodToKeepEnabled: Bool = false,
         soundEffectsEnabled: Bool = true,
         soundPack: YapSoundPack = .default,
         vocabulary: [YapVocabularyEntry] = YapSettings.defaultVocabulary,
@@ -788,6 +792,7 @@ public struct YapSettings: Codable, Equatable, Sendable {
         self.keepMeetingAudio = keepMeetingAudio
         self.airPodsStemPinchEnabled = airPodsStemPinchEnabled
         self.airPodsStemPinchMode = airPodsStemPinchMode
+        self.nodToKeepEnabled = nodToKeepEnabled
         self.soundEffectsEnabled = soundEffectsEnabled
         self.soundPack = soundPack
         self.vocabulary = vocabulary
@@ -862,6 +867,7 @@ public struct YapSettings: Codable, Equatable, Sendable {
         airPodsStemPinchEnabled = flag(.airPodsStemPinchEnabled, d.airPodsStemPinchEnabled)
         airPodsStemPinchMode = (try? c.decodeIfPresent(YapAirPodsStemPinchMode.self, forKey: .airPodsStemPinchMode))
             ?? d.airPodsStemPinchMode
+        nodToKeepEnabled = flag(.nodToKeepEnabled, d.nodToKeepEnabled)
         soundEffectsEnabled = flag(.soundEffectsEnabled, d.soundEffectsEnabled)
         soundPack = (try? c.decodeIfPresent(YapSoundPack.self, forKey: .soundPack)) ?? d.soundPack
         vocabulary = try c.decodeIfPresent([YapVocabularyEntry].self, forKey: .vocabulary) ?? d.vocabulary

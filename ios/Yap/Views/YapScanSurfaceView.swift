@@ -123,6 +123,8 @@ struct YapScanSurfaceView: View {
     @ObservedObject var scan: YapScanModel
     /// Under Privacy Lock a photo can be kept, and a receipt is not read out.
     let isPrivacyLocked: Bool
+    /// The photo that was just kept was taken through a dirty lens.
+    let isLensSmudged: Bool
     let keepPhoto: (Data) -> Void
     /// Back to the other surface, from where this one cannot be used.
     let capture: () -> Void
@@ -165,6 +167,16 @@ struct YapScanSurfaceView: View {
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
                         .background(Color.black.opacity(0.7), in: Capsule())
+                }
+                if isLensSmudged, !isPrivacyLocked, problem == nil {
+                    Label(YapLensSmudgePolicy.hint, systemImage: "sparkles")
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(.white.opacity(0.92))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Color.black.opacity(0.62), in: Capsule())
+                        .transition(.opacity)
+                        .accessibilityIdentifier("scan_lens_hint")
                 }
                 if scan.item == nil, scan.availability == .ready {
                     HStack(spacing: 10) {

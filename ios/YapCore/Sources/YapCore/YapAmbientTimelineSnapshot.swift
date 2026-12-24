@@ -63,6 +63,8 @@ public struct YapAmbientTimelineSnapshot: Equatable, Sendable {
     private var dayIndexByKey: [String: Int] = [:]
     private var gaps: [String: [YapTimelineGapSpan]] = [:]
     private var trace: [String: YapAmbientTraceDay] = [:]
+    /// What each moment was tagged with, by its id. None under Privacy Lock.
+    private var tags: [String: [String]] = [:]
     private var rails: [String: Rail] = [:]
 
     public init() {}
@@ -104,6 +106,18 @@ public struct YapAmbientTimelineSnapshot: Equatable, Sendable {
         rebuild(changed)
         search(changed)
         return changed
+    }
+
+    /// Takes what the moments are tagged with (`YapShelfTags.words`). Returns the days that were
+    /// searched again: none when nothing is different, or nothing is searched for.
+    @discardableResult
+    public mutating func update(tags next: [String: [String]]) -> Set<String> {
+        guard next != tags else { return [] }
+        tags = next
+        guard found != nil else { return [] }
+        let all = Set(daysByKey.keys)
+        search(all)
+        return all
     }
 
     /// Picks the day to show: `nil`, or a day the timeline does not have, is today.
@@ -150,7 +164,7 @@ public struct YapAmbientTimelineSnapshot: Equatable, Sendable {
     }
 
     private func matches(in day: YapAmbientDay, for needle: String) -> FoundDay? {
-        let items = YapAmbientTimeline.search(day.items, for: needle, trace: trace[day.key]?.events ?? [])
+        let items = YapAmbientTimeline.search(day.items, for: needle, trace: trace[day.key]?.events ?? [], tags: tags)
         return items.isEmpty ? nil : FoundDay(key: day.key, rows: items.map(YapAmbientTimelineRow.item))
     }
 
@@ -159,6 +173,12 @@ public struct YapAmbientTimelineSnapshot: Equatable, Sendable {
     }
 
     // MARK: - Reading It
+
+    /// The day an item is a row of. A moment is on the day it began, also when what is looked for in it
+    /// was said after midnight. `nil` for one that is not here.
+    public func dayKey(ofItem id: String) -> String? {
+        days.first { $0.items.contains { $0.id == id } }?.key
+    }
 
     public var hasGaps: Bool {
         !gaps.isEmpty

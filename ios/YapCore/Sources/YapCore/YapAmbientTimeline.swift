@@ -720,8 +720,9 @@ public enum YapAmbientTimeline {
     /// an empty query: the caller shows the day as it is.
     ///
     /// With `trace`, `redaction at the office` also finds what was said about redaction while there.
+    /// With `tags` (`YapShelfTags.words`, by the moment's id) a moment is found by those too.
     public static func search(
-        _ items: [YapAmbientTimelineItem], for query: String, trace: [YapTraceEvent] = []
+        _ items: [YapAmbientTimelineItem], for query: String, trace: [YapTraceEvent] = [], tags: [String: [String]] = [:]
     ) -> [YapAmbientTimelineItem] {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !needle.isEmpty else { return items }
@@ -731,11 +732,11 @@ public enum YapAmbientTimeline {
                 guard !item.isQuiet else { return false }
                 let from = item.start.timeIntervalSince1970
                 let span = from...max(from, item.end.timeIntervalSince1970)
-                return during.spans.contains { $0.overlaps(span) } && words.allSatisfy { !search([item], for: $0).isEmpty }
+                return during.spans.contains { $0.overlaps(span) } && words.allSatisfy { !search([item], for: $0, tags: tags).isEmpty }
             }
             // And whatever has the words as they were typed.
             let ids = Set(found.map(\.id))
-            let typed = Set(search(items, for: needle).map(\.id))
+            let typed = Set(search(items, for: needle, tags: tags).map(\.id))
             return items.filter { ids.contains($0.id) || typed.contains($0.id) }
         }
         func has(_ text: String?) -> Bool {
@@ -745,6 +746,7 @@ public enum YapAmbientTimeline {
             switch item {
             case .episode(let episode):
                 return has(episode.headline) || episode.turns.contains { has($0.text) || has($0.speaker) }
+                    || (tags[episode.id] ?? []).contains(where: has)
             case .meeting(let meeting):
                 return has(meeting.title)
             case .visual(let moment):

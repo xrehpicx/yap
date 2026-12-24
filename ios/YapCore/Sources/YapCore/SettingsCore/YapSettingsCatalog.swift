@@ -409,6 +409,10 @@ public enum YapSettingsCatalog {
             keywords: ["pinch", "stem", "mute", "mark moment", "double"],
             page: .ambientAndMeetings, keyPath: \State.settings.airPodsStemPinchMode
         ).erased(),
+        toggle("meetings.nodToKeep", YapNodToKeep.title, ["airpods", "head", "gesture", "shake", "motion", "headphones"],
+               .ambientAndMeetings, .primary, \.settings.nodToKeepEnabled) {
+            $0.settings.nodToKeepEnabled ? "Nod to Keep" : nil
+        },
         YapSetting(
             id: "ambient.alertSounds", title: "Alert Sounds",
             keywords: ["doorbell", "alarm", "baby", "categories"],

@@ -10,6 +10,7 @@ struct AmbientSettingsView: View {
     @EnvironmentObject private var sync: YapSyncManager
     @ObservedObject private var translation = YapOfflineTranslationService.shared
     @ObservedObject private var trace = YapTraceService.shared
+    @ObservedObject private var headMotion = YapHeadphoneMotionService.shared
 
     var body: some View {
         Form {
@@ -194,16 +195,28 @@ struct AmbientSettingsView: View {
                 }
                 .yapSettingRow("ambient_settings_stem_pinch_mode")
             }
+            Toggle(YapNodToKeep.title, isOn: model.settingBinding(\.nodToKeepEnabled))
+                .yapSettingRow("ambient_settings_nod_to_keep")
+                // iOS asks for head motion now, and not in the middle of a meeting.
+                .onChange(of: model.settings.nodToKeepEnabled) { _, isOn in
+                    if isOn { headMotion.askForPermission() }
+                }
         } header: {
             Text("AirPods")
         } footer: {
             VStack(alignment: .leading, spacing: 6) {
                 Text(YapAirPodsStemPinchConfig.explanation)
                 if pinch.isEnabled { Text(pinch.mode.explanation) }
+                Text(YapNodToKeep.explanation)
+                if model.settings.nodToKeepEnabled, headMotion.isDenied {
+                    Text("Head motion is off for Yap. Turn on Motion & Fitness for Yap in the iPhone’s Settings.")
+                        .foregroundStyle(YapTheme.danger)
+                }
             }
             .accessibilityIdentifier("ambient_settings_stem_pinch_footer")
         }
         .animation(.snappy(duration: 0.22), value: pinch.isEnabled)
+        .onAppear { headMotion.refreshPermission() }
     }
 
     // MARK: - Fine-Tune
