@@ -13,7 +13,7 @@ import YapSpaces
 @MainActor
 final class YapSpacesModel: YapSpaceDesk, @unchecked Sendable {
     let table: YapTableDesk
-    let players = YapSpacePlayers()
+    let players: YapSpacePlayers
 
     private unowned let app: YapAppModel
     private let lock: YapYapperLock
@@ -42,6 +42,7 @@ final class YapSpacesModel: YapSpaceDesk, @unchecked Sendable {
             chats.engine.tell(data, topic: Self.tableTopic, to: devices)
         })
         table = YapTableDesk(session: session, engine: engine, gate: gate, microphone: YapTableMicrophone(app: app))
+        players = YapSpacePlayers(app: app)
         super.init(engine: engine, gate: gate, isGhost: {
             // Without the vault nobody knows whether this iPhone may be seen.
             guard let snapshot = try? vault.snapshot() else { return nil }
@@ -66,8 +67,9 @@ final class YapSpacesModel: YapSpaceDesk, @unchecked Sendable {
         }.store(in: &observations)
         session.onGuests = { [weak chats] in chats?.engine.setGuests($0) }
         session.playChime = { [weak chats] in chats?.player.chime($0) }
+        session.onParting = { [weak chats] in chats?.engine.setParting($0, topic: Self.tableTopic, to: $1) }
         // Before the radio goes, so that the others may still hear of it.
-        chats.willTurnGhost = { [weak self] in self?.table.setGhost($0) }
+        chats.willTurnGhost = { [weak self] in self?.table.setGhost(true) }
         chats.$isGhost.removeDuplicates().sink { [weak self] isGhost in
             self?.table.setGhost(isGhost)
             self?.settle()
@@ -252,10 +254,22 @@ final class YapTableVoiceMemory {
 /// The videos on the walls. A loop is silent, and only one of the others is heard at a time.
 @MainActor
 final class YapSpacePlayers {
+    private unowned let app: YapAppModel
     private var players: [AVPlayer] = []
     private var ends: [NSObjectProtocol] = []
+    /// The one that is heard, and the audio session it is heard through.
+    private var heard: AVPlayer?
+    private var claim: YapAudioSessionClaims.Claim?
+    /// The session is being switched off for whoever had it before. It begins once that is over.
+    private var isWaiting = false
+    private var watch: AnyCancellable?
 
-    init() {
+    /// Privacy Lock as it is saved, and the lock of whatever plays in Yap.
+    private var isLocked: Bool { app.yapperLock.isLocked || YapMeetingPlaybackGate.shared.isLocked }
+    private var isMicrophoneInUse: Bool { YapVisualCaptureService.shared.isMicrophoneInUse }
+
+    init(app: YapAppModel) {
+        self.app = app
         YapMeetingPlaybackGate.shared.register(self) { [weak self] in self?.stop() }
         YapAudiblePlayback.shared.register(self) { [weak self] in
             self?.players.contains { !$0.isMuted && $0.timeControlStatus == .playing } == true
@@ -263,23 +277,88 @@ final class YapSpacePlayers {
     }
 
     func make(_ url: URL, loops: Bool) -> AVPlayer? {
-        guard !YapMeetingPlaybackGate.shared.isLocked else { return nil }
+        guard !isLocked else { return nil }
         let player = AVPlayer(url: url)
         player.isMuted = loops
         players.append(player)
         if loops {
             ends.append(NotificationCenter.default.addObserver(
                 forName: AVPlayerItem.didPlayToEndTimeNotification, object: player.currentItem, queue: .main
-            ) { [weak player] _ in
-                player?.seek(to: .zero)
-                player?.play()
+            ) { [weak self, weak player] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    guard !self.isLocked else { return self.stop() }
+                    player?.seek(to: .zero)
+                    player?.play()
+                }
             })
         }
         return player
     }
 
+    /// Whether it may begin now. One that is heard needs the audio session, and begins by itself when it has to wait.
+    func willPlay(_ player: AVPlayer) -> Bool {
+        guard !isLocked else {
+            stop()
+            return false
+        }
+        guard !player.isMuted else { return true }
+        // Also one in another view of the same room.
+        for other in players where other !== player && !other.isMuted { other.pause() }
+        letGoOfSession()
+        heard = player
+        // While Yap has the microphone the session is the recorder's, and this plays through it as it is.
+        guard !isMicrophoneInUse else { return true }
+        let (claim, mustWait) = YapAudioSessionClaims.shared.claim { [weak self] claim in
+            Task { @MainActor in self?.sessionIsFree(claim) }
+        }
+        self.claim = claim
+        isWaiting = mustWait
+        return !mustWait && switchSessionOn(for: player)
+    }
+
+    private func sessionIsFree(_ claim: YapAudioSessionClaims.Claim) {
+        guard isWaiting, self.claim == claim, let heard else { return }
+        isWaiting = false
+        guard !isLocked else { return stop() }
+        // Somebody else has begun with it meanwhile.
+        guard YapAudioSessionClaims.shared.isCurrent(claim) else { return letGoOfSession() }
+        if isMicrophoneInUse || switchSessionOn(for: heard) { heard.play() }
+    }
+
+    private func switchSessionOn(for player: AVPlayer) -> Bool {
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.playback, mode: .moviePlayback)
+            try session.setActive(true)
+        } catch {
+            letGoOfSession()
+            return false
+        }
+        // At its end, or paused by whoever it was: the session goes back.
+        watch = player.publisher(for: \.timeControlStatus).dropFirst().filter { $0 == .paused }.receive(on: DispatchQueue.main)
+            .sink { [weak self, weak player] _ in
+                MainActor.assumeIsolated {
+                    guard let self, let player, self.heard === player, player.timeControlStatus == .paused else { return }
+                    self.letGoOfSession()
+                }
+            }
+        return true
+    }
+
+    private func letGoOfSession() {
+        watch = nil
+        heard = nil
+        isWaiting = false
+        guard let claim else { return }
+        self.claim = nil
+        // Something started listening meanwhile: the session is theirs.
+        if isMicrophoneInUse { YapAudioSessionClaims.shared.relinquish(claim) } else { app.speechService.releaseAudioSession(claim) }
+    }
+
     func stop() {
         players.forEach { $0.pause() }
+        letGoOfSession()
         players = []
         ends.forEach(NotificationCenter.default.removeObserver)
         ends = []

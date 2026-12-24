@@ -39,6 +39,8 @@ final class SpacesDesk: YapSpaceDesk, @unchecked Sendable {
         table = YapTableDesk(session: session, engine: engine, gate: gate, microphone: voice)
         chimes = ChatPlayer(isLocked: { gate.isLocked })
         super.init(engine: engine, gate: gate, usesPeerToPeer: usesPeerToPeer, isGhost: { lock.isGhost })
+        // What a Yap that did not quit by itself has left there.
+        YapSpaceTemporary.empty()
         wire(session)
         setLocked(mesh.isLockedNow)
     }
@@ -53,8 +55,9 @@ final class SpacesDesk: YapSpaceDesk, @unchecked Sendable {
         }.store(in: &observations)
         session.onGuests = { [weak mesh] in mesh?.engine.setGuests($0) }
         session.playChime = { [weak self] in self?.chime($0) }
+        session.onParting = { [weak mesh] in mesh?.engine.setParting($0, topic: Self.topic, to: $1) }
         // Before the radio goes, so that the others may still hear of it.
-        mesh.willTurnGhost = { [weak self] in self?.table.setGhost($0) }
+        mesh.willTurnGhost = { [weak self] in self?.table.setGhost(true) }
         mesh.$isGhost.removeDuplicates().sink { [weak self] isGhost in
             self?.table.setGhost(isGhost)
             self?.settle()
@@ -136,12 +139,24 @@ final class SpacesDesk: YapSpaceDesk, @unchecked Sendable {
         if loops {
             ends.append(NotificationCenter.default.addObserver(
                 forName: AVPlayerItem.didPlayToEndTimeNotification, object: player.currentItem, queue: .main
-            ) { [weak player] _ in
+            ) { [weak self, weak player] _ in
+                guard let self else { return }
+                guard !self.gate.isLocked else { return self.stopPlayers() }
                 player?.seek(to: .zero)
                 player?.play()
             })
         }
         return player
+    }
+
+    /// Asked right before somebody starts a video. One that is heard ends every other one that is.
+    func willPlay(_ player: AVPlayer) -> Bool {
+        guard !isLocked, !gate.isLocked else {
+            stopPlayers()
+            return false
+        }
+        if !player.isMuted { for other in players where other !== player && !other.isMuted { other.pause() } }
+        return true
     }
 
     func stopPlayers() {
@@ -153,22 +168,45 @@ final class SpacesDesk: YapSpaceDesk, @unchecked Sendable {
 
     // MARK: Scans
 
-    /// A scan of a room, made elsewhere: the splat, and the photos it was made from. The photos are kept only when
-    /// the user said so, and never leave this Mac. A few of them, small, are for whoever has no way to draw a splat.
-    func addScan(_ urls: [URL], to dimension: UUID) {
+    /// A file the user chose, if it is one and no larger than this. What it is and how large is asked of the file
+    /// that was opened: not of its name, which may be a link, and not of something that still grows.
+    static func contents(of url: URL, upTo limit: Int) -> Data? {
+        // Without waiting for somebody to write into a pipe.
+        let file = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard file >= 0 else { return nil }
+        let handle = FileHandle(fileDescriptor: file, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(file, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size <= limit,
+              let data = try? handle.read(upToCount: limit + 1), data.count <= limit else { return nil }
+        return data
+    }
+
+    /// A scan of a room, made elsewhere: the splat, and the photos it was made from. The photos are only looked at when
+    /// the user said that they are kept, and never leave this Mac. A few of them, small, are then for whoever has no
+    /// way to draw a splat.
+    @discardableResult
+    func addScan(_ urls: [URL], to dimension: UUID) -> Task<Void, Never>? {
+        guard !isLocked, !gate.isLocked else { return nil }
         let pictures = Set(["jpg", "jpeg", "png", "heic"])
-        guard let ply = urls.first(where: { $0.pathExtension.lowercased() == "ply" }) else { return problem = "Choose the .ply file of the scan too." }
-        let photos = urls.filter { pictures.contains($0.pathExtension.lowercased()) }.sorted { $0.lastPathComponent < $1.lastPathComponent }
-        Task { @MainActor [weak self] in
+        guard let ply = urls.first(where: { $0.pathExtension.lowercased() == "ply" }) else {
+            problem = "Choose the .ply file of the scan too."
+            return nil
+        }
+        let photos = contents.splatPhotos == .keepEncrypted
+            ? urls.filter { pictures.contains($0.pathExtension.lowercased()) }.sorted { $0.lastPathComponent < $1.lastPathComponent } : []
+        return Task { @MainActor [weak self, gate] in
             let read = await Task.detached(priority: .userInitiated) { () -> (Data, [Data], [Data])? in
-                guard let size = (try? ply.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size <= YapSpaceAsset.Format.splat.maxBytes,
-                      let data = try? Data(contentsOf: ply), (try? YapSplatCloud(ply: data)) != nil else { return nil }
+                /// Nothing more is read once the lock is on.
+                func photo(_ url: URL) -> Data? { gate.isLocked ? nil : Self.contents(of: url, upTo: YapSpacePicture.maxSource) }
+                guard let data = Self.contents(of: ply, upTo: YapSpaceAsset.Format.splat.maxBytes), (try? YapSplatCloud(ply: data)) != nil
+                else { return nil }
                 let step = max(1, photos.count / 24)
-                let walk = stride(from: 0, to: photos.count, by: step).compactMap { (try? Data(contentsOf: photos[$0])).flatMap(YapSpacePicture.forPin) }
-                let sources = photos.prefix(400).compactMap { (try? Data(contentsOf: $0)).flatMap { YapSpacePicture.displayCopy($0, side: 4_096, maxBytes: 10 * 1_024 * 1_024) } }
+                let walk = stride(from: 0, to: photos.count, by: step).compactMap { photo(photos[$0]).flatMap(YapSpacePicture.forPin) }
+                let sources = photos.prefix(400).compactMap { photo($0).flatMap { YapSpacePicture.displayCopy($0, side: 4_096, maxBytes: 10 * 1_024 * 1_024) } }
                 return (data, walk, sources)
             }.value
-            guard let self else { return }
+            // The lock may have come on meanwhile. Then there is nothing to keep, and nothing to say either.
+            guard let self, !self.isLocked, !self.gate.isLocked else { return }
             guard let (splat, walk, sources) = read else { return self.problem = "That scan can’t be read. Yap takes the binary .ply that splat trainers write." }
             self.attempt { engine in
                 let kept = try engine.keep(splat, .splat), steps = try walk.prefix(24).map { try engine.keep($0, .jpeg) }

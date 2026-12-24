@@ -94,6 +94,9 @@ public final class YapTableSession: ObservableObject, @unchecked Sendable {
     public var playChime: (UInt32) -> Void = { _ in }
     /// Taken back, or of somebody who sits out now: it is not to be kept anywhere.
     public var onGone: ([UUID]) -> Void = { _ in }
+    /// What the devices with these ids are to hear should Ghost Mode come on, or nil once there is no table. Said
+    /// beforehand: by then there is no link left to say it over (`YapMeshEngine.setParting`).
+    public var onParting: (Data?, Set<Data>) -> Void = { _, _ in }
     /// Those who may be linked with for as long as they sit here.
     public var onGuests: ([YapperCard]) -> Void = { _ in }
     /// This Mac was asked to read something, by somebody at this table and with its offer up.
@@ -102,6 +105,9 @@ public final class YapTableSession: ObservableObject, @unchecked Sendable {
     public var onWholeTable: (Bool) -> Void = { _ in }
 
     public private(set) var id: UUID?
+    /// Another one whenever this person sits down, stands up or goes into Ghost Mode. What began in an earlier one, and
+    /// was being read or made small meanwhile, is not for this one.
+    public private(set) var stay = 0
     private let gate: YapSpaceGate
     private let keys: () throws -> YapperMeshKeys
     private let send: (Data, Set<Data>?) -> Void
@@ -115,11 +121,18 @@ public final class YapTableSession: ObservableObject, @unchecked Sendable {
     private var sounds: [UUID: Data] = [:]
     /// Of the whole table, from while everybody wanted that. All of it is gone with the first who no longer does.
     private var tableSounds: [(start: Date, data: Data)] = []
+    /// Nothing that began before this is among them: somebody in it had not said yes, or has taken it back.
+    private var wholeSince = Date.distantPast
     private var heard = YapTableLevels()
     private var clock = YapTableClock()
     private var ownLevels: [(at: Date, level: Double)] = []
     private var waiting: [UUID: CheckedContinuation<String?, Never>] = [:]
     private var lastBeat = Date.distantPast
+    /// Of the letter that was written last. None is dated before another one that came first.
+    private var lastDate = Date.distantPast
+    /// When this person last took back what they said, and at which table. It outlives `clear`: somebody who comes back
+    /// to the same table is not to find it there again. It says nothing about anybody.
+    private var cleared: (table: UUID, before: Date)?
     private var wasWhole = false
     private var hasGaps = false
 
@@ -185,6 +198,7 @@ public final class YapTableSession: ObservableObject, @unchecked Sendable {
         clear()
         me = keys
         self.id = id
+        stay += 1
         (self.title, self.group, self.startedAt) = (title, group, startedAt)
         let date = now()
         seats = ([keys.card] + others.filter { $0.identityKey != keys.card.identityKey }).map {
@@ -247,7 +261,8 @@ public final class YapTableSession: ObservableObject, @unchecked Sendable {
     private func add(_ card: YapperCard, device: Data?) {
         let id = card.yapperID, date = now()
         if let place = seats.firstIndex(where: { $0.id == id }) {
-            seats[place].state = place == 0 ? seats[place].state : .here
+            // Of somebody who was away or out nothing is shown before they have said themselves what still counts.
+            if place != 0, seats[place].state == .left { seats[place].state = .here }
             seats[place].lastHeard = date
             if let device { seats[place].device = device }
         } else { seats.append(YapTableSeat(card: card, state: .here, audio: .off, offersMac: false, lastHeard: date, device: device)) }
@@ -276,6 +291,7 @@ public final class YapTableSession: ObservableObject, @unchecked Sendable {
         // Everything that is set is told, and whoever hears of it may ask for this once more.
         guard id != nil || phase != .idle else { return }
         let wasSeated = isSeated
+        stay += 1
         phase = .idle
         (id, me, knockedAt) = (nil, nil, nil)
         (title, group, startedAt) = ("", "", .distantPast)
@@ -293,7 +309,10 @@ public final class YapTableSession: ObservableObject, @unchecked Sendable {
         waiting.values.forEach { $0.resume(returning: nil) }
         waiting = [:]
         wholeChanged()
-        if wasSeated { onGuests([]) }
+        if wasSeated {
+            onParting(nil, [])
+            onGuests([])
+        }
     }
 
     public func lock() {
@@ -344,6 +363,10 @@ public final class YapTableSession: ObservableObject, @unchecked Sendable {
         self.isOut = isOut
         seats[0].state = isOut ? .out : .here
         if isOut {
+            stay += 1
+            // After everything that was written until now, and before everything that comes.
+            lastDate = date().addingTimeInterval(0.001)
+            cleared = id.map { ($0, lastDate) }
             let mine = seats[0].id
             ownLevels = []
             levels[mine] = nil
@@ -457,7 +480,7 @@ public final class YapTableSession: ObservableObject, @unchecked Sendable {
 
     /// What was heard at the table, whoever it was. Only taken while everybody wants that.
     public func add(tableSound data: Data, start: Date) {
-        guard !gate.isLocked, mayRecordWholeTable, tableSounds.count < Self.maxTurns else { return }
+        guard !gate.isLocked, mayRecordWholeTable, start >= wholeSince, tableSounds.count < Self.maxTurns else { return }
         tableSounds.append((YapSpaces.whole(start), data))
     }
 
@@ -557,7 +580,7 @@ public final class YapTableSession: ObservableObject, @unchecked Sendable {
             Task { @MainActor [weak self] in
                 let text = await readForOthers(sound)
                 // The offer may have been taken back, or the lock may have come on meanwhile.
-                guard let self, self.id == table, self.offersMac, !self.gate.isLocked, let text else { return }
+                guard let self, self.id == table, self.offersMac, !self.isOut, !self.gate.isLocked, let text else { return }
                 self.post(.wasRead(id, String(text.prefix(YapTableTurn.maxText)), to: asker), to: [device])
             }
         case .wasRead(let id, let text, let asker):
@@ -586,10 +609,21 @@ public final class YapTableSession: ObservableObject, @unchecked Sendable {
         }
         let author = letter.card.yapperID
         guard author != myID, let place = seats.firstIndex(where: { $0.id == author }) else { return }
+        // Somebody passes it on late, and its writer has taken it back since.
+        guard letter.at >= seats[place].clearedBefore || !letter.message.isTheirOwn else { return }
         // On to the others, once.
         pass(letter, except: device)
         seats[place].device = letter.device
         seats[place].lastHeard = now()
+        if let cleared = letter.cleared, cleared > seats[place].clearedBefore {
+            // Also when the word that they sit out never came, and they are back already.
+            seats[place].clearedBefore = cleared
+            levels[author] = nil
+            heard.forget(letter.device)
+            // They are in the sound of the whole table too.
+            (tableSounds, wholeSince) = ([], now())
+            drop(author: author)
+        }
         let wasOut = seats[place].state == .out
         switch letter.message {
         case .seated(let seat):
@@ -682,7 +716,7 @@ public final class YapTableSession: ObservableObject, @unchecked Sendable {
         let isWhole = mayRecordWholeTable
         guard isWhole != wasWhole else { return }
         wasWhole = isWhole
-        if !isWhole { tableSounds = [] }
+        if isWhole { wholeSince = now() } else { tableSounds = [] }
         onWholeTable(isWhole)
     }
 
@@ -697,10 +731,32 @@ public final class YapTableSession: ObservableObject, @unchecked Sendable {
     }
 
     private func post(_ message: YapTableMessage, to devices: Set<Data>? = nil) {
-        guard !gate.isLocked, let me, let id, let letter = try? YapTableLetter(message, table: id, at: now(), keys: me) else { return }
+        guard !gate.isLocked, let me, let id else { return }
+        lastDate = date()
+        guard let letter = try? YapTableLetter(message, table: id, at: lastDate, cleared: clearedBefore, keys: me) else { return }
         seen[letter.id] = now()
         let to = devices ?? members()
+        if devices == nil { leaveParting(id, me, to) }
         if !to.isEmpty { send(letter.data, to) }
+    }
+
+    private var clearedBefore: Date? { cleared.flatMap { $0.table == id ? $0.before : nil } }
+
+    /// The time, but not before that of the last letter.
+    private func date() -> Date {
+        let now = YapSpaces.whole(now())
+        guard lastDate > now else { return now }
+        // Somebody set the clock back. The others take a letter from a little ahead, and refuse one from further.
+        if lastDate.timeIntervalSince(now) < 300 { return lastDate }
+        cleared = cleared.map { ($0.table, min($0.before, now)) }
+        return now
+    }
+
+    /// Written anew with everything that is said, so that it always comes after all of it.
+    private func leaveParting(_ table: UUID, _ me: YapperMeshKeys, _ devices: Set<Data>) {
+        let date = lastDate.addingTimeInterval(0.001)
+        let letter = try? YapTableLetter(.here(audio: .off, offersMac: false, isOut: true), table: table, at: date, cleared: date, keys: me)
+        onParting(letter?.data, devices)
     }
 
     private func pass(_ letter: YapTableLetter, except device: Data) {

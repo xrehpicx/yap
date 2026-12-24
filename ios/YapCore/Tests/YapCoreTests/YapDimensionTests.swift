@@ -7,6 +7,8 @@ import XCTest
 final class YapDimensionTests: XCTestCase {
     private let place = YapSpaceTransform(position: [0, 1.4, -1.9])
     private let clock = YapMeshBench.Clock()
+    /// With a hyphen, which Base64 never has: three letters turn up in a sealed parcel by chance.
+    private static let ada = "Ada-Lovelace-Canary", ben = "Ben-Franklin-Canary"
 
     /// Ada's Mac hosts. Ben is in the group, Cat is a stranger, and Dan is in the group and does not know Ben.
     private struct Room {
@@ -16,7 +18,7 @@ final class YapDimensionTests: XCTestCase {
     }
 
     private func room() throws -> Room {
-        let ada = try YapMeshBench.Person("Ada"), ben = try YapMeshBench.Person("Ben"), cat = try YapMeshBench.Person("Cat"), dan = try YapMeshBench.Person("Dan")
+        let ada = try YapMeshBench.Person(Self.ada), ben = try YapMeshBench.Person(Self.ben), cat = try YapMeshBench.Person("Cat"), dan = try YapMeshBench.Person("Dan")
         let mac = try YapSpaceBench(ada, knows: [ben, dan], clock: clock)
         let space = try mac.engine.addSpace(name: "Living Room")
         let group = try mac.engine.addDimension("Movie Night", access: .group, members: [ben.card, dan.card], in: space.id)
@@ -42,7 +44,7 @@ final class YapDimensionTests: XCTestCase {
         XCTAssertEqual(try room.cat.engine.contents().rooms.map(\.dimensions), [[]])
         XCTAssertSpaceFailure(.notHere, try room.cat.engine.pins(in: room.group.id))
         let shown = try room.mac.engine.catalog().data
-        for word in ["Movie Night", "hunter2", "Wi-Fi", "Ada", "Ben", room.ben.person.card.yapperID, room.mac.person.card.identityKey.base64EncodedString()] {
+        for word in ["Movie Night", "hunter2", "Wi-Fi", Self.ada, Self.ben, room.ben.person.card.yapperID, room.mac.person.card.identityKey.base64EncodedString()] {
             XCTAssertNil(shown.range(of: Data(word.utf8)), word)
         }
     }
@@ -61,6 +63,22 @@ final class YapDimensionTests: XCTestCase {
         let state = try YapDimensionState(name: "Theirs", access: .personal, members: [], space: room.space.id, people: .init(keys: room.ben.keys, contacts: []), now: clock.now)
         try room.mac.engine.take(YapSpaceCatalog(spaces: room.ben.engine.catalog().spaces, parcels: [state.parcel()], beats: []))
         XCTAssertFalse(try room.mac.engine.contents().rooms[0].dimensions.contains { $0.name == "Theirs" })
+    }
+
+    /// A file that is lost here is asked of visitors, and that alone says that there is something.
+    func testVisitorsAreNotAskedForWhatIsNotTheirs() throws {
+        let mac = try YapSpaceBench(.init("Ada"), clock: clock)
+        let shared = try mac.engine.addSpace(name: "Shared"), own = try mac.engine.addSpace(name: "Own")
+        var hashes: [String: String] = [:]
+        for (name, space, access, side) in [("open", shared, YapDimensionAccess.public, 90), ("diary", shared, .personal, 91), ("closed", own, .public, 92)] {
+            let dimension = try mac.engine.addDimension(name, access: access, in: space.id), photo = try mac.engine.keep(YapSpaceBench.picture(side), .jpeg)
+            try mac.engine.addPin(.image(photo), surface: .wall, place: place, in: dimension.id)
+            hashes[name] = photo.hash
+        }
+        try mac.engine.setShared(own.id, false)
+        for name in try mac.files.names() where name != YapSpaceEngine.indexName { try mac.files.remove(name) }
+        XCTAssertEqual(try mac.engine.missing(onlyShared: true).map(\.asset.hash), [hashes["open"]])
+        XCTAssertEqual(Set(try mac.engine.missing().map(\.asset.hash)), Set([hashes["open"], hashes["closed"]].compactMap { $0 }), "a personal one is asked of nobody")
     }
 
     func testWhatIsPublicIsForAnybody() throws {
@@ -90,7 +108,7 @@ final class YapDimensionTests: XCTestCase {
         try room.dan.visit(room.mac)
         XCTAssertEqual(try titles(room.mac, room.group), ["Tonight", "Wi-Fi"])
         XCTAssertEqual(try titles(room.dan, room.group), ["Tonight", "Wi-Fi"], "passed on by the host, from somebody Dan does not know")
-        XCTAssertEqual(try room.dan.engine.author(of: gone, in: room.group.id)?.name, "Ben")
+        XCTAssertEqual(try room.dan.engine.author(of: gone, in: room.group.id)?.name, Self.ben)
         XCTAssertEqual(try room.dan.engine.data(of: song), YapSpaceBench.picture(300))
         // Ben goes home.
         room.ben.engine.setHere(room.space.id, false)

@@ -283,34 +283,43 @@ open class YapTableDesk: ObservableObject, @unchecked Sendable {
 
     private func take(_ piece: YapTableEar.Piece) {
         reading += 1
+        let stay = session.stay
         after(Self.levelWait) { [weak self] in
             Task { @MainActor [weak self] in
-                await self?.read(piece)
+                await self?.read(piece, in: stay)
                 self?.reading -= 1
             }
         }
     }
 
-    private func read(_ piece: YapTableEar.Piece) async {
+    /// Whether this person still sits at the table at which something began, and has not been out since. Asked after
+    /// everything that takes a moment.
+    private func isStill(_ stay: Int) -> Bool { !gate.isLocked && session.isSeated && !session.isOut && session.stay == stay }
+
+    private func read(_ piece: YapTableEar.Piece, in stay: Int) async {
+        guard isStill(stay) else { return }
         let voice = await recognize(piece.samples)
-        guard !gate.isLocked else { return }
+        guard isStill(stay) else { return }
         let isMine = session.isMine(voice: voice, from: piece.start, to: piece.end)
         if session.mayRecordWholeTable, let sound = YapMeshVoiceCodec.encode(piece.samples) { session.add(tableSound: sound, start: piece.start) }
         // What somebody else said is not even read.
         guard isMine else { return }
         var text: String?
         if session.reader != nil, let sound = YapMeshVoiceCodec.encode(piece.samples) { text = await session.readElsewhere(sound) }
+        guard isStill(stay) else { return }
         if text == nil { text = await read(piece.samples) }
-        guard let text else { return }
+        guard let text, isStill(stay) else { return }
         let turn = session.add(.init(text: text, start: piece.start, end: piece.end, voice: voice), sound: { YapMeshVoiceCodec.encode(piece.samples) })
         if turn != nil { learn() }
     }
 
     /// The photo stays with whoever took it. What goes round is a small copy.
     public func add(photo data: Data, takenAt: Date = Date()) {
+        let stay = session.stay
+        guard isStill(stay) else { return }
         Task { @MainActor [weak self] in
             let copy = await Task.detached(priority: .userInitiated) { YapSpacePicture.displayCopy(data) }.value
-            guard let self, let copy else { return }
+            guard let self, let copy, self.isStill(stay) else { return }
             do { try self.session.add(photo: copy, takenAt: takenAt) } catch { self.problem = YapSpaceWords.problem(error) }
         }
     }

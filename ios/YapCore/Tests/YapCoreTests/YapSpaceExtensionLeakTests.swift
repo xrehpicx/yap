@@ -97,6 +97,25 @@ final class YapSpaceExtensionLeakTests: XCTestCase {
         for file in try appFiles() where !file.hasSuffix("YapSpaceScene.swift") { XCTAssertFalse(try text(file).contains("GaussianSplat"), file) }
     }
 
+    /// What it says is in its pitch, so the speed that somebody listens to voice notes at is not for it.
+    func testTheChimeIsPlayedAsItIs() throws {
+        let player = try text("ios/Yap/Services/YapChatVoiceService.swift")
+        XCTAssertTrue(player.contains("duration: 1.6, isChime: true, file:"))
+        XCTAssertTrue(player.contains("player.enableRate = !isChime"))
+        XCTAssertTrue(player.contains("player.rate = isChime ? 1 : rate"))
+        XCTAssertEqual(player.components(separatedBy: ".rate = ").count - 1, 2)
+        XCTAssertTrue(player.contains("if isPlaying, !isChime { player?.rate = rate }"))
+    }
+
+    /// Whoever owns the players is asked right before anything on a wall begins.
+    func testNoVideoBeginsWithoutAsking() throws {
+        let scene = try text("ios/Yap/Views/YapSpaceScene.swift")
+        XCTAssertEqual(scene.components(separatedBy: ".play()").count, scene.components(separatedBy: "willPlay(player) { player.play() }").count)
+        let model = try text("ios/Yap/Services/YapSpacesModel.swift")
+        XCTAssertTrue(model.contains("func willPlay(_ player: AVPlayer) -> Bool {\n        guard !isLocked else {"))
+        XCTAssertTrue(model.contains("private var isLocked: Bool { app.yapperLock.isLocked || YapMeetingPlaybackGate.shared.isLocked }"))
+    }
+
     /// The camera, the host and the microphone each ask for the lock themselves.
     func testThePlacesThatOpenSomethingAskForTheLock() throws {
         let camera = try text("ios/Yap/Views/YapSpaceCameraView.swift")

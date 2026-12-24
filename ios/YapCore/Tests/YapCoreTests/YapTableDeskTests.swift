@@ -103,6 +103,52 @@ final class YapTableDeskTests: XCTestCase {
         XCTAssertTrue(rig.microphone.isOpen)
     }
 
+    /// Still being read when Ghost Mode came on, and it is off again by the time that this is done.
+    func testWhatWasBeingReadIsNotKeptAfterwards() async throws {
+        let ways: [(String, (Rig) -> Void)] = [
+            ("a ghost for a moment", { $0.desk.setGhost(true); $0.desk.setGhost(false) }), ("still a ghost", { $0.desk.setGhost(true) }),
+            ("another table", { $0.table[0].leave(); try? $0.table[0].start(title: "Another", group: "", inviting: []) }),
+        ]
+        for (name, meanwhile) in ways {
+            let rig = try rig()
+            var waiting: CheckedContinuation<Void, Never>?
+            rig.desk.recognize = { _ in .mine }
+            rig.desk.read = { _ in await withCheckedContinuation { waiting = $0 }; return "before" }
+            rig.microphone.samples = [Float](repeating: 0.1, count: 16_000 * 10)
+            rig.hear(1, 0.02)
+            rig.hear(2, 0.6)
+            rig.hear(1, 0.02)
+            await eventually("it is being read") { waiting != nil }
+            rig.desk.add(photo: YapSpaceBench.picture(1_500))
+            meanwhile(rig)
+            waiting?.resume()
+            try await Task.sleep(nanoseconds: 300_000_000)
+            XCTAssertTrue(rig.table[0].turns.isEmpty && rig.table[1].turns.isEmpty, name)
+            XCTAssertTrue(rig.table[0].photos.isEmpty && rig.table[1].photos.isEmpty, name)
+            XCTAssertNil(rig.desk.problem, name)
+        }
+    }
+
+    /// Chosen for a Mac that then does not answer: this device does not read it either.
+    func testNothingIsReadHereOnceTheMacWasAskedAndTheTableIsGone() async throws {
+        let rig = try rig()
+        var reads = 0
+        rig.desk.recognize = { _ in .mine }
+        rig.desk.read = { _ in reads += 1; return "before" }
+        var isAsked = false
+        rig.table[1].readForOthers = { _ in isAsked = true; try? await Task.sleep(nanoseconds: 200_000_000); return nil }
+        rig.table[1].setOffersMac(true)
+        rig.table[0].setReader(rig.table.seats[1].id)
+        rig.microphone.samples = [Float](repeating: 0.1, count: 16_000 * 10)
+        rig.hear(1, 0.02)
+        rig.hear(2, 0.6)
+        rig.hear(1, 0.02)
+        await eventually("the Mac is asked") { isAsked }
+        rig.desk.leave()
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(reads, 0)
+    }
+
     func testTheLockShutsTheMicrophone() throws {
         let rig = try rig()
         rig.table.seats[0].isSavedLocked.isOn = true

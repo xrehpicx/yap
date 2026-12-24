@@ -42,8 +42,8 @@ final class MeshDesk: YapMeshChats, @unchecked Sendable {
     let lock: Lock
     /// The lock went on or off, in the same turn.
     var onLockChanged: (Bool) -> Void = { _ in }
-    /// Ghost Mode is about to go on or off. For whoever has a last word to send while there is a link.
-    var willTurnGhost: (Bool) -> Void = { _ in }
+    /// Ghost Mode is about to go on: before the links go, and before anybody is told.
+    var willTurnGhost: () -> Void = {}
     private let defaults: UserDefaults
     private let tab: YapMeshTab
     private let mute: Mute
@@ -158,7 +158,8 @@ final class MeshDesk: YapMeshChats, @unchecked Sendable {
 
     func setGhost(_ state: GhostState) {
         let isOn = state.isOn(at: Date())
-        if isGhostMode.isOn != isOn { willTurnGhost(isOn) }
+        // Off is for `refresh` to say: this person may be a ghost in My Yapper ID as well.
+        if isOn, !isGhostMode.isOn { willTurnGhost() }
         isGhostMode.set(isOn)
         refresh()
     }

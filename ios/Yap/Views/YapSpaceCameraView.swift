@@ -119,6 +119,7 @@ final class YapSpaceCamera: NSObject, ObservableObject, @preconcurrency ARSessio
         anchor.addChild(scene.root)
         scene.data = { [weak spaces] in spaces?.data(of: $0) }
         scene.makePlayer = { [weak spaces] in spaces?.players.make($0, loops: $1) }
+        scene.willPlay = { [weak spaces] in spaces?.players.willPlay($0) == true }
         view.session.delegate = self
         view.session.run(configuration, options: [.resetTracking, .removeExistingAnchors])
         isRunning = true

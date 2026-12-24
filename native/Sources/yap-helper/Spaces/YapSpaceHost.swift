@@ -192,7 +192,7 @@ public final class YapSpaceHost: @unchecked Sendable {
             switch word {
             case .ask:
                 if !data.isEmpty { try engine.take(YapSpaceCatalog(data: data)) }
-                let wants = data.isEmpty ? [] : try engine.missing().map(\.ticket)
+                let wants = data.isEmpty ? [] : try engine.missing(onlyShared: true).map(\.ticket)
                 try await line.send(.answer, YapSpaces.encode(YapSpaceAnswer(catalog: engine.catalog().data, wants: Array(wants.prefix(200)))))
             case .file:
                 let file = String(data: data, encoding: .ascii).flatMap { try? engine.file(for: $0) }

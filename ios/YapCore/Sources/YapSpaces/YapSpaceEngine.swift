@@ -679,13 +679,20 @@ public final class YapSpaceEngine: @unchecked Sendable {
         }
     }
 
-    /// The tickets of the files that are still missing, the smallest first.
-    public func missing(upTo bytes: Int = .max) throws -> [(ticket: String, asset: YapSpaceAsset, space: String)] {
+    /// The tickets of the files that are still missing, the smallest first. Never one of a personal Dimension: nobody
+    /// else has it, and asking for it would say that it is there.
+    ///
+    /// - Parameter onlyShared: for a list that visitors get. A Space that this device keeps to itself is not in it.
+    public func missing(upTo bytes: Int = .max, onlyShared: Bool = false) throws -> [(ticket: String, asset: YapSpaceAsset, space: String)] {
         try perform { session in
             let have = Set(try files.names())
+            let shared = Set(session.index.spaces.filter(\.isShared).compactMap { try? $0.record.read().id })
             var wanted: [(ticket: String, asset: YapSpaceAsset, space: String)] = []
-            for space in session.spaces.values { if let map = space.map { wanted.append((Self.ticket(map, nil), map, space.id)) } }
-            for state in session.dimensions.values {
+            for space in session.spaces.values where !onlyShared || shared.contains(space.id) {
+                if let map = space.map { wanted.append((Self.ticket(map, nil), map, space.id)) }
+            }
+            for state in session.dimensions.values
+            where state.dimension.access != .personal && (!onlyShared || shared.contains(state.dimension.space)) {
                 for asset in state.assets() { wanted.append((Self.ticket(asset, state.key), asset, state.dimension.space)) }
             }
             var seen: Set<String> = []

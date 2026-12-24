@@ -31,8 +31,8 @@ final class YapChatsModel: YapMeshChats, @unchecked Sendable {
     /// "Not Now" on the card that asks for it: it is one row from then on.
     @Published private(set) var hasAnsweredNearby: Bool
     @Published private(set) var isGhost = false
-    /// Ghost Mode is about to go on or off. For whoever has a last word to send while there is a link.
-    var willTurnGhost: (Bool) -> Void = { _ in }
+    /// Ghost Mode is about to go on: before the links go, and before anybody is told.
+    var willTurnGhost: () -> Void = {}
     /// Something from another tab, waiting for whom it is to go to.
     @Published var sharing: YapChatDraft?
 
@@ -99,8 +99,10 @@ final class YapChatsModel: YapMeshChats, @unchecked Sendable {
         // Before anything is started, and in the same turn as it changes.
         app.ghost.$state.sink { [weak self] state in
             guard let self else { return }
-            if self.ghostMode.isOn != state.isOn(at: Date()) { self.willTurnGhost(state.isOn(at: Date())) }
-            self.ghostMode.isOn = state.isOn(at: Date())
+            let isOn = state.isOn(at: Date())
+            // Off is for `refresh` to say: this person may be a ghost in My Yapper ID as well.
+            if isOn, !self.ghostMode.isOn { self.willTurnGhost() }
+            self.ghostMode.isOn = isOn
             self.refresh()
         }.store(in: &observations)
         // The contacts, and who may see this iPhone. Published before it is set, so a turn later.

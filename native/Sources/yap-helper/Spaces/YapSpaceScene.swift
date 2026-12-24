@@ -36,6 +36,9 @@ final class YapSpaceScene {
     var data: (YapSpaceAsset) -> Data? = { _ in nil }
     /// Whoever shows the scene makes the players, and knows what else is being heard.
     var makePlayer: (URL, _ loops: Bool) -> AVPlayer? = { _, _ in nil }
+    /// Asked right before somebody starts a video. False when it may not be heard, or not yet: whoever says so starts
+    /// it then.
+    var willPlay: (AVPlayer) -> Bool = { _ in false }
 
     private struct Shown {
         var pin: YapSpacePin
@@ -125,7 +128,7 @@ final class YapSpaceScene {
                 mesh: .generatePlane(width: size.x, height: size.y, cornerRadius: 0.02), materials: [VideoMaterial(avPlayer: player)])
             holder.addChild(screen)
             player.isMuted = loops
-            if loops { player.play() }
+            if loops, willPlay(player) { player.play() }
             one.player = player
         case .model(let asset):
             guard let url = file(asset) else {
@@ -221,9 +224,11 @@ final class YapSpaceScene {
 
     func toggleVideo(_ id: UUID) {
         guard let player = shown[id]?.player else { return }
-        if player.timeControlStatus == .playing { return player.pause() }
+        guard player.timeControlStatus == .paused else { return player.pause() }
+        // One voice in the room at a time. The silent loops go on.
+        if !player.isMuted { for other in shown.values where other.player !== player && other.player?.isMuted == false { other.player?.pause() } }
         if let item = player.currentItem, item.duration.isNumeric, item.currentTime() >= item.duration { player.seek(to: .zero) }
-        player.play()
+        if willPlay(player) { player.play() }
     }
 
     func entity(_ id: UUID) -> Entity? { shown[id]?.entity }

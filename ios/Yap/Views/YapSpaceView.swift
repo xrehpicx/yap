@@ -72,6 +72,7 @@ struct YapSpaceView: View {
         guard !isLocked, let room else { return }
         stage.scene.data = { [weak spaces] in spaces?.data(of: $0) }
         stage.scene.makePlayer = { [weak spaces] in spaces?.players.make($0, loops: $1) }
+        stage.scene.willPlay = { [weak spaces] in spaces?.players.willPlay($0) == true }
         stage.onTap = { pin in
             stage.scene.select(pin)
             if let pin { sheet = .pin(pin) }

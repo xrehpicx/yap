@@ -72,6 +72,8 @@ public struct YapTableSeat: Equatable, Identifiable, Sendable, YapperSecret {
     public internal(set) var offersMac: Bool
     var lastHeard: Date
     var device: Data?
+    /// By their clock: whatever they wrote before this they have taken back, and it never counts again.
+    var clearedBefore = Date.distantPast
     public var id: String { card.yapperID }
     public var name: String { card.name }
 }
@@ -230,6 +232,15 @@ enum YapTableMessage: Codable, Equatable, Sendable {
         default: return false
         }
     }
+
+    /// Of no use any more once whoever wrote it has taken everything back since. Who sits there, and that it is
+    /// over, is so all the same.
+    var isTheirOwn: Bool {
+        switch self {
+        case .seated, .end: return false
+        default: return true
+        }
+    }
 }
 
 /// A message with who wrote it. Passed on by whoever sits at the table to those who may not have it yet, so that
@@ -239,6 +250,7 @@ struct YapTableLetter: Equatable, Sendable {
         let id: UUID
         let table: UUID
         let at: Date
+        let cleared: Date?
         let card: YapperCard
         let certificate: Data
         let signature: Data
@@ -248,23 +260,25 @@ struct YapTableLetter: Equatable, Sendable {
     let id: UUID
     let table: UUID
     let at: Date
+    /// Whatever its writer said here before this is taken back. In every letter from then on, so that it does not
+    /// matter which of them arrives.
+    let cleared: Date?
     let card: YapperCard
     let device: Data
     let message: YapTableMessage
     let data: Data
 
-    private static func signed(_ id: UUID, _ table: UUID, _ at: Date, _ body: Data) -> Data {
-        withUnsafeBytes(of: YapSpaces.milliseconds(at).bigEndian) {
-            YapSpaces.label("table") + YapSpaces.bytes(id) + YapSpaces.bytes(table) + Data($0) + body
-        }
+    private static func signed(_ id: UUID, _ table: UUID, _ at: Date, _ cleared: Date?, _ body: Data) -> Data {
+        func time(_ date: Date?) -> Data { withUnsafeBytes(of: (date.map(YapSpaces.milliseconds) ?? 0).bigEndian) { Data($0) } }
+        return YapSpaces.label("table") + YapSpaces.bytes(id) + YapSpaces.bytes(table) + time(at) + time(cleared) + body
     }
 
-    init(_ message: YapTableMessage, table: UUID, at date: Date, keys: YapperMeshKeys) throws {
-        let id = UUID(), at = YapSpaces.whole(date), body = try YapSpaces.encode(message)
+    init(_ message: YapTableMessage, table: UUID, at date: Date, cleared: Date? = nil, keys: YapperMeshKeys) throws {
+        let id = UUID(), at = YapSpaces.whole(date), cleared = cleared.map(YapSpaces.whole), body = try YapSpaces.encode(message)
         let header = try YapSpaces.encode(Header(
-            id: id, table: table, at: at, card: keys.card, certificate: keys.certificate.data,
-            signature: keys.sign(Self.signed(id, table, at, body), for: "mesh-table")))
-        (self.id, self.table, self.at, card, device, self.message) = (id, table, at, keys.card, keys.deviceID, message)
+            id: id, table: table, at: at, cleared: cleared, card: keys.card, certificate: keys.certificate.data,
+            signature: keys.sign(Self.signed(id, table, at, cleared, body), for: "mesh-table")))
+        (self.id, self.table, self.at, self.cleared, card, device, self.message) = (id, table, at, cleared, keys.card, keys.deviceID, message)
         data = withUnsafeBytes(of: UInt32(header.count).bigEndian) { Data($0) } + header + body
         guard data.count <= YapMeshAsideLimit.bytes else { throw YapSpaces.Failure.tooLarge }
     }
@@ -276,12 +290,12 @@ struct YapTableLetter: Equatable, Sendable {
         let count = data.prefix(4).reduce(0) { $0 << 8 | Int($1) }
         guard count > 0, count <= 4_096, data.count > 4 + count else { throw YapSpaces.Failure.malformed }
         let header = try YapSpaces.decode(Header.self, Data(data.dropFirst(4).prefix(count))), body = Data(data.dropFirst(4 + count))
-        guard abs(now.timeIntervalSince(header.at)) < 600, let certificate = try? YapperDeviceCert(data: header.certificate),
+        guard abs(now.timeIntervalSince(header.at)) < 600, header.cleared.map({ $0 <= header.at }) ?? true, let certificate = try? YapperDeviceCert(data: header.certificate),
               (try? certificate.verify(identityKey: header.card.identityKey, now: now)) != nil,
               YapperMeshKeys.isSigned(
-                Self.signed(header.id, header.table, header.at, body), header.signature, by: certificate.signPublicKey, for: "mesh-table")
+                Self.signed(header.id, header.table, header.at, header.cleared, body), header.signature, by: certificate.signPublicKey, for: "mesh-table")
         else { throw YapSpaces.Failure.notAuthentic }
-        (id, table, at, card, device) = (header.id, header.table, header.at, header.card, certificate.deviceID)
+        (id, table, at, cleared, card, device) = (header.id, header.table, header.at, header.cleared, header.card, certificate.deviceID)
         message = try YapSpaces.decode(YapTableMessage.self, body)
         self.data = data
     }

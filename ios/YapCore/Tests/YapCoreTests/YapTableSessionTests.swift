@@ -314,6 +314,81 @@ final class YapTableSessionTests: XCTestCase {
         XCTAssertTrue(record.hasGaps)
     }
 
+    /// Off and on again before anybody has missed him, and nobody ever got the word.
+    func testWhatWasTakenBackUnheardStaysGone() throws {
+        let table = try YapTableBench("Ada", "Ben", "Cat"), sound = Data([0xFF, 0xF1, 1])
+        try table.sit()
+        for index in 0..<3 { table[index].setAudio(.wholeTable) }
+        let said = try XCTUnwrap(table.say("before", by: 1, sound: sound)[1])
+        try table[1].add(photo: XCTUnwrap(YapSpacePicture.displayCopy(YapSpaceBench.picture())), takenAt: table.clock.now)
+        let began = table.clock.now
+        table[0].add(tableSound: sound, start: began)
+        XCTAssertEqual(table[0].files.sounds.count, 2)
+        XCTAssertEqual(table[0].photos.count, 1)
+        let old = try YapTableLetter(.turn(said), table: XCTUnwrap(table[0].id), at: table.clock.now, keys: table.seats[1].keys)
+        table.setLinked(1, false)
+        table[1].setOut(true)
+        table.pass(2)
+        XCTAssertEqual(table.texts(0), ["Ben: before"], "nobody knows yet")
+        table[1].setOut(false)
+        table.setLinked(1, true)
+        for index in [0, 2] {
+            XCTAssertEqual(table[index].present.count, 3)
+            XCTAssertEqual(table.texts(index), [], "\(index)")
+            XCTAssertTrue(table[index].photos.isEmpty && table[index].files.sounds.isEmpty, "\(index)")
+            XCTAssertTrue(table.seats[index].gone.contains(said.id))
+        }
+        // What was still on its way does not bring it back.
+        table[0].receive(old.data, from: table.seats[2].keys.deviceID)
+        XCTAssertTrue(table[0].mayRecordWholeTable)
+        table[0].add(tableSound: sound, start: began)
+        table.pass(YapTableSession.patience + 6)
+        XCTAssertEqual(table.texts(0), [])
+        XCTAssertTrue(table[0].files.sounds.isEmpty)
+        table.say("after", by: 1)
+        for index in 0..<3 { XCTAssertEqual(table.texts(index), ["Ben: after"], "\(index)") }
+    }
+
+    func testAGhostWhoSitsDownAnewDoesNotFindTheirWordsThere() throws {
+        let table = try YapTableBench("Ada", "Ben")
+        try table.sit()
+        table.say("before", by: 1)
+        table.setLinked(1, false)
+        table[1].setOut(true)
+        table[1].leave()
+        table.pass(YapTableSession.patience + 2)
+        table.setLinked(1, true)
+        table[0].invite([table.seats[1].person.card])
+        try table[1].knock(XCTUnwrap(table[1].invitations.first))
+        table[1].heard(YapTableChime.synthesize(token: try XCTUnwrap(table.seats[0].chimes.last), sampleRate: 16_000))
+        table.pass(5)
+        XCTAssertEqual(table[0].present.count, 2)
+        XCTAssertEqual(table.texts(0), [])
+        // Taken back a second time without having said anything since.
+        table[1].setOut(true)
+        table[1].setOut(false)
+        table.say("after", by: 1)
+        XCTAssertEqual(table.texts(0), ["Ben: after"])
+    }
+
+    /// Written beforehand by everybody, and always later than whatever they said last.
+    func testTheLastWordIsReadyBeforeItIsNeeded() throws {
+        let table = try YapTableBench("Ada", "Ben")
+        var ready: (data: Data?, to: Set<Data>) = (nil, [])
+        table[1].onParting = { ready = ($0, $1) }
+        try table.sit()
+        table.say("before", by: 1)
+        XCTAssertEqual(ready.to, [table.seats[0].keys.deviceID])
+        let word = try XCTUnwrap(ready.data)
+        // Ben's device is gone, and this is all that came of it.
+        table.setLinked(1, false)
+        table[0].receive(word, from: table.seats[1].keys.deviceID)
+        XCTAssertEqual(table.texts(0), [])
+        XCTAssertEqual(table[0].absent, 1)
+        table[1].leave()
+        XCTAssertNil(ready.data)
+    }
+
     func testSomebodyWhoOnlyLostTheNetworkIsBackWithWhatTheySaid() throws {
         let table = try YapTableBench("Ada", "Ben")
         try table.sit()
@@ -456,7 +531,7 @@ final class YapTableSessionTests: XCTestCase {
     func testTheEndIsForEverybodyAndTheRecordIsWhatWasShown() throws {
         let table = try YapTableBench("Ada", "Ben")
         try table.sit()
-        table.say("bye", by: 0)
+        table.say("so long, and thanks", by: 0)
         table[0].end()
         XCTAssertTrue(table[1].wasEnded)
         let record = try XCTUnwrap(table[1].record())
@@ -466,7 +541,7 @@ final class YapTableSessionTests: XCTestCase {
         let bench = try YapSpaceBench(table.seats[1].person)
         try bench.engine.keep(record)
         XCTAssertEqual(try bench.again().contents().tables, [record])
-        XCTAssertNil(bench.files.bytes.range(of: Data("bye".utf8)))
+        XCTAssertNil(bench.files.bytes.range(of: Data("so long, and thanks".utf8)))
         table[1].clear()
         XCTAssertNil(table[1].record())
     }
@@ -504,6 +579,110 @@ final class YapTableLinkTests: XCTestCase {
         a.engine.tell(Data([9]), topic: 1)
         try await Task.sleep(nanoseconds: 100_000_000)
         XCTAssertEqual(heard.all.count, count)
+    }
+
+    /// Two people at a table over real engines, held to Ghost Mode as the app holds them to it: it is saved first, and
+    /// then said. Nobody's `tick` runs here, so nobody is taken for away because they were not heard from.
+    @MainActor
+    func testAGhostTakesTheirWordsAlongOverARealLink() async throws {
+        for noticesFirst in [false, true] {
+            let people = [try YapMeshBench.Person("Ada"), try YapMeshBench.Person("Ben")], room = YapMeshLoopbackRoom()
+            let yaps = try [0, 1].map { try YapMeshBench.Yap(self, people[$0], [people[1 - $0]], YapMeshLoopbackTransport(room: room)) }
+            let gate = YapSpaceGate { false }
+            gate.say(false)
+            var chimes: [UInt32] = []
+            let sessions = yaps.map { yap in
+                let session = YapTableSession(gate: gate, keys: { yap.keys }, send: { yap.engine.tell($0, topic: 1, to: $1) })
+                session.onParting = { yap.engine.setParting($0, topic: 1, to: $1) }
+                yap.engine.observeAsides { aside in DispatchQueue.main.async { session.receive(aside.data, from: aside.from.device) } }
+                yap.engine.unlock()
+                return session
+            }
+            sessions[0].playChime = { chimes.append($0) }
+            func look() { for (yap, session) in zip(yaps, sessions) { session.setNear(yap.status.near.map { .init(identity: $0.identity, device: $0.device) }) } }
+            await eventually("linked") { look(); return yaps.allSatisfy { $0.status.near.count == 1 } }
+            look()
+            try sessions[0].start(title: "Dinner", group: "", inviting: [people[1].card])
+            await eventually("asked") { !sessions[1].invitations.isEmpty }
+            try sessions[1].knock(XCTUnwrap(sessions[1].invitations.first))
+            await eventually("chimed") { !chimes.isEmpty }
+            sessions[1].heard(YapTableChime.synthesize(token: chimes[0], sampleRate: 16_000))
+            await eventually("sits") { sessions[1].isSeated }
+            let now = Date()
+            XCTAssertNotNil(sessions[1].add(.init(text: "before", start: now - 2, end: now, voice: .mine)))
+            await eventually("heard") { sessions[0].turns.map(\.text) == ["before"] }
+
+            let ben = yaps[1]
+            ben.conditions.set { $0.isGhostModeOn = true }
+            // Something else has the engine look, before the app has said a word.
+            if noticesFirst {
+                ben.engine.tell(Data([1]), topic: 9)
+                XCTAssertFalse(ben.engine.holdings.isRunning)
+            }
+            sessions[1].setOut(true)
+            ben.engine.refresh()
+            XCTAssertFalse(ben.engine.holdings.isRunning)
+            await eventually("taken back, \(noticesFirst)", within: 10) { sessions[0].turns.isEmpty && sessions[0].absent == 1 }
+            XCTAssertTrue(sessions[0].isSeated)
+            await eventually("nothing is left of the link", within: 5) { ben.engine.holdings.links == 0 }
+
+            ben.conditions.set { $0.isGhostModeOn = false }
+            sessions[1].setOut(false)
+            ben.engine.refresh()
+            await eventually("back", within: 60) { look(); return sessions[0].present.count == 2 }
+            XCTAssertTrue(sessions[0].turns.isEmpty, "and what was said before is not")
+            let later = Date()
+            XCTAssertNotNil(sessions[1].add(.init(text: "after", start: later, end: later, voice: .mine)))
+            await eventually("goes on") { sessions[0].turns.map(\.text) == ["after"] }
+        }
+    }
+
+    /// Only a ghost takes something back. Not somebody who turns Nearby off, nor Privacy Lock.
+    func testTheLastWordIsOnlyForGhostMode() async throws {
+        let ways: [(String, Bool, (YapMeshBench.Yap) -> Void)] = [
+            ("Ghost Mode", true, { $0.conditions.set { $0.isGhostModeOn = true }; $0.engine.refresh() }),
+            ("Ghost in My Yapper ID", true, { $0.conditions.set { $0.visibility = YapperVisibility(.ghost) }; $0.engine.refresh() }),
+            ("Nearby", false, { $0.conditions.set { $0.isNearbyOn = false }; $0.engine.refresh() }),
+            ("nobody can tell", false, { $0.conditions.set { $0.isGhostModeOn = nil }; $0.engine.refresh() }),
+            ("Privacy Lock", false, { $0.engine.lock() }),
+        ]
+        for (name, isSaid, turn) in ways {
+            let ada = try YapMeshBench.Person("Ada"), ben = try YapMeshBench.Person("Ben"), room = YapMeshLoopbackRoom(), heard = Box()
+            let a = try YapMeshBench.Yap(self, ada, [ben], YapMeshLoopbackTransport(room: room))
+            let b = try YapMeshBench.Yap(self, ben, [ada], YapMeshLoopbackTransport(room: room))
+            a.engine.observeAsides { heard.add($0) }
+            a.engine.unlock()
+            b.engine.unlock()
+            await eventually("linked before \(name)") { a.status.near.count == 1 && b.status.near.count == 1 }
+            b.engine.setParting(Data([5]), topic: 1, to: [a.keys.deviceID])
+            turn(b)
+            await eventually("gone: \(name)") { a.status.near.isEmpty && b.engine.holdings.links == 0 }
+            XCTAssertEqual(heard.all.map(\.data), isSaid ? [Data([5])] : [], name)
+        }
+    }
+
+    /// Bonjour and TCP, where what was sent last can be lost when a connection is closed: Ada talks all the while.
+    func testTheLastWordArrivesOverTheRealNetwork() async throws {
+        let ada = try YapMeshBench.Person("Ada"), ben = try YapMeshBench.Person("Ben"), heard = Box()
+        let a = try YapMeshBench.Yap(self, ada, [ben], YapMeshNetworkTransport(usesPeerToPeer: false))
+        let b = try YapMeshBench.Yap(self, ben, [ada], YapMeshNetworkTransport(usesPeerToPeer: false), kind: .mac)
+        a.engine.observeAsides { heard.add($0) }
+        a.engine.unlock()
+        b.engine.unlock()
+        for round in UInt8(1)...3 {
+            await eventually("linked, round \(round)", within: 90) { a.status.near.count == 1 && b.status.near.count == 1 }
+            let word = Data(repeating: round, count: 2_000)
+            b.engine.setParting(word, topic: 1, to: [a.keys.deviceID])
+            for _ in 0..<200 { a.engine.tell(Data(count: 1_000), topic: 1) }
+            b.conditions.set { $0.isGhostModeOn = true }
+            b.engine.refresh()
+            XCTAssertFalse(b.engine.holdings.isRunning)
+            for _ in 0..<200 { a.engine.tell(Data(count: 1_000), topic: 1) }
+            await eventually("it came, round \(round)", within: 5) { heard.all.last?.data == word }
+            await eventually("nothing is left, round \(round)", within: 5) { b.engine.holdings.links == 0 && a.status.near.isEmpty }
+            b.conditions.set { $0.isGhostModeOn = false }
+            b.engine.refresh()
+        }
     }
 
     private final class Box: @unchecked Sendable {

@@ -150,6 +150,7 @@ struct SpacesSheet: View {
         desk.setShown(true)
         stage.scene.data = { [weak desk] in desk?.data(of: $0) }
         stage.scene.makePlayer = { [weak desk] in desk?.makePlayer($0, $1) }
+        stage.scene.willPlay = { [weak desk] in desk?.willPlay($0) == true }
         stage.onTap = {
             stage.scene.select($0)
             selected = $0

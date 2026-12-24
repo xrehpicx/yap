@@ -136,6 +136,8 @@ final class YapChatPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
     /// The session is being switched off for whoever had it before. It begins once that is over.
     private var isWaiting = false
     private var clock: Timer?
+    /// A chime says something by its pitch and its length. Only a voice is played faster.
+    private var isChime = false
     private var observers: [NSObjectProtocol] = []
 
     init(app: YapAppModel) {
@@ -172,13 +174,15 @@ final class YapChatPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
         let quiet = [Float](repeating: 0, count: Int(YapMeshVoiceCodec.sampleRate * 0.4))
         guard let file = YapMeshVoiceCodec.encode(quiet + samples + quiet, bitRate: 64_000) else { return }
         stop()
-        toggle(Data("chime".utf8) + withUnsafeBytes(of: token) { Data($0) }, duration: 1.6, file: { file }, failed: { _ in })
+        toggle(Data("chime".utf8) + withUnsafeBytes(of: token) { Data($0) }, duration: 1.6, isChime: true, file: { file }, failed: { _ in })
     }
 
     func progress(of id: Data) -> Double { id == current && duration > 0 ? min(1, position / duration) : 0 }
 
     /// `file` is only asked for when it is needed, and the lock is asked again after it came.
-    func toggle(_ id: Data, duration: TimeInterval, file: @escaping () async throws -> Data, failed: @escaping (String) -> Void) {
+    func toggle(
+        _ id: Data, duration: TimeInterval, isChime: Bool = false, file: @escaping () async throws -> Data, failed: @escaping (String) -> Void
+    ) {
         guard !isLocked else { return stop() }
         if id == current, let player {
             if isPlaying { pause() } else if !isWaiting { begin(player) }
@@ -186,6 +190,7 @@ final class YapChatPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
         }
         stop()
         current = id
+        self.isChime = isChime
         self.duration = duration
         Task { [weak self] in
             do {
@@ -194,7 +199,7 @@ final class YapChatPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
                 guard !self.isLocked else { return self.stop() }
                 let player = try AVAudioPlayer(data: data, fileTypeHint: YapMeshVoiceCodec.typeHint)
                 player.delegate = self
-                player.enableRate = true
+                player.enableRate = !isChime
                 self.player = player
                 self.begin(player)
             } catch {
@@ -209,7 +214,7 @@ final class YapChatPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
         guard !isLocked else { return stop() }
         guard hasSession() else { return }
         guard switchSessionOn() else { return stop() }
-        player.rate = rate
+        player.rate = isChime ? 1 : rate
         isPlaying = player.play()
         guard isPlaying else { return stop() }
         clock?.invalidate()
@@ -242,7 +247,7 @@ final class YapChatPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     func nextRate() {
         rate = Self.rates[((Self.rates.firstIndex(of: rate) ?? 0) + 1) % Self.rates.count]
-        if isPlaying { player?.rate = rate }
+        if isPlaying, !isChime { player?.rate = rate }
     }
 
     func stop() {
@@ -254,6 +259,7 @@ final class YapChatPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
         isWaiting = false
         position = 0
         current = nil
+        isChime = false
         guard let claim else { return }
         self.claim = nil
         // Something started listening meanwhile: the session is theirs.

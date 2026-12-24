@@ -35,6 +35,8 @@ public final class YapMeshEngine: @unchecked Sendable {
     private static let maxQueued = 24 * 1_024 * 1_024
     /// How often it is told that somebody is typing, and how long that holds.
     private static let livePace: TimeInterval = 3
+    /// How long a last word may take. After that the link is cut, whether or not it arrived.
+    private static let partingTime: TimeInterval = 1
     private static let liveTime: TimeInterval = 6
 
     /// All that there is while the store is open. Only touched on the queue, as is `Link`.
@@ -81,6 +83,8 @@ public final class YapMeshEngine: @unchecked Sendable {
         var token: Data
         let outbox: AsyncStream<Data>.Continuation
         var tasks: [Task<Void, Never>] = []
+        /// It only waits for its last word to arrive. Nothing that comes over it is looked at any more.
+        var isLeaving = false
         private let lock = NSLock()
         private var queued = 0
 
@@ -165,6 +169,10 @@ public final class YapMeshEngine: @unchecked Sendable {
     private var overheard: (@Sendable (YapMeshAside) -> Void)?
     /// Whoever is at the same table. Gone with the lock.
     private var guests: [YapperCard] = []
+    /// What is said when Ghost Mode comes on, and to whom (`setParting`).
+    private var parting: (data: Data, topic: UInt8, devices: Set<Data>)?
+    /// Links that are over, except for that.
+    private var leaving: [Link] = []
     private var expiry: DispatchWorkItem?
     /// Counts what contacts are doing, so that an old one that runs out does not end a new one.
     private var liveCount = 0
@@ -193,6 +201,7 @@ public final class YapMeshEngine: @unchecked Sendable {
         transport.stop()
         dials.values.forEach { $0.task.cancel() }
         session?.links.values.forEach { $0.end() }
+        leaving.forEach { $0.end() }
         session?.store.close()
     }
 
@@ -223,6 +232,18 @@ public final class YapMeshEngine: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self, let session = self.mayLink() else { return }
             for (device, link) in session.links where devices?.contains(device) != false { self.send(.aside(topic, data), link) }
+        }
+    }
+
+    /// The last thing these devices hear from this one when Ghost Mode comes on, and the only one: whoever turns it on
+    /// takes something back, and by the time anybody could say so there is no link any more. So it is left here
+    /// beforehand, and goes out in the moment in which the engine falls silent, whoever noticed first. Nothing else
+    /// sends it, and Privacy Lock takes it away.
+    public func setParting(_ data: Data?, topic: UInt8, to devices: Set<Data>) {
+        guard (data?.count ?? 0) <= YapMeshAside.maxBytes else { return }
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.parting = self.gate.isLocked || devices.isEmpty ? nil : data.map { ($0, topic, devices) }
         }
     }
 
@@ -260,7 +281,7 @@ public final class YapMeshEngine: @unchecked Sendable {
     }
 
     /// Something that decides whether this device may be noticed is another now, or a contact came or went.
-    /// Going silent is done when this returns.
+    /// Going silent is done when this returns, but for a last word that is on its way (`setParting`).
     public func refresh() {
         queue.sync {
             guard !gate.isLocked else { return shut() }
@@ -327,6 +348,9 @@ public final class YapMeshEngine: @unchecked Sendable {
     private func shut() {
         // First what others can see and hear, then the file, then what is in memory.
         silence()
+        leaving.forEach { $0.end() }
+        leaving = []
+        parting = nil
         timer?.cancel()
         timer = nil
         expiry?.cancel()
@@ -347,6 +371,7 @@ public final class YapMeshEngine: @unchecked Sendable {
 
     /// No transport, no link, and nobody known to be near.
     private func silence() {
+        let last = isGhost ? parting : nil
         if isRunning { transport.stop() }
         isRunning = false
         shown = nil
@@ -357,14 +382,36 @@ public final class YapMeshEngine: @unchecked Sendable {
         dials = [:]
         strangers.values.forEach { $0.close() }
         strangers = [:]
-        session?.links.values.forEach { $0.end() }
+        let links = session?.links ?? [:]
         session?.links = [:]
+        for (device, link) in links {
+            if let last, last.devices.contains(device) { part(link, saying: last.data, last.topic) } else { link.end() }
+        }
         status.presence = .silent
         status.linked = []
         status.linkedDevices = []
         status.near = []
         status.live = [:]
         status.isNetworkUnavailable = false
+    }
+
+    /// Known to be on. What cannot be told is a reason to be silent, and none to take anything back.
+    private var isGhost: Bool {
+        guard !gate.isLocked, parting != nil else { return false }
+        let conditions = conditions()
+        return conditions.isPrivacyLocked == false
+            && (conditions.isGhostModeOn == true || conditions.visibility.mode(at: now()) == .ghost)
+    }
+
+    /// The other side closes it once it has heard that: only then is it sure that nothing got lost on the way.
+    private func part(_ link: Link, saying data: Data, _ topic: UInt8) {
+        link.isLeaving = true
+        leaving.append(link)
+        link.exchange.finish()
+        send(.aside(topic, data), link)
+        send(.bye, link)
+        link.outbox.finish()
+        queue.asyncAfter(deadline: .now() + Self.partingTime) { [weak self] in self?.end(link) }
     }
 
     // MARK: - Being near
@@ -665,7 +712,7 @@ public final class YapMeshEngine: @unchecked Sendable {
                         link?.count(-message.count)
                     }
                 } catch {}
-                self?.queue.async { [weak self] in if let link { self?.end(link) } }
+                self?.queue.async { [weak self] in if let link, !link.isLeaving { self?.end(link) } }
             },
             Task.detached(priority: .utility) { [weak self, weak link] in
                 do {
@@ -691,6 +738,7 @@ public final class YapMeshEngine: @unchecked Sendable {
 
     private func end(_ link: Link) {
         link.end()
+        leaving.removeAll { $0 === link }
         guard let session, session.links[link.exchange.device] === link else { return }
         session.links[link.exchange.device] = nil
         showLinks(session)
@@ -751,6 +799,7 @@ public final class YapMeshEngine: @unchecked Sendable {
     }
 
     private func receive(_ message: Data, _ link: Link) {
+        guard !link.isLeaving else { return }
         guard let session = mayLink(), session.links[link.exchange.device] === link else { return link.end() }
         do {
             guard let data = try link.cipher.open(message) else { return }
@@ -1057,7 +1106,7 @@ public final class YapMeshEngine: @unchecked Sendable {
     var holdings: Holdings {
         queue.sync {
             Holdings(
-                isOpen: session != nil, hasTimer: timer != nil, isRunning: isRunning, links: session?.links.count ?? 0,
+                isOpen: session != nil, hasTimer: timer != nil, isRunning: isRunning, links: (session?.links.count ?? 0) + leaving.count,
                 strangers: strangers.count, dials: dials.count)
         }
     }
