@@ -395,6 +395,8 @@ public enum YapControlKind {
     public static let camera = "com.yap-dictate.ios.control.camera"
     /// Yap Ambient: Ambient Listening on or off.
     public static let ambient = "com.yap-dictate.ios.control.ambient"
+    /// Ghost Mode on or off.
+    public static let ghost = "com.yap-dictate.ios.control.ghost"
 }
 
 /// Whether Ambient Listening is on right now, for the Yap Ambient control.

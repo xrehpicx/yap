@@ -402,8 +402,12 @@ struct AmbientTabView: View {
     /// could not be taken, and that the audio goes to a paired Mac, when it does.
     @ViewBuilder
     private var captureNotes: some View {
-        if model.ambientStatusMessage != nil || streamingLine != nil {
+        if model.ambientStatusMessage != nil || streamingLine != nil || model.isGhostPaused || model.ghost.isAvailable {
             VStack(alignment: .leading, spacing: 8) {
+                if model.isGhostPaused {
+                    YapGhostPausedBanner(isMeeting: model.activeMeeting != nil)
+                }
+                YapGhostPill(ghost: model.ghost)
                 if let message = model.ambientStatusMessage {
                     Label(message, systemImage: "exclamationmark.triangle")
                         .font(.yap(13, relativeTo: .footnote))

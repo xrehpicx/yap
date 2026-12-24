@@ -327,8 +327,11 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
     private var trail = YapUtteranceTrail()
     /// When the audio in the core was said. Under `lock` as well.
     private var timeline = YapCaptureTimeline()
-    /// Whether the Pause button or Flip to Pause holds the capture. Under `lock` too.
+    /// Whether the Pause button, Flip to Pause or somebody's Ghost Mode holds the capture. Under
+    /// `lock` too.
     private var holds = YapAmbientHolds()
+    /// What was heard and is not to be kept because of the last. Under `lock` as well.
+    private var quarantine = YapGhostQuarantine()
 
     /// The box that is capturing. Mark asks it what was just being said.
     private final class Live: @unchecked Sendable {
@@ -461,6 +464,35 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
         updateFeed()
         deliver(last, to: continuation)
         lock.unlock()
+    }
+
+    /// Somebody nearby is in Ghost Mode: nothing more is taken in, what is being said right now is
+    /// thrown away and not handed over, and what was said since `cutoff` is not to be used by
+    /// anybody who has it already (`isQuarantined`).
+    func dropWindow(from cutoff: Date) {
+        lock.lock()
+        quarantine.open(from: cutoff, at: Date())
+        // What came in up to now goes the way of the rest: to whoever drops it.
+        drain()
+        _ = core.setPaused(holds.setGhost(true), reason: .user, discarding: true)
+        trail.reset()
+        updateFeed()
+        lock.unlock()
+    }
+
+    /// Nobody near is in it any more. The Pause button, a flip, a dictation and a call hold on.
+    func endWindow() {
+        lock.lock()
+        _ = core.setPaused(holds.setGhost(false), reason: .user)
+        updateFeed()
+        lock.unlock()
+    }
+
+    /// Whether what began being said at `date` is not to be kept.
+    func isQuarantined(_ date: Date) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return quarantine.contains(date)
     }
 
     /// A meeting recording started (`id`) or stopped (`nil`). What was being said is cut

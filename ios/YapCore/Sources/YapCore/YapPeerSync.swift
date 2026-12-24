@@ -826,19 +826,24 @@ public enum YapSyncMerger {
     /// Builds the `POST /v1/sync` body. With `changedAfter == nil` every local record is
     /// sent (first sync and "Sync Now"); otherwise only dictations and turns created after
     /// that moment. Vocabulary and snippets are small and always sent in full, tombstones included.
+    ///
+    /// - Parameter settledBefore: what was heard here after this is not sent yet (`unsettled`).
     public static func makePayload(
         deviceId: String,
         deviceName: String,
         since: Double,
         snapshot: YapSyncSnapshot,
         changedAfter: Date? = nil,
+        settledBefore: Date = .distantFuture,
         diagnosticLogs: [String] = []
     ) -> YapSyncPayload {
         let dictations = snapshot.history.filter { item in
             guard let changedAfter else { return true }
             return item.createdAt > changedAfter
         }
+        let waiting = Set(unsettled(snapshot.turns, settledBefore: settledBefore).map(\.id))
         let turns = snapshot.turns.filter { turn in
+            guard !waiting.contains(turn.id) else { return false }
             guard let changedAfter else { return true }
             return turn.timestamp > changedAfter
         }
@@ -853,6 +858,13 @@ public enum YapSyncMerger {
             diagnosticLogs: diagnosticLogs,
             learnedCorrections: YapLearnedCorrections.outbound(snapshot.learned)
         )
+    }
+
+    /// What was heard on this iPhone so lately that it may yet have to go: somebody in Ghost Mode
+    /// who turns up now takes the last moments with them (`YapGhostWindowEngine.reach`). What a Mac
+    /// sent is not among it.
+    public static func unsettled(_ turns: [YapTranscriptTurn], settledBefore: Date) -> [YapTranscriptTurn] {
+        turns.filter { $0.origin == nil && $0.timestamp > settledBefore }
     }
 
     /// Folds a Mac response into local data. Applying the same response twice gives the same result.

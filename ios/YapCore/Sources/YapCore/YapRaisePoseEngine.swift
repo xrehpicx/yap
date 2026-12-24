@@ -280,25 +280,34 @@ public struct YapFlipPause: Equatable, Sendable {
     }
 }
 
-/// The two ways a capture is held with `.user`: the Pause button of a meeting, and the iPhone
-/// lying face down. The capture is held for as long as either holds.
+/// The ways a capture is held with `.user`: the Pause button of a meeting, the iPhone lying face
+/// down, and somebody nearby in Ghost Mode. The capture is held for as long as any of them holds.
 ///
 /// Kept here and not as a `YapRecordingPauseReason` of its own: those are saved and sent to a
-/// paired Mac, and one that does not know the reason could not read what it is in.
+/// paired Mac, and one that does not know the reason could not read what it is in. That somebody
+/// in Ghost Mode was near is not to be saved or sent at all.
 public struct YapAmbientHolds: Equatable, Sendable {
     public private(set) var isHeldByUser = false
     /// Stays through a meeting, in which it holds nothing: the iPhone may lie face down still
     /// when Ambient Listening comes back.
     public private(set) var isHeldByFlip = false
+    /// Holds a meeting as well: whoever is near does not want to be in that either.
+    public private(set) var isHeldByGhost = false
     private var isMeetingActive = false
 
     public init() {}
 
-    public var isHeld: Bool { isHeldByUser || (isHeldByFlip && !isMeetingActive) }
+    public var isHeld: Bool { isHeldByUser || isHeldByGhost || (isHeldByFlip && !isMeetingActive) }
 
     /// Returns whether the capture is held, all told.
     public mutating func set(_ isHeld: Bool, byFlip: Bool) -> Bool {
         if byFlip { isHeldByFlip = isHeld } else { isHeldByUser = isHeld }
+        return self.isHeld
+    }
+
+    /// Somebody nearby is in Ghost Mode, or no longer. Returns whether the capture is held, all told.
+    public mutating func setGhost(_ isHeld: Bool) -> Bool {
+        isHeldByGhost = isHeld
         return self.isHeld
     }
 

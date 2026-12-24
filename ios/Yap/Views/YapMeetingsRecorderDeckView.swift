@@ -40,7 +40,7 @@ struct YapMeetingsRecorderDeckView: View {
 
     /// A meeting is being taken in, and this is where it can be seen.
     private var canRun: Bool {
-        isRecording && !model.isMeetingPaused
+        isRecording && !model.isMeetingHeld
             && isTabShown && isOnScreen && scenePhase == .active && !visual.isCameraPresented
     }
 
@@ -239,7 +239,7 @@ struct YapMeetingsRecorderDeckView: View {
     // MARK: - Pieces
 
     private var status: String {
-        model.isMeetingPaused ? "Paused" : "Recording"
+        model.isMeetingHeld ? "Paused" : "Recording"
     }
 
     /// The pill draws its own lamp, in the status light's colour.
@@ -248,7 +248,7 @@ struct YapMeetingsRecorderDeckView: View {
     }
 
     private func light(_ deck: YapDeck) -> YapDeckStatusLight {
-        YapDeckStatusLight(deck: deck, isRecording: isRunning, isHeld: isRunning && model.isMeetingPaused)
+        YapDeckStatusLight(deck: deck, isRecording: isRunning, isHeld: isRunning && model.isMeetingHeld)
     }
 
     private func lamp(_ deck: YapDeck) -> some View {

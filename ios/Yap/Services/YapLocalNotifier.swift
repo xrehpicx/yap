@@ -55,6 +55,15 @@ final class YapLocalNotifier: NSObject, ObservableObject {
         return permission == .allowed
     }
 
+    /// Takes back the alerts posted since `date`: what they quote was not to be kept.
+    func withdraw(since date: Date) {
+        center.getDeliveredNotifications { [center] delivered in
+            center.removeDeliveredNotifications(withIdentifiers: delivered.filter {
+                $0.date >= date && $0.request.content.threadIdentifier == "yap.ambient.alerts"
+            }.map(\.request.identifier))
+        }
+    }
+
     /// Posts `alert` now. Dropped without a prompt when notifications are not allowed.
     func post(_ alert: YapAmbientAlert) {
         guard permission == .allowed else { return }

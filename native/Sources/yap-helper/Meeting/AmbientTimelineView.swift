@@ -1230,6 +1230,7 @@ struct AmbientTimelineView: View {
         case .privacyMuted(let until): return until.map { "Until \(AmbientFormat.time.string(from: $0))" } ?? "Mic closed"
         case .pausedForManualMeeting: return "Recording a meeting"
         case .pausedClamshell: return "Lid closed"
+        case .pausedGhostNearby: return "Ghost Mode nearby"
         case .sleeping, .finalizing, .off: return "Mic closed"
         case .idleListening, .capturingEpisode:
             return content.stats ?? AmbientFormat.compactRoute(snap.routeReason)
@@ -2102,6 +2103,13 @@ struct AmbientTimelineView: View {
                 statusRing
                 statusTitle(until.map { "Muted until \(AmbientFormat.pillTime.string(from: $0))" } ?? "Muted")
             }
+        case .pausedGhostNearby:
+            HStack(spacing: 7) {
+                statusRing
+                statusTitle("Paused")
+                if detailed { statusDetail("Ghost Mode active nearby") }
+            }
+            .help(snap.phase.label)
         case .pausedClamshell:
             HStack(spacing: 7) {
                 statusRing

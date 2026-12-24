@@ -101,7 +101,7 @@ final class YapDeckMeter: ObservableObject {
         if app.activeMeeting != nil {
             // The meeting's meter has the microphone's level, and reads zero while it is
             // paused. Taken once: a reading that is not renewed is silence.
-            reading = app.isMeetingPaused ? 0 : (meetingLevel ?? 0)
+            reading = app.isMeetingHeld ? 0 : (meetingLevel ?? 0)
             meetingLevel = nil
         } else if app.isAmbientPaused {
             reading = 0

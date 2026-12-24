@@ -67,6 +67,18 @@ public struct YapMeetingAudioTimeline: Codable, Equatable, Sendable {
         }
     }
 
+    /// Everything recorded from `date` on is gone. Returns how long the audio is now.
+    @discardableResult
+    public mutating func cut(from date: Date) -> Double {
+        segments = segments.compactMap { segment in
+            guard segment.startedAt < date else { return nil }
+            var kept = segment
+            kept.duration = min(segment.duration, date.timeIntervalSince(segment.startedAt))
+            return kept
+        }
+        return duration
+    }
+
     /// Where in the audio `date` is. A moment while the meeting was paused is where the
     /// audio picks up again; one before the meeting is its beginning, and one after it
     /// its end.
@@ -90,6 +102,67 @@ public struct YapMeetingAudioTimeline: Codable, Equatable, Sendable {
         let seconds = min(max(seconds.isFinite ? seconds : 0, 0), duration)
         let segment = segments.last { $0.audioOffset <= seconds } ?? last
         return segment.startedAt.addingTimeInterval(min(seconds - segment.audioOffset, segment.duration))
+    }
+}
+
+/// A meeting's audio on its way to its file, which it only gets to once nothing can call it
+/// back: somebody nearby in Ghost Mode takes the last moments before they were noticed with
+/// them, and those are not to have been on disk. Two megabytes at most, and in memory only.
+public struct YapMeetingAudioDelay: Sendable {
+    public struct Piece: Equatable, Sendable {
+        public var samples: [Float]
+        public var endingAt: Date
+
+        public init(samples: [Float], endingAt: Date) {
+            self.samples = samples
+            self.endingAt = endingAt
+        }
+    }
+
+    public static let standard = YapGhostWindowEngine.reach
+
+    private var pieces: [Piece] = []
+    public let seconds: TimeInterval
+    private let sampleRate: Double
+
+    public init(seconds: TimeInterval = Self.standard, sampleRate: Double = YapMeetingAudioFiles.sampleRate) {
+        self.seconds = seconds
+        self.sampleRate = sampleRate
+    }
+
+    public var isEmpty: Bool { pieces.isEmpty }
+    public var duration: Double { pieces.reduce(0) { $0 + Double($1.samples.count) } / sampleRate }
+
+    public mutating func append(_ piece: Piece) {
+        pieces.append(piece)
+    }
+
+    /// What is old enough to be written, oldest first.
+    public mutating func due(at now: Date) -> [Piece] {
+        let count = pieces.prefix { now.timeIntervalSince($0.endingAt) >= seconds }.count
+        defer { pieces.removeFirst(count) }
+        return Array(pieces.prefix(count))
+    }
+
+    /// The meeting is over: all of it.
+    public mutating func takeAll() -> [Piece] {
+        defer { pieces = [] }
+        return pieces
+    }
+
+    public mutating func removeAll() {
+        pieces = []
+    }
+
+    /// Everything recorded from `cutoff` on is gone, to the sample.
+    public mutating func cut(from cutoff: Date) {
+        pieces = pieces.compactMap { piece in
+            let after = piece.endingAt.timeIntervalSince(cutoff)
+            guard after > 0 else { return piece }
+            let kept = piece.samples.count - Int((after * sampleRate).rounded(.up))
+            guard kept > 0 else { return nil }
+            return Piece(samples: Array(piece.samples.prefix(kept)), endingAt: cutoff)
+        }
     }
 }
 

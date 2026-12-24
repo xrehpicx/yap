@@ -98,6 +98,7 @@ final class YapSyncManager: ObservableObject {
     /// Browsing stopped only because Yap went to the background.
     private var resumesBrowsing = false
     private var pendingAutoSync: Task<Void, Never>?
+    private var leftOverSync: Task<Void, Never>?
     /// Settings the primary's away host could not be saved to: see `retryAwayHost`.
     private var awayHostRetry: Task<Void, Never>?
     private var isSyncing = false
@@ -653,6 +654,22 @@ final class YapSyncManager: ObservableObject {
         }
     }
 
+    /// Sends what was too recent for the sync that has just ended. Apart from `requestAutoSync`, so
+    /// that a dictation made meanwhile is not kept waiting for it.
+    private func syncLeftOver() {
+        leftOverSync?.cancel()
+        leftOverSync = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(YapGhostWindowEngine.reach + 1))
+            guard !Task.isCancelled else { return }
+            self?.requestAutoSync(after: 0)
+        }
+    }
+
+    /// The user's own devices, as Ghost Mode tells them from everybody else's.
+    func ghostKeyring() -> YapGhostKeyring {
+        YapGhostKeyring(tokens: state.macs.compactMap { token(for: $0) })
+    }
+
     /// - Parameter full: send every local record and ask the Mac for everything ("Sync Now").
     func syncNow(full: Bool) async {
         guard state.isPaired, state.endpoint != nil else { return }
@@ -701,12 +718,18 @@ final class YapSyncManager: ObservableObject {
         // New diagnostic lines ride along. They are only marked as sent once the Mac has
         // answered 200; until then the same lines go out again with the next sync.
         let logs = sendsDiagnosticLogs ? await pendingLogs() : .empty
+        let snapshot = localSnapshot()
+        // Somebody in Ghost Mode may turn up and take the last moments with them. What a Mac has
+        // been sent cannot be taken back, so those go with the sync after this one.
+        let settledBefore = builtAt.addingTimeInterval(-YapGhostWindowEngine.reach)
+        let isLeftOver = !YapSyncMerger.unsettled(snapshot.turns, settledBefore: settledBefore).isEmpty
         let payload = YapSyncMerger.makePayload(
             deviceId: cursor.deviceId,
             deviceName: deviceName,
             since: full ? 0 : cursor.lastServerTime,
-            snapshot: localSnapshot(),
+            snapshot: snapshot,
             changedAfter: changedAfter,
+            settledBefore: settledBefore,
             diagnosticLogs: logs.lines
         )
 
@@ -801,6 +824,7 @@ final class YapSyncManager: ObservableObject {
                 "got_learned": response.learnedCorrections?.count
             ])
             apply(response, builtAt: builtAt, reached: reached)
+            if isLeftOver { syncLeftOver() }
             // Held meanwhile: nothing more goes there.
             guard peerUpdateRequirement == nil else { return }
             if logs.hasMore, status == 200 {

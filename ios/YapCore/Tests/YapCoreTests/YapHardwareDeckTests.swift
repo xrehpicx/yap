@@ -1300,7 +1300,7 @@ final class YapHardwareDeckTests: XCTestCase {
         let view = try source("Yap/Views/YapMeetingsRecorderDeckView.swift")
         let canRun = block(in: view, from: "private var canRun: Bool {")
         for condition in [
-            "isRecording", "!model.isMeetingPaused", "isTabShown", "isOnScreen", "scenePhase == .active",
+            "isRecording", "!model.isMeetingHeld", "isTabShown", "isOnScreen", "scenePhase == .active",
             "!visual.isCameraPresented",
         ] {
             XCTAssertTrue(canRun.contains(condition), condition)

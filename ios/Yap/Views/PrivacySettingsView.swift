@@ -2,7 +2,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 import YapCore
 
-/// Settings → Privacy & Data: Privacy Lock, the diagnostic log, and what is kept on this
+/// Settings → Privacy & Data: Privacy Lock, Ghost Mode, the diagnostic log, and what is kept on this
 /// iPhone.
 struct PrivacySettingsView: View {
     @EnvironmentObject private var model: YapAppModel
@@ -24,6 +24,7 @@ struct PrivacySettingsView: View {
     var body: some View {
         Form {
             lockSection
+            YapGhostSettingsSection(ghost: model.ghost)
             diagnosticsSection
             YapResourceUsageSection()
             exportSection

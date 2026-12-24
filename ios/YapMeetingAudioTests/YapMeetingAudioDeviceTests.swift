@@ -1052,6 +1052,52 @@ final class YapMeetingAudioDeviceTests: XCTestCase {
         XCTAssertEqual(try AVAudioPlayer(contentsOf: stored.url).duration, 1, accuracy: 0.2)
     }
 
+    // MARK: Ghost Mode
+
+    /// The files of `meeting`, as they are.
+    private func bytes(_ meeting: UUID) throws -> Int {
+        let url = try XCTUnwrap(YapMeetingAudioRecorder.store).audioURL(for: meeting)
+        return try XCTUnwrap(FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int)
+    }
+
+    func testTheLastMomentsOfAMeetingAreNotOnDiskYetAndCanGo() throws {
+        let meeting = UUID()
+        recorder.begin(meeting: meeting)
+        recorder.waitForFiles()
+        let empty = try bytes(meeting)
+        feed(meeting, seconds: 6)
+        recorder.waitForFiles()
+        XCTAssertEqual(try bytes(meeting), empty)
+        recorder.dropWindow(from: Date().addingTimeInterval(-60))
+        feed(meeting, seconds: 1)
+        recorder.end(meeting: meeting)
+        recorder.waitForFiles()
+        let stored = try XCTUnwrap(YapMeetingAudioRecorder.stored(for: meeting))
+        XCTAssertEqual(stored.timeline.duration, 1, accuracy: 0.05)
+        XCTAssertEqual(try AVAudioPlayer(contentsOf: stored.url).duration, 1, accuracy: 0.2)
+    }
+
+    /// The meeting is over and saved, and Ambient Listening goes on.
+    func testAMeetingThatHasJustEndedIsShortened() throws {
+        let kept = try keepAudio(seconds: 1).meeting
+        let meeting = UUID()
+        recorder.begin(meeting: meeting)
+        feed(meeting, seconds: 4)
+        // It was fed at once, and has to have taken that long.
+        Thread.sleep(forTimeInterval: 3.5)
+        recorder.end(meeting: meeting)
+        recorder.waitForFiles()
+        let whole = try XCTUnwrap(YapMeetingAudioRecorder.stored(for: meeting))
+        let cutoff = try XCTUnwrap(whole.timeline.date(forAudioTime: whole.timeline.duration - 1))
+        recorder.dropWindow(from: cutoff)
+        recorder.waitForFiles()
+        let short = try XCTUnwrap(YapMeetingAudioRecorder.stored(for: meeting))
+        XCTAssertEqual(short.timeline.duration, whole.timeline.duration - 1, accuracy: 0.01)
+        XCTAssertEqual(try AVAudioPlayer(contentsOf: short.url).duration, whole.timeline.duration - 1, accuracy: 0.2)
+        XCTAssertTrue(try exists(kept) == (true, true))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: short.url.deletingLastPathComponent().path).count, 4)
+    }
+
     // MARK: A Disk That Refuses
 
     /// A recorder whose disk keeps no protection on the files `refuses` says, in a folder
@@ -1066,7 +1112,8 @@ final class YapMeetingAudioDeviceTests: XCTestCase {
             directory: directory,
             protector: YapFileProtector(protect: { _ in }, isProtected: { !refuses($0) })
         )
-        return (YapMeetingAudioRecorder(store: { store }), store)
+        // Written as it comes, so that the disk refuses while the meeting is being recorded.
+        return (YapMeetingAudioRecorder(store: { store }, writeDelay: 0), store)
     }
 
     /// `meeting` is not being recorded: nothing says so, nothing more of it is written, and

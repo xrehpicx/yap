@@ -1887,6 +1887,22 @@ final class YapSpeechService: NSObject, ObservableObject {
         yapLog(.audio, paused ? "ambient.flip_paused" : "ambient.flip_resumed")
     }
 
+    /// Somebody nearby is in Ghost Mode, or no longer. Only what Ambient Listening and a meeting
+    /// take in: a dictation is what the user says to their own iPhone. Not in the log, which a
+    /// paired Mac gets.
+    func dropAmbientWindow(from cutoff: Date) {
+        ambientBox.dropWindow(from: cutoff)
+    }
+
+    func endAmbientWindow() {
+        ambientBox.endWindow()
+    }
+
+    /// Whether what began being said to Ambient Listening or a meeting at `date` is not to be kept.
+    func isQuarantined(_ date: Date) -> Bool {
+        ambientBox.isQuarantined(date)
+    }
+
     /// Somebody has spoken in the dictation that is running.
     var hasDictationHeardSpeech: Bool {
         active != nil && box.snapshot().heardSpeech
@@ -2047,6 +2063,11 @@ final class YapSpeechService: NSObject, ObservableObject {
                 guard let self else {
                     drains.end(captured.meetingId)
                     return
+                }
+                // Not to be kept, so it is not read either, here or on a Mac.
+                guard !self.isQuarantined(captured.startedAt) else {
+                    drains.end(captured.meetingId)
+                    continue
                 }
                 // The sound tagger listens to the same audio while the words are recognized.
                 // A task, not an `async let`: what it heard can also settle whether the words
