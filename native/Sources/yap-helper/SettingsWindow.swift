@@ -983,6 +983,8 @@ final class AppStore: ObservableObject {
     lazy var syncHistory = SyncHistoryModel(gate: peopleVoices.gate)
     /// My Yapper ID, contacts and teams, behind it too.
     lazy var yapper = YapperDesk(gate: peopleVoices.gate)
+    /// Chats with devices nearby. Nil unless Yap was started to rehearse them.
+    lazy var mesh = MeshDesk.rehearsal(gate: peopleVoices.gate, yapper: yapper.model)
     /// Quick Sort is to open in People & Voices, for one meeting or for all.
     @Published var wantsQuickSort = false
     var quickSortMeeting: String?

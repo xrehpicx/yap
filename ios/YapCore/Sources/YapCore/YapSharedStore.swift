@@ -936,6 +936,17 @@ public final class YapSharedStore: @unchecked Sendable {
         load(YapGhostState.self, for: .ghostMode)
     }
 
+    /// Whether Ghost Mode is on, read afresh. Nil when something is saved and cannot be read: whoever would
+    /// be seen has to take that for on.
+    public func ghostModeIfKnown(at now: Date = Date()) -> Bool? {
+        lock.lock()
+        defer { lock.unlock() }
+        do {
+            guard let data = try readFile(named: fileURL(for: .ghostMode).lastPathComponent) else { return false }
+            return try decoder.decode(YapGhostState.self, from: data).isOn(at: now)
+        } catch { return nil }
+    }
+
     public func saveGhostState(_ state: YapGhostState) {
         save(state, for: .ghostMode, mirrorToDefaults: false)
     }

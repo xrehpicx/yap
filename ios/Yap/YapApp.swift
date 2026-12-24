@@ -47,6 +47,7 @@ struct YapApp: App {
                 model.people.appOpened()
                 YapTraceService.shared.becameActive()
                 model.sync.resumeBrowsing()
+                model.mesh?.sceneDidBecomeActive()
                 YapShareInboxCoordinator.shared.refresh()
             }
             if phase != .active {
@@ -57,6 +58,7 @@ struct YapApp: App {
             if phase == .background {
                 model.sceneDidEnterBackground()
                 model.sync.pauseBrowsing()
+                model.mesh?.sceneDidEnterBackground(isRecording: model.isAmbientListening || model.activeMeeting != nil)
                 // The last moment before the phone may be locked: tell the locked camera
                 // what to open on, and which meeting its photos belong to.
                 YapLockedCameraHandoff.publishContext(meetingId: model.activeMeeting?.id)

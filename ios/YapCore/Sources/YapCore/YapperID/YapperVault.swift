@@ -330,6 +330,26 @@ public final class YapperVault: @unchecked Sendable {
         }
     }
 
+    // MARK: Chats
+
+    /// The keys of this device at work, for Chats. Throws `.locked` under Privacy Lock, and `.noIdentity`
+    /// when this device is nobody's. Whoever asks lets go of them when the lock goes on.
+    public func meshKeys() throws -> YapperMeshKeys {
+        try lock.withLock {
+            var state = try self.state()
+            let root = try self.root(of: state.card)
+            let device = try deviceKeys()
+            // A certificate for keys that are gone from the Keychain is one for a device that is no more.
+            if state.certificate.flatMap({ try? YapperDeviceCert(data: $0) })?.deviceID != device.deviceID { state.certificate = nil }
+            if try renew(&state, with: root) { try write(state) }
+            guard let card = state.card, let certificate = state.certificate.flatMap({ try? YapperDeviceCert(data: $0) }),
+                  let keys = try? YapperMeshKeys(card: card, certificate: certificate, device: device, root: root)
+            else { throw Failure.unreadable }
+            try requireUnlocked()
+            return keys
+        }
+    }
+
     // MARK: Recovery and other devices
 
     /// Takes a moment: not on the main thread.

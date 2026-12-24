@@ -514,6 +514,8 @@ final class YapAppModel: ObservableObject {
     /// My Yapper ID, and the lock it asks from any thread.
     let yapper: YapperModel
     let yapperLock: YapYapperLock
+    /// Chats with devices nearby. Nil unless Yap was started to rehearse them.
+    private(set) lazy var mesh = YapMeshService.rehearsal(store: store, lock: yapperLock, yapper: yapper, ghost: ghost)
     /// The meetings a title is being worked out for.
     @Published private(set) var namingMeetingIDs: Set<UUID> = []
     /// Meetings Yap has tried to name by itself since it was opened. Once each.

@@ -249,6 +249,21 @@
 		5EA2CA200000000000000004 /* YapSearchExtensionLeakTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5EA2CA100000000000000004 /* YapSearchExtensionLeakTests.swift */; };
 		5EA2CA400000000000000001 /* YapSearch in Frameworks */ = {isa = PBXBuildFile; productRef = 5EA2CA300000000000000001 /* YapSearch */; };
 		5EA2CA400000000000000002 /* YapSearch in Frameworks */ = {isa = PBXBuildFile; productRef = 5EA2CA300000000000000002 /* YapSearch */; };
+		4E5AA2000000000000000001 /* YapMeshService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E5AA1000000000000000001 /* YapMeshService.swift */; };
+		4E5AA2000000000000000002 /* YapMeshRehearsalView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E5AA1000000000000000002 /* YapMeshRehearsalView.swift */; };
+		4E5AA2000000000000000003 /* YapMeshBench.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E5AA1000000000000000003 /* YapMeshBench.swift */; };
+		4E5AA2000000000000000004 /* YapMeshVectorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E5AA1000000000000000004 /* YapMeshVectorTests.swift */; };
+		4E5AA2000000000000000005 /* YapMeshRatchetTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E5AA1000000000000000005 /* YapMeshRatchetTests.swift */; };
+		4E5AA2000000000000000006 /* YapMeshClockTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E5AA1000000000000000006 /* YapMeshClockTests.swift */; };
+		4E5AA2000000000000000007 /* YapMeshConvergenceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E5AA1000000000000000007 /* YapMeshConvergenceTests.swift */; };
+		4E5AA2000000000000000008 /* YapMeshLinkTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E5AA1000000000000000008 /* YapMeshLinkTests.swift */; };
+		4E5AA2000000000000000009 /* YapMeshCarryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E5AA1000000000000000009 /* YapMeshCarryTests.swift */; };
+		4E5AA200000000000000000A /* YapMeshLockTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E5AA100000000000000000A /* YapMeshLockTests.swift */; };
+		4E5AA200000000000000000B /* YapMeshPresenceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E5AA100000000000000000B /* YapMeshPresenceTests.swift */; };
+		4E5AA200000000000000000C /* YapMeshStorageTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E5AA100000000000000000C /* YapMeshStorageTests.swift */; };
+		4E5AA200000000000000000D /* YapMeshExtensionLeakTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E5AA100000000000000000D /* YapMeshExtensionLeakTests.swift */; };
+		4E5AA4000000000000000001 /* YapMesh in Frameworks */ = {isa = PBXBuildFile; productRef = 4E5AA3000000000000000001 /* YapMesh */; };
+		4E5AA4000000000000000002 /* YapMesh in Frameworks */ = {isa = PBXBuildFile; productRef = 4E5AA3000000000000000002 /* YapMesh */; };
 		5E3AA2000000000000000002 /* YapSemanticSearchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E3AA1000000000000000002 /* YapSemanticSearchTests.swift */; };
 		C7A0A2000000000000000006 /* YapVisualCaptureTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7A0A1000000000000000006 /* YapVisualCaptureTests.swift */; };
 		C7A0A4000000000000000002 /* YapVision in Frameworks */ = {isa = PBXBuildFile; productRef = C7A0A3000000000000000002 /* YapVision */; };
@@ -495,6 +510,19 @@
 		5EA2CA100000000000000002 /* YapGlobalSearchSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapGlobalSearchSheet.swift"; path = "Yap/Views/YapGlobalSearchSheet.swift"; sourceTree = "<group>"; };
 		5EA2CA100000000000000003 /* YapGlobalSearchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapGlobalSearchTests.swift"; path = "YapCore/Tests/YapCoreTests/YapGlobalSearchTests.swift"; sourceTree = "<group>"; };
 		5EA2CA100000000000000004 /* YapSearchExtensionLeakTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapSearchExtensionLeakTests.swift"; path = "YapCore/Tests/YapCoreTests/YapSearchExtensionLeakTests.swift"; sourceTree = "<group>"; };
+		4E5AA1000000000000000001 /* YapMeshService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMeshService.swift"; path = "Yap/Services/YapMeshService.swift"; sourceTree = "<group>"; };
+		4E5AA1000000000000000002 /* YapMeshRehearsalView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMeshRehearsalView.swift"; path = "Yap/Views/YapMeshRehearsalView.swift"; sourceTree = "<group>"; };
+		4E5AA1000000000000000003 /* YapMeshBench.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMeshBench.swift"; path = "YapCore/Tests/YapCoreTests/YapMeshBench.swift"; sourceTree = "<group>"; };
+		4E5AA1000000000000000004 /* YapMeshVectorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMeshVectorTests.swift"; path = "YapCore/Tests/YapCoreTests/YapMeshVectorTests.swift"; sourceTree = "<group>"; };
+		4E5AA1000000000000000005 /* YapMeshRatchetTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMeshRatchetTests.swift"; path = "YapCore/Tests/YapCoreTests/YapMeshRatchetTests.swift"; sourceTree = "<group>"; };
+		4E5AA1000000000000000006 /* YapMeshClockTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMeshClockTests.swift"; path = "YapCore/Tests/YapCoreTests/YapMeshClockTests.swift"; sourceTree = "<group>"; };
+		4E5AA1000000000000000007 /* YapMeshConvergenceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMeshConvergenceTests.swift"; path = "YapCore/Tests/YapCoreTests/YapMeshConvergenceTests.swift"; sourceTree = "<group>"; };
+		4E5AA1000000000000000008 /* YapMeshLinkTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMeshLinkTests.swift"; path = "YapCore/Tests/YapCoreTests/YapMeshLinkTests.swift"; sourceTree = "<group>"; };
+		4E5AA1000000000000000009 /* YapMeshCarryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMeshCarryTests.swift"; path = "YapCore/Tests/YapCoreTests/YapMeshCarryTests.swift"; sourceTree = "<group>"; };
+		4E5AA100000000000000000A /* YapMeshLockTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMeshLockTests.swift"; path = "YapCore/Tests/YapCoreTests/YapMeshLockTests.swift"; sourceTree = "<group>"; };
+		4E5AA100000000000000000B /* YapMeshPresenceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMeshPresenceTests.swift"; path = "YapCore/Tests/YapCoreTests/YapMeshPresenceTests.swift"; sourceTree = "<group>"; };
+		4E5AA100000000000000000C /* YapMeshStorageTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMeshStorageTests.swift"; path = "YapCore/Tests/YapCoreTests/YapMeshStorageTests.swift"; sourceTree = "<group>"; };
+		4E5AA100000000000000000D /* YapMeshExtensionLeakTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMeshExtensionLeakTests.swift"; path = "YapCore/Tests/YapCoreTests/YapMeshExtensionLeakTests.swift"; sourceTree = "<group>"; };
 		5E3AA1000000000000000002 /* YapSemanticSearchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapSemanticSearchTests.swift"; path = "YapCore/Tests/YapCoreTests/YapSemanticSearchTests.swift"; sourceTree = "<group>"; };
 		DA10A1000000000000000002 /* YapMeetingArtworkGenerator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMeetingArtworkGenerator.swift"; path = "Yap/Services/YapMeetingArtworkGenerator.swift"; sourceTree = "<group>"; };
 		DA10A1000000000000000003 /* YapMeetingCoverRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMeetingCoverRenderer.swift"; path = "Yap/Services/YapMeetingCoverRenderer.swift"; sourceTree = "<group>"; };
@@ -837,6 +865,7 @@
 				5E3AA4000000000000000001 /* YapSemantics in Frameworks */,
 				7ACEA4000000000000000001 /* YapTrace in Frameworks */,
 				5EA2CA400000000000000001 /* YapSearch in Frameworks */,
+				4E5AA4000000000000000001 /* YapMesh in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -858,6 +887,7 @@
 				5E3AA4000000000000000002 /* YapSemantics in Frameworks */,
 				7ACEA4000000000000000002 /* YapTrace in Frameworks */,
 				5EA2CA400000000000000002 /* YapSearch in Frameworks */,
+				4E5AA4000000000000000002 /* YapMesh in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -924,6 +954,8 @@
 				7ACEA1000000000000000005 /* TraceSettingsView.swift */,
 				7ACEA1000000000000000004 /* AmbientTraceRows.swift */,
 				7ACEA1000000000000000003 /* YapTraceService.swift */,
+				4E5AA1000000000000000001 /* YapMeshService.swift */,
+				4E5AA1000000000000000002 /* YapMeshRehearsalView.swift */,
 				C5A7E1000000000000000001 /* YapTimelineGapHairlineView.swift */,
 				D9B1A1000000000000000006 /* QuickCatchUpSheetView.swift */,
 				D9B1A1000000000000000007 /* YapEditorialLibraryModel.swift */,
@@ -1261,6 +1293,17 @@
 				6057A1000000000000000004 /* YapGhostTests.swift */,
 				5EA2CA100000000000000003 /* YapGlobalSearchTests.swift */,
 				5EA2CA100000000000000004 /* YapSearchExtensionLeakTests.swift */,
+				4E5AA1000000000000000003 /* YapMeshBench.swift */,
+				4E5AA1000000000000000004 /* YapMeshVectorTests.swift */,
+				4E5AA1000000000000000005 /* YapMeshRatchetTests.swift */,
+				4E5AA1000000000000000006 /* YapMeshClockTests.swift */,
+				4E5AA1000000000000000007 /* YapMeshConvergenceTests.swift */,
+				4E5AA1000000000000000008 /* YapMeshLinkTests.swift */,
+				4E5AA1000000000000000009 /* YapMeshCarryTests.swift */,
+				4E5AA100000000000000000A /* YapMeshLockTests.swift */,
+				4E5AA100000000000000000B /* YapMeshPresenceTests.swift */,
+				4E5AA100000000000000000C /* YapMeshStorageTests.swift */,
+				4E5AA100000000000000000D /* YapMeshExtensionLeakTests.swift */,
 				7ACEA1000000000000000001 /* YapTraceContractTests.swift */,
 				DC12A100000000000000000B /* YapHardwareDeckTests.swift */,
 				DC12B1000000000000000001 /* YapAmbientDeckDeviceTests.swift */,
@@ -1354,6 +1397,7 @@
 				5E3AA3000000000000000001 /* YapSemantics */,
 				7ACEA3000000000000000001 /* YapTrace */,
 				5EA2CA300000000000000001 /* YapSearch */,
+				4E5AA3000000000000000001 /* YapMesh */,
 			);
 			productName = Yap;
 			productReference = 9D8F6BCAD6B0A8FD2C9A5271 /* Yap.app */;
@@ -1460,6 +1504,7 @@
 				5E3AA3000000000000000002 /* YapSemantics */,
 				7ACEA3000000000000000002 /* YapTrace */,
 				5EA2CA300000000000000002 /* YapSearch */,
+				4E5AA3000000000000000002 /* YapMesh */,
 			);
 			productName = YapCoreTests;
 			productReference = 52809249494931068925CA93 /* YapCoreTests.xctest */;
@@ -1613,6 +1658,8 @@
 				7ACEA2000000000000000005 /* TraceSettingsView.swift in Sources */,
 				7ACEA2000000000000000004 /* AmbientTraceRows.swift in Sources */,
 				7ACEA2000000000000000003 /* YapTraceService.swift in Sources */,
+				4E5AA2000000000000000001 /* YapMeshService.swift in Sources */,
+				4E5AA2000000000000000002 /* YapMeshRehearsalView.swift in Sources */,
 				C5A7E2000000000000000001 /* YapTimelineGapHairlineView.swift in Sources */,
 				D9B1A2000000000000000006 /* QuickCatchUpSheetView.swift in Sources */,
 				D9B1A2000000000000000007 /* YapEditorialLibraryModel.swift in Sources */,
@@ -1942,6 +1989,17 @@
 				6057A2000000000000000004 /* YapGhostTests.swift in Sources */,
 				5EA2CA200000000000000003 /* YapGlobalSearchTests.swift in Sources */,
 				5EA2CA200000000000000004 /* YapSearchExtensionLeakTests.swift in Sources */,
+				4E5AA2000000000000000003 /* YapMeshBench.swift in Sources */,
+				4E5AA2000000000000000004 /* YapMeshVectorTests.swift in Sources */,
+				4E5AA2000000000000000005 /* YapMeshRatchetTests.swift in Sources */,
+				4E5AA2000000000000000006 /* YapMeshClockTests.swift in Sources */,
+				4E5AA2000000000000000007 /* YapMeshConvergenceTests.swift in Sources */,
+				4E5AA2000000000000000008 /* YapMeshLinkTests.swift in Sources */,
+				4E5AA2000000000000000009 /* YapMeshCarryTests.swift in Sources */,
+				4E5AA200000000000000000A /* YapMeshLockTests.swift in Sources */,
+				4E5AA200000000000000000B /* YapMeshPresenceTests.swift in Sources */,
+				4E5AA200000000000000000C /* YapMeshStorageTests.swift in Sources */,
+				4E5AA200000000000000000D /* YapMeshExtensionLeakTests.swift in Sources */,
 				7ACEA2000000000000000001 /* YapTraceContractTests.swift in Sources */,
 				DC12A200000000000000000B /* YapHardwareDeckTests.swift in Sources */,
 				DC12B2000000000000000001 /* YapAmbientDeckDeviceTests.swift in Sources */,
@@ -2518,6 +2576,11 @@
 			package = 2185270D5F04079B87144F3C /* XCLocalSwiftPackageReference "YapCore" */;
 			productName = YapSearch;
 		};
+		4E5AA3000000000000000001 /* YapMesh */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 2185270D5F04079B87144F3C /* XCLocalSwiftPackageReference "YapCore" */;
+			productName = YapMesh;
+		};
 		5E3AA3000000000000000002 /* YapSemantics */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = 2185270D5F04079B87144F3C /* XCLocalSwiftPackageReference "YapCore" */;
@@ -2532,6 +2595,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = 2185270D5F04079B87144F3C /* XCLocalSwiftPackageReference "YapCore" */;
 			productName = YapSearch;
+		};
+		4E5AA3000000000000000002 /* YapMesh */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 2185270D5F04079B87144F3C /* XCLocalSwiftPackageReference "YapCore" */;
+			productName = YapMesh;
 		};
 		ADD796D0F0394A7862ADC3EF /* YapCore */ = {
 			isa = XCSwiftPackageProductDependency;
