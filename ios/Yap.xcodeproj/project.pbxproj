@@ -174,6 +174,7 @@
 		E3B13A200000000000000005 /* YapKnockToKeep.swift in Sources */ = {isa = PBXBuildFile; fileRef = E3B13A100000000000000005 /* YapKnockToKeep.swift */; };
 		E3B13A200000000000000006 /* YapMacStudio.swift in Sources */ = {isa = PBXBuildFile; fileRef = E3B13A100000000000000006 /* YapMacStudio.swift */; };
 		9E0FCE200000000000000001 /* YapPeopleModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9E0FCE100000000000000001 /* YapPeopleModel.swift */; };
+		CA7C4B200000000000000001 /* YapCatchUpAppleEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA7C4B100000000000000001 /* YapCatchUpAppleEngine.swift */; };
 		9E0FCE200000000000000002 /* YapPeopleView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9E0FCE100000000000000002 /* YapPeopleView.swift */; };
 		9E0FCE200000000000000003 /* YapQuickSortView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9E0FCE100000000000000003 /* YapQuickSortView.swift */; };
 		9E0FCE200000000000000004 /* YapSyncHistoryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9E0FCE100000000000000004 /* YapSyncHistoryView.swift */; };
@@ -527,6 +528,7 @@
 		E3B13A100000000000000005 /* YapKnockToKeep.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapKnockToKeep.swift"; path = "Yap/Services/YapKnockToKeep.swift"; sourceTree = "<group>"; };
 		E3B13A100000000000000006 /* YapMacStudio.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMacStudio.swift"; path = "Yap/Services/YapMacStudio.swift"; sourceTree = "<group>"; };
 		9E0FCE100000000000000001 /* YapPeopleModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapPeopleModel.swift"; path = "Yap/Services/YapPeopleModel.swift"; sourceTree = "<group>"; };
+		CA7C4B100000000000000001 /* YapCatchUpAppleEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapCatchUpAppleEngine.swift"; path = "Yap/Services/YapCatchUpAppleEngine.swift"; sourceTree = "<group>"; };
 		9E0FCE100000000000000002 /* YapPeopleView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapPeopleView.swift"; path = "Yap/Views/YapPeopleView.swift"; sourceTree = "<group>"; };
 		9E0FCE100000000000000003 /* YapQuickSortView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapQuickSortView.swift"; path = "Yap/Views/YapQuickSortView.swift"; sourceTree = "<group>"; };
 		9E0FCE100000000000000004 /* YapSyncHistoryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapSyncHistoryView.swift"; path = "Yap/Views/YapSyncHistoryView.swift"; sourceTree = "<group>"; };
@@ -855,6 +857,7 @@
 				5A15E0A10000000000000001 /* YapRaiseToTalk.swift */,
 				E3B13A100000000000000006 /* YapMacStudio.swift */,
 				9E0FCE100000000000000001 /* YapPeopleModel.swift */,
+				CA7C4B100000000000000001 /* YapCatchUpAppleEngine.swift */,
 				9E0FCE100000000000000002 /* YapPeopleView.swift */,
 				9E0FCE100000000000000003 /* YapQuickSortView.swift */,
 				9E0FCE100000000000000004 /* YapSyncHistoryView.swift */,
@@ -1466,6 +1469,7 @@
 				5A15E0A20000000000000001 /* YapRaiseToTalk.swift in Sources */,
 				E3B13A200000000000000006 /* YapMacStudio.swift in Sources */,
 				9E0FCE200000000000000001 /* YapPeopleModel.swift in Sources */,
+				CA7C4B200000000000000001 /* YapCatchUpAppleEngine.swift in Sources */,
 				9E0FCE200000000000000002 /* YapPeopleView.swift in Sources */,
 				9E0FCE200000000000000003 /* YapQuickSortView.swift in Sources */,
 				9E0FCE200000000000000004 /* YapSyncHistoryView.swift in Sources */,

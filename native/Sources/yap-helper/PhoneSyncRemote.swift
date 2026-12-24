@@ -45,6 +45,10 @@ struct PhoneSyncRemoteStatus: Codable, Equatable, Sendable {
     /// 5, 10 or 15.
     var catchUpWindowMinutes: Int
     var catchUpBullets: [String]
+    /// The Catch-Up as a card, with who said what, who wrote it and what it was made of. Left out,
+    /// not null, when there is none: always while the vault is on. An iPhone from before it reads
+    /// `catchUpBullets` and passes over this.
+    var catchUp: YapCatchUpDigest?
     var updatedAt: Double
 
     /// Writes `startedAt` and `recentLine` as `null` rather than leaving them out.
@@ -60,6 +64,7 @@ struct PhoneSyncRemoteStatus: Codable, Equatable, Sendable {
         try c.encode(recentLine, forKey: .recentLine)
         try c.encode(catchUpWindowMinutes, forKey: .catchUpWindowMinutes)
         try c.encode(catchUpBullets, forKey: .catchUpBullets)
+        try c.encodeIfPresent(vaultLocked ? nil : catchUp, forKey: .catchUp)
         try c.encode(updatedAt, forKey: .updatedAt)
     }
 }
@@ -123,10 +128,12 @@ struct PhoneSyncRemoteOutcome: Equatable, Sendable {
     var message: String?
 }
 
-/// What was just said: the last line and a few bullets, or neither while the vault is on.
+/// What was just said: the last line and a Catch-Up, or neither while the vault is on.
 struct PhoneSyncRemoteRecap: Equatable, Sendable {
     var recentLine: String?
     var bullets: [String] = []
+    /// The same with who said what. Nil when nothing was said.
+    var catchUp: YapCatchUpDigest?
     /// The vault was on when this was gathered, so it holds nothing.
     var vaultLocked = false
 
@@ -139,7 +146,7 @@ enum PhoneSyncRemoteDepth: Equatable, Sendable {
     /// enough to ask for every few seconds.
     case live
     /// This Mac's whole Quick Catch-Up: audio Ambient has not transcribed yet is recognized,
-    /// and the local LLM writes the bullets. Runs in the one compute slot.
+    /// and a model on this Mac writes the card. Runs in the one compute slot.
     case full
 }
 
@@ -310,6 +317,7 @@ enum PhoneSyncRemote {
             markCount: session.mode == .idle ? 0 : max(0, session.markCount), vaultLocked: locked,
             recentLine: shows ? line(recap?.recentLine, limit: maxLineCharacters) : nil,
             catchUpWindowMinutes: window.rawValue, catchUpBullets: shows ? bullets(recap?.bullets ?? []) : [],
+            catchUp: shows ? recap?.catchUp?.bounded() : nil,
             updatedAt: now.timeIntervalSince1970)
     }
 }
@@ -338,19 +346,28 @@ enum PhoneSyncRemoteRecapEngine {
             windowSeconds: window.seconds, now: now, activeMeeting: activeMeeting, liveAmbient: liveAmbient,
             ambientVaultEnabled: false, scansSavedSessions: false
         ).turns
-        return PhoneSyncRemoteRecap(
-            recentLine: recentLine(in: turns),
-            bullets: QuickRecapSummarizer.extractiveSummary(from: turns, now: now).bullets)
+        let snapshot = QuickRecapCollector.makeSnapshot(
+            window: window, now: now, turns: turns, lockedAmbientCount: 0, ambientIsEnabled: liveAmbient?.isEnabled ?? false,
+            activeMeetingSessionId: activeMeeting?.sessionId, meetingIsRecording: activeMeeting != nil)
+        guard case .ready(let summary) = QuickRecapSummarizer.quick(snapshot, now: now).state else { return PhoneSyncRemoteRecap() }
+        return PhoneSyncRemoteRecap(recentLine: recentLine(in: turns), bullets: summary.bullets, catchUp: summary.digest)
     }
 
-    /// The whole Quick Catch-Up of `snapshot`: cached, written by the local LLM, or picked out of
-    /// the turns when the LLM has nothing to say in time. `vaultLocked` is asked again after the
+    /// How long an iPhone waits for its answer, less the way there and back. What is not written
+    /// by then is quoted.
+    static let answerSeconds: TimeInterval = 17
+    /// How much of that may go into recognizing what Ambient has not transcribed yet.
+    static let tailSeconds: TimeInterval = 6
+
+    /// The whole Quick Catch-Up of `snapshot`: cached, written by a model on this Mac, or picked out
+    /// of the turns when none has anything to say in time. `vaultLocked` is asked again after the
     /// work, which takes seconds: a vault switched on meanwhile is honored.
     static func full(
-        _ snapshot: QuickRecapActivitySnapshot, summarizer: QuickRecapSummarizer, vaultLocked: () async -> Bool
+        _ snapshot: QuickRecapActivitySnapshot, summarizer: QuickRecapSummarizer, timeout: TimeInterval = answerSeconds,
+        vaultLocked: () async -> Bool
     ) async -> PhoneSyncRemoteRecap {
         guard !(await vaultLocked()) else { return .locked }
-        let result = await summarizer.summarize(snapshot)
+        let result = await summarizer.summarize(snapshot, timeout: timeout)
         guard !Task.isCancelled, !(await vaultLocked()) else { return .locked }
         switch result.state {
         case .locked:
@@ -358,7 +375,8 @@ enum PhoneSyncRemoteRecapEngine {
         case .empty:
             return PhoneSyncRemoteRecap()
         case .ready(let summary):
-            return PhoneSyncRemoteRecap(recentLine: recentLine(in: snapshot.turns), bullets: summary.bullets)
+            return PhoneSyncRemoteRecap(
+                recentLine: recentLine(in: snapshot.turns), bullets: summary.bullets, catchUp: summary.digest)
         }
     }
 
@@ -385,18 +403,8 @@ enum PhoneSyncRemoteRecapEngine {
 
     /// The local LLM for a catch-up an iPhone asked for: the same request Quick Catch-Up makes
     /// on this Mac, but behind everything this Mac asks for itself.
-    static let llmComplete: QuickRecapSummarizer.LLMCompletion = { messages, maxTokens, timeout in
-        let engine = SpeechRewriter.shared
-        guard !Task.isCancelled else { return nil }
-        if !(await engine.isRunning) {
-            guard SpeechRewriter.isModelCachedOnDisk, !Task.isCancelled, await engine.ensureReady(maxWaitSeconds: 2.5)
-            else { return nil }
-        }
-        guard !Task.isCancelled else { return nil }
-        return await engine.complete(
-            messages: messages, maxTokens: maxTokens, temperature: 0.1, timeoutSeconds: timeout,
-            priority: PhoneSyncComputePipeline.llmPriority, requestGroup: llmRequestGroup)
-    }
+    static let localComplete: CatchUpLocalEngine.Completion = CatchUpLocalEngine.shared(
+        priority: PhoneSyncComputePipeline.llmPriority, requestGroup: llmRequestGroup, maxStartSeconds: 6)
 }
 
 // MARK: - The endpoints
@@ -430,6 +438,9 @@ extension PhoneSyncEngine {
             }
             // Too busy for the whole catch-up, or not asked for it: what is already in memory.
             if recap == nil { recap = await remote.recap(window, .live) }
+            // Asked every few seconds while an iPhone watches: the bullets do, without the card and
+            // every turn it was made of.
+            if depth == .live { recap?.catchUp = nil }
             session = await remote.session()
             // Locked while the recap was gathered: not a word of it goes any further.
             if session.vaultLocked || recap?.vaultLocked == true { recap = .locked }

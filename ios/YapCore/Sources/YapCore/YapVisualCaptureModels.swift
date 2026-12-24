@@ -796,6 +796,7 @@ public enum YapVisualCatchUp {
         var folded = summary
         let spoken = summary.bullets.prefix(max(0, bulletLimit - picked.count))
         folded.bullets = Array(spoken) + picked.map(\.bullet)
+        folded.photoBullets = picked.map(\.bullet)
         let label = countLabel(recent)
         if summary.turnCount == 0 {
             folded.headline = "Visual notes · \(label)"

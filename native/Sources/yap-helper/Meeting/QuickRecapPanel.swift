@@ -17,6 +17,11 @@ final class QuickRecapPanelModel: ObservableObject {
     @Published var isLoading: Bool = false
     /// Set while audio that Ambient has not committed yet is being transcribed for this load.
     @Published var isTranscribingLiveAudio: Bool = false
+    /// The lines on show are quotes, and a better card is on its way.
+    @Published var isImproving: Bool = false
+    /// Something was locked or forgotten while this was open, and all it showed went.
+    @Published var isBlanked: Bool = false
+    @Published var showEngineReason: Bool = false
     @Published var result: QuickRecapResult? = nil
     @Published var showTranscript: Bool = false
     @Published var isPinned: Bool = false
@@ -30,6 +35,9 @@ final class QuickRecapPanelModel: ObservableObject {
     var onDismiss: (() -> Void)?
     var onTogglePin: (() -> Void)?
     var onToggleTranscript: (() -> Void)?
+    /// Opens the moment a line is about.
+    var onOpenTurn: ((String) -> Void)?
+    var onToggleEngineReason: (() -> Void)?
 }
 
 // MARK: - Non-Activating Key-Capable Floating Panel
@@ -48,12 +56,16 @@ final class QuickRecapController {
     /// Supplies live inputs and scans recent sessions for the given lookback window.
     /// Called on the main actor; heavy disk I/O should happen inside an async task returned by the closure.
     /// The second argument is called (from any thread) once uncommitted live audio has to be
-    /// transcribed first, so the panel can say what it is waiting for.
-    var collectSnapshot: ((QuickRecapWindow, @escaping @Sendable () -> Void) async -> QuickRecapActivitySnapshot)?
+    /// transcribed first, so the panel can say what it is waiting for, and the third with what
+    /// there is without it.
+    var collectSnapshot: ((
+        QuickRecapWindow, @escaping @Sendable () -> Void, @escaping @Sendable (QuickRecapActivitySnapshot) -> Void
+    ) async -> QuickRecapActivitySnapshot)?
     var onSpeak: ((String) -> Void)?
     var onStopSpeaking: (() -> Void)?
     var isSpeaking: (() -> Bool)?
     var onOpenInYap: ((QuickRecapOpenTarget) -> Void)?
+    var onOpenTurn: ((QuickRecapTurn) -> Void)?
 
     private var panel: QuickRecapFloatingPanel?
     private var hostingView: FirstClickHostingView<QuickRecapPanelView>?
@@ -63,6 +75,8 @@ final class QuickRecapController {
     private var loadGeneration: UInt64 = 0
     private var copiedResetWork: DispatchWorkItem?
     private var hasPositionedOnce = false
+    /// What is being read aloud is a Catch-Up, and not something else.
+    private var isReadingCard = false
 
     private static let panelWidth: CGFloat = 424
 
@@ -112,6 +126,30 @@ final class QuickRecapController {
         load(window: window)
     }
 
+    /// Something was locked or forgotten: nothing made before it stays, on screen or in memory. A
+    /// panel that is pinned stays open, and empty; one that is not goes.
+    func privacyClosed() {
+        summarizer.clearCache()
+        loadTask?.cancel()
+        loadTask = nil
+        loadGeneration &+= 1
+        if isReadingCard {
+            onStopSpeaking?()
+            isReadingCard = false
+            model.isReadingAloud = false
+        }
+        model.isLoading = false
+        model.isImproving = false
+        model.isTranscribingLiveAudio = false
+        model.showTranscript = false
+        model.showEngineReason = false
+        model.result = nil
+        guard isVisible else { return }
+        guard model.isPinned else { return hide() }
+        model.isBlanked = true
+        resizeAndPositionPanel(anchorTop: true)
+    }
+
     func hide() {
         loadTask?.cancel()
         loadTask = nil
@@ -121,6 +159,11 @@ final class QuickRecapController {
         removeEventMonitors()
         panel?.orderOut(nil)
         model.isLoading = false
+        model.isImproving = false
+        model.isBlanked = false
+        model.showEngineReason = false
+        // Nothing that was said waits in a panel nobody sees.
+        model.result = nil
         model.isTranscribingLiveAudio = false
         model.copiedFeedback = false
         model.showTranscript = false
@@ -128,6 +171,7 @@ final class QuickRecapController {
     }
 
     func refreshSpeakingState(_ speaking: Bool) {
+        if !speaking { isReadingCard = false }
         if !speaking || isVisible {
             model.isReadingAloud = speaking
         }
@@ -166,6 +210,15 @@ final class QuickRecapController {
                 self?.resizeAndPositionPanel(anchorTop: true)
             }
         }
+        model.onToggleEngineReason = { [weak self] in
+            self?.model.showEngineReason.toggle()
+            DispatchQueue.main.async { [weak self] in self?.resizeAndPositionPanel(anchorTop: true) }
+        }
+        model.onOpenTurn = { [weak self] id in
+            guard let self, let turn = self.model.result?.snapshot.turns.first(where: { $0.id == id }) else { return }
+            self.onOpenTurn?(turn)
+            if !self.model.isPinned { self.hide() }
+        }
     }
 
     private func load(window: QuickRecapWindow) {
@@ -173,7 +226,10 @@ final class QuickRecapController {
         loadGeneration &+= 1
         let generation = loadGeneration
         model.isLoading = true
+        model.isImproving = false
+        model.isBlanked = false
         model.isTranscribingLiveAudio = false
+        model.showEngineReason = false
         model.result = nil
         resizeAndPositionPanel(anchorTop: hasPositionedOnce)
 
@@ -183,31 +239,37 @@ final class QuickRecapController {
         }
 
         loadTask = Task { @MainActor [weak self] in
-            let snapshot = await collectSnapshot(window) { [weak self] in
+            let snapshot = await collectSnapshot(window, { [weak self] in
                 DispatchQueue.main.async {
-                    guard let self, self.loadGeneration == generation, self.model.isLoading else { return }
+                    guard let self, self.loadGeneration == generation, self.model.isLoading || self.model.isImproving else { return }
                     self.model.isTranscribingLiveAudio = true
                 }
-            }
+            }, { [weak self] committed in
+                // Something to read while the newest audio is recognized.
+                let quick = QuickRecapSummarizer.quick(committed)
+                DispatchQueue.main.async {
+                    guard let self, self.loadGeneration == generation, self.model.isLoading, case .ready = quick.state else { return }
+                    self.present(quick, isImproving: true)
+                }
+            })
             guard let self, !Task.isCancelled, self.loadGeneration == generation else { return }
             self.model.isTranscribingLiveAudio = false
 
-            // Fast-path cached, empty, or locked states immediately with zero spinner linger.
-            if snapshot.turns.isEmpty || self.summarizer.cachedSummary(for: snapshot.cacheKey) != nil {
-                let quickResult = await self.summarizer.summarize(snapshot, allowCache: true)
-                guard !Task.isCancelled, self.loadGeneration == generation else { return }
-                self.model.result = quickResult
-                self.model.isLoading = false
-                self.resizeAndPositionPanel(anchorTop: true)
-                return
+            // Cached, empty, or locked: there is nothing to wait for.
+            if !snapshot.turns.isEmpty, self.summarizer.cachedSummary(for: snapshot.cacheKey) == nil {
+                self.present(QuickRecapSummarizer.quick(snapshot), isImproving: true)
             }
-
             let summarized = await self.summarizer.summarize(snapshot, allowCache: true)
             guard !Task.isCancelled, self.loadGeneration == generation else { return }
-            self.model.result = summarized
-            self.model.isLoading = false
-            self.resizeAndPositionPanel(anchorTop: true)
+            self.present(summarized, isImproving: false)
         }
+    }
+
+    private func present(_ result: QuickRecapResult, isImproving: Bool) {
+        model.result = result
+        model.isLoading = false
+        model.isImproving = isImproving
+        resizeAndPositionPanel(anchorTop: true)
     }
 
     private func copySummaryToPasteboard() {
@@ -238,6 +300,7 @@ final class QuickRecapController {
         guard !speech.isEmpty else { return }
         model.isReadingAloud = true
         onSpeak?(speech)
+        isReadingCard = true
     }
 
     private func openInYap() {
@@ -282,6 +345,8 @@ final class QuickRecapController {
         p.hasShadow = true
         // Moved by the `WindowDragArea` in the view.
         p.isMovable = true
+        // What somebody missed is theirs to know: a shared screen or a recording does not show it.
+        p.sharingType = .none
         p.contentView = host
         FloatingOverlaySpaces.shared.adopt(p, as: .card)
         self.hostingView = host
@@ -524,6 +589,8 @@ struct QuickRecapPanelView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 22)
             .allowsHitTesting(false)
+        } else if model.isBlanked {
+            blankedBody
         } else if let result = model.result {
             switch result.state {
             case .locked(let count):
@@ -631,44 +698,151 @@ struct QuickRecapPanelView: View {
         .padding(16)
     }
 
-    private func readyBody(snapshot: QuickRecapActivitySnapshot, summary: QuickRecapSummary) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            // Summary bullets (selectable & copyable)
-            VStack(alignment: .leading, spacing: 7) {
-                ForEach(Array(summary.bullets.enumerated()), id: \.offset) { _, bullet in
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Circle()
-                            .fill(Palette.accent)
-                            .frame(width: 5, height: 5)
-                            .offset(y: -2)
-                        Text(bullet)
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(.primary)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .textSelection(.enabled)
-                    }
+    private var blankedBody: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "lock.fill").font(.system(size: 14)).foregroundStyle(.secondary).padding(.top, 1)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Cleared").font(.system(size: 13, weight: .semibold))
+                Text("Something was locked or forgotten, so this Catch-Up is gone. Pick a window to make a new one.")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(16)
+    }
+
+    private func itemRow(_ item: YapCatchUpItem, digest: YapCatchUpDigest) -> some View {
+        let index = digest.speakers.firstIndex { $0.speaker.id == item.speaker.id } ?? 0
+        let color = item.speaker.kind == .unidentified
+            ? Color.secondary
+            : MeetingSpeakerPalette.color(forLabel: item.speaker.name, fallbackIndex: index, isYou: item.speaker.kind == .you, profiles: [])
+        return HStack(alignment: .firstTextBaseline, spacing: 8) {
+            (Text(item.speaker.displayName).fontWeight(.semibold).foregroundColor(MeetingSpeakerPalette.textColor(color, scheme: scheme))
+                + Text(item.continuesName ? " \(item.text)" : "  \(item.text)"))
+                .font(.system(size: 12.5))
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+                .help(item.isVerbatim ? "" : "“\(item.quote)”")
+            Spacer(minLength: 4)
+            Button { model.onOpenTurn?(item.turnID) } label: {
+                Text(item.agoLabel(now: Date(timeIntervalSince1970: digest.generatedAt)))
+                    .onOneLine()
+                    .font(.system(size: 10).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Surface.wash(scheme), in: Capsule())
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .help("Go to this moment")
+            .accessibilityLabel("Go to this moment, \(item.agoLabel(now: Date(timeIntervalSince1970: digest.generatedAt)))")
+        }
+    }
+
+    private func cardBody(_ digest: YapCatchUpDigest) -> some View {
+        VStack(alignment: .leading, spacing: 11) {
+            if digest.card.isThin {
+                Text("Not much was said in the last \(model.window.longLabel).")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.secondary)
+            }
+            // What is asked of the reader comes before everything else.
+            ForEach(digest.card.sections.filter { $0.section == .forYou }, id: \.section) { section($0.section, $0.items, digest) }
+            if !digest.card.gist.isEmpty {
+                Text(digest.card.gist)
+                    .font(.system(size: 13, weight: .medium))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+            ForEach(digest.card.sections.filter { $0.section != .forYou }, id: \.section) { section($0.section, $0.items, digest) }
+        }
+    }
+
+    private func section(_ kind: YapCatchUpCard.Section, _ items: [YapCatchUpItem], _ digest: YapCatchUpDigest) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if !digest.card.isThin {
+                Label(kind.title, systemImage: kind.symbolName)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(kind == .forYou ? Palette.accent : .secondary)
+            }
+            ForEach(items) { itemRow($0, digest: digest) }
+        }
+        .padding(kind == .forYou ? 9 : 0)
+        .background {
+            if kind == .forYou {
+                RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Palette.accent.opacity(scheme == .dark ? 0.14 : 0.08))
+            }
+        }
+    }
+
+    /// Who wrote it, or that somebody is still writing.
+    private func provenance(_ digest: YapCatchUpDigest, snapshot: QuickRecapActivitySnapshot) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if model.isImproving {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text(model.isTranscribingLiveAudio ? "Catching up on the newest audio…" : "Writing a summary…")
                 }
+                .allowsHitTesting(false)
+            } else {
+                HStack(spacing: 6) {
+                    Button { model.onToggleEngineReason?() } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: engineSymbol(digest)).font(.system(size: 9.5))
+                            Text(digest.engineLabel(on: "this Mac")).onOneLine()
+                            if digest.engineExplanation != nil { Image(systemName: "info.circle").font(.system(size: 9)) }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .allowsHitTesting(digest.engineExplanation != nil)
+                    .help(digest.engineExplanation ?? "")
+                    if snapshot.hasLockedAmbientSessions {
+                        Text("·")
+                        Image(systemName: "lock.fill").font(.system(size: 9))
+                        Text("Locked Ambient excluded")
+                    }
+                    Spacer(minLength: 0)
+                }
+                if model.showEngineReason, let reason = digest.engineExplanation {
+                    Text(reason).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            ForEach(digest.coverageLines, id: \.self) { line in
+                Text(line).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .font(.system(size: 10.5))
+        .foregroundStyle(.secondary)
+    }
+
+    /// The symbol for Apple Intelligence came with macOS 15.1.
+    private func engineSymbol(_ digest: YapCatchUpDigest) -> String {
+        NSImage(systemSymbolName: digest.engineSymbolName, accessibilityDescription: nil) == nil ? "sparkles" : digest.engineSymbolName
+    }
+
+    private func readyBody(snapshot: QuickRecapActivitySnapshot, summary: QuickRecapSummary) -> some View {
+        VStack(alignment: .leading, spacing: 11) {
+            if !summary.digest.card.isEmpty {
+                // Fifteen busy minutes can be more than a small screen has room for.
+                ViewThatFits(in: .vertical) {
+                    cardBody(summary.digest)
+                    ScrollView { cardBody(summary.digest) }
+                }
+                .frame(maxHeight: 420)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            ForEach(summary.mediaBullets, id: \.self) { line in
+                Label(line, systemImage: "photo")
+                    .font(.system(size: 12))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
             }
 
-            // Subtle provenance + optional locked-ambient notice
-            HStack(spacing: 6) {
-                Image(systemName: summary.usedLocalLLM ? "sparkles" : "list.bullet.rectangle")
-                    .font(.system(size: 9.5))
-                if summary.usedLocalLLM {
-                    Text(summary.modelLabel.map { "On-device AI · \($0)" } ?? "On-device AI")
-                } else {
-                    Text("Key highlights · instant fallback")
-                }
-                if snapshot.hasLockedAmbientSessions {
-                    Text("·")
-                    Image(systemName: "lock.fill").font(.system(size: 9))
-                    Text("Locked Ambient excluded")
-                }
-                Spacer(minLength: 0)
-            }
-            .font(.system(size: 10.5))
-            .foregroundStyle(.tertiary)
-            .allowsHitTesting(false)
+            provenance(summary.digest, snapshot: snapshot)
 
             // Collapsible recent transcript
             VStack(alignment: .leading, spacing: 6) {
@@ -698,7 +872,7 @@ struct QuickRecapPanelView: View {
                                         .font(.system(size: 10, design: .monospaced))
                                         .foregroundStyle(.tertiary)
                                         .frame(width: 52, alignment: .leading)
-                                    Text("\(turn.speakerLabel):")
+                                    Text("\(turn.isSyncedMedia ? turn.speakerLabel : turn.speaker.displayName):")
                                         .font(.system(size: 11, weight: .semibold))
                                         .foregroundStyle(.secondary)
                                     Text(turn.text)

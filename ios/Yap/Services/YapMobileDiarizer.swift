@@ -25,6 +25,8 @@ import YapCore
 /// where the Neural Engine and the GPU are not to be had.
 actor YapMobileDiarizer {
     static let shared = YapMobileDiarizer()
+    /// What Ambient Listening goes by here, where a meeting has its id.
+    static let ambientSession = UUID()
 
     /// The model takes ten seconds of audio; a longer utterance gives its middle.
     private static let clipSamples = 160_000

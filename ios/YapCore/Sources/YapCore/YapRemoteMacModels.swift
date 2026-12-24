@@ -91,6 +91,11 @@ public struct YapRemoteMacStatus: Codable, Equatable, Sendable {
     public var catchUpBullets: [String] {
         didSet { dropWordsIfHidden() }
     }
+    /// The same as a card, with who said what and what it was made of. From a Mac that has it, and
+    /// with the same rules as the bullets.
+    public var catchUp: YapCatchUpDigest? {
+        didSet { dropWordsIfHidden() }
+    }
     /// The Mac's clock when it answered, in seconds since 1970.
     public var updatedAt: Double
 
@@ -106,6 +111,7 @@ public struct YapRemoteMacStatus: Codable, Equatable, Sendable {
         recentLine: String? = nil,
         catchUpWindowMinutes: Int? = nil,
         catchUpBullets: [String] = [],
+        catchUp: YapCatchUpDigest? = nil,
         updatedAt: Double = 0
     ) {
         self.macId = macId
@@ -122,6 +128,7 @@ public struct YapRemoteMacStatus: Codable, Equatable, Sendable {
         self.recentLine = hidden ? nil : Self.clean(recentLine)
         self.catchUpWindowMinutes = catchUpWindowMinutes
         self.catchUpBullets = hidden ? [] : Self.clean(catchUpBullets)
+        self.catchUp = hidden ? nil : catchUp
         self.updatedAt = updatedAt
     }
 
@@ -150,6 +157,7 @@ public struct YapRemoteMacStatus: Codable, Equatable, Sendable {
             recentLine: readsWords ? (try? c.decodeIfPresent(String.self, forKey: .recentLine)) : nil,
             catchUpWindowMinutes: try? c.decodeIfPresent(Int.self, forKey: .catchUpWindowMinutes),
             catchUpBullets: readsWords ? ((try? c.decodeIfPresent([String].self, forKey: .catchUpBullets)) ?? []) : [],
+            catchUp: readsWords ? (try? c.decodeIfPresent(YapCatchUpDigest.self, forKey: .catchUp)) : nil,
             updatedAt: (try? c.decodeIfPresent(Double.self, forKey: .updatedAt)) ?? 0
         )
     }
@@ -174,12 +182,13 @@ public struct YapRemoteMacStatus: Codable, Equatable, Sendable {
         try c.encodeIfPresent(hidden ? nil : recentLine, forKey: .recentLine)
         try c.encodeIfPresent(catchUpWindowMinutes, forKey: .catchUpWindowMinutes)
         try c.encode(hidden ? [] : catchUpBullets, forKey: .catchUpBullets)
+        try c.encodeIfPresent(hidden ? nil : catchUp, forKey: .catchUp)
         try c.encode(updatedAt, forKey: .updatedAt)
     }
 
     private enum CodingKeys: String, CodingKey {
         case macId, macName, mode, isPaused, startedAt, markCount, vaultLocked, privacyRedacted, recentLine
-        case catchUpWindowMinutes, catchUpBullets, updatedAt
+        case catchUpWindowMinutes, catchUpBullets, catchUp, updatedAt
     }
 
     // MARK: Privacy Lock
@@ -246,6 +255,7 @@ public struct YapRemoteMacStatus: Codable, Equatable, Sendable {
         guard vaultLocked || isPrivacyRedacted else { return }
         if recentLine != nil { recentLine = nil }
         if !catchUpBullets.isEmpty { catchUpBullets = [] }
+        if catchUp != nil { catchUp = nil }
     }
 
     /// "Meeting", "Meeting · Paused", "Ambient".

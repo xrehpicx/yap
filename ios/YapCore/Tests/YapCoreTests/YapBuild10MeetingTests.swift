@@ -1775,7 +1775,8 @@ final class YapBuild10MeetingTests: XCTestCase {
             XCTAssertTrue(payload.contains("changed") || payload.contains(".count"), event)
         }
 
-        // The microphone path measures the voice of a meeting's utterance and of nothing else.
+        // The microphone path measures the voice of a meeting's utterance, and in Ambient Listening
+        // only what tells its speakers apart in memory (`YapCatchUpPhoneTests`).
         let speech = code(try source("Yap/Services/YapSpeechService.swift"))
         let measure = block(in: speech, from: "private nonisolated static func measureVoice(of captured: YapCapturedUtterance) async -> YapVoiceprint? {")
         XCTAssertTrue(measure.contains("guard let meeting = captured.meetingId else { return nil }"))

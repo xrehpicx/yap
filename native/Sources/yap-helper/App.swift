@@ -95,10 +95,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let end = { [weak self] in
             guard let self else { return }
             self.systemPacks.privacyClosed()
+            self.catchUpPrivacyClosed()
             self.fileTranscriber.cancel()
             self.hud.privacyClosed()
         }
         if Thread.isMainThread { end() } else { DispatchQueue.main.async(execute: end) }
+    }
+    /// Something was locked or forgotten: no Catch-Up made before it is kept or shown, not in a
+    /// panel that is pinned either, and no transcript, note or voice it was made of.
+    private func catchUpPrivacyClosed() {
+        quickRecapLiveTail?.clearCache()
+        remoteRecapSummarizer.clearCache()
+        quickRecapRecognizer.stop()
+        quickRecapController.privacyClosed()
     }
     /// The Ambient Vault switch as it is right now, for threads that cannot ask the main one.
     /// On until the config has been read, so nothing Ambient is taken before then.
@@ -188,6 +197,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var fieldBeforeQuickCapture: RetainedCaretTarget?
     /// On-demand ASR of audio Ambient has not committed yet; idle until Quick Catch-Up opens.
     private var quickRecapLiveTail: QuickRecapLiveTailTranscriber?
+    /// Reads that audio while the dictation model is one that cannot.
+    private let quickRecapRecognizer = CatchUpBackupRecognizer()
+    /// What an iPhone's Catch-Up is written by. What it was told is not what the panel on this Mac shows.
+    private let remoteRecapSummarizer = QuickRecapSummarizer(localComplete: PhoneSyncRemoteRecapEngine.localComplete)
+    /// `Use Apple Intelligence` for Catch-Up as it is now, for threads that cannot ask the main one.
+    private let catchUpUsesApple = PhoneSyncLiveFlag(false)
     private let editObserver = EditObserver()
     /// Times each dictation from its start to its send. Nothing is recorded whenever no audio
     /// of a dictation is kept either: under Privacy Mute, with Ambient locked, with history off.
@@ -1286,9 +1301,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         store.onForgetAmbientMoment = { [weak self] id in
             self?.ambientSearch?.reset()
-            self?.quickRecapLiveTail?.clearCache()
+            self?.catchUpPrivacyClosed()
             self?.store?.withholdRelated([id])
             self?.ambientController.forgetSession(id: id) { [weak self] _ in
+                // One made while it was still being erased may have it in it.
+                self?.catchUpPrivacyClosed()
                 self?.store?.releaseRelated([id])
                 self?.store?.reloadMeetings()
                 self?.store?.reloadSyncedMedia()
@@ -1742,6 +1759,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         {
             applyCollabConfig()
         }
+
+        syncCatchUpSettings()
 
         if previous.phoneSyncEnabled != normalized.phoneSyncEnabled {
             phoneSync?.apply(enabled: normalized.phoneSyncEnabled)
@@ -2603,24 +2622,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     private func configureQuickRecap() {
+        let backup = quickRecapRecognizer
         let liveTail = QuickRecapLiveTailTranscriber(asr: { [weak self] samples in
             // Dictation owns the recognizer: a take in progress ends the live pass early.
             guard let self else { return nil }
+            let isFree: @Sendable () async -> Bool = { await MainActor.run { self.phase.isIdle } }
             let transcriber: Transcriber? = await MainActor.run {
                 self.state.modelReady && self.phase.isIdle ? self.transcriber : nil
             }
             guard let transcriber else { return nil }
-            return try? await transcriber.transcribeWithWordTimes(samples)
+            // A model that only takes dictation as it is spoken cannot read this, whatever it is
+            // doing. The one live meetings are previewed with can, in a process of its own.
+            if await transcriber.isStreamingOnly { return await backup.transcribe(samples, while: isFree) }
+            return try await transcriber.transcribeWithWordTimes(samples)
+        }, voices: { clips in
+            await CatchUpBackupRecognizer.voices(of: clips)
+        }, enrolled: {
+            (SpeakerVoiceprintStore.load(), Config.load().speakerMatchSensitivity)
         })
         quickRecapLiveTail = liveTail
-        quickRecapController.collectSnapshot = { [weak self] window, onTranscribingLiveAudio in
+        let summarizer = quickRecapController.summarizer
+        for summarizer in [summarizer, remoteRecapSummarizer] {
+            summarizer.use(apple: YapCatchUpAppleEngine(isWanted: { [catchUpUsesApple] in catchUpUsesApple.isOn }, pass: catchUpModelPass))
+        }
+        syncCatchUpSettings()
+        quickRecapController.collectSnapshot = { [weak self] window, onTranscribingLiveAudio, onCommitted in
             guard let self else {
                 return QuickRecapCollector.collect(
                     window: window, meetingsRoot: MeetingStore.rootDirectory,
                     syncedMediaRoot: PhoneSyncMedia.rootDirectory)
             }
             return await self.quickRecapSnapshot(
-                window: window, liveTail: liveTail, onTranscribing: onTranscribingLiveAudio)
+                window: window, liveTail: liveTail, onTranscribing: onTranscribingLiveAudio, onCommitted: onCommitted)
+        }
+        quickRecapController.onOpenTurn = { [weak self] turn in
+            guard let self, !turn.sessionId.isEmpty else { return }
+            if turn.isAmbient {
+                self.store?.openAmbientMoment(id: turn.sessionId, at: turn.sessionOffsetSeconds, focused: true)
+                self.windowController?.show(tab: .ambient)
+            } else if turn.isLiveMeeting {
+                self.store?.viewingLiveMeeting = true
+                self.windowController?.show(tab: .home)
+            } else {
+                self.store?.prepareMeetingJump(id: turn.sessionId, at: turn.sessionOffsetSeconds)
+                self.store?.openMeetingDetail(id: turn.sessionId)
+                self.windowController?.show(tab: .home)
+            }
         }
         quickRecapController.onSpeak = { [weak self] text in
             guard let self else { return }
@@ -2655,6 +2702,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
     }
 
+    /// Leave to show Apple's model what was said: none while Privacy Mute, the Ambient Vault or the
+    /// screen lock is on, and the first of them, or a Forget, takes it back.
+    private var catchUpModelPass: YapCatchUpAppleEngine.Pass {
+        let privacy: @Sendable () -> MacSystemPrivacy = { [ambientVaultSwitch, ambientController] in
+            MacSystemPrivacy(
+                privacyLocked: ambientController.isPrivacyMutedOrAboutToBe, vaultLocked: ambientVaultSwitch.isOn,
+                macLocked: MacSystemPrivacy.isMacLocked)
+        }
+        let epoch: @Sendable () -> UInt64 = { [systemPrivacyEpoch] in systemPrivacyEpoch.count }
+        return { MacPrivacyPass(privacy: privacy, epoch: epoch).map { pass in { pass.isValid } } }
+    }
+
+    /// Main thread. A card by an engine that was switched off is not shown again.
+    private func syncCatchUpSettings() {
+        let isOn = config.system.craft.appleIntelligenceForSummaries
+        guard catchUpUsesApple.isOn != isOn else { return }
+        catchUpUsesApple.set(isOn)
+        quickRecapController.summarizer.clearCache()
+        remoteRecapSummarizer.clearCache()
+    }
+
     /// Everything said in the last `window`, with whatever Ambient has heard and not committed
     /// yet recognized on the way. What Quick Catch-Up shows on this Mac and what iPhone Remote
     /// asks for are this one snapshot.
@@ -2667,9 +2735,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private func quickRecapSnapshot(
         window: QuickRecapWindow, liveTail: QuickRecapLiveTailTranscriber,
         onTranscribing: (@Sendable () -> Void)? = nil,
+        onCommitted: (@Sendable (QuickRecapActivitySnapshot) -> Void)? = nil,
+        tailBudgetSeconds: Double? = nil,
         withheldWhile vaultLocked: (@Sendable () async -> Bool)? = nil
     ) async -> QuickRecapActivitySnapshot {
         let ambientCtrl = ambientController
+        // What the others call the person at this Mac, so that a question put to them by name is seen.
+        let configured: [String] = await MainActor.run {
+            [self.config.resolvedCollabDisplayName] + self.config.ambientAlertNames.split(whereSeparator: { ",;\n".contains($0) }).map(String.init)
+        }
+        let listenerNames: @Sendable () -> [String] = {
+            var names: [String] = []
+            let enrolled = SpeakerVoiceprintStore.selfEntry(in: SpeakerVoiceprintStore.load())?.name
+            for name in configured + (enrolled.map { [$0] } ?? []) {
+                let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty, clean.count <= 40, !names.contains(where: { $0.caseInsensitiveCompare(clean) == .orderedSame }) { names.append(clean) }
+            }
+            return Array(names.prefix(4))
+        }
         let locked: @Sendable () async -> Bool = { await vaultLocked?() ?? false }
         // Locked on the way: what the tail was recognized as is not kept in memory either.
         let withheld: @Sendable () -> QuickRecapActivitySnapshot = {
@@ -2689,7 +2772,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                         let vaultEnabled = await MainActor.run { self.config.ambientEncryptWithSecureEnclave }
                         return await Task.detached(priority: .userInitiated) {
                             let liveAmbient = ambientCtrl.liveRecapInput()
-                            let snapshot = QuickRecapCollector.collect(
+                            var snapshot = QuickRecapCollector.collect(
                                 window: window,
                                 now: Date(),
                                 activeMeeting: liveMeeting,
@@ -2698,11 +2781,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                                 ambientVaultEnabled: vaultEnabled,
                                 syncedMediaRoot: PhoneSyncMedia.rootDirectory
                             )
+                            snapshot.listenerNames = listenerNames()
                             return (snapshot, liveAmbient)
                         }.value
                     }
                 },
-                onTranscribing: onTranscribing)
+                onTranscribing: onTranscribing, onCommitted: onCommitted, budgetSeconds: tailBudgetSeconds)
         }
         return snapshot
     }
@@ -2711,9 +2795,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     /// The meeting or Ambient session on this Mac, as a paired iPhone may watch and steer it.
     private func phoneSyncRemoteHost() -> PhoneSyncRemoteHost {
-        // Its own summarizer: the LLM is asked behind everything this Mac asks for itself, and
-        // what an iPhone was told is not what the panel on this Mac shows from its cache.
-        let summarizer = QuickRecapSummarizer(llmComplete: PhoneSyncRemoteRecapEngine.llmComplete)
+        let summarizer = remoteRecapSummarizer
         return PhoneSyncRemoteHost(
             session: { [weak self] in
                 guard let self else { return PhoneSyncRemoteSession() }
@@ -2874,6 +2956,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             return ambientCtrl.liveRecapInput().isVaultLocked
         }
         let shutter = vaultShutter, ticket = shutter.beginRequest()
+        let started = Date()
         let recap: PhoneSyncRemoteRecap = await PhoneSyncRemoteRecapEngine.unlessLocked(vaultLocked, locked: .locked) {
             switch depth {
             case .live:
@@ -2887,9 +2970,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             case .full:
                 guard let liveTail = await MainActor.run(body: { self.quickRecapLiveTail }) else { return .locked }
                 let snapshot = await self.quickRecapSnapshot(
-                    window: window, liveTail: liveTail, withheldWhile: vaultLocked)
+                    window: window, liveTail: liveTail, tailBudgetSeconds: PhoneSyncRemoteRecapEngine.tailSeconds,
+                    withheldWhile: vaultLocked)
+                let left = PhoneSyncRemoteRecapEngine.answerSeconds - Date().timeIntervalSince(started)
                 return await PhoneSyncRemoteRecapEngine.full(
-                    snapshot, summarizer: summarizer, vaultLocked: vaultLocked)
+                    snapshot, summarizer: summarizer, timeout: max(3, left), vaultLocked: vaultLocked)
             }
         }
         return shutter.acceptResponse(ticket: ticket, value: recap) ?? .locked
@@ -5755,11 +5840,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     private func forgetAmbient(_ window: AmbientRecordingController.ForgetWindow, completion: ((Int) -> Void)? = nil) {
         ambientSearch?.reset()
-        quickRecapLiveTail?.clearCache()
+        catchUpPrivacyClosed()
         // Which moments it reaches is only known once it is done.
         store?.withholdRelated(nil)
         ambientController.forget(window) { [weak self] count in
             guard let self else { return }
+            self.catchUpPrivacyClosed()
             self.store?.releaseRelated(nil)
             self.store?.reloadMeetings()
             self.store?.reloadSyncedMedia()

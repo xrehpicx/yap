@@ -483,6 +483,11 @@ final class MeetingPreviewWorkerClient: @unchecked Sendable {
     }
 
     func transcribe(samples16k: [Float]) -> String? {
+        transcribeWithWordTimes(samples16k: samples16k)?.text
+    }
+
+    /// The words, and when each was said where the model tells.
+    func transcribeWithWordTimes(samples16k: [Float]) -> QuickRecapLiveASRResult? {
         guard !samples16k.isEmpty else { return nil }
         let tmpWav = FileManager.default.temporaryDirectory
             .appendingPathComponent("yap-preview-\(UUID().uuidString).wav")
@@ -505,11 +510,15 @@ final class MeetingPreviewWorkerClient: @unchecked Sendable {
         }
 
         struct PreviewReq: Encodable { let wavPath: String }
-        struct PreviewResp: Decodable { let text: String? }
+        struct PreviewResp: Decodable {
+            let text: String?
+            let words: [QuickRecapLiveASRWord]?
+        }
         guard let lineData = sendJSONLocked(PreviewReq(wavPath: tmpWav.path)),
               let resp = try? JSONDecoder().decode(PreviewResp.self, from: lineData)
         else { return nil }
-        return resp.text?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let text = resp.text?.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+        return QuickRecapLiveASRResult(text: text, words: resp.words ?? [])
     }
 
     func stop() {
@@ -690,6 +699,10 @@ final class MeetingController: @unchecked Sendable {
         didSet { mirrorLiveMeeting() }
     }
     private(set) var liveSessionBaseSeconds: Double = 0
+    /// When each second of the recording was. The meeting's own clock leaves out pauses and sleep.
+    private var sessionClock: MeetingSessionClock?
+    /// The same for what was recorded before it was resumed.
+    private var earlierSessionClock: MeetingSessionClock?
     private(set) var activeSessionID: String? {
         didSet { mirrorLiveMeeting() }
     }
@@ -741,7 +754,9 @@ final class MeetingController: @unchecked Sendable {
             startedAt: liveSessionStartedAt ?? Date().addingTimeInterval(-currentSessionSeconds),
             baseSeconds: liveSessionBaseSeconds,
             currentSessionSeconds: currentSessionSeconds,
-            segments: liveSegments
+            segments: liveSegments,
+            clock: sessionClock,
+            earlierClock: earlierSessionClock
         )
     }
 
@@ -850,6 +865,8 @@ final class MeetingController: @unchecked Sendable {
         isResumedSession = false
         liveSessionStartedAt = Date().addingTimeInterval(-preRollSec)
         liveSessionBaseSeconds = 0
+        sessionClock = liveSessionStartedAt.map { MeetingSessionClock(startedAt: $0) }
+        earlierSessionClock = nil
         activeSessionID = started.id
         activeTitle = started.title
         activeCaptureMode = recorder.activeCaptureMode
@@ -898,6 +915,8 @@ final class MeetingController: @unchecked Sendable {
         }
 
         recorder.isAutoMicSwitchEnabled = Config.load().meetingAutoMicSwitch
+        // Read before the folder is written to again.
+        let earlierClock = MeetingStore.loadTranscript(in: sessionDirectory).flatMap(MeetingSessionClock.init(saved:))
         let resumed = try recorder.resume(
             sessionDirectory: sessionDirectory,
             captureModeOverride: captureModeOverride,
@@ -910,6 +929,8 @@ final class MeetingController: @unchecked Sendable {
         isResumedSession = true
         liveSessionStartedAt = Date()
         liveSessionBaseSeconds = resumed.baseSeconds
+        sessionClock = liveSessionStartedAt.map { MeetingSessionClock(baseSeconds: resumed.baseSeconds, startedAt: $0) }
+        earlierSessionClock = earlierClock
         activeSessionID = resumed.id
         activeTitle = resumed.title
         activeCaptureMode = recorder.activeCaptureMode
@@ -997,6 +1018,7 @@ final class MeetingController: @unchecked Sendable {
         }
         guard isPaused != paused else { return }
         let atSec = recorder.elapsedSeconds
+        sessionClock?.note(seconds: atSec, at: Date())
         let wallNow = ISO8601DateFormatter().string(from: Date())
         let actor = localDisplayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "You" : localDisplayName
         recorder.setPaused(paused)
@@ -1250,6 +1272,8 @@ final class MeetingController: @unchecked Sendable {
         isResumedSession = false
         liveSessionStartedAt = nil
         liveSessionBaseSeconds = 0
+        sessionClock = nil
+        earlierSessionClock = nil
         activeSessionID = nil
         systemAudioWarning = false
         elapsedSeconds = stopped.durationSeconds
@@ -1762,6 +1786,7 @@ final class MeetingController: @unchecked Sendable {
         let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
             guard let self, self.isRecording else { return }
             self.elapsedSeconds = self.recorder.elapsedSeconds
+            self.sessionClock?.note(seconds: self.elapsedSeconds, at: Date())
             if !self.isPaused && self.isScreenContextEnabled() {
                 self.screenCollector.sampleIfDue()
             }

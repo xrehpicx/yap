@@ -137,6 +137,7 @@ enum MacSettingsCatalog {
         Entry("hotkey-read", .actionShortcuts, "Read clipboard shortcut", "read clipboard narration tts speak aloud voice keybind shortcut"),
         Entry("hotkey-speak-image", .actionShortcuts, "Speak-an-Image shortcut", "speak image art flux klein visual picture overlay keybind shortcut"),
         Entry("hotkey-catchup", .actionShortcuts, "Quick Catch-Up shortcut", "catch up catchup recap summary summarize window minutes keybind shortcut"),
+        Entry("catchup-apple-intelligence", .actionShortcuts, "Use Apple Intelligence", "catch up catchup recap summary summarize foundation models system language model on device local ai opt out engine"),
         Entry("hotkey-rewrite", .actionShortcuts, "Rewrite Selection shortcut", "rewrite selection selected text polish improve local ai preview replace keybind shortcut"),
         Entry("hotkey-scan", .actionShortcuts, "Scan to Cursor shortcut", "scan text camera ocr continuity camera iphone paper insert cursor caret keybind shortcut"),
         Entry("hardware-triggers", .hardwareTriggers, "Foot pedals, clickers & MIDI", "foot pedal clicker footswitch midi controller knob dial jog stream deck hardware button usb hid trigger push to talk presenter"),

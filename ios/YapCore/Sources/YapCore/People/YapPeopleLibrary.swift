@@ -250,6 +250,13 @@ public final class YapPeopleLibrary {
         try? memory.forgetVoices()
     }
 
+    /// Whose voice this is, for somebody who asked Yap to remember voices, and when it is clear.
+    /// Nothing is learned from it, and nothing written down.
+    public func recognize(_ vector: [Float]) -> String? {
+        guard !isLocked() else { return nil }
+        return voiceprints.match(vector, privacyLockEnabled: false).match?.label
+    }
+
     private static func candidates(_ vector: [Float], _ profiles: [YapVoiceprintProfile]) -> [YapVoiceCandidate] {
         profiles.compactMap { profile in
             guard let score = YapVoiceprintMath.cosine(vector, profile.centroid), score > 0 else { return nil }

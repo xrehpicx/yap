@@ -516,6 +516,11 @@ public struct YapCatchUpSummary: Codable, Equatable, Sendable {
     public var timeSpanDescription: String
     public var engineDescription: String
     public var isPrivacyLocked: Bool
+    /// The same as a card: who said what, who wrote it, who spoke and what it does not cover. `nil`
+    /// when nothing was said, under Privacy Lock, and from a Mac from before there were cards.
+    public var digest: YapCatchUpDigest?
+    /// Those of `bullets` that are about photos.
+    public var photoBullets: [String]?
 
     public init(
         window: YapCatchUpWindow,
@@ -527,7 +532,8 @@ public struct YapCatchUpSummary: Codable, Equatable, Sendable {
         speakers: [String],
         timeSpanDescription: String,
         engineDescription: String,
-        isPrivacyLocked: Bool = false
+        isPrivacyLocked: Bool = false,
+        digest: YapCatchUpDigest? = nil
     ) {
         self.window = window
         self.generatedAt = generatedAt
@@ -539,6 +545,7 @@ public struct YapCatchUpSummary: Codable, Equatable, Sendable {
         self.timeSpanDescription = timeSpanDescription
         self.engineDescription = engineDescription
         self.isPrivacyLocked = isPrivacyLocked
+        self.digest = isPrivacyLocked ? nil : digest
     }
 
     /// Nothing was said and nothing was photographed. A summary can be made of a whiteboard
@@ -555,8 +562,19 @@ public struct YapCatchUpSummary: Codable, Equatable, Sendable {
             return "No spoken turns captured in the last \(window.displayTitle)."
         }
         let header = "Yap Catch-Up (Last \(window.shortLabel)) · \(headline)"
-        let lines = bullets.map { "• \($0)" }.joined(separator: "\n")
-        return "\(header)\n\(lines)"
+        guard let card = digest?.card, !card.isEmpty else {
+            return "\(header)\n" + bullets.map { "• \($0)" }.joined(separator: "\n")
+        }
+        let lines = card.sections.flatMap(\.items).map(\.line) + (photoBullets ?? [])
+        return ([header] + (card.gist.isEmpty ? [] : [card.gist]) + lines.map { "• \($0)" }).joined(separator: "\n")
+    }
+
+    /// What Read Aloud says: what was asked of the user and what happened, never how many turns
+    /// there were.
+    public var spokenText: String {
+        if isPrivacyLocked || bullets.isEmpty { return shareableText }
+        guard let card = digest?.card, !card.isEmpty else { return bullets.map(YapCatchUpText.sentence).joined(separator: " ") }
+        return ([card.spokenText] + (photoBullets ?? []).map(YapCatchUpText.sentence)).joined(separator: " ")
     }
 }
 
@@ -596,6 +614,9 @@ public struct YapSettings: Codable, Equatable, Sendable {
     /// "AI Dictation Polish": let the on-device language model lightly polish a dictation.
     /// Its answer is only used when the safety validator accepts it.
     public var smartRewriteEnabled: Bool
+    /// "Use Apple Intelligence": let the on-device language model write Quick Catch-Up. Off, what
+    /// was said is quoted.
+    public var useAppleIntelligence: Bool
     /// Notifications for a name, a word or a sound heard during Ambient Listening.
     public var ambientAlerts: YapAmbientAlertSettings
     /// Start Ambient Listening when Yap is opened.
@@ -687,6 +708,7 @@ public struct YapSettings: Codable, Equatable, Sendable {
         syncDiagnosticLogsToMac: Bool = true,
         neuralFormattingEnabled: Bool = true,
         smartRewriteEnabled: Bool = true,
+        useAppleIntelligence: Bool = true,
         ambientAlerts: YapAmbientAlertSettings = YapAmbientAlertSettings(),
         autoStartAmbientOnLaunch: Bool = false,
         autoResumeAmbientAfterInterruption: Bool = true,
@@ -731,6 +753,7 @@ public struct YapSettings: Codable, Equatable, Sendable {
         self.syncDiagnosticLogsToMac = syncDiagnosticLogsToMac
         self.neuralFormattingEnabled = neuralFormattingEnabled
         self.smartRewriteEnabled = smartRewriteEnabled
+        self.useAppleIntelligence = useAppleIntelligence
         self.ambientAlerts = ambientAlerts
         self.autoStartAmbientOnLaunch = autoStartAmbientOnLaunch
         self.autoResumeAmbientAfterInterruption = autoResumeAmbientAfterInterruption
@@ -789,6 +812,7 @@ public struct YapSettings: Codable, Equatable, Sendable {
         syncDiagnosticLogsToMac = try c.decodeIfPresent(Bool.self, forKey: .syncDiagnosticLogsToMac) ?? d.syncDiagnosticLogsToMac
         neuralFormattingEnabled = try c.decodeIfPresent(Bool.self, forKey: .neuralFormattingEnabled) ?? d.neuralFormattingEnabled
         smartRewriteEnabled = try c.decodeIfPresent(Bool.self, forKey: .smartRewriteEnabled) ?? d.smartRewriteEnabled
+        useAppleIntelligence = (try? c.decodeIfPresent(Bool.self, forKey: .useAppleIntelligence)) ?? d.useAppleIntelligence
         ambientAlerts = (try? c.decodeIfPresent(YapAmbientAlertSettings.self, forKey: .ambientAlerts)) ?? d.ambientAlerts
         // Added in 0.1.87. Settings saved before then have none of these: each reads as its
         // default, and one that is there but unreadable never costs the rest of the settings.

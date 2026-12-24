@@ -3339,7 +3339,8 @@ final class AmbientRecordingController: @unchecked Sendable {
                 isVaultLocked: false,
                 hasActiveLockedEpisode: false,
                 activeDocument: doc,
-                activeDraftStartedAt: draftStart
+                activeDraftStartedAt: draftStart,
+                isTailWithheld: isEnabled && !mutedPeerRegistry.activeMutedPeers().isEmpty
             )
         }
         if DispatchQueue.getSpecific(key: Self.workQueueKey) != nil {

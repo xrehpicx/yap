@@ -1067,7 +1067,7 @@ final class YapBuild8IntegrationTests: XCTestCase {
         XCTAssertTrue(send.contains("privacyLocked: store.loadPrivacyLockEnabled()"))
         // A button drawn for a session that is over is not sent to the next one.
         XCTAssertTrue(send.contains("known.id != sessionID"))
-        let catchUp = block(in: service, from: "func catchUp(from macID: UUID, window: YapCatchUpWindow) async -> YapCatchUpSummary? {")
+        let catchUp = block(in: service, from: "func catchUp(from macID: UUID, window: YapCatchUpWindow, isQuick: Bool = false) async -> YapCatchUpSummary? {")
         XCTAssertTrue(catchUp.contains("try await api.fetchRemoteStatus("))
         XCTAssertTrue(catchUp.contains("privacyLocked: store.loadPrivacyLockEnabled()"))
         XCTAssertTrue(service.contains("YapRemoteMacSessionPoller(api: api, privacyLocked: { store.loadPrivacyLockEnabled() })"))
@@ -1237,7 +1237,7 @@ final class YapBuild8IntegrationTests: XCTestCase {
 
     func testTheModelAsksTheComputerAndKeepsItsOwnSummaryWhenItCannot() throws {
         let model = code(try source("Yap/Services/YapDictationBridge.swift"))
-        let refresh = block(in: model, from: "func refreshCatchUp() {")
+        let refresh = block(in: model, from: "func refreshCatchUp(keepsShown: Bool = false) {")
         // The computer is only asked while the sheet is up: this runs for every turn.
         XCTAssertTrue(refresh.contains("let source = isShowingCatchUpSheet ? catchUpSource : .thisDevice"))
         XCTAssertTrue(refresh.contains("if case .pairedComputer(let macID) = source {\n            refreshCatchUpFromMac(macID)\n            return"))

@@ -7035,6 +7035,12 @@ private struct SettingsView: View {
                 Text("Summarize what happened in Ambient or your active meeting over the last 5, 10, or 15 minutes. Supports single or double tap/click.")
             }
 
+            Toggle(isOn: binding(\.system.craft.appleIntelligenceForSummaries)) {
+                Text("Use Apple Intelligence")
+                Text("Writes Quick Catch-Up with the model built into macOS 26 and later, on this Mac. Turned off, or while Privacy Lock or the Ambient Vault is on, Yap’s own local model writes it.")
+                Text("Apple Intelligence: \(YapCatchUpAppleEngine.statusText)")
+            }
+
             LabeledContent {
                 actionHotkeyField(\.rewriteSelectionHotkey, display: store.rewriteSelectionHotkeyDisplay)
             } label: {

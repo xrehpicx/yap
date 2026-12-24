@@ -173,23 +173,22 @@ final class YapAppModel: ObservableObject {
     // Quick Catch-Up State
     @Published var selectedCatchUpWindow: YapCatchUpWindow = .tenMinutes
     @Published var catchUpSummary: YapCatchUpSummary
+    /// What the sheet shows are quotes, and a written summary is on its way.
+    @Published private(set) var isImprovingCatchUp = false
     @Published var isShowingCatchUpSheet: Bool = false {
         didSet {
             guard isShowingCatchUpSheet != oldValue else { return }
             if isShowingCatchUpSheet {
-                // Opened with nothing of this iPhone's own to sum up: the paired Mac that
-                // is listening is asked now, and only now that somebody is looking.
-                if catchUpSource != .thisDevice {
-                    refreshCatchUp()
-                }
+                // A language model writes a summary, here or on the paired Mac that is
+                // listening, only now that somebody is looking.
+                refreshCatchUp()
             } else {
                 catchUpMacOverride = nil
                 // The next time it is opened, the Mac is asked afresh.
                 macCatchUpShown = nil
-                // Closed: back to this iPhone's own summary, which costs nothing to keep.
-                if shownCatchUpSource != .thisDevice {
-                    refreshCatchUp()
-                }
+                // Closed: back to this iPhone's own quotes, which cost nothing to keep.
+                isImprovingCatchUp = false
+                refreshCatchUp()
             }
         }
     }
@@ -235,6 +234,13 @@ final class YapAppModel: ObservableObject {
     /// A Mac's Catch-Up is kept this long before that Mac is asked to write another: a
     /// sync, or a setting saved while the sheet is open, is not a reason to.
     private static let macCatchUpFreshFor: TimeInterval = 30
+    /// When this iPhone's own was last written, and how long that is left alone.
+    private var lastCatchUpRefresh = Date.distantPast
+    private static let catchUpRereadAfter: TimeInterval = 30
+    private var catchUpReread: Task<Void, Never>?
+    /// The summary a model is writing now, and what of.
+    private var catchUpWriting: (window: YapCatchUpWindow, turns: [YapTranscriptTurn], ticket: Int, task: Task<Void, Never>)?
+    private lazy var catchUpUsesApple = store.loadSettings().useAppleIntelligence
     #if DEBUG
     /// "Show Sample Mac Session" is on: the card shows a made-up session, with no Mac
     /// behind it and no buttons.
@@ -299,7 +305,21 @@ final class YapAppModel: ObservableObject {
     let store: YapSharedStore
     let formatter = YapTextFormatter()
     /// Catch-Up reads the text of recent whiteboard and slide photos along with the turns.
-    let recapEngine = YapQuickRecapEngine(visualMomentSource: { YapSharedStore.shared.loadVisualMoments() })
+    let recapEngine = YapQuickRecapEngine(
+        models: [YapCatchUpAppleEngine(
+            isWanted: { YapSharedStore.shared.loadSettings().useAppleIntelligence },
+            // None while Privacy Lock is on, and taken back once it was, also if it is off again.
+            pass: {
+                let before = YapSharedStore.shared.loadSettings()
+                guard !before.privacyLockEnabled else { return nil }
+                return {
+                    let now = YapSharedStore.shared.loadSettings()
+                    return !now.privacyLockEnabled && now.privacyLockGeneration == before.privacyLockGeneration
+                }
+            }
+        )],
+        visualMomentSource: { YapSharedStore.shared.loadVisualMoments() }
+    )
     let speechService = YapSpeechService()
     let sync: YapSyncManager
     let modelStorage: YapModelStorageManager
@@ -442,6 +462,8 @@ final class YapAppModel: ObservableObject {
     /// like, and which speaker that makes it. In memory only, and thrown away the moment
     /// the meeting is saved or deleted.
     private var speakerSessions: [UUID: YapMeetingSpeakerSession] = [:]
+    /// Who is speaking in Ambient Listening. In memory only.
+    private var ambientSpeakers = YapAmbientSpeakerSession()
     /// People & Voices, Quick Sort and Sync History.
     let people: YapPeopleModel
     /// The meetings a title is being worked out for.
@@ -2677,10 +2699,23 @@ final class YapAppModel: ObservableObject {
         let startedAt = ambientStartedAt
         ambientStartedAt = nil
         ambientEndedAt = Date()
+        forgetAmbientVoices()
         noteTimelineGap()
         publishAmbientActivity(false)
         stopConversationCaptureIfIdle()
         finalizeSession(named: "Ambient Session", startedAt: startedAt)
+    }
+
+    /// What the voices of Ambient Listening sounded like, and the speaker model with them.
+    private func forgetAmbientVoices() {
+        ambientSpeakers = YapAmbientSpeakerSession()
+        Task { [weak self] in
+            await YapMobileDiarizer.shared.end(meeting: YapMobileDiarizer.ambientSession)
+            // The last words were still being measured, and that had the model loaded again.
+            try? await Task.sleep(for: .seconds(15))
+            guard let self, !self.isAmbientListening || self.settings.privacyLockEnabled else { return }
+            await YapMobileDiarizer.shared.end(meeting: YapMobileDiarizer.ambientSession)
+        }
     }
 
     /// Called by the Yap Ambient control and the Ambient Listening shortcut, which say
@@ -3770,10 +3805,11 @@ final class YapAppModel: ObservableObject {
         // it: they are not written down under a meeting that is no longer there.
         if let meetingId, !meetings.contains(where: { $0.id == meetingId }) { return }
 
-        // In a meeting the speakers are told apart by their voices. Ambient Listening
-        // does not: it has no beginning and no end to go over them in.
+        // The speakers are told apart by their voices. In Ambient Listening that is done once
+        // and for all as they speak: it has no end to go over them at.
         let turnID = UUID()
         let speaker = meetingId.map { speakerName(for: acoustics.voiceprint, meeting: $0, turnID: turnID) }
+            ?? ambientSpeakerName(for: acoustics.voiceprint, turnID: turnID, saidAt: saidAt)
             ?? YapSpeakerLabel.unknown
         guard recordTurn(
             id: turnID,
@@ -3785,18 +3821,29 @@ final class YapAppModel: ObservableObject {
             acoustics: acoustics
         ) != nil else {
             // Nothing was left of the words: its voice is not counted either.
-            if let meetingId { speakerSessions[meetingId]?.remove(turnID: turnID) }
+            if let meetingId { speakerSessions[meetingId]?.remove(turnID: turnID) } else { ambientSpeakers.remove(turnID: turnID) }
             return
         }
-        // The quick summary only; the on-device model runs when Catch-Up is opened. A
-        // summary still on its way was made without this turn.
-        summaryTickets.invalidate()
-        catchUpSummary = recapEngine.summarize(
-            turns: turns,
-            window: selectedCatchUpWindow,
-            privacyLockEnabled: settings.privacyLockEnabled
-        )
+        if isShowingCatchUpSheet {
+            // Somebody is reading it. It is written again now and then, not for every sentence:
+            // people who go on talking would never let a summary be finished.
+            refreshCatchUpWhileReading()
+        } else {
+            // The quick summary only; the on-device model runs when Catch-Up is opened. A
+            // summary still on its way was made without this turn.
+            summaryTickets.invalidate()
+            catchUpSummary = recapEngine.summarize(
+                turns: turns,
+                window: selectedCatchUpWindow,
+                privacyLockEnabled: settings.privacyLockEnabled
+            )
+        }
         sync.requestAutoSync(after: 6)
+    }
+
+    private func ambientSpeakerName(for voiceprint: YapVoiceprint?, turnID: UUID, saidAt: Date) -> String? {
+        guard !settings.privacyLockEnabled else { return nil }
+        return ambientSpeakers.speaker(for: voiceprint, turnID: turnID, at: saidAt, recognize: people.recognize)
     }
     #endif
 
@@ -4790,7 +4837,7 @@ final class YapAppModel: ObservableObject {
         setDefaultCatchUpWindow(window)
     }
 
-    func refreshCatchUp() {
+    func refreshCatchUp(keepsShown: Bool = false) {
         // This iPhone is not listening and a paired Mac is: what there is to catch up on
         // is what that Mac heard, so it is asked instead. Only while the sheet is up:
         // writing Catch-Up is work for the Mac's language model, and this runs for every
@@ -4803,32 +4850,66 @@ final class YapAppModel: ObservableObject {
         }
         macCatchUpRequest = nil
         macCatchUpShown = nil
-        // A summary asked for earlier is out of date from here on.
+        // The very same is being written already: a saved setting or a link asked once more.
+        if isShowingCatchUpSheet, isImprovingCatchUp, !settings.privacyLockEnabled, let writing = catchUpWriting,
+           writing.window == selectedCatchUpWindow, writing.turns == turns, summaryTickets.isCurrent(writing.ticket) {
+            return
+        }
+        // A summary asked for earlier is out of date from here on, and its model is let go.
         let ticket = summaryTickets.issue()
+        catchUpWriting?.task.cancel()
+        catchUpWriting = nil
 
-        // Immediate deterministic update for snappy UI.
-        catchUpSummary = recapEngine.summarize(
+        // The quotes at once: something to read while a summary is written.
+        let quick = recapEngine.summarize(
             turns: turns,
             window: selectedCatchUpWindow,
             privacyLockEnabled: settings.privacyLockEnabled
         )
-        // Nothing to improve on while locked.
-        guard !settings.privacyLockEnabled else { return }
-
-        // Opportunistic async upgrade via on-device FoundationModels when supported.
+        // Nothing to improve on while locked, and nobody to improve it for while the sheet is
+        // closed: this runs for every turn, saved setting and photo.
+        guard !settings.privacyLockEnabled, isShowingCatchUpSheet, !quick.isEmpty else {
+            isImprovingCatchUp = false
+            catchUpSummary = quick
+            return
+        }
+        // A summary that is being read stays until the next one is there.
+        if !(keepsShown && catchUpSummary.window == quick.window && !catchUpSummary.isPrivacyLocked && !catchUpSummary.isEmpty) {
+            catchUpSummary = quick
+        }
+        lastCatchUpRefresh = Date()
+        isImprovingCatchUp = true
         let snapshotTurns = turns
         let snapshotWindow = selectedCatchUpWindow
-        Task {
+        let writing = Task {
             let upgraded = await recapEngine.summarizeAsync(
                 turns: snapshotTurns,
                 window: snapshotWindow,
                 privacyLockEnabled: false
             )
             await MainActor.run {
-                // Dropped if Privacy Lock went on, the window changed or a turn arrived meanwhile.
-                guard self.summaryTickets.isCurrent(ticket), !self.settings.privacyLockEnabled else { return }
+                // Dropped if Privacy Lock went on, the window changed or a turn was deleted meanwhile.
+                guard self.summaryTickets.isCurrent(ticket) else { return }
+                self.isImprovingCatchUp = false
+                self.catchUpWriting = nil
+                guard !self.settings.privacyLockEnabled else { return }
                 self.catchUpSummary = upgraded
             }
+        }
+        catchUpWriting = (snapshotWindow, snapshotTurns, ticket, writing)
+    }
+
+    /// Somebody said something while the sheet is open: written again, though not right after the
+    /// last time. The last thing said is always followed by one more.
+    private func refreshCatchUpWhileReading() {
+        guard shownCatchUpSource == .thisDevice, catchUpReread == nil else { return }
+        let wait = max(1, Self.catchUpRereadAfter - Date().timeIntervalSince(lastCatchUpRefresh))
+        catchUpReread = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(wait))
+            guard let self else { return }
+            self.catchUpReread = nil
+            guard !Task.isCancelled, self.isShowingCatchUpSheet, self.shownCatchUpSource == .thisDevice else { return }
+            self.refreshCatchUp(keepsShown: true)
         }
     }
 
@@ -4868,6 +4949,7 @@ final class YapAppModel: ObservableObject {
         let name = remoteMac.sessions.first { $0.macID == macID }?.macName ?? "your paired Mac"
         let local = recapEngine.summarize(turns: turns, window: window, privacyLockEnabled: locked)
         catchUpSummary = .waitingForPairedComputer(computerName: name, window: window, privacyLocked: locked)
+        isImprovingCatchUp = !locked
         // Nothing may be read while locked, so nothing is asked for.
         guard !locked else {
             macCatchUpRequest = nil
@@ -4876,12 +4958,18 @@ final class YapAppModel: ObservableObject {
         macCatchUpRequest = (macID, window, ticket)
         Task { @MainActor [weak self] in
             guard let self else { return }
+            // What the Mac has in memory comes at once. Its summary takes it a while.
+            if let quick = await self.remoteMac.catchUp(from: macID, window: window, isQuick: true), !quick.bullets.isEmpty,
+               self.summaryTickets.isCurrent(ticket), !self.settings.privacyLockEnabled {
+                self.catchUpSummary = quick
+            }
             let fetched = await self.remoteMac.catchUp(from: macID, window: window)
             if self.macCatchUpRequest?.ticket == ticket {
                 self.macCatchUpRequest = nil
             }
             // Dropped if the window changed, the sheet was closed or the lock went on meanwhile.
             guard self.summaryTickets.isCurrent(ticket), !self.settings.privacyLockEnabled else { return }
+            self.isImprovingCatchUp = false
             self.catchUpSummary = fetched ?? local
             if fetched != nil {
                 self.macCatchUpShown = (macID, window, Date())
@@ -4896,7 +4984,7 @@ final class YapAppModel: ObservableObject {
         }
         // A locked summary is not read out either.
         guard !settings.privacyLockEnabled, !catchUpSummary.isPrivacyLocked else { return }
-        speechService.toggleReadAloud(text: catchUpSummary.shareableText)
+        speechService.toggleReadAloud(text: catchUpSummary.spokenText)
     }
 
     // MARK: - Privacy Lock
@@ -4963,6 +5051,8 @@ final class YapAppModel: ObservableObject {
             cancelKeyboardNoteDictation()
         }
         notes.setPrivacyLocked(settings.privacyLockEnabled)
+        // What the people around sounded like goes too.
+        if settings.privacyLockEnabled { forgetAmbientVoices() }
         // Nor does a transcript stay on its way to a Mac: this iPhone names the meeting.
         if settings.privacyLockEnabled {
             macTitleRequests.values.forEach { $0.cancel() }
@@ -4990,6 +5080,11 @@ final class YapAppModel: ObservableObject {
 
     func saveSettings() {
         adoptStoredSettingsIfWaiting()
+        if settings.useAppleIntelligence != catchUpUsesApple {
+            // A summary by an engine that was switched off is not shown again.
+            catchUpUsesApple = settings.useAppleIntelligence
+            recapEngine.clearCache()
+        }
         retrySettingsSave(unless: store.saveSettings(settings, explicitUnlock: unlockWaitsToBeSaved))
         refreshSpeechVocabulary()
         refreshCatchUp()

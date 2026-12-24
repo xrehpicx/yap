@@ -1769,7 +1769,9 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
             currentSessionSeconds: 400,
             segments: [
                 MeetingSegment(id: "old", speakerId: "S1", speakerLabel: "Maya", start: 10, end: 20, text: "This was said six minutes ago and is outside five."),
-                MeetingSegment(id: "a", speakerId: "S1", speakerLabel: "Maya", start: 200, end: 210, text: "We agreed the beta ships on Thursday morning."),
+                MeetingSegment(id: "a", speakerId: "S1", speakerLabel: "Maya", start: 200, end: 210, text: "We agreed the beta ships on Thursday morning. It took us most of the week to get there, because the review was slow, the "
+                    + "signing broke twice, and half of the testers were on the wrong build until yesterday. Now all of them have it and nobody has found "
+                    + "anything that would stop us, so I would rather not touch it again before then."),
                 MeetingSegment(id: "b", speakerId: "S2", speakerLabel: "Raj", start: 380, end: 395, text: "I will send the launch checklist tonight."),
             ])
         let live = PhoneSyncRemoteRecapEngine.live(
@@ -1825,7 +1827,7 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
         let summarizer = QuickRecapSummarizer(
             llmComplete: { _, _, _ in
                 asked.note()
-                return "- The beta ships Thursday morning.\n- Raj sends the launch checklist tonight."
+                return #"{"gist":"The beta ships Thursday morning.","positions":[{"turn":"t2","text":"Raj will send the launch checklist tonight."}]}"#
             }, modelLabelProvider: { "Test LLM" })
         let snapshot = QuickRecapCollector.makeSnapshot(
             window: .five, now: now,
@@ -1834,7 +1836,7 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
             ).turns,
             lockedAmbientCount: 0, ambientIsEnabled: false, activeMeetingSessionId: "MEETING-1", meetingIsRecording: true)
         let full = await PhoneSyncRemoteRecapEngine.full(snapshot, summarizer: summarizer, vaultLocked: { false })
-        XCTAssertEqual(full.bullets, ["The beta ships Thursday morning.", "Raj sends the launch checklist tonight."])
+        XCTAssertEqual(full.bullets, ["The beta ships Thursday morning.", "Raj will send the launch checklist tonight."])
         XCTAssertEqual(full.recentLine, "I will send the launch checklist tonight.")
         XCTAssertEqual(asked.times, 1)
 
@@ -3653,7 +3655,9 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
             sessionId: "MEETING-1", title: "Launch", startedAt: t0.addingTimeInterval(-400), baseSeconds: 0,
             currentSessionSeconds: 400,
             segments: [
-                MeetingSegment(id: "a", speakerId: "S1", speakerLabel: "Maya", start: 200, end: 210, text: "We agreed the beta ships on Thursday morning."),
+                MeetingSegment(id: "a", speakerId: "S1", speakerLabel: "Maya", start: 200, end: 210, text: "We agreed the beta ships on Thursday morning. It took us most of the week to get there, because the review was slow, the "
+                    + "signing broke twice, and half of the testers were on the wrong build until yesterday. Now all of them have it and nobody has found "
+                    + "anything that would stop us, so I would rather not touch it again before then."),
                 MeetingSegment(id: "b", speakerId: "S2", speakerLabel: "Raj", start: 380, end: 395, text: "I will send the launch checklist tonight."),
             ])
         let now = t0
@@ -3672,7 +3676,7 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
             QuickRecapSummarizer(
                 llmComplete: { _, _, _ in
                     llm.add()
-                    return "- The beta ships Thursday morning.\n- Raj sends the launch checklist tonight."
+                    return #"{"gist":"The beta ships Thursday morning.","positions":[{"turn":"t2","text":"Raj will send the launch checklist tonight."}]}"#
                 }, modelLabelProvider: { "Test LLM" })
         }
         /// `switchOn` says where the vault is switched on: 0 never, 1 while the session and the
@@ -3694,7 +3698,7 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
             }
         }
         let whole = await gather(switchOn: 0)
-        XCTAssertEqual(whole.bullets, ["The beta ships Thursday morning.", "Raj sends the launch checklist tonight."])
+        XCTAssertEqual(whole.bullets, ["The beta ships Thursday morning.", "Raj will send the launch checklist tonight."])
         XCTAssertEqual(whole.recentLine, "I will send the launch checklist tonight.")
         XCTAssertEqual(llm.total, 1)
         for moment in [1, 2] {

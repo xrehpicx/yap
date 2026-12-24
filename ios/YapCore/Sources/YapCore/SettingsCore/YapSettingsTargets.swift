@@ -241,6 +241,7 @@ public extension YapSettingsCatalog {
             "dictation.snippets": .init(.snippets, section: "Personalization"),
 
             "ambient.catchUp": .init(.ambient, "ambient_settings_catchup_window", section: "Capture & Catch-Up"),
+            "ambient.appleIntelligence": .init(.ambient, "ambient_settings_apple_intelligence", section: "Capture & Catch-Up"),
             "ambient.autoStart": .init(.ambient, "ambient_settings_auto_start", section: "Capture & Catch-Up"),
             "ambient.trace": .init(.ambient, "ambient_settings_trace", section: "Ambient Trace"),
             "ambient.subtitles": .init(.ambient, "ambient_settings_subtitles", section: "Subtitles"),

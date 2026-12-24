@@ -341,13 +341,43 @@ actor SpeechRewriter {
         promptLookup: Bool? = nil,
         systemBridge: Bool = false
     ) async -> String? {
-        guard serverReady, serverPort != 0,
-            let url = URL(string: "http://127.0.0.1:\(serverPort)/v1/chat/completions")
-        else {
-            guard systemBridge else { return nil }
+        if systemBridge, !serverReady || serverPort == 0 {
             return await SystemLanguagePolisher.shared.complete(
                 messages: messages, maxTokens: maxTokens, timeoutSeconds: timeoutSeconds)
         }
+        return try? await completeDetailed(
+            messages: messages, maxTokens: maxTokens, temperature: temperature, timeoutSeconds: timeoutSeconds,
+            priority: priority, requestGroup: requestGroup, requestSeq: requestSeq, draftHint: draftHint,
+            promptLookup: promptLookup
+        ).get()
+    }
+
+    /// Why the local model gave no answer. Says nothing about what it was asked.
+    enum CompletionFailure: Error, Equatable, Sendable {
+        /// No engine is running, or it is still starting.
+        case engineCold
+        case timeout
+        case http(Int)
+        case badJSON
+        case cancelled
+        case connection
+    }
+
+    /// `complete`, for a caller that does something else for each way it can fail.
+    func completeDetailed(
+        messages: [[String: String]],
+        maxTokens: Int,
+        temperature: Double = 0.0,
+        timeoutSeconds: Double = 3.0,
+        priority: String? = nil,
+        requestGroup: String? = nil,
+        requestSeq: Int? = nil,
+        draftHint: String? = nil,
+        promptLookup: Bool? = nil
+    ) async -> Result<String, CompletionFailure> {
+        guard serverReady, serverPort != 0,
+            let url = URL(string: "http://127.0.0.1:\(serverPort)/v1/chat/completions")
+        else { return .failure(.engineCold) }
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -357,7 +387,7 @@ actor SpeechRewriter {
             messages: messages, maxTokens: maxTokens, temperature: temperature, stream: false,
             backend: runningBackend, priority: priority, requestGroup: requestGroup,
             requestSeq: requestSeq, draftHint: draftHint, promptLookup: promptLookup)
-        guard let httpBody = try? JSONSerialization.data(withJSONObject: body) else { return nil }
+        guard let httpBody = try? JSONSerialization.data(withJSONObject: body) else { return .failure(.badJSON) }
         request.httpBody = httpBody
 
         let activityToken = ResourceUsageMonitor.shared.beginActivity(.mlxLLM)
@@ -365,15 +395,18 @@ actor SpeechRewriter {
 
         do {
             let (data, response) = try await Self.cancellableData(for: request, session: Self.loopbackSession)
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-                let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            guard let http = response as? HTTPURLResponse else { return .failure(.connection) }
+            guard (200..<300).contains(http.statusCode) else { return .failure(.http(http.statusCode)) }
+            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                 let choices = json["choices"] as? [[String: Any]],
                 let message = choices.first?["message"] as? [String: Any],
                 let content = message["content"] as? String
-            else { return nil }
-            return content
+            else { return .failure(.badJSON) }
+            return .success(content)
+        } catch is CancellationError {
+            return .failure(.cancelled)
         } catch {
-            return nil
+            return .failure((error as? URLError)?.code == .timedOut ? .timeout : .connection)
         }
     }
 

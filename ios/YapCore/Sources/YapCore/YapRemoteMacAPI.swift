@@ -22,7 +22,7 @@ public enum YapRemoteMacTiming {
     /// What a Mac is doing: a small answer it has at hand.
     public static let statusTimeout: TimeInterval = 3.0
     /// The same with Quick Catch-Up in it, which the Mac may have to write first.
-    public static let catchUpTimeout: TimeInterval = 20.0
+    public static let catchUpTimeout: TimeInterval = 30.0
     /// Start, stop, pause and mark.
     public static let actionTimeout: TimeInterval = 6.0
     /// One piece of audio. A Mac slower than this is not keeping up with speech.

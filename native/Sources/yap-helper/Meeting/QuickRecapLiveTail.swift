@@ -32,7 +32,7 @@ struct LiveAmbientAudioTail: Sendable {
     var totalSeconds: Double { chunks.reduce(0) { $0 + $1.durationSeconds } }
 }
 
-struct QuickRecapLiveASRWord: Equatable, Sendable {
+struct QuickRecapLiveASRWord: Codable, Equatable, Sendable {
     var text: String
     /// Seconds from the start of the transcribed audio.
     var start: Double
@@ -57,9 +57,6 @@ enum QuickRecapLiveTail {
     static let cutLookbackSeconds: Double = 5
     static let minimumPieceSeconds: Double = 2
     static let silenceRMS: Float = 0.003
-    static let liveLabel = "Live"
-    static let roomLabel = "Room"
-    static let otherLabel = "Other"
 
     /// How far back to ask Ambient for audio: the window plus two pieces. The piece cut short
     /// where the cap falls then ends before the window starts, so every piece that is actually
@@ -153,10 +150,10 @@ enum QuickRecapLiveTail {
         return best
     }
 
-    /// Splits one piece's transcript into turns at pauses and sentence ends, timed on the wall clock.
-    static func turns(
-        from result: QuickRecapLiveASRResult, piece: Piece, speakerLabel: String, channelTag: String = "m"
-    ) -> [QuickRecapTurn] {
+    /// Splits one piece's transcript into turns at pauses and sentence ends, timed on the wall
+    /// clock. Whose they are nobody knows yet (`CatchUpTailAttribution`).
+    static func turns(from result: QuickRecapLiveASRResult, piece: Piece, isFarEnd: Bool = false) -> [QuickRecapTurn] {
+        let channelTag = isFarEnd ? "s" : "m"
         let duration = piece.durationSeconds
         var words = result.words.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         if words.isEmpty {
@@ -194,13 +191,23 @@ enum QuickRecapLiveTail {
                 sessionId: piece.sessionId ?? "",
                 isAmbient: true,
                 isLiveMeeting: false,
-                speakerLabel: speakerLabel,
+                speakerLabel: YapCatchUpSpeaker.unidentifiedName,
                 text: group.map(\.text).joined(separator: " "),
                 timestamp: piece.episodeCreatedAt.addingTimeInterval(offset),
                 endTimestamp: piece.episodeCreatedAt.addingTimeInterval(piece.startSeconds + end),
                 sessionOffsetSeconds: offset,
-                isLiveTail: true)
+                isLiveTail: true,
+                isFarEnd: isFarEnd)
         }
+    }
+
+    /// The audio of one turn, from the channel it was heard on.
+    static func samples(of turn: QuickRecapTurn, in piece: Piece) -> [Float] {
+        let audio = turn.isFarEnd ? piece.system ?? [] : piece.mic
+        let start = turn.sessionOffsetSeconds - piece.startSeconds
+        let from = min(audio.count, max(0, Int(start * sampleRate)))
+        let to = min(audio.count, max(from, Int((start + turn.endTimestamp.timeIntervalSince(turn.timestamp)) * sampleRate)))
+        return Array(audio[from..<to])
     }
 
     /// How far the committed transcript of the open Ambient episode reaches.
@@ -242,7 +249,7 @@ enum QuickRecapLiveTail {
         fresh = QuickRecapCollector.deduplicateAmbient(fresh, against: base.turns)
         guard !fresh.isEmpty else { return base }
 
-        return QuickRecapCollector.makeSnapshot(
+        var merged = QuickRecapCollector.makeSnapshot(
             window: base.window,
             now: base.collectedAt,
             turns: QuickRecapCollector.sorted(base.turns + fresh),
@@ -250,17 +257,31 @@ enum QuickRecapLiveTail {
             ambientIsEnabled: base.ambientIsEnabled,
             activeMeetingSessionId: nil,
             meetingIsRecording: base.meetingIsRecording)
+        merged.listenerNames = base.listenerNames
+        return merged
     }
 }
 
 // MARK: - On-demand ASR with a short-lived cache
 
-/// Transcribes the uncommitted Ambient tail when Quick Catch-Up asks for it: ASR only, no
-/// diarization, mood or sound tagging. It holds no timer and no model, so it costs nothing
-/// until the panel opens.
+/// Transcribes the uncommitted Ambient tail when Quick Catch-Up asks for it, and compares its
+/// voices with those already known: no diarization, mood or sound tagging. It holds no timer and
+/// no model, so it costs nothing until the panel opens.
 final class QuickRecapLiveTailTranscriber: @unchecked Sendable {
-    /// Returns nil when ASR is unavailable right now (model loading, dictation in progress).
-    typealias ASR = @Sendable (_ samples16k: [Float]) async -> QuickRecapLiveASRResult?
+    /// Returns nil when ASR is unavailable right now (model loading, dictation in progress), which
+    /// ends the pass. Throws when it could not read this one piece; the next is still tried.
+    typealias ASR = @Sendable (_ samples16k: [Float]) async throws -> QuickRecapLiveASRResult?
+    private enum Heard: Sendable { case words(QuickRecapLiveASRResult), nothing, busy }
+    /// What each clip's voice sounded like, in the same order. Nil for one that says too little.
+    typealias Voices = @Sendable (_ clips16k: [[Float]]) async -> [[Float]?]
+    /// The people in People & Voices, and how sure to be of one.
+    typealias Enrolled = @Sendable () -> (people: [SpeakerVoiceprintStore.Entry], sensitivity: SpeakerMatchSensitivity)
+
+    /// The turns of a tail, and what became of it.
+    struct Reading: Sendable {
+        var turns: [QuickRecapTurn] = []
+        var report = QuickRecapTailReport()
+    }
 
     private struct CacheKey: Hashable {
         var episode: Int64
@@ -275,6 +296,8 @@ final class QuickRecapLiveTailTranscriber: @unchecked Sendable {
     }
 
     private let asr: ASR
+    private let voices: Voices?
+    private let enrolled: Enrolled
     private let cacheTTL: TimeInterval
     private let pieceTimeoutSeconds: Double
     private let totalBudgetSeconds: Double
@@ -283,42 +306,66 @@ final class QuickRecapLiveTailTranscriber: @unchecked Sendable {
 
     private let lock = NSLock()
     private var cache: [CacheKey: CacheEntry] = [:]
+    /// By turn, and only as long as the transcript of its piece. Numbers that no voice can be made from.
+    private var voiceCache: [String: [Float]] = [:]
+    /// Goes up with every `clearCache`: what was begun before it is not kept.
+    private var epoch = 0
 
     init(
         asr: @escaping ASR,
+        voices: Voices? = nil,
+        enrolled: @escaping Enrolled = { ([], .balanced) },
         cacheTTL: TimeInterval = 180,
-        pieceTimeoutSeconds: Double = 8,
-        totalBudgetSeconds: Double = 15
+        pieceTimeoutSeconds: Double = 10,
+        totalBudgetSeconds: Double = 25
     ) {
         self.asr = asr
+        self.voices = voices
+        self.enrolled = enrolled
         self.cacheTTL = cacheTTL
         self.pieceTimeoutSeconds = pieceTimeoutSeconds
         self.totalBudgetSeconds = totalBudgetSeconds
     }
 
-    /// Drops every cached transcript (Forget, or anything else that must leave no text behind).
+    /// Drops every cached transcript and voice (Forget, a lock, or anything else that must leave
+    /// nothing behind).
     func clearCache() {
         lock.lock()
         cache.removeAll()
+        voiceCache.removeAll()
+        epoch += 1
         lock.unlock()
     }
 
     /// The snapshot for `window` including whatever Ambient has heard but not committed yet.
     /// The tail is read before the committed turns, so a slice that commits in between is
     /// covered twice (and deduplicated) rather than missed.
+    ///
+    /// - Parameters:
+    ///   - budgetSeconds: how long recognizing the tail may take, when not as long as usual.
+    ///   - onCommitted: given what is committed already, before the tail is recognized, so there is
+    ///     something to read meanwhile.
     func snapshot(
         window: QuickRecapWindow,
         liveTail: @escaping @Sendable (_ maxTailSeconds: Double) -> LiveAmbientAudioTail?,
         collectCommitted: @Sendable () async -> (snapshot: QuickRecapActivitySnapshot, liveAmbient: LiveAmbientRecapInput?),
         onTranscribing: (@Sendable () -> Void)? = nil,
+        onCommitted: (@Sendable (QuickRecapActivitySnapshot) -> Void)? = nil,
+        budgetSeconds: Double? = nil,
         now: Date = Date()
     ) async -> QuickRecapActivitySnapshot {
         let windowStart = now.addingTimeInterval(-window.seconds)
         let tail = await Self.offMain { liveTail(QuickRecapLiveTail.tailSeconds(for: window)) }
-        var liveTurns: [QuickRecapTurn] = []
+        var reading = Reading()
         if let tail {
-            liveTurns = await turns(
-                for: tail, windowStart: windowStart, now: now, onTranscribing: onTranscribing)
+            var known: [CatchUpTailAttribution.Known] = []
+            if onCommitted != nil || voices != nil {
+                let early = await collectCommitted()
+                known = CatchUpTailAttribution.known(in: early.liveAmbient?.activeDocument, shownAs: early.snapshot.turns)
+                if !Task.isCancelled { onCommitted?(early.snapshot) }
+            }
+            reading = await read(
+                tail, windowStart: windowStart, now: now, known: known, budgetSeconds: budgetSeconds, onTranscribing: onTranscribing)
         } else {
             // Muted, locked, off or silent: keep no transcript of audio we may no longer read.
             clearCache()
@@ -330,26 +377,45 @@ final class QuickRecapLiveTailTranscriber: @unchecked Sendable {
                 activeMeetingSessionId: nil, meetingIsRecording: false)
         }
         let committed = await collectCommitted()
-        guard !liveTurns.isEmpty else { return committed.snapshot }
-        return QuickRecapLiveTail.merge(
-            committed.snapshot, liveTurns: liveTurns,
-            coverage: QuickRecapLiveTail.committedCoverage(from: committed.liveAmbient))
+        let coverage = QuickRecapLiveTail.committedCoverage(from: committed.liveAmbient)
+        var snapshot = reading.turns.isEmpty
+            ? committed.snapshot
+            : QuickRecapLiveTail.merge(committed.snapshot, liveTurns: reading.turns, coverage: coverage)
+        if tail == nil, committed.liveAmbient?.isTailWithheld == true, let coverage {
+            // How long since the transcript ends. Some of it may have been silence.
+            reading.report.missingSeconds = max(0, now.timeIntervalSince(max(coverage.end, windowStart)))
+        }
+        snapshot.tail = reading.report
+        return snapshot
+    }
+
+    /// The turns `read` finds.
+    func turns(
+        for tail: LiveAmbientAudioTail, windowStart: Date, now: Date = Date(), onTranscribing: (@Sendable () -> Void)? = nil
+    ) async -> [QuickRecapTurn] {
+        await read(tail, windowStart: windowStart, now: now, onTranscribing: onTranscribing).turns
     }
 
     /// Live turns for the part of `tail` that ends after `windowStart`, oldest first. Pieces are
-    /// transcribed newest first, so running out of time costs the oldest audio, not the freshest.
-    func turns(
-        for tail: LiveAmbientAudioTail,
+    /// transcribed newest first, so running out of time costs the oldest audio, not the freshest;
+    /// how much it cost is in the report.
+    func read(
+        _ tail: LiveAmbientAudioTail,
         windowStart: Date,
         now: Date = Date(),
+        known: [CatchUpTailAttribution.Known] = [],
+        budgetSeconds: Double? = nil,
         onTranscribing: (@Sendable () -> Void)? = nil
-    ) async -> [QuickRecapTurn] {
+    ) async -> Reading {
+        let started = DispatchTime.now().uptimeNanoseconds
+        let epoch = lock.withLock { self.epoch }
         let pieces = tail.chunks
             .flatMap(QuickRecapLiveTail.pieces(from:))
             .filter { $0.endDate >= windowStart }
         prune(keeping: pieces, now: now)
 
-        let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(totalBudgetSeconds * 1_000_000_000)
+        let budget = min(budgetSeconds ?? totalBudgetSeconds, totalBudgetSeconds)
+        let deadline = started + UInt64(max(0, budget) * 1_000_000_000)
         var announced = false
         var aborted = false
         func transcript(_ samples: [Float], piece: QuickRecapLiveTail.Piece, isSystem: Bool) async -> QuickRecapLiveASRResult? {
@@ -371,36 +437,87 @@ final class QuickRecapLiveTailTranscriber: @unchecked Sendable {
                 onTranscribing?()
             }
             let asr = self.asr
-            guard let result = await Self.withTimeout(seconds: pieceTimeoutSeconds, { await asr(samples) }) else {
+            let heard = await Self.withTimeout(seconds: pieceTimeoutSeconds) { () async -> Heard? in
+                do { return try await asr(samples).map { .words($0) } ?? .busy } catch { return .nothing }
+            }
+            let result: QuickRecapLiveASRResult
+            switch heard {
+            case .words(let words): result = words
+            case .nothing: return nil
+            case .busy, nil:
                 aborted = true
                 return nil
             }
-            store(key, CacheEntry(sampleCount: samples.count, result: result, cachedAt: now))
+            store(key, CacheEntry(sampleCount: samples.count, result: result, cachedAt: now), epoch: epoch)
             return result
         }
 
         var turns: [QuickRecapTurn] = []
+        var clips: [(turn: String, samples: [Float], isLiveEdge: Bool)] = []
+        var report = QuickRecapTailReport()
         for piece in pieces.reversed() {
-            var other: [QuickRecapTurn] = []
-            if let system = piece.system, let result = await transcript(system, piece: piece, isSystem: true) {
-                other = QuickRecapLiveTail.turns(
-                    from: result, piece: piece, speakerLabel: QuickRecapLiveTail.otherLabel, channelTag: "s")
+            report.seconds += piece.durationSeconds
+            var far: [QuickRecapTurn] = []
+            var isMissing = false
+            if let system = piece.system {
+                if let result = await transcript(system, piece: piece, isSystem: true) {
+                    far = QuickRecapLiveTail.turns(from: result, piece: piece, isFarEnd: true)
+                } else {
+                    isMissing = true
+                }
             }
-            guard let result = await transcript(piece.mic, piece: piece, isSystem: false) else {
-                turns.append(contentsOf: other)
-                continue
+            var near: [QuickRecapTurn] = []
+            if let result = await transcript(piece.mic, piece: piece, isSystem: false) {
+                // The microphone hears whoever is in the room. Speakers bleeding into it would
+                // repeat the far end word for word.
+                near = QuickRecapCollector.deduplicateAmbient(QuickRecapLiveTail.turns(from: result, piece: piece), against: far)
+            } else {
+                isMissing = true
             }
-            // The microphone hears whoever is in the room. Nothing has compared voices yet, so
-            // nobody is called you, even while the far end is talking.
-            let mine = QuickRecapLiveTail.turns(
-                from: result, piece: piece,
-                speakerLabel: other.isEmpty ? QuickRecapLiveTail.liveLabel : QuickRecapLiveTail.roomLabel)
-            // Speakers bleeding into the microphone would repeat the far end word for word.
-            turns.append(contentsOf: QuickRecapCollector.deduplicateAmbient(mine, against: other))
-            turns.append(contentsOf: other)
+            if isMissing { report.missingSeconds += piece.durationSeconds }
+            for turn in near + far where turn.endTimestamp.timeIntervalSince(turn.timestamp) >= CatchUpTailAttribution.minimumSeconds {
+                clips.append((turn.id, QuickRecapLiveTail.samples(of: turn, in: piece), piece.isLiveEdge))
+            }
+            turns += near + far
         }
-        guard !Task.isCancelled else { return [] }
-        return QuickRecapCollector.sorted(turns)
+        guard !Task.isCancelled else { return Reading() }
+        turns = QuickRecapCollector.sorted(turns)
+        if !turns.isEmpty, voices != nil {
+            // Told apart in what is left of the time, or left unidentified.
+            let left = max(1.5, Double(Int64(deadline) - Int64(DispatchTime.now().uptimeNanoseconds)) / 1_000_000_000)
+            let heard = await listen(to: clips, within: min(left, 6), epoch: epoch)
+            guard !Task.isCancelled else { return Reading() }
+            let (people, sensitivity) = enrolled()
+            let named = CatchUpTailAttribution.attributed(
+                turns, voices: heard, enrolled: people, known: known, sensitivity: sensitivity)
+            turns = named.turns
+            report.voicesMatched = named.matched
+            report.voicesUnmatched = named.unmatched
+        }
+        report.milliseconds = Int((DispatchTime.now().uptimeNanoseconds - started) / 1_000_000)
+        return Reading(turns: turns, report: report)
+    }
+
+    /// The voice of each clip by its turn, measured once.
+    private func listen(
+        to clips: [(turn: String, samples: [Float], isLiveEdge: Bool)], within seconds: Double, epoch: Int
+    ) async -> [String: [Float]] {
+        guard let voices else { return [:] }
+        var heard = lock.withLock { voiceCache }
+        heard = heard.filter { entry in clips.contains { $0.turn == entry.key } }
+        let fresh = clips.filter { heard[$0.turn] == nil && QuickRecapLiveTail.nonSilentSeconds($0.samples) >= 1 }
+        guard !fresh.isEmpty else { return heard }
+        let samples = fresh.map(\.samples)
+        guard let found = await Self.withTimeout(seconds: seconds, { await voices(samples) }), found.count == fresh.count else { return heard }
+        for (clip, voice) in zip(fresh, found) {
+            guard let voice, !voice.isEmpty else { continue }
+            heard[clip.turn] = voice
+            // At the live edge the same turn is a longer one the next time.
+            if !clip.isLiveEdge {
+                lock.withLock { if self.epoch == epoch { voiceCache[clip.turn] = voice } }
+            }
+        }
+        return heard
     }
 
     // MARK: Cache
@@ -414,9 +531,9 @@ final class QuickRecapLiveTailTranscriber: @unchecked Sendable {
         return entry.result
     }
 
-    private func store(_ key: CacheKey, _ entry: CacheEntry) {
+    private func store(_ key: CacheKey, _ entry: CacheEntry, epoch asked: Int) {
         lock.lock()
-        cache[key] = entry
+        if epoch == asked { cache[key] = entry }
         lock.unlock()
     }
 
@@ -431,6 +548,8 @@ final class QuickRecapLiveTailTranscriber: @unchecked Sendable {
         }
         lock.lock()
         cache = cache.filter { live.contains($0.key) && now.timeIntervalSince($0.value.cachedAt) <= cacheTTL }
+        let ids = pieces.map { "live-\(Int64($0.episodeCreatedAt.timeIntervalSince1970))-\($0.startSample)-" }
+        voiceCache = voiceCache.filter { entry in ids.contains { entry.key.hasPrefix($0) } }
         lock.unlock()
     }
 
