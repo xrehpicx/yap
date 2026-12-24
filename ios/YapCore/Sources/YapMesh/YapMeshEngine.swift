@@ -82,6 +82,13 @@ public final class YapMeshEngine: @unchecked Sendable {
         }
     }
 
+    /// One that is being dialled. The secret shared with them is here and not in the task, so that it is gone
+    /// as soon as this is.
+    private struct Dial {
+        let candidate: YapMeshCandidate
+        let task: Task<Void, Never>
+    }
+
     private struct Attempt {
         var token: Data
         var firstSeen: Date
@@ -112,6 +119,7 @@ public final class YapMeshEngine: @unchecked Sendable {
     private var usedKeys: Set<Data> = []
     private var sightings: [String: YapMeshSighting] = [:]
     private var attempts: [String: Attempt] = [:]
+    private var dials: [UUID: Dial] = [:]
     /// Connections that have not shown yet who they are.
     private var strangers: [ObjectIdentifier: YapMeshChannel] = [:]
     private var timer: DispatchSourceTimer?
@@ -141,6 +149,7 @@ public final class YapMeshEngine: @unchecked Sendable {
     deinit {
         timer?.cancel()
         transport.stop()
+        dials.values.forEach { $0.task.cancel() }
         session?.links.values.forEach { $0.end() }
         session?.store.close()
     }
@@ -257,6 +266,8 @@ public final class YapMeshEngine: @unchecked Sendable {
         tokenMade = .distantPast
         sightings = [:]
         attempts = [:]
+        dials.values.forEach { $0.task.cancel() }
+        dials = [:]
         strangers.values.forEach { $0.close() }
         strangers = [:]
         session?.links.values.forEach { $0.end() }
@@ -415,14 +426,17 @@ public final class YapMeshEngine: @unchecked Sendable {
     }
 
     private func dial(_ sighting: YapMeshSighting, _ candidate: YapMeshCandidate) {
-        Task.detached(priority: .utility) { [weak self, transport] in
+        let id = UUID(), identity = candidate.identityKey
+        let task = Task.detached(priority: .utility) { [weak self, transport] in
             var channel: YapMeshChannel?
             var failure: Error?
             do {
                 let opened = try await transport.dial(sighting)
                 channel = opened
+                // It connected in the moment in which it was given up.
+                try Task.checkCancellation()
                 guard let self else { return opened.close() }
-                try await self.introduce(opened, token: sighting.advertisement.token, candidate)
+                try await self.introduce(opened, token: sighting.advertisement.token, id)
             } catch {
                 channel?.close()
                 failure = error
@@ -430,31 +444,48 @@ public final class YapMeshEngine: @unchecked Sendable {
             let key = channel.map { ObjectIdentifier($0) }
             self?.queue.async { [weak self, failure] in
                 if let key { self?.strangers[key] = nil }
-                self?.ended(sighting.id, failure, candidate)
+                self?.ended(id, sighting.id, failure, identity)
             }
         }
+        dials[id] = Dial(candidate: candidate, task: task)
+        // Whoever has just left is looked for without end. A handshake that has begun has its own limit, and
+        // does not mind this one.
+        queue.asyncAfter(deadline: .now() + Self.handshakeTime) { [weak self] in self?.dials[id]?.task.cancel() }
     }
 
-    private func introduce(_ channel: YapMeshChannel, token: Data, _ candidate: YapMeshCandidate) async throws {
+    /// Throws once this device has been silent since it dialled, also when it is not any more.
+    private func candidate(of dial: UUID) throws -> YapMeshCandidate {
+        guard let dial = dials[dial] else { throw YapMeshLinkProblem.locked }
+        return dial.candidate
+    }
+
+    private func introduce(_ channel: YapMeshChannel, token: Data, _ dial: UUID) async throws {
         let limit = limit(channel)
         defer { limit.cancel() }
         let (handshake, first) = try await step { engine, session in
+            let candidate = try engine.candidate(of: dial)
             engine.strangers[ObjectIdentifier(channel)] = channel
             let handshake = engine.handshake(session)
             return (handshake, try handshake.dial(candidate, token: token))
         }
         try await channel.send(first)
         let answer = try await channel.receive(atMost: Self.maxHello)
-        let last = try await step { _, _ in try handshake.finish(answer) }
+        let last = try await step { engine, _ in
+            _ = try engine.candidate(of: dial)
+            return try handshake.finish(answer)
+        }
         try await channel.send(last.message)
         try await step { engine, session in
             engine.strangers[ObjectIdentifier(channel)] = nil
+            _ = try engine.candidate(of: dial)
             try engine.join(channel, last.peer.get(), handshake, isDialler: true, session)
         }
     }
 
-    private func ended(_ sighting: String, _ error: Error?, _ candidate: YapMeshCandidate) {
-        note(error, candidate.identityKey)
+    private func ended(_ dial: UUID, _ sighting: String, _ error: Error?, _ identity: Data) {
+        // Nil when it was cancelled. There may be another one to the same device by now.
+        guard dials.removeValue(forKey: dial) != nil else { return }
+        note(error, identity)
         guard var attempt = attempts[sighting] else { return }
         attempt.isRunning = false
         attempt.failures = error == nil ? 0 : attempt.failures + 1
@@ -511,6 +542,9 @@ public final class YapMeshEngine: @unchecked Sendable {
     private func join(
         _ channel: YapMeshChannel, _ peer: YapMeshPeer, _ handshake: YapMeshHandshake, isDialler: Bool, _ session: Session
     ) throws {
+        // They may have been taken off the contacts since the first message.
+        guard peer.identityKey == session.mailroom.keys.card.identityKey || session.mailroom.isContact(peer.identityKey)
+        else { throw YapMeshLinkProblem.stranger }
         let mine = session.mailroom.keys.deviceID, dialler = isDialler ? mine : peer.device
         if let old = session.links[peer.device] {
             // Both dialled: of the two the one from the smaller device stays, and both see it the same way.
@@ -731,13 +765,14 @@ public final class YapMeshEngine: @unchecked Sendable {
     struct Holdings: Equatable {
         var isOpen, hasTimer, isRunning: Bool
         var links, strangers: Int
+        var dials = 0
     }
 
     var holdings: Holdings {
         queue.sync {
             Holdings(
                 isOpen: session != nil, hasTimer: timer != nil, isRunning: isRunning, links: session?.links.count ?? 0,
-                strangers: strangers.count)
+                strangers: strangers.count, dials: dials.count)
         }
     }
 }

@@ -57,6 +57,10 @@ final class YapMeshMailroom {
         var page = 200
         var refusals = 3
         var parked = 5_000
+        /// Toward one person.
+        var slips = 2_000
+        /// Of envelopes that were never here, for the devices of one person.
+        var tombstones = 4_000
     }
 
     private static let offerBytes = 1_024 * 1_024
@@ -551,13 +555,30 @@ final class YapMeshMailroom {
             [.blob(id), .date(now().addingTimeInterval(2 * YapMeshEnvelope.lifetime))])
     }
 
+    /// As good as one that was never here: anybody can make as many of those as they like.
+    private func refuse(_ envelope: YapMeshEnvelope, _ id: Data) throws {
+        try spend(envelope, id, source: YapMeshFrame.nobody)
+        try trimTombstones(of: me)
+    }
+
+    /// The oldest go. An envelope that comes after all is carried until it is too old, and nothing worse.
+    private func trimTombstones(of identity: Data) throws {
+        try db.run(
+            """
+            DELETE FROM envelopes WHERE rowid IN (
+                SELECT rowid FROM envelopes WHERE source = ?1 AND bytes IS NULL
+                    AND for_device IN (SELECT device FROM devices WHERE identity = ?2)
+                ORDER BY added DESC, rowid DESC LIMIT -1 OFFSET ?3)
+            """, [.blob(YapMeshFrame.nobody), .blob(identity), .int(Int64(limits.tombstones))])
+    }
+
     private func open(_ envelope: YapMeshEnvelope, _ id: Data, from source: Data, _ exchange: YapMeshExchange) throws -> Bool {
         guard source == me || isContact(source) else { return false }
         let content: YapMeshContent
         do { content = try db.attempt { try unseal(envelope, from: source) } } catch let failure as YapMesh.Failure
             where [.notAuthentic, .malformed, .tooLarge, .closed].contains(failure) {
             // Whoever sealed it begins again. Nothing of it was kept but that it was here.
-            try spend(envelope, id, source: source)
+            try refuse(envelope, id)
             try keep(.reset, YapMeshReset(session: envelope.header.session, envelope: id, at: now(), keys: keys).data, toward: source)
             return true
         }
@@ -566,7 +587,7 @@ final class YapMeshMailroom {
             exchange.arrived += max(count, 1)
         } catch let failure as YapMesh.Failure where [.notAuthentic, .malformed].contains(failure) {
             // It was sealed by them, and is not what it says. Nobody is told that it arrived.
-            try spend(envelope, id, source: source)
+            try refuse(envelope, id)
             return false
         }
         try spend(envelope, id, source: source)
@@ -582,8 +603,10 @@ final class YapMeshMailroom {
             (ratchet, device) = known
         } else {
             guard let opening = envelope.opening else { throw YapMesh.Failure.notAuthentic }
-            guard YapMeshRoster.isAuthentic(opening.certificate, source), opening.certificate.deviceID != keys.deviceID
-            else { throw YapMesh.Failure.notAuthentic }
+            // It has to hold now, and not only when this was sealed: it is renewed two months before it ends,
+            // and nothing is on its way for longer than one. Whoever is refused seals again with the new one.
+            do { try opening.certificate.verify(identityKey: source, now: now()) } catch { throw YapMesh.Failure.notAuthentic }
+            guard opening.certificate.deviceID != keys.deviceID else { throw YapMesh.Failure.notAuthentic }
             device = opening.certificate.deviceID
             try learn(YapMeshRoster.Entry(certificate: opening.certificate, state: .inUse, since: YapMeshClock.hlc(now())), of: source)
             ratchet = try YapMeshRatchet(
@@ -609,6 +632,10 @@ final class YapMeshMailroom {
         try db.run(
             "INSERT OR IGNORE INTO slips VALUES (?1, ?2, ?3, ?4, ?5)",
             [.blob(slip.id), .int(Int64(kind.rawValue)), .blob(toward), .blob(data), .date(now())])
+        // The oldest go. What a receipt would have said comes out as well when two say how far they have a chat.
+        try db.run(
+            "DELETE FROM slips WHERE rowid IN (SELECT rowid FROM slips WHERE toward = ?1 ORDER BY added DESC, rowid DESC LIMIT -1 OFFSET ?2)",
+            [.blob(toward), .int(Int64(limits.slips))])
     }
 
     private func take(_ slip: YapMeshSlip, _ exchange: YapMeshExchange) throws -> Bool {
@@ -618,12 +645,14 @@ final class YapMeshMailroom {
         case .receipt:
             let receipt = try YapMeshReceipt(data: slip.data)
             guard let signer = try store.device(receipt.device), receipt.isSigned(by: signer.entry.certificate) else { return false }
+            var isNew = false
             for id in receipt.envelopes {
                 // The news may be here before the envelope. It is not to be carried any more then.
                 try db.run(
                     "INSERT OR IGNORE INTO envelopes (id, for_device, source, origin, expires, added) VALUES (?1, ?2, ?3, 0, ?4, ?5)",
                     [.blob(id), .blob(receipt.device), .blob(YapMeshFrame.nobody),
                      .date(now().addingTimeInterval(2 * YapMeshEnvelope.lifetime)), .date(now())])
+                isNew = try db.int("SELECT changes()") > 0 || isNew
                 // Only of what was for that very device: nobody can have somebody else's dropped.
                 guard let op = try db.first(
                     "SELECT op FROM envelopes WHERE id = ?1 AND for_device = ?2", [.blob(id), .blob(receipt.device)],
@@ -633,6 +662,7 @@ final class YapMeshMailroom {
                     _ = try setDelivered("id = ?1", [.blob(op)], exchange.kind, YapMesh.date(receipt.at))
                 }
             }
+            if isNew { try trimTombstones(of: signer.identity) }
         case .reset:
             let reset = try YapMeshReset(data: slip.data)
             guard let signer = try store.device(reset.device), reset.isSigned(by: signer.entry.certificate) else { return false }

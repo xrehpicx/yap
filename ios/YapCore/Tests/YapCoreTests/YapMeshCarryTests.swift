@@ -220,4 +220,100 @@ final class YapMeshCarryTests: XCTestCase {
             entries: (0..<11).map { _ in .init(certificate: try ada.keys().certificate, state: .inUse, since: 1) }, revision: 1, keys: keys[0]
         ).entries.count, 8)
     }
+
+    /// The iPhone sealed it while its certificate still held, and by the time it gets there it does not.
+    func testACertificateThatHasEndedBeginsNoSession() throws {
+        let day: TimeInterval = 86_400
+        for late in [false, true] {
+            let ada = try YapMeshBench.Person("Ada"), ben = try YapMeshBench.Person("Ben"), clock = YapMeshBench.Clock()
+            let phone = try YapMeshBench.Device(self, ada, [ben], clock: clock, keys: ada.keys(lifetime: 10 * day))
+            let mac = try YapMeshBench.Device(self, ada, [ben], clock: clock, kind: .mac)
+            let hers = try YapMeshBench.Device(self, ben, [ada], clock: clock)
+            try YapMeshBench.meet(phone, hers)
+            try YapMeshBench.meet(phone, mac)
+            let id = try phone.say(late ? "too late" : "in time", to: ben)
+            try YapMeshBench.meet(phone, mac)
+            let data = try XCTUnwrap(mac.room.store.db.first(
+                "SELECT bytes FROM envelopes WHERE for_device = ?1 AND origin = 2 AND bytes IS NOT NULL ORDER BY rowid DESC",
+                [.blob(hers.keys.deviceID)]) { $0.blob(0) })
+            let envelope = try YapMeshEnvelope(data: data)
+            XCTAssertEqual(envelope.opening?.certificate, phone.keys.certificate)
+            clock.advance(late ? 11 * day : 9 * day)
+            XCTAssertGreaterThan(envelope.expires, YapMesh.milliseconds(clock.now), "the envelope itself is still good")
+            let link = try hers.room.begin(mac.peer(), over: .lan)
+            _ = try hers.room.handle(.envelope(from: YapMeshFrame.nobody, data), link)
+            XCTAssertEqual(try hers.room.store.hasOp(id), !late)
+            XCTAssertEqual(try hers.count("SELECT COUNT(*) FROM sessions"), late ? 0 : 1)
+            XCTAssertEqual(try hers.count("SELECT COUNT(*) FROM slips WHERE kind = \(YapMeshSlip.Kind.reset.rawValue)"), late ? 1 : 0)
+            // The Mac has the message as well, and a certificate that holds.
+            try YapMeshBench.meet(mac, hers)
+            XCTAssertTrue(try hers.texts(ada).contains(late ? "too late" : "in time"))
+        }
+    }
+
+    /// A contact who signs whatever comes to mind, for as long as they like.
+    func testReceiptsForWhatNeverWasDoNotPileUp() throws {
+        let four = try four(), mac = four.myMac
+        try four.myPhone.say("real", to: four.ben)
+        try YapMeshBench.meet(four.myPhone, mac)
+        mac.room.limits.slips = 5
+        mac.room.limits.tombstones = 20
+        let held = try mac.count("SELECT COUNT(*) FROM envelopes WHERE bytes IS NOT NULL")
+        XCTAssertGreaterThan(held, 0)
+        let before = try mac.count("SELECT COUNT(*) FROM envelopes")
+        let toOthers = try mac.count("SELECT COUNT(*) FROM slips WHERE toward <> X'\(four.ada.card.identityKey.hex)'")
+        let link = try mac.room.begin(four.herMac.peer(), over: .lan)
+        var last: [Data] = []
+        for number in 0..<30 {
+            last = (0..<7).map { _ in YapMesh.randomBytes(YapMeshEnvelope.idBytes) }
+            // From both of her devices: it is counted by person.
+            let keys = number.isMultiple(of: 2) ? four.herMac.keys : four.herPhone.keys
+            let receipt = try YapMeshReceipt(envelopes: last, at: mac.clock.now, keys: keys)
+            _ = try mac.room.handle(.slip(YapMeshSlip(kind: .receipt, toward: four.ada.card.identityKey, data: receipt.data)), link)
+        }
+        XCTAssertEqual(try mac.count("SELECT COUNT(*) FROM slips WHERE toward = X'\(four.ada.card.identityKey.hex)'"), 5)
+        XCTAssertEqual(try mac.count("SELECT COUNT(*) FROM slips WHERE toward <> X'\(four.ada.card.identityKey.hex)'"), toOthers)
+        XCTAssertLessThanOrEqual(try mac.count("SELECT COUNT(*) FROM envelopes"), before + 20)
+        XCTAssertEqual(try mac.count("SELECT COUNT(*) FROM envelopes WHERE bytes IS NOT NULL"), held, "what is really on its way stays")
+        for id in last {
+            XCTAssertEqual(try mac.room.store.db.int("SELECT COUNT(*) FROM envelopes WHERE id = ?1", [.blob(id)]), 1, "the oldest go first")
+        }
+        // Nor do envelopes that cannot be opened.
+        let after = try mac.count("SELECT COUNT(*) FROM envelopes")
+        let ends = YapMeshEnds(
+            identity: four.ben.card.identityKey, device: four.herMac.keys.deviceID, otherIdentity: four.ada.card.identityKey,
+            otherDevice: mac.keys.deviceID)
+        for _ in 0..<40 {
+            var ratchet = try YapMeshRatchet(
+                ends: ends, theirBox: mac.keys.certificate.boxPublicKey, agree: { try YapMesh.bytes(four.herMac.keys.agree(with: $0)) })
+            let envelope = try YapMeshEnvelope.seal(
+                Data([1]), with: &ratchet, ends: ends, certificate: four.herMac.keys.certificate, now: mac.clock.now)
+            _ = try mac.room.handle(.envelope(from: YapMeshFrame.nobody, envelope.data), link)
+        }
+        XCTAssertLessThanOrEqual(try mac.count("SELECT COUNT(*) FROM envelopes"), after + 20)
+        XCTAssertEqual(try mac.count("SELECT COUNT(*) FROM slips WHERE toward = X'\(four.ben.card.identityKey.hex)'"), 5)
+        // And it all still arrives.
+        try YapMeshBench.meet(mac, four.herPhone)
+        XCTAssertEqual(try four.herPhone.texts(four.ada), ["real"])
+    }
+
+    /// More of them at once than are kept: what they would have said is known all the same.
+    func testAReceiptThatWasLetGoIsNotMissed() throws {
+        let ada = try YapMeshBench.Person("Ada"), ben = try YapMeshBench.Person("Ben"), clock = YapMeshBench.Clock()
+        let a = try YapMeshBench.Device(self, ada, [ben], clock: clock), b = try YapMeshBench.Device(self, ben, [ada], clock: clock)
+        try YapMeshBench.meet(a, b)
+        b.room.limits.slips = 5
+        for number in 0..<40 { try a.say("\(number)", to: ben) }
+        try YapMeshBench.meet(a, b)
+        XCTAssertEqual(try b.texts(ada).count, 40)
+        XCTAssertGreaterThan(try a.count("SELECT COUNT(*) FROM envelopes WHERE bytes IS NOT NULL"), 0, "or this shows nothing")
+        XCTAssertTrue(try a.messages(ben).allSatisfy(\.isDelivered))
+        // What is still held here for want of a receipt is sealed once more after a month, and then it is over.
+        clock.advance(31 * 86_400)
+        try a.room.tidy()
+        b.room.limits.slips = 2_000
+        try YapMeshBench.meet(a, b)
+        XCTAssertEqual(try a.count("SELECT COUNT(*) FROM envelopes WHERE bytes IS NOT NULL"), 0)
+        XCTAssertEqual(try b.texts(ada).count, 40)
+    }
 }

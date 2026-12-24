@@ -191,4 +191,25 @@ final class YapMeshRatchetTests: XCTestCase {
         XCTAssertEqual(try a.messages(ben).first { $0.id == id }?.state, .notSent(.refused))
         XCTAssertEqual(try a.count("SELECT COUNT(*) FROM envelopes WHERE bytes IS NOT NULL AND op IS NOT NULL"), 0)
     }
+
+    /// The numbers of a chain end one before the last there is, on this side as on the other.
+    func testAChainThatIsUsedUpIsClosedOnBothSides() throws {
+        var (a, b) = try pair()
+        XCTAssertEqual(try b.open(a.seal("one")), "one")
+        // sent (4) ‖ received (4) ‖ previous (4), at the end.
+        func usedUp(_ ratchet: YapMeshRatchet, sent: Bool) throws -> YapMeshRatchet {
+            var data = ratchet.data
+            let start = data.count - (sent ? 12 : 8)
+            data.replaceSubrange(start..<start + 4, with: Data(repeating: 0xFF, count: 4))
+            return try YapMeshRatchet(data: data)
+        }
+        let next = try a.seal("two")
+        a.ratchet = try usedUp(a.ratchet, sent: true)
+        XCTAssertMeshFailure(.closed, try a.seal("three"))
+        b.ratchet = try usedUp(b.ratchet, sent: false)
+        let before = b.ratchet, header = YapMeshRatchetHeader(session: next.header.session, key: next.header.key, previous: 0, number: .max)
+        XCTAssertMeshFailure(.closed, try b.ratchet.open(
+            header, next.body, associated: next.associated(b.ends.reversed), agree: b.agree, kept: { _, _ in nil }))
+        XCTAssertEqual(b.ratchet, before)
+    }
 }

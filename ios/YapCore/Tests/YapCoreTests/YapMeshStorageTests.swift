@@ -219,4 +219,22 @@ final class YapMeshStorageTests: XCTestCase {
             for call in ["print(", "NSLog(", "os_log(", "Logger(", "yapLog("] { XCTAssertFalse(source.contains(call), "\(name): \(call)") }
         }
     }
+
+    /// Two keys of one chain, each in the row of the other.
+    func testKeysThatAreKeptCannotChangePlaces() throws {
+        let ada = try YapMeshBench.Person("Ada"), ben = try YapMeshBench.Person("Ben")
+        let a = try YapMeshBench.Device(self, ada, [ben]), b = try YapMeshBench.Device(self, ben, [ada])
+        try YapMeshBench.meet(a, b)
+        for number in 0..<3 { try a.say("\(number)", to: ben) }
+        let last = try XCTUnwrap(a.room.store.db.all("SELECT bytes FROM envelopes WHERE op IS NOT NULL ORDER BY rowid") { $0.blob(0) }.last)
+        _ = try b.room.handle(.envelope(from: YapMeshFrame.nobody, last), b.room.begin(a.peer(), over: .lan))
+        let db = b.room.store.db
+        let rows = try db.all("SELECT session, ratchet, n, key_sealed FROM skipped_keys ORDER BY n") { ($0.blob(0), $0.blob(1), $0.int(2), $0.blob(3)) }
+        XCTAssertEqual(rows.map(\.2), [0, 1])
+        for row in rows { XCTAssertEqual(try b.room.store.skippedKey(row.0, row.1, UInt32(row.2))?.count, 32) }
+        for (row, other) in [(rows[0], rows[1]), (rows[1], rows[0])] {
+            try db.run("UPDATE skipped_keys SET key_sealed = ?1 WHERE n = ?2", [.blob(other.3), .int(row.2)])
+        }
+        for row in rows { XCTAssertMeshFailure(.unreadable, try b.room.store.skippedKey(row.0, row.1, UInt32(row.2))) }
+    }
 }

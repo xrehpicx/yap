@@ -8,8 +8,6 @@ import YapCore
 /// there is no record, no open port and no question on the network.
 public final class YapMeshNetworkTransport: YapMeshTransport, @unchecked Sendable {
     public static let serviceType = "_yap-mesh._tcp"
-    /// How many may be connected and not have said who they are.
-    static let maxStrangers = 16
 
     private let queue = DispatchQueue(label: "app.yap.mesh.network", qos: .utility)
     private let usesPeerToPeer: Bool
@@ -19,6 +17,8 @@ public final class YapMeshNetworkTransport: YapMeshTransport, @unchecked Sendabl
     private var advertisement: YapMeshAdvertisement?
     private var events: (@Sendable (YapMeshTransportEvent) -> Void)?
     private var endpoints: [String: NWEndpoint] = [:]
+    /// Dialled, and not connected yet.
+    private var pending: [ObjectIdentifier: YapMeshNetworkChannel] = [:]
     private var isListenerDown = false
     private var isBrowserDown = false
 
@@ -31,6 +31,7 @@ public final class YapMeshNetworkTransport: YapMeshTransport, @unchecked Sendabl
 
     /// Where it listens, for a test.
     public var port: UInt16? { queue.sync { listener?.port?.rawValue } }
+    var pendingCount: Int { queue.sync { pending.count } }
 
     private func parameters() -> NWParameters {
         let tcp = NWProtocolTCP.Options()
@@ -65,6 +66,8 @@ public final class YapMeshNetworkTransport: YapMeshTransport, @unchecked Sendabl
             advertisement = nil
             events = nil
             endpoints = [:]
+            pending.values.forEach { $0.close() }
+            pending = [:]
         }
     }
 
@@ -79,11 +82,11 @@ public final class YapMeshNetworkTransport: YapMeshTransport, @unchecked Sendabl
         isListenerDown = false
         guard let advertisement, let new = try? NWListener(using: parameters()) else { return report() }
         new.service = Self.service(advertisement)
-        new.newConnectionLimit = Self.maxStrangers
+        // This limit counts down for good and knows nothing of who has left. How many strangers there may be
+        // at once is for `YapMeshEngine.answer` to say, which closes those above it.
+        new.newConnectionLimit = NWListener.InfiniteConnectionLimit
         new.newConnectionHandler = { [weak self, weak new] connection in
             guard let self, let new, self.listener === new, let events = self.events else { return connection.cancel() }
-            // The limit counts down with each one.
-            new.newConnectionLimit = Self.maxStrangers
             events(.incoming(YapMeshNetworkChannel(connection, on: self.queue)))
         }
         new.stateUpdateHandler = { [weak self, weak new] state in
@@ -137,11 +140,27 @@ public final class YapMeshNetworkTransport: YapMeshTransport, @unchecked Sendabl
     }
 
     public func dial(_ sighting: YapMeshSighting) async throws -> YapMeshChannel {
+        try await dial { $0.endpoints[sighting.id] }
+    }
+
+    /// `stop()` ends it at once, and so does cancelling the task.
+    func dial(_ endpoint: (YapMeshNetworkTransport) -> NWEndpoint?) async throws -> YapMeshChannel {
         let channel: YapMeshNetworkChannel = try queue.sync {
-            guard listener != nil, let endpoint = endpoints[sighting.id] else { throw YapMesh.Failure.closed }
-            return YapMeshNetworkChannel(NWConnection(to: endpoint, using: parameters()), on: queue)
+            guard listener != nil, let endpoint = endpoint(self) else { throw YapMesh.Failure.closed }
+            let new = YapMeshNetworkChannel(NWConnection(to: endpoint, using: parameters()), on: queue)
+            pending[ObjectIdentifier(new)] = new
+            return new
         }
-        try await channel.ready()
+        let result: Result<Void, Error>
+        do {
+            result = .success(try await withTaskCancellationHandler { try await channel.ready() } onCancel: { channel.close() })
+        } catch { result = .failure(error) }
+        // Not there any more: it was stopped in the moment in which it connected.
+        guard queue.sync(execute: { pending.removeValue(forKey: ObjectIdentifier(channel)) }) != nil else {
+            channel.close()
+            throw YapMesh.Failure.closed
+        }
+        try result.get()
         return channel
     }
 }

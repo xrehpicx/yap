@@ -197,6 +197,7 @@ struct YapMeshRatchet: Equatable, Sendable, YapperSecret {
         }
         try next.skip(to: header.number, &skipped)
         guard var chain = next.receiving, next.received == header.number else { throw YapMesh.Failure.notAuthentic }
+        guard next.received < .max else { throw YapMesh.Failure.closed }
         let key = Self.next(&chain)
         let plain = try Self.open(body, key, associated)
         next.receiving = chain

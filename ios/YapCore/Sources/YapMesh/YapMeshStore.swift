@@ -100,6 +100,7 @@ final class YapMeshStore {
         CREATE TABLE refusals (op BLOB NOT NULL, device BLOB NOT NULL, count INTEGER NOT NULL, PRIMARY KEY (op, device));
         CREATE TABLE slips (
             id BLOB PRIMARY KEY, kind INTEGER NOT NULL, toward BLOB NOT NULL, signed BLOB NOT NULL, added INTEGER NOT NULL);
+        CREATE INDEX slips_toward ON slips(toward, added);
         CREATE TABLE parked (
             op_id BLOB PRIMARY KEY, missing BLOB NOT NULL, content_sealed BLOB NOT NULL, added INTEGER NOT NULL);
         CREATE INDEX parked_missing ON parked(missing);
@@ -202,7 +203,16 @@ final class YapMeshStore {
         try db.first(
             "SELECT key_sealed FROM skipped_keys WHERE session = ?1 AND ratchet = ?2 AND n = ?3",
             [.blob(session), .blob(ratchet), .int(Int64(number))]) { $0.blob(0) }
-            .map { try db.open($0, "skipped_keys", session + ratchet) }
+            .map { try db.open($0, "skipped_keys", Self.place(session, ratchet, number)) }
+    }
+
+    /// Which key it is, down to its number: no two can change places.
+    private static func place(_ session: Data, _ ratchet: Data, _ number: UInt32) -> Data {
+        var writer = YapMeshWriter()
+        writer.raw(session)
+        writer.raw(ratchet)
+        writer.number(number)
+        return writer.data
     }
 
     func settle(_ opened: YapMeshRatchet.Opened, _ session: Data, now: Date) throws {
@@ -216,7 +226,7 @@ final class YapMeshStore {
             try db.run(
                 "INSERT OR REPLACE INTO skipped_keys VALUES (?1, ?2, ?3, ?4, ?5)",
                 [.blob(session), .blob(key.ratchet), .int(Int64(key.number)),
-                 db.seal(key.key, "skipped_keys", session + key.ratchet), .date(now)])
+                 db.seal(key.key, "skipped_keys", Self.place(session, key.ratchet, key.number)), .date(now)])
         }
         try db.run(
             """

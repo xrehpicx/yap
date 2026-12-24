@@ -275,4 +275,91 @@ final class YapMeshLockTests: XCTestCase {
         try YapMeshBench.meet(a, b)
         XCTAssertEqual(try b.texts(ada), ["yes"])
     }
+
+    /// Never gets anywhere until it is cancelled.
+    private final class StuckTransport: YapMeshTransport, @unchecked Sendable {
+        private let lock = NSLock()
+        private let sighting: YapMeshSighting
+        private var waiting: [CheckedContinuation<Void, Never>] = []
+        private var counts = (dialled: 0, cancelled: 0)
+
+        init(_ sighting: YapMeshSighting) { self.sighting = sighting }
+
+        var dialled: Int { lock.withLock { counts.dialled } }
+        var cancelled: Int { lock.withLock { counts.cancelled } }
+
+        func start(advertising: YapMeshAdvertisement, events: @escaping @Sendable (YapMeshTransportEvent) -> Void) {
+            events(.sighted([sighting]))
+        }
+
+        /// Ends nothing by itself: the engine has to.
+        func stop() {}
+
+        func dial(_ sighting: YapMeshSighting) async throws -> YapMeshChannel {
+            lock.withLock { counts.dialled += 1 }
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { one in
+                    let isOver = lock.withLock { () -> Bool in
+                        if counts.cancelled >= counts.dialled { return true }
+                        waiting.append(one)
+                        return false
+                    }
+                    if isOver { one.resume() }
+                }
+            } onCancel: {
+                let all = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+                    counts.cancelled += 1
+                    defer { waiting = [] }
+                    return waiting
+                }
+                all.forEach { $0.resume() }
+            }
+            // As one that connected in that very moment.
+            return YapMeshLoopbackChannel.pair().0
+        }
+    }
+
+    /// Ada sees Ben, and it is for her to dial: his token comes after every one that she may have.
+    private func stuck(_ ada: YapMeshBench.Person, _ ben: YapMeshBench.Person, _ now: Date) throws -> (YapMeshBench.Yap, StuckTransport) {
+        let keys = try ben.keys(.mac, now: now), token = Data(repeating: 0xFF, count: YapMeshHello.tokenBytes)
+        let transport = StuckTransport(YapMeshSighting(id: "ben", advertisement: YapMeshAdvertisement(
+            token: token, ownTag: keys.ownDeviceTag(token: token, now: now), tags: try keys.tags(for: [ada.card], token: token, now: now))))
+        return (try YapMeshBench.Yap(self, ada, [ben], transport), transport)
+    }
+
+    /// Somebody who has left does not answer, and nothing says so.
+    func testDiallingDoesNotGoOnForEver() async throws {
+        let (a, transport) = try stuck(.init("Ada"), .init("Ben"), Date())
+        a.engine.unlock()
+        await eventually("dialled") { a.engine.holdings.dials == 1 }
+        await eventually("given up", within: 15) { transport.cancelled == 1 && a.engine.holdings.dials == 0 }
+        XCTAssertTrue(a.engine.holdings.isRunning)
+    }
+
+    /// Neither the dialling nor the secret it is for outlives the lock, or anything else that silences Chats.
+    func testALockEndsWhatIsBeingDialled() async throws {
+        let ada = try YapMeshBench.Person("Ada"), ben = try YapMeshBench.Person("Ben"), now = Date()
+        let (a, transport) = try stuck(ada, ben, now)
+        a.engine.unlock()
+        await eventually("dialled") { transport.dialled == 1 }
+        XCTAssertEqual(a.engine.holdings.dials, 1)
+        XCTAssertEqual(transport.cancelled, 0)
+        a.engine.lock()
+        XCTAssertEqual(transport.cancelled, 1, "by the time that this returns")
+        XCTAssertEqual(a.engine.holdings, nothing)
+
+        // What ended late says nothing about the next one, which begins at once.
+        a.engine.unlock()
+        await eventually("dialled again") { transport.dialled == 2 }
+        XCTAssertEqual(a.engine.holdings.dials, 1)
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(a.engine.holdings.dials, 1)
+        XCTAssertEqual(transport.dialled, 2)
+        a.conditions.set { $0.isGhostModeOn = true }
+        a.engine.refresh()
+        XCTAssertEqual(transport.cancelled, 2)
+        XCTAssertEqual(a.engine.holdings.dials, 0)
+        XCTAssertEqual(a.engine.holdings.strangers, 0)
+        XCTAssertEqual(a.engine.holdings.links, 0)
+    }
 }

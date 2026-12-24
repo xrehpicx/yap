@@ -366,7 +366,7 @@ final class YapMeshLinkTests: XCTestCase {
         // Locked, there is nothing to connect to.
         a.engine.lock()
         XCTAssertNil(transport.port)
-        try await eventually("closed") {
+        await eventually("closed") {
             do { _ = try await probe(port, sized); return false } catch { return true }
         }
     }
@@ -403,5 +403,75 @@ final class YapMeshLinkTests: XCTestCase {
             b.engine.unlock()
             try await eventually("it arrives, round \(round)", within: 90) { try await b.texts(ada).count == round + 1 }
         }
+    }
+
+    /// The real one, and not only a transport made for a test. Whom it dials was here and is gone, so there
+    /// is nobody to resolve.
+    func testStoppingEndsAConnectionThatIsStillBeingMade() async throws {
+        let endpoint = NWEndpoint.service(
+            name: YapMesh.randomBytes(8).hex, type: YapMeshNetworkTransport.serviceType, domain: "local", interface: nil)
+        let shown = YapMeshAdvertisement(token: YapMesh.randomBytes(8), ownTag: Data(count: YapperTag.bytes), tags: [])
+        for stops in [true, false] {
+            let transport = YapMeshNetworkTransport(usesPeerToPeer: false)
+            transport.start(advertising: shown) { _ in }
+            defer { transport.stop() }
+            let isOver = YapMeshBench.Flag(false)
+            let dial = Task {
+                do {
+                    _ = try await transport.dial { _ in endpoint }
+                    XCTFail("connected")
+                } catch {}
+                isOver.isOn = true
+            }
+            await eventually("it waits") { transport.pendingCount == 1 }
+            try await Task.sleep(nanoseconds: 300_000_000)
+            XCTAssertEqual(transport.pendingCount, 1, "nobody has answered")
+            if stops {
+                transport.stop()
+                XCTAssertEqual(transport.pendingCount, 0)
+            } else { dial.cancel() }
+            await eventually("it ends, and not when the network gives up", within: 3) { isOver.isOn }
+            XCTAssertEqual(transport.pendingCount, 0)
+        }
+    }
+
+    func testNoMoreStrangersAtOnceThanThereIsRoomFor() async throws {
+        let transport = YapMeshLoopbackTransport(room: .init())
+        let a = try YapMeshBench.Yap(self, .init("Ada"), [.init("Ben")], transport)
+        a.engine.unlock()
+        await eventually("shown") { transport.isRunning }
+        let channels = try (0..<40).map { _ in try transport.connect() }
+        await eventually("as many as there may be") { a.engine.holdings.strangers == 32 }
+        do {
+            _ = try await channels[39].receive(atMost: 65_535)
+            XCTFail("answered")
+        } catch { XCTAssertEqual(error as? YapMesh.Failure, .closed) }
+        // Whoever goes makes room.
+        channels[0].close()
+        await eventually("one less") { a.engine.holdings.strangers == 31 }
+        withExtendedLifetime(channels) {}
+    }
+
+    /// Taken off the contacts after they had shown who they are, and before the link was made.
+    func testSomebodyWhoIsRemovedDuringAHandshakeIsNotLinked() async throws {
+        let room = YapMeshLoopbackRoom(), ada = try YapMeshBench.Person("Ada"), ben = try YapMeshBench.Person("Ben")
+        let transport = YapMeshLoopbackTransport(room: room), a = try YapMeshBench.Yap(self, ada, [ben], transport)
+        a.engine.unlock()
+        await eventually("shown") { transport.isRunning }
+        let keys = try ben.keys(.mac, now: Date()), token = try XCTUnwrap(transport.shown).token
+        let roster = try YapMeshRoster(entries: [.init(certificate: keys.certificate, state: .inUse, since: 1)], revision: 1, keys: keys)
+        let handshake = YapMeshHandshake(
+            keys: keys, hello: YapMeshHello(certificate: keys.certificate, roster: roster, cardRevision: 1, token: Data(count: 8), app: "test"),
+            now: Date(), isRemoved: { _ in false })
+        let channel = try transport.connect()
+        try await channel.send(handshake.dial(
+            YapMeshCandidate(identityKey: ada.card.identityKey, shared: keys.pairKey(with: ada.card)), token: token))
+        let last = try await handshake.finish(channel.receive(atMost: 65_535))
+        a.contacts = []
+        a.engine.refresh()
+        try await channel.send(last.message)
+        await eventually("it is over") { a.engine.holdings.strangers == 0 }
+        XCTAssertEqual(a.engine.holdings.links, 0)
+        XCTAssertTrue(a.status.linked.isEmpty)
     }
 }

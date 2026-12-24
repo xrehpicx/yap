@@ -3,7 +3,9 @@ import Foundation
 
 /// Chats in the Mac app: the engine, held to the lock of People & Voices, to Ghost Mode and to who may see
 /// this Mac. Main thread. Nothing here is logged: who was near and who writes to whom is nobody's to know.
-final class MeshDesk: ObservableObject {
+///
+/// Sendable only so that the engine can hold it weakly and come back to the main thread with what it has.
+final class MeshDesk: ObservableObject, @unchecked Sendable {
     @Published private(set) var status = YapMeshStatus()
     /// The person's own switch. Off until they turn it on.
     @Published private(set) var isNearbyOn = false
@@ -11,6 +13,9 @@ final class MeshDesk: ObservableObject {
     @Published private(set) var revision = 0
 
     private static let nearbyKey = "mesh.nearby"
+
+    /// `UserDefaults` may be read from any thread, and does not say so.
+    private struct Saved: @unchecked Sendable { let defaults: UserDefaults }
 
     private let engine: YapMeshEngine
     private let yapper: YapperModel
@@ -34,7 +39,7 @@ final class MeshDesk: ObservableObject {
     ) {
         self.yapper = yapper
         self.defaults = defaults
-        let isShut = isShut, isGhost = isGhost, vault = yapper.vault, key = Self.nearbyKey
+        let isShut = isShut, isGhost = isGhost, vault = yapper.vault, key = Self.nearbyKey, saved = Saved(defaults: defaults)
         engine = YapMeshEngine(
             gate: YapMeshGate { isShut.isOn }, folder: folder,
             // A test must never read or change the Keychain of the user of this Mac.
@@ -48,7 +53,7 @@ final class MeshDesk: ObservableObject {
                 return YapMeshConditions(
                     isPrivacyLocked: snapshot == nil ? nil : isShut.isOn, visibility: snapshot?.visibility ?? YapperVisibility(.ghost),
                     isGhostModeOn: isGhost.isOn ? true : Self.savedGhostMode(ghostFile),
-                    isNearbyOn: defaults.object(forKey: key) as? Bool)
+                    isNearbyOn: saved.defaults.object(forKey: key) as? Bool)
             })
         isNearbyOn = defaults.bool(forKey: key)
         engine.observe(
