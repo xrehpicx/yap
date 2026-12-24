@@ -68,6 +68,7 @@ struct YapNoteCardView: View {
                     .padding(.horizontal, 8)
                     .padding(.bottom, 4)
                 }
+                .yapWithoutScrollEdgeEffect()
             }
         }
     }
@@ -170,6 +171,7 @@ struct YapNoteCardView: View {
                     .padding(.horizontal, 8)
                     .padding(.bottom, 4)
                 }
+                .yapWithoutScrollEdgeEffect()
                 .id(card.id)
             }
         }

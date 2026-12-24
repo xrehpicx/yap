@@ -789,7 +789,10 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
         XCTAssertTrue(mic.contains("accessibilityLabel(mic.accessibilityLabel)"))
         let accessory = block(in: view, from: "private var accessoryBar: some View {")
         XCTAssertEqual(count(of: "barMicKey", in: accessory), 1)
-        XCTAssertTrue(accessory.contains("suggestionArea\n                    .frame(maxWidth: .infinity)\n                barMicKey"))
+        // After the suggestions or the way to look for an emoji, and outside of either.
+        XCTAssertTrue(accessory.contains(
+            "suggestionArea\n                        .frame(maxWidth: .infinity)\n                }\n                barMicKey"
+        ))
         let suggestions = block(in: view, from: "private var suggestionArea: some View {")
         XCTAssertTrue(suggestions.contains("quickTypeBar(state)\n            } else {\n                yapControlsBar\n            }"))
         XCTAssertFalse(suggestions.contains("barMicKey"))

@@ -93,5 +93,6 @@ struct YapPocketPanel: View {
             .padding(6)
         }
         .scrollBounceBehavior(.basedOnSize)
+        .yapWithoutScrollEdgeEffect()
     }
 }

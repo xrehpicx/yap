@@ -148,6 +148,16 @@ public struct YapEmojiGridMetrics: Equatable, Sendable {
         return min(max(target - (far > 0 ? viewport : -viewport), 0), furthest(viewport))
     }
 
+    /// Where a scroll that would end at a height comes to rest: with a whole row at the top, or the
+    /// name of a section. No emoji is left cut in half under the bar.
+    public func rest(near offset: CGFloat, viewport: CGFloat) -> CGFloat {
+        let end = furthest(viewport)
+        guard !counts.isEmpty, offset > 0, offset < end else { return min(max(offset, 0), end) }
+        let section = section(at: offset), start = tops[section] + headerHeight
+        let rows = ((offset - start) / side).rounded()
+        return min(rows < 1 ? tops[section] : start + rows * side, end)
+    }
+
     /// How far to be scrolled for what is on screen to stay where it is, once a section above it
     /// has more rows or fewer.
     public func offset(keeping offset: CGFloat, from old: YapEmojiGridMetrics, viewport: CGFloat) -> CGFloat {

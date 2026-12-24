@@ -752,7 +752,8 @@ public struct YapKeyboardView: View {
     /// Under the letter keys the bar is as tall as the key layout reserves for it.
     private var barHeight: CGFloat {
         if isReed { return YapReedMetrics.resolve(isLandscape: isCompact).barHeight }
-        if isQwerty { return typing.barHeight }
+        // A little lower over the emoji, for a fourth whole row of them.
+        if isQwerty { return drawers.open == .emoji ? min(typing.barHeight, 40) : typing.barHeight }
         return isCompact ? 36 : YapKeyboardMetrics.barHeight
     }
 
@@ -812,7 +813,6 @@ public struct YapKeyboardView: View {
                     palette: palette, feedback: typing.feedback, isCompact: isCompact,
                     coversLetters: isQwerty,
                     onInsert: { actions.onInsertText($0) },
-                    onSearch: typing.canSearchEmoji ? { typing.beginEmojiSearch() } : nil,
                     onDelete: actions.onDeleteBackward,
                     onDeleteWord: actions.onDeleteWord,
                     onLipRead: actions.onLipRead,
@@ -968,16 +968,23 @@ public struct YapKeyboardView: View {
                 .frame(height: barHeight)
         } else if isReed {
             reedBar
-        } else if isQwerty, hasArrangedBar {
+        } else if isQwerty, hasArrangedBar, drawers.open != .emoji {
             arrangedBar
         } else if isQwerty {
             HStack(spacing: 0) {
-                drawerKey
-                lamps
-                silentChips
-                tuckedChipKey
-                suggestionArea
-                    .frame(maxWidth: .infinity)
+                if showsEmojiBar {
+                    YapEmojiTopBar(
+                        model: drawers, tabs: drawerTabs, palette: palette, feedback: typing.feedback, height: barHeight,
+                        onSearch: typing.canSearchEmoji ? { typing.beginEmojiSearch() } : nil, onLipRead: actions.onLipRead
+                    )
+                } else {
+                    drawerKey
+                    lamps
+                    silentChips
+                    tuckedChipKey
+                    suggestionArea
+                        .frame(maxWidth: .infinity)
+                }
                 barMicKey
             }
             .padding(.leading, typing.barInsets.left)
@@ -993,6 +1000,16 @@ public struct YapKeyboardView: View {
                     yapControlsBar
                 }
             }
+        }
+    }
+
+    /// With the emoji up there is nothing to suggest a word for: the bar has the search and the
+    /// other drawers. A dictation, one that waits and a passing note still come first.
+    private var showsEmojiBar: Bool {
+        guard isQwerty, drawers.open == .emoji, !hasPassingStatus else { return false }
+        switch barMode {
+        case .standard, .result: return true
+        case .capture, .pending: return false
         }
     }
 
@@ -1292,7 +1309,7 @@ public struct YapKeyboardView: View {
 
     @ViewBuilder
     private var blendSlider: some View {
-        if let blend = customization.fusion.blend, !isReed, !phase.isCapturing {
+        if let blend = customization.fusion.blend, !isReed, !phase.isCapturing, !showsEmojiBar {
             YapBlendSlider(
                 blend: blend, palette: palette, onChange: { studio.onBlendChange?($0) }, onPosture: { typing.feedback.tap() }
             )
@@ -2275,6 +2292,7 @@ public struct YapKeyboardView: View {
                 .scrollBounceBehavior(.basedOnSize)
                 .scrollIndicators(.visible)
                 .scrollIndicatorsFlash(onAppear: true)
+                .yapWithoutScrollEdgeEffect()
                 .frame(height: lines * lineHeight, alignment: .top)
             }
         }
@@ -2328,6 +2346,7 @@ public struct YapKeyboardView: View {
                     }
                     .padding(.horizontal, 10)
                 }
+                .yapWithoutScrollEdgeEffect()
                 .frame(maxHeight: .infinity)
             }
         }
