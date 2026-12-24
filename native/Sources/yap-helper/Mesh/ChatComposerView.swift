@@ -13,6 +13,8 @@ struct ChatComposerView: View {
     @FocusState private var isWriting: Bool
     @State private var isPicking = false
     @State private var isDown = false
+    /// Falls back by itself, also when the system takes the press away and the gesture never ends.
+    @GestureState private var isTouched = false
     private static let preview = Data("preview".utf8)
 
     var body: some View {
@@ -73,7 +75,7 @@ struct ChatComposerView: View {
             .frame(width: 30, height: 30)
             .background { if recorder.phase == .held { Circle().fill(Palette.accent) } }
             .chatGlass(in: Circle())
-            .gesture(DragGesture(minimumDistance: 0).onChanged { _ in
+            .gesture(DragGesture(minimumDistance: 0).updating($isTouched) { _, isTouched, _ in isTouched = true }.onChanged { _ in
                 guard !isDown else { return }
                 isDown = true
                 start(isHeld: true)
@@ -81,6 +83,14 @@ struct ChatComposerView: View {
                 isDown = false
                 if recorder.phase == .held { recorder.finish() }
             })
+            .onChange(of: isTouched) { _, isTouched in
+                guard !isTouched else { return }
+                DispatchQueue.main.async {
+                    guard isDown, !self.isTouched else { return }
+                    isDown = false
+                    recorder.interrupt()
+                }
+            }
             .help("Hold to record a voice note, or press ⇧⌘R")
             .accessibilityElement().accessibilityLabel("Record a Voice Note").accessibilityAddTraits(.isButton)
             .accessibilityAction { start(isHeld: false) }

@@ -182,6 +182,24 @@ final class YapChatVoiceTests: XCTestCase {
         XCTAssertNil(desk.recorder.note)
     }
 
+    func testAFingerTakenAwayStopsTheMicrophoneAndSendsNothing() {
+        let desk = Desk()
+        desk.recorder.start()
+        desk.speak(3)
+        desk.recorder.interrupt()
+        XCTAssertNotNil(desk.microphone.recorded, "still listening")
+        desk.deliver(3)
+        desk.microphone.transcript?(nil)
+        XCTAssertEqual(desk.recorder.phase, .preview)
+        XCTAssertEqual(desk.sent.count, 0)
+        desk.recorder.cancel()
+        // One that goes on without a finger is not stopped by it.
+        desk.recorder.start(isHeld: false)
+        desk.speak(3)
+        desk.recorder.interrupt()
+        XCTAssertEqual(desk.recorder.phase, .locked)
+    }
+
     func testSomethingElseTakesTheMicrophone() {
         let desk = Desk()
         desk.recorder.start()

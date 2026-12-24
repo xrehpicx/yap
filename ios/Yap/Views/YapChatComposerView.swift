@@ -17,7 +17,12 @@ struct YapChatComposerView: View {
             if recorder.phase == .idle { answered }
             YapChatGlassGroup {
                 HStack(alignment: .bottom, spacing: 8) {
-                    if recorder.phase == .idle { field } else { YapChatVoiceRecorderView(recorder: recorder, player: player) }
+                    // The field stays under a note: without it the keyboard would go, and the microphone slide from under the finger.
+                    ZStack(alignment: .bottom) {
+                        field.allowsHitTesting(recorder.phase == .idle)
+                            .accessibilityHidden(recorder.phase != .idle)
+                        if recorder.phase != .idle { YapChatVoiceRecorderView(recorder: recorder, player: player) }
+                    }
                     // The finger that began a note stays on this one: it does not go while there is one.
                     if thread.canSend, recorder.phase == .idle {
                         sendButton
@@ -59,6 +64,8 @@ struct YapChatComposerView: View {
                 }
                 .accessibilityIdentifier("chat_field")
         }
+        // Inside the glass: what is in it does not mind how clear the whole is.
+        .opacity(recorder.phase == .idle ? 1 : 0)
         .yapChatGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
     }
 

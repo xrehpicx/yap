@@ -12,6 +12,8 @@ struct YapChatMicButton: View {
     @Environment(\.layoutDirection) private var direction
     @State private var drag = CGSize.zero
     @State private var isDown = false
+    /// Falls back by itself, also when the system takes the finger away and the gesture never ends.
+    @GestureState private var isTouched = false
 
     static let cancelAt: CGFloat = 96
     static let lockAt: CGFloat = 64
@@ -34,7 +36,11 @@ struct YapChatMicButton: View {
                         .yapChatGlass(in: Capsule(), isInteractive: false).offset(y: -72).accessibilityHidden(true)
                 }
             }
-            .gesture(DragGesture(minimumDistance: 0).onChanged(moved).onEnded { _ in letGo() })
+            // On the screen, not on the button: the button may move under the finger.
+            .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
+                .updating($isTouched) { _, isTouched, _ in isTouched = true }
+                .onChanged(moved).onEnded { _ in letGo() })
+            .onChange(of: isTouched) { _, isTouched in if !isTouched { DispatchQueue.main.async(execute: taken) } }
             .accessibilityElement()
             .accessibilityLabel("Record a Voice Note")
             .accessibilityHint("Starts recording. Send, Preview and Delete are beside it.")
@@ -65,6 +71,14 @@ struct YapChatMicButton: View {
             drag = .zero
             YapHaptics.light()
         }
+    }
+
+    /// No finger, and nobody let go: a menu or an alert took it. It does not go on, and is not sent unasked.
+    private func taken() {
+        guard isDown, !isTouched else { return }
+        isDown = false
+        drag = .zero
+        recorder.interrupt()
     }
 
     private func letGo() {

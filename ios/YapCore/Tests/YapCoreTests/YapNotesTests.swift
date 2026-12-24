@@ -1577,9 +1577,9 @@ final class YapNotesTests: XCTestCase {
         XCTAssertTrue(bridge.contains("case \"notes\":\n"))
         XCTAssertTrue(bridge.contains("func openNotes() {"))
         XCTAssertTrue(try source("Yap/Views/DictateTabView.swift").contains("\"dictate_notes_row\""))
-        // Four tabs, as before.
+        // Four tabs, and Chats for whoever has a Yapper ID.
         let root = try source("Yap/Views/YapRootView.swift")
-        XCTAssertEqual(root.components(separatedBy: ".tabItem {").count - 1, 4)
+        XCTAssertEqual(root.components(separatedBy: ".tabItem {").count - 1, 5)
         XCTAssertFalse(root.contains("Notes"))
         let wall = try source("Yap/Views/NotesWallView.swift")
         XCTAssertTrue(wall.contains("matchedTransitionSource(id:"))

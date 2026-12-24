@@ -225,6 +225,10 @@ public final class YapMeshVoiceRecorder: ObservableObject, @unchecked Sendable {
     /// Slid up: the finger may go.
     public func lock() { if phase == .held { phase = .locked } }
 
+    /// The finger was taken away by something else. The microphone does not stay open with nobody holding it, and
+    /// the note is there to be sent or thrown away.
+    public func interrupt() { if phase == .held { stopForPreview() } }
+
     /// Let go, or Send pressed.
     public func finish() {
         if phase == .preview, let note {

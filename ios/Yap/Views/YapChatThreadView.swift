@@ -40,6 +40,8 @@ struct YapChatThreadView: View {
     private var id: String { thread.contact.yapperID }
     private var contact: YapperContact? { chats.contact(id) }
     private var name: String { contact?.name ?? thread.contact.name }
+    /// Something lies over the chat, and what comes in under it is not seen.
+    private var isCovered: Bool { isAttaching || thread.sending != nil || details != nil || viewing != nil }
     private var isLocked: Bool { chats.isLocked || model.settings.privacyLockEnabled }
 
     var body: some View {
@@ -52,7 +54,7 @@ struct YapChatThreadView: View {
                 isOnScreen = false
                 chats.leave(id)
             }
-            .onChange(of: isOnScreen && isTabShown && scenePhase == .active, initial: true) { _, isSeen in thread.setSeen(isSeen) }
+            .onChange(of: isOnScreen && isTabShown && !isCovered && scenePhase == .active, initial: true) { _, isSeen in thread.setSeen(isSeen) }
             .onChange(of: isLocked) { _, isLocked in
                 if isLocked { (asking, details, viewing, isAttaching, flashing) = (nil, nil, nil, false, nil) }
             }
@@ -171,7 +173,7 @@ struct YapChatThreadView: View {
     // MARK: What can be done
 
     @ViewBuilder private func menu(_ message: YapMeshMessage) -> some View {
-        if !isRemoved(message) {
+        if !isRemoved(message), !thread.recorder.isRecording {
             ControlGroup {
                 ForEach(YapChatEmoji.all, id: \.emoji) { one in
                     Button { thread.react(message, one.emoji) } label: {
@@ -326,7 +328,7 @@ struct YapChatThreadView: View {
                     .padding(.horizontal, 14).padding(.vertical, 8).yapChatGlass(in: Capsule(), isInteractive: false)
                     .transition(.opacity)
             }
-            if !isAtEnd, thread.hasLoaded, thread.messages.count > 6 {
+            if !isAtEnd, thread.hasLoaded, thread.messages.count > 6, !thread.recorder.isRecording {
                 Button { toEnd(scroller) } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "chevron.down").font(.system(size: 15, weight: .semibold))

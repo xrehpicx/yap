@@ -63,10 +63,22 @@ final class YapChatThreadModel: YapMeshThread, @unchecked Sendable {
     }
 
     private func noteWaiting(_ messages: [YapMeshMessage]) {
-        guard !showsWaitingNote, !UserDefaults.standard.bool(forKey: Self.notedKey),
-              let last = messages.last, last.isMine, case .waiting = last.state else { return }
-        UserDefaults.standard.set(true, forKey: Self.notedKey)
-        showsWaitingNote = true
+        guard let waiting = Self.waiting(messages) else {
+            showsWaitingNote = false
+            return
+        }
+        guard !showsWaitingNote, !UserDefaults.standard.bool(forKey: Self.notedKey) else { return }
+        // Everything waits for an instant, also with the other one right here.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            guard let self, Self.waiting(self.messages) == waiting, !UserDefaults.standard.bool(forKey: Self.notedKey) else { return }
+            UserDefaults.standard.set(true, forKey: Self.notedKey)
+            self.showsWaitingNote = true
+        }
+    }
+
+    private static func waiting(_ messages: [YapMeshMessage]) -> Data? {
+        guard let last = messages.last, last.isMine, case .waiting = last.state else { return nil }
+        return last.id
     }
 
     // MARK: Voice
