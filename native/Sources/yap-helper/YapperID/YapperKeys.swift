@@ -55,6 +55,11 @@ public enum YapperID {
         return value > 0 && value < 253_402_300_800 ? UInt64(value) : 0
     }
 
+    static func milliseconds(_ date: Date) -> UInt64 {
+        let value = (date.timeIntervalSince1970 * 1_000).rounded(.down)
+        return value > 0 && value < 253_402_300_800_000 ? UInt64(value) : 0
+    }
+
     static func date(_ seconds: UInt64) -> Date { Date(timeIntervalSince1970: TimeInterval(seconds)) }
 
     /// What Yap calls somebody by: 32 hex digits made from their identity key.

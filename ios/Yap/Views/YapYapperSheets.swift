@@ -1,4 +1,7 @@
+import AVFoundation
+import PhotosUI
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 import YapCore
 
@@ -8,15 +11,30 @@ import YapCore
 
 struct YapYapperEditView: View {
     @ObservedObject var yapper: YapperModel
+    /// The saved lock, asked before the camera opens and before a photo is taken in.
+    let isLocked: () -> Bool
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var tagline = ""
     @State private var monogram = ""
     @State private var color = 0
+    @State private var photoWork: Task<Void, Never>?
 
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    YapYapperPhotoButton(
+                        yapper: yapper, isLocked: isLocked, work: $photoWork, hasPhoto: hasPhoto,
+                        onPick: { await yapper.draft(photo: $0) }, onRemove: { yapper.draftNoPhoto() }
+                    ) { face }
+                        .frame(maxWidth: .infinity)
+                        .listRowBackground(Color.clear)
+                } footer: {
+                    Text("Your photo goes to your own devices, and is never in your card or its code.")
+                        .frame(maxWidth: .infinity)
+                        .multilineTextAlignment(.center)
+                }
                 Section {
                     TextField("Name", text: $name).accessibilityIdentifier("yapper_edit_name")
                     TextField("A line about you (optional)", text: $tagline).accessibilityIdentifier("yapper_edit_tagline")
@@ -27,12 +45,9 @@ struct YapYapperEditView: View {
                 Section("Colour") {
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(minimum: 44)), count: 4), spacing: 8) {
                         ForEach(YapperCard.palette.indices, id: \.self) { index in
-                            let value = YapperCard.palette[index]
                             Button { color = index } label: {
                                 Circle()
-                                    .fill(Color(
-                                        red: Double(value >> 16 & 0xFF) / 255, green: Double(value >> 8 & 0xFF) / 255,
-                                        blue: Double(value & 0xFF) / 255))
+                                    .fill(YapperCard.tint(index))
                                     .frame(width: 32, height: 32)
                                     .overlay { if color == index { Image(systemName: "checkmark").font(.footnote.bold()).foregroundStyle(.white) } }
                                     .frame(minWidth: 44, minHeight: 44)
@@ -52,10 +67,9 @@ struct YapYapperEditView: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
-                        let saved: Void? = yapper.attempt { try $0.edit(name: name, tagline: tagline, color: color, monogram: monogram) }
-                        if saved != nil { dismiss() }
+                        Task { if await yapper.edit(name: name, tagline: tagline, color: color, monogram: monogram) { dismiss() } }
                     }
-                    .disabled(YapperName.name(name).isEmpty)
+                    .disabled(yapper.isSaving || YapperName.name(name).isEmpty)
                     .accessibilityIdentifier("yapper_edit_save")
                 }
             }
@@ -63,7 +77,209 @@ struct YapYapperEditView: View {
         .onAppear {
             guard let card = yapper.snapshot.card else { return }
             (name, tagline, monogram, color) = (card.name, card.tagline, card.monogram, card.color)
+            yapper.dropDraft()
         }
+        .onDisappear { photoWork?.cancel() }
+    }
+
+    private var hasPhoto: Bool { yapper.draft.map { $0.picture != nil } ?? (yapper.snapshot.avatar?.hash != nil) }
+
+    /// As it will be once it is saved.
+    @ViewBuilder private var face: some View {
+        if let card = yapper.snapshot.card, yapper.draft == nil, hasPhoto {
+            YapYapperAvatarView(yapper: yapper, card: card, avatar: yapper.snapshot.avatar, size: 96)
+        } else {
+            let typed = YapperName.monogram(monogram)
+            YapYapperFace(
+                monogram: YapYapperMonogram(text: typed.isEmpty ? YapperName.initials(of: name) : typed, color: color, size: 96),
+                picture: yapper.draftPicture)
+        }
+    }
+}
+
+/// A photo to tap: choose one, take one, or remove the one there is.
+struct YapYapperPhotoButton<Face: View>: View {
+    @ObservedObject var yapper: YapperModel
+    /// The saved lock, read every time: before a picker opens, and before what it gives is taken in.
+    let isLocked: () -> Bool
+    /// What is being taken in. The page has it and ends it when it goes: this is a row of a form, which
+    /// also disappears when it is scrolled away, and a photo that is still coming from iCloud must not.
+    @Binding var work: Task<Void, Never>?
+    let hasPhoto: Bool
+    let onPick: (Data) async -> Void
+    let onRemove: () -> Void
+    @ViewBuilder var face: Face
+    @State private var isAsking = false
+    @State private var isChoosing = false
+    @State private var isTaking = false
+    @State private var isCameraDenied = false
+    @State private var picked: PhotosPickerItem?
+
+    var body: some View {
+        Button { if !isLocked() { isAsking = true } } label: {
+            VStack(spacing: 8) {
+                face
+                Text(hasPhoto ? "Change Photo" : "Add Photo").font(.footnote.weight(.medium)).foregroundStyle(YapEditorialPalette.accent)
+            }
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(hasPhoto ? "Change Photo" : "Add Photo")
+        .accessibilityIdentifier("yapper_photo")
+        .confirmationDialog("Photo", isPresented: $isAsking, titleVisibility: .hidden) {
+            Button("Choose Photo") { if !isLocked() { isChoosing = true } }
+            // The Simulator has no camera.
+            if UIImagePickerController.isSourceTypeAvailable(.camera) { Button("Take Photo", action: openCamera) }
+            if hasPhoto { Button("Remove Photo", role: .destructive) { if !isLocked() { onRemove() } } }
+        }
+        // The system's picker runs outside of Yap and hands over the one photo: there is no permission to ask for.
+        .photosPicker(isPresented: $isChoosing, selection: $picked, matching: .images, preferredItemEncoding: .current)
+        .onChange(of: picked) { _, item in
+            guard let item else { return }
+            // Empty again, or the same photo could not be picked twice in a row.
+            picked = nil
+            take { try? await item.loadTransferable(type: YapYapperPickedPhoto.self)?.data }
+        }
+        .fullScreenCover(isPresented: $isTaking) {
+            YapYapperSelfie(isLocked: isLocked) { photo in
+                isTaking = false
+                if let photo { take { photo } }
+            }
+        }
+        .alert("Camera Access Is Off", isPresented: $isCameraDenied) {
+            Button("OK", role: .cancel) {}
+        } message: { Text("Allow the camera for Yap in Settings, or choose a photo instead.") }
+        .onChange(of: yapper.isLocked) { _, locked in
+            guard locked else { return }
+            work?.cancel()
+            isAsking = false
+            isChoosing = false
+            isTaking = false
+        }
+    }
+
+    private func take(_ load: @escaping () async -> Data?) {
+        work?.cancel()
+        work = Task { @MainActor in
+            // Locked, not even a copy of it is made.
+            guard !Task.isCancelled, !isLocked() else { return }
+            // What cannot be read ends up as nothing, which the page says is not a picture.
+            let data = await load() ?? Data()
+            guard !Task.isCancelled, !isLocked() else { return }
+            await onPick(data)
+        }
+    }
+
+    private func openCamera() {
+        guard !isLocked() else { return }
+        Task { @MainActor in
+            guard await AVCaptureDevice.requestAccess(for: .video) else { return isCameraDenied = true }
+            // The question may have taken a while.
+            if !isLocked() { isTaking = true }
+        }
+    }
+}
+
+/// One that is too large is not read.
+private struct YapYapperPickedPhoto: Transferable {
+    let data: Data
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(importedContentType: .image) { received in
+            let file = try FileHandle(forReadingFrom: received.file)
+            defer { try? file.close() }
+            return YapYapperPickedPhoto(data: try file.read(upToCount: YapperPhoto.maxSourceBytes + 1) ?? Data())
+        }
+    }
+}
+
+/// A picture of whoever holds the iPhone. It is handed on in memory, and not put in the photo library.
+private struct YapYapperSelfie: View {
+    /// Asked before the camera is opened, and once more at the shutter.
+    let isLocked: () -> Bool
+    /// Nil when it was cancelled.
+    let onDone: (Data?) -> Void
+    @StateObject private var camera = Camera()
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Spacer(minLength: 0)
+            ZStack {
+                if !isLocked() { Preview(camera: camera) }
+            }
+            // What the camera sees, and in the ring what is kept of it.
+            .aspectRatio(3 / 4, contentMode: .fit)
+            .overlay { Circle().strokeBorder(.white.opacity(0.7), lineWidth: 1.5).padding(8) }
+            Spacer(minLength: 0)
+            HStack {
+                Button("Cancel") { onDone(nil) }.frame(minWidth: 72, minHeight: 44)
+                Spacer()
+                Button {
+                    guard !isLocked() else { return onDone(nil) }
+                    camera.shoot(unless: isLocked) { onDone(isLocked() ? nil : $0) }
+                } label: {
+                    Circle().fill(.white).frame(width: 66, height: 66).padding(5).overlay { Circle().strokeBorder(.white, lineWidth: 3) }
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Take Photo")
+                Spacer()
+                Button { camera.flip() } label: { Image(systemName: "arrow.triangle.2.circlepath.camera").font(.title3) }
+                    .frame(minWidth: 72, minHeight: 44)
+                    .accessibilityLabel("Switch Camera")
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 24)
+        }
+        .background(Color.black.ignoresSafeArea())
+    }
+
+    /// The system's own, without its buttons: those would take a picture without asking about the lock.
+    @MainActor
+    final class Camera: NSObject, ObservableObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
+        fileprivate weak var picker: UIImagePickerController?
+        private var onPhoto: ((Data?) -> Void)?
+        private var isLocked: () -> Bool = { true }
+
+        func shoot(unless isLocked: @escaping () -> Bool, _ onPhoto: @escaping (Data?) -> Void) {
+            guard let picker, self.onPhoto == nil else { return }
+            self.isLocked = isLocked
+            self.onPhoto = onPhoto
+            picker.takePicture()
+        }
+
+        func flip() {
+            guard let picker else { return }
+            let other: UIImagePickerController.CameraDevice = picker.cameraDevice == .front ? .rear : .front
+            if UIImagePickerController.isCameraDeviceAvailable(other) { picker.cameraDevice = other }
+        }
+
+        func imagePickerController(
+            _ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]
+        ) {
+            guard let onPhoto else { return }
+            self.onPhoto = nil
+            // The shutter takes a moment, and the lock may have come on: then nothing is made of it.
+            guard !isLocked() else { return onPhoto(nil) }
+            onPhoto((info[.originalImage] as? UIImage)?.jpegData(compressionQuality: 0.95) ?? Data())
+        }
+    }
+
+    private struct Preview: UIViewControllerRepresentable {
+        let camera: Camera
+
+        func makeUIViewController(context: Context) -> UIImagePickerController {
+            let picker = UIImagePickerController()
+            picker.sourceType = .camera
+            picker.showsCameraControls = false
+            if UIImagePickerController.isCameraDeviceAvailable(.front) { picker.cameraDevice = .front }
+            picker.delegate = camera
+            camera.picker = picker
+            return picker
+        }
+
+        func updateUIViewController(_ picker: UIImagePickerController, context: Context) {}
     }
 }
 
@@ -284,7 +500,7 @@ struct YapYapperHandoffView: View {
                     }
                 case .received(let received, let mac):
                     Section {
-                        YapYapperContactLine(card: received.card)
+                        YapYapperContactLine(yapper: yapper, card: received.card, avatar: nil)
                         Button("Be \(received.card.name) on This iPhone") { accept(received, mac) }
                     } footer: {
                         Text(yapper.snapshot.card == nil ? "The same ID as on your Mac, and its contacts."
@@ -324,12 +540,12 @@ struct YapYapperHandoffView: View {
         if let mine, mine.identityKey == theirs?.identityKey {
             Section {
                 Text("You’re the same on both.")
-                Button("Bring Contacts in Step") { run { try await $0.merge(with: $1) } }
+                Button("Bring Contacts and Photos in Step") { run { try await $0.merge(with: $1) } }
             }
         } else {
             if let mine {
                 Section {
-                    YapYapperContactLine(card: mine)
+                    YapYapperContactLine(yapper: yapper, card: mine, avatar: yapper.snapshot.avatar)
                     Button("Use This One on \(macName)") { send() }.accessibilityIdentifier("yapper_handoff_send")
                 } header: {
                     Text("On This iPhone")
@@ -337,7 +553,7 @@ struct YapYapperHandoffView: View {
             }
             if let theirs {
                 Section {
-                    YapYapperContactLine(card: theirs)
+                    YapYapperContactLine(yapper: yapper, card: theirs, avatar: nil)
                     Button("Use This One on This iPhone") { fetch() }.accessibilityIdentifier("yapper_handoff_fetch")
                 } header: {
                     Text("On \(macName)")
@@ -407,11 +623,14 @@ struct YapYapperHandoffView: View {
 }
 
 struct YapYapperContactLine: View {
+    let yapper: YapperModel
     let card: YapperCard
+    /// Nil for one that is not on this iPhone.
+    let avatar: YapperAvatar?
 
     var body: some View {
         HStack(spacing: 12) {
-            YapYapperMonogram(card: card)
+            YapYapperAvatarView(yapper: yapper, card: card, avatar: avatar)
             Text(card.name)
             Spacer()
             YapYapperBadgeView(badge: card.badge, size: 26)
@@ -429,6 +648,7 @@ struct YapYapperContactView: View {
     @EnvironmentObject private var model: YapAppModel
     @Environment(\.dismiss) private var dismiss
     @State private var isRemoving = false
+    @State private var photoWork: Task<Void, Never>?
 
     private var contact: YapperContact? { yapper.snapshot.book.contact(contactID) }
 
@@ -447,10 +667,18 @@ struct YapYapperContactView: View {
     }
 
     private func page(_ contact: YapperContact) -> some View {
+        form(contact).onDisappear { photoWork?.cancel() }
+    }
+
+    private func form(_ contact: YapperContact) -> some View {
         Form {
             Section {
                 HStack(spacing: 14) {
-                    YapYapperMonogram(card: contact.card, size: 56)
+                    YapYapperPhotoButton(
+                        yapper: yapper, isLocked: { model.yapperLock.isLocked }, work: $photoWork, hasPhoto: contact.avatar?.hash != nil,
+                        onPick: { await yapper.setPhoto($0, ofContact: contact.id) },
+                        onRemove: { Task { await yapper.setPhoto(nil, ofContact: contact.id) } }
+                    ) { YapYapperAvatarView(yapper: yapper, card: contact.card, avatar: contact.avatar, size: 64) }
                     VStack(alignment: .leading, spacing: 3) {
                         Text(contact.name).font(.title3.bold())
                         if !contact.card.tagline.isEmpty { Text(contact.card.tagline).font(.subheadline).foregroundStyle(.secondary) }
@@ -459,6 +687,9 @@ struct YapYapperContactView: View {
                     Spacer(minLength: 0)
                     YapYapperBadgeView(badge: contact.card.badge, size: 38)
                 }
+                if let problem = yapper.problem { YapPeopleProblem(text: problem) }
+            } footer: {
+                Text("The photo is your own for them. They aren’t told, and it stays on your devices.")
             }
             if let mesh = model.mesh {
                 Section {
@@ -556,7 +787,7 @@ struct YapYapperTeamView: View {
                         if members.remove(contact.id) == nil { members.insert(contact.id) }
                     } label: {
                         HStack {
-                            YapYapperContactLine(card: contact.card)
+                            YapYapperContactLine(yapper: yapper, card: contact.card, avatar: contact.avatar)
                             Image(systemName: members.contains(contact.id) ? "checkmark.circle.fill" : "circle")
                                 .foregroundStyle(members.contains(contact.id) ? YapEditorialPalette.accent : Color.secondary)
                         }

@@ -28,7 +28,8 @@ extension YapperModel {
             .appendingPathComponent("YapYapperID", isDirectory: true)
         let kind: YapperDeviceKind = UIDevice.current.userInterfaceIdiom == .pad ? .iPad : .iPhone
         return YapperModel(vault: YapperVault(
-            secrets: YapperKeychain(), file: YapperFile(directory: folder), kind: kind, isLocked: { lock.isLocked }))
+            secrets: YapperKeychain(), file: YapperFile(directory: folder), photos: YapperPhotoFolder(directory: folder), kind: kind,
+            isLocked: { lock.isLocked }))
     }
 }
 

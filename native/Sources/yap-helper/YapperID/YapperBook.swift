@@ -30,6 +30,8 @@ public struct YapperContact: Codable, Equatable, Identifiable, Sendable, YapperS
     public internal(set) var changedAt: Date
     /// The identity keys they had before, newest last.
     public internal(set) var formerKeys: [Data] = []
+    /// The photo the user gave them. Only here and on this person's other devices: they are not told.
+    public internal(set) var avatar: YapperAvatar?
 
     public var id: String { card.yapperID }
     public var name: String { card.name }
@@ -84,6 +86,18 @@ public struct YapperBook: Codable, Equatable, Sendable, YapperSecret {
     private var removed: [String: Date] = [:]
 
     public init() {}
+
+    /// Two that say the same are the same here, whoever was added first.
+    var inOneOrder: YapperBook {
+        var copy = self
+        for index in copy.contacts.indices { copy.contacts[index].formerKeys.sort { $0.lexicographicallyPrecedes($1) } }
+        copy.contacts.sort { $0.card.identityKey.lexicographicallyPrecedes($1.card.identityKey) }
+        copy.teams.sort { $0.id.uuidString < $1.id.uuidString }
+        return copy
+    }
+
+    /// Every photo there should be, one's own too.
+    func photos(and own: YapperAvatar?) -> Set<Data> { Set((contacts.map(\.avatar) + [own]).compactMap { $0?.hash }) }
 
     public func contact(_ id: String) -> YapperContact? { contacts.first { $0.allIDs.contains(id) } }
 
@@ -140,7 +154,9 @@ public struct YapperBook: Codable, Equatable, Sendable, YapperSecret {
         }
         guard contacts.count < Self.contactLimit else { throw Failure.full }
         let namesakes = contacts.filter { $0.name.localizedCaseInsensitiveCompare(card.name) == .orderedSame }.count
-        let contact = YapperContact(card: card, trust: trust, addedAt: now, changedAt: now, formerKeys: share.formerKeys)
+        var contact = YapperContact(card: card, trust: trust, addedAt: now, changedAt: now, formerKeys: share.formerKeys)
+        // The photo went with them, and another device that still has it does not bring it back.
+        if removed[contact.id] != nil { contact.avatar = YapperAvatar(hash: nil, after: nil, now: now) }
         contacts.append(contact)
         removed[contact.id] = nil
         return .added(contact, namesakes: namesakes)
@@ -153,6 +169,7 @@ public struct YapperBook: Codable, Equatable, Sendable, YapperSecret {
         let index = contacts.firstIndex { $0.id == id }!
         contacts[index].trust = old.map(\.trust).reduce(contacts[index].trust, max)
         contacts[index].addedAt = old.map(\.addedAt).reduce(contacts[index].addedAt, min)
+        contacts[index].avatar = old.map(\.avatar).reduce(contacts[index].avatar, YapperAvatar.later)
         for key in old.flatMap({ $0.formerKeys + [$0.card.identityKey] }) + share.formerKeys
         where !contacts[index].formerKeys.contains(key) { contacts[index].formerKeys.append(key) }
         let current = contacts[index].card.identityKey
@@ -172,6 +189,12 @@ public struct YapperBook: Codable, Equatable, Sendable, YapperSecret {
         guard let index = contacts.firstIndex(where: { $0.id == id }) else { throw Failure.unknown }
         contacts[index].trust = isVerified ? .verifiedInPerson : min(contacts[index].trust, .addedViaLink)
         contacts[index].changedAt = now
+    }
+
+    /// Has a revision of its own, so it says nothing about when they were changed otherwise.
+    mutating func setAvatar(_ avatar: YapperAvatar?, _ id: String) throws {
+        guard let index = contacts.firstIndex(where: { $0.id == id }) else { throw Failure.unknown }
+        contacts[index].avatar = avatar
     }
 
     public mutating func remove(_ id: String, now: Date = Date()) {
@@ -256,6 +279,7 @@ public struct YapperBook: Codable, Equatable, Sendable, YapperSecret {
             next.addedAt = min(known.addedAt, contact.addedAt)
             next.changedAt = later.changedAt
             next.formerKeys += contact.formerKeys.filter { !next.formerKeys.contains($0) }
+            next.avatar = YapperAvatar.later(known.avatar, contact.avatar)
             byID[contact.id] = next
         }
         // Those who have moved are not brought back as who they were. When each of two says that it was

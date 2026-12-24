@@ -283,6 +283,7 @@
 		4E5AA200000000000000000A /* YapMeshLockTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E5AA100000000000000000A /* YapMeshLockTests.swift */; };
 		4E5AA200000000000000000B /* YapMeshPresenceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E5AA100000000000000000B /* YapMeshPresenceTests.swift */; };
 		4E5AA200000000000000000C /* YapMeshStorageTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E5AA100000000000000000C /* YapMeshStorageTests.swift */; };
+		FACE00000000000000000002 /* YapperPhotoTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FACE00000000000000000001 /* YapperPhotoTests.swift */; };
 		4E5AA200000000000000000D /* YapMeshExtensionLeakTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E5AA100000000000000000D /* YapMeshExtensionLeakTests.swift */; };
 		4E5AA4000000000000000001 /* YapMesh in Frameworks */ = {isa = PBXBuildFile; productRef = 4E5AA3000000000000000001 /* YapMesh */; };
 		4E5AA4000000000000000002 /* YapMesh in Frameworks */ = {isa = PBXBuildFile; productRef = 4E5AA3000000000000000002 /* YapMesh */; };
@@ -555,6 +556,7 @@
 		4E5AA100000000000000000A /* YapMeshLockTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMeshLockTests.swift"; path = "YapCore/Tests/YapCoreTests/YapMeshLockTests.swift"; sourceTree = "<group>"; };
 		4E5AA100000000000000000B /* YapMeshPresenceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMeshPresenceTests.swift"; path = "YapCore/Tests/YapCoreTests/YapMeshPresenceTests.swift"; sourceTree = "<group>"; };
 		4E5AA100000000000000000C /* YapMeshStorageTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMeshStorageTests.swift"; path = "YapCore/Tests/YapCoreTests/YapMeshStorageTests.swift"; sourceTree = "<group>"; };
+		FACE00000000000000000001 /* YapperPhotoTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapperPhotoTests.swift"; path = "YapCore/Tests/YapCoreTests/YapperPhotoTests.swift"; sourceTree = "<group>"; };
 		4E5AA100000000000000000D /* YapMeshExtensionLeakTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMeshExtensionLeakTests.swift"; path = "YapCore/Tests/YapCoreTests/YapMeshExtensionLeakTests.swift"; sourceTree = "<group>"; };
 		5E3AA1000000000000000002 /* YapSemanticSearchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapSemanticSearchTests.swift"; path = "YapCore/Tests/YapCoreTests/YapSemanticSearchTests.swift"; sourceTree = "<group>"; };
 		DA10A1000000000000000002 /* YapMeetingArtworkGenerator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMeetingArtworkGenerator.swift"; path = "Yap/Services/YapMeetingArtworkGenerator.swift"; sourceTree = "<group>"; };
@@ -1359,6 +1361,7 @@
 				4E5AA100000000000000000A /* YapMeshLockTests.swift */,
 				4E5AA100000000000000000B /* YapMeshPresenceTests.swift */,
 				4E5AA100000000000000000C /* YapMeshStorageTests.swift */,
+				FACE00000000000000000001 /* YapperPhotoTests.swift */,
 				4E5AA100000000000000000D /* YapMeshExtensionLeakTests.swift */,
 				7ACEA1000000000000000001 /* YapTraceContractTests.swift */,
 				DC12A100000000000000000B /* YapHardwareDeckTests.swift */,
@@ -2071,6 +2074,7 @@
 				4E5AA200000000000000000A /* YapMeshLockTests.swift in Sources */,
 				4E5AA200000000000000000B /* YapMeshPresenceTests.swift in Sources */,
 				4E5AA200000000000000000C /* YapMeshStorageTests.swift in Sources */,
+				FACE00000000000000000002 /* YapperPhotoTests.swift in Sources */,
 				4E5AA200000000000000000D /* YapMeshExtensionLeakTests.swift in Sources */,
 				7ACEA2000000000000000001 /* YapTraceContractTests.swift in Sources */,
 				DC12A200000000000000000B /* YapHardwareDeckTests.swift in Sources */,

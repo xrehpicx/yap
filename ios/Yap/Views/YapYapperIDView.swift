@@ -57,9 +57,9 @@ struct YapYapperIDView: View {
             isErasing = false
             name = ""
         }
-        .sheet(item: $sheet, onDismiss: { autoSync.request() }) { sheet in
+        .sheet(item: $sheet, onDismiss: { yapper.dropDraft(); autoSync.request() }) { sheet in
             switch sheet {
-            case .edit: YapYapperEditView(yapper: yapper)
+            case .edit: YapYapperEditView(yapper: yapper, isLocked: { model.yapperLock.isLocked })
             case .kit: YapYapperKitView(yapper: yapper)
             case .restore: YapYapperRestoreView(yapper: yapper, isLocked: { model.yapperLock.isLocked })
             case .mac:
@@ -98,7 +98,7 @@ struct YapYapperIDView: View {
         if case .differs(let theirs, let macID, let mac) = autoSync.status, let mine = snapshot.card,
            theirs.identityKey != mine.identityKey, handoffMacs.contains(where: { $0.id == macID }) {
             Section {
-                YapYapperContactLine(card: theirs)
+                YapYapperContactLine(yapper: yapper, card: theirs, avatar: nil)
                 Button("Choose Which to Keep…") { sheet = .mac }.accessibilityIdentifier("yapper_conflict_choose")
             } header: {
                 Text("\(mac) Has a Different ID")
@@ -164,7 +164,7 @@ struct YapYapperIDView: View {
 
     @ViewBuilder private func mine(_ card: YapperCard, _ share: YapperShare) -> some View {
         Section {
-            YapYapperCardView(card: card, share: share)
+            YapYapperCardView(yapper: yapper, card: card, share: share)
                 .listRowInsets(EdgeInsets())
                 .listRowBackground(Color.clear)
         }
@@ -187,7 +187,7 @@ struct YapYapperIDView: View {
             Button { sheet = .edit } label: { Label("Edit", systemImage: "pencil") }
                 .accessibilityIdentifier("yapper_edit")
         } footer: {
-            Text("Holds your name and your keys. Never a photo or your voice. Whoever gets it can pass it on.")
+            Text("Holds your name and your keys. Never your photo or your voice. Whoever gets it can pass it on.")
         }
     }
 
@@ -197,7 +197,7 @@ struct YapYapperIDView: View {
         Section {
             ForEach(snapshot.book.sorted) { contact in
                 NavigationLink { YapYapperContactView(yapper: yapper, people: model.people, contactID: contact.id) } label: {
-                    YapYapperContactRow(contact: contact)
+                    YapYapperContactRow(yapper: yapper, contact: contact)
                 }
                 .accessibilityIdentifier("yapper_contact")
             }
@@ -300,8 +300,8 @@ struct YapYapperLockedView: View {
 // MARK: - Pieces
 
 extension YapperCard {
-    var tint: Color {
-        let value = YapperCard.palette[color]
+    static func tint(_ color: Int) -> Color {
+        let value = palette[color]
         return Color(
             red: Double(value >> 16 & 0xFF) / 255, green: Double(value >> 8 & 0xFF) / 255, blue: Double(value & 0xFF) / 255)
     }
@@ -330,28 +330,71 @@ struct YapYapperBadgeView: View {
 }
 
 struct YapYapperMonogram: View {
-    let card: YapperCard
+    let text: String
+    let color: Int
     var size: CGFloat = 40
 
     var body: some View {
-        Text(card.monogram)
+        let tint = YapperCard.tint(color)
+        Text(text)
             .font(.system(size: size * 0.38, weight: .bold))
-            .foregroundStyle(card.tint)
+            .foregroundStyle(tint)
             .frame(width: size, height: size)
-            .background(card.tint.opacity(0.18), in: Circle())
+            .background(tint.opacity(0.18), in: Circle())
             .accessibilityHidden(true)
+    }
+}
+
+/// A photo, or the monogram when there is none to show.
+struct YapYapperFace: View {
+    let monogram: YapYapperMonogram
+    let picture: CGImage?
+
+    var body: some View {
+        if let picture {
+            Image(decorative: picture, scale: 1)
+                .resizable()
+                .interpolation(.high)
+                .aspectRatio(contentMode: .fill)
+                .frame(width: monogram.size, height: monogram.size)
+                .clipShape(Circle())
+                .overlay { Circle().strokeBorder(Color.primary.opacity(0.08)) }
+        } else {
+            monogram
+        }
+    }
+}
+
+/// Somebody as they are shown everywhere: their monogram while the photo is read, and when they have none.
+struct YapYapperAvatarView: View {
+    @ObservedObject var yapper: YapperModel
+    let card: YapperCard
+    let avatar: YapperAvatar?
+    var size: CGFloat = 40
+
+    private struct Wanted: Equatable {
+        let avatar: YapperAvatar?
+        let round: Int
+    }
+
+    var body: some View {
+        YapYapperFace(
+            monogram: YapYapperMonogram(text: card.monogram, color: card.color, size: size), picture: yapper.picture(of: avatar))
+            .task(id: Wanted(avatar: avatar, round: yapper.pictureRound)) { await yapper.loadPicture(of: avatar) }
     }
 }
 
 /// A card as it is held out to somebody: always dark on white, or a camera cannot read it.
 struct YapYapperCardView: View {
+    /// Watched here: another photo changes neither the card nor what is shared.
+    @ObservedObject var yapper: YapperModel
     let card: YapperCard
     let share: YapperShare
 
     var body: some View {
         VStack(spacing: 14) {
             HStack(spacing: 12) {
-                YapYapperMonogram(card: card, size: 46)
+                YapYapperAvatarView(yapper: yapper, card: card, avatar: yapper.snapshot.avatar, size: 56)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(card.name).font(.yap(19, .bold, relativeTo: .title3, limit: 1.3)).lineLimit(2)
                         .accessibilityIdentifier("yapper_card_name")
@@ -382,11 +425,12 @@ struct YapYapperCardView: View {
 }
 
 struct YapYapperContactRow: View {
+    let yapper: YapperModel
     let contact: YapperContact
 
     var body: some View {
         HStack(spacing: 12) {
-            YapYapperMonogram(card: contact.card)
+            YapYapperAvatarView(yapper: yapper, card: contact.card, avatar: contact.avatar)
             VStack(alignment: .leading, spacing: 2) {
                 Text(contact.name).lineLimit(1)
                 Text(contact.trust.label).font(.footnote).foregroundStyle(.secondary)
@@ -405,7 +449,7 @@ struct YapYapperQuestionView: View {
 
     var body: some View {
         VStack(spacing: 16) {
-            YapYapperMonogram(card: question.card, size: 72)
+            YapYapperMonogram(text: question.card.monogram, color: question.card.color, size: 72)
             Text("Add \(question.card.name)?").font(.yap(22, .bold, relativeTo: .title2, limit: 1.3)).multilineTextAlignment(.center)
             if !question.card.tagline.isEmpty { Text(question.card.tagline).foregroundStyle(.secondary) }
             YapYapperBadgeView(badge: question.card.badge, size: 52)
