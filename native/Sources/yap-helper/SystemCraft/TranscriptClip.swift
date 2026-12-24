@@ -192,7 +192,7 @@ struct TranscriptClip: Equatable, Sendable {
 
     /// 16 kHz mono samples, reading no more of the file than asked for: a frame that is only partly
     /// inside is left out.
-    private static func samples(of audio: AVAudioFile, from start: Double, to end: Double) throws -> [Float] {
+    static func samples(of audio: AVAudioFile, from start: Double, to end: Double) throws -> [Float] {
         let rate = audio.processingFormat.sampleRate
         let first = min(audio.length, max(0, AVAudioFramePosition((start * rate).rounded(.up))))
         let last = min(audio.length, max(first, AVAudioFramePosition((end * rate).rounded(.down))))

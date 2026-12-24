@@ -290,10 +290,15 @@ struct MeetingMultitrackTimeline: View {
         }
     }
 
-    private var rateLabel: String {
-        let r = audioPlayer.playbackRate
+    /// As far as the playback deck and an iPhone go.
+    private static let skipSeconds = PlaybackHardwareDeck.skipSeconds
+
+    private var rateLabel: String { Self.rateLabel(audioPlayer.playbackRate) }
+
+    static func rateLabel(_ r: Float) -> String {
         if abs(r - round(r)) < 0.01 { return "\(Int(round(r)))×" }
-        return String(format: "%.2g×", r)
+        // `%.2g` would make 1.25 read 1.2.
+        return "\(String(format: "%.2f", r).replacingOccurrences(of: "0+$", with: "", options: .regularExpression))×"
     }
 
     private static func zoomLabel(_ vp: MeetingTimelineViewport) -> String {
@@ -338,8 +343,8 @@ struct MeetingMultitrackTimeline: View {
                 .accessibilityLabel(audioPlayer.isPlaying ? "Pause" : "Play")
 
                 HStack(spacing: 2) {
-                    transportIcon("gobackward.10", help: "Skip back 10 seconds") { audioPlayer.skip(by: -10) }
-                    transportIcon("goforward.10", help: "Skip forward 10 seconds") { audioPlayer.skip(by: 10) }
+                    transportIcon("gobackward.15", help: "Skip back 15 seconds") { audioPlayer.skip(by: -Self.skipSeconds) }
+                    transportIcon("goforward.15", help: "Skip forward 15 seconds") { audioPlayer.skip(by: Self.skipSeconds) }
                 }
 
                 HStack(spacing: 3) {
@@ -355,8 +360,14 @@ struct MeetingMultitrackTimeline: View {
                 }
                 .fixedSize()
 
-                Button {
-                    audioPlayer.cyclePlaybackRate()
+                Menu {
+                    Picker("Playback Speed", selection: Binding(
+                        get: { audioPlayer.playbackRate }, set: { audioPlayer.setPlaybackRate($0) }
+                    )) {
+                        ForEach(MeetingAudioPlayer.supportedRates, id: \.self) { Text(Self.rateLabel($0)).tag($0) }
+                    }
+                    .pickerStyle(.inline)
+                    .labelsHidden()
                 } label: {
                     Text(rateLabel)
                         .onOneLine()
@@ -373,8 +384,13 @@ struct MeetingMultitrackTimeline: View {
                                 .strokeBorder(Surface.hairline(scheme), lineWidth: 0.5)
                         )
                 }
+                .menuStyle(.button)
+                .menuIndicator(.hidden)
                 .buttonStyle(.plain)
+                .fixedSize()
                 .help("Playback speed (1×, 1.25×, 1.5×, 2×)")
+                .accessibilityLabel("Playback Speed")
+                .accessibilityValue(rateLabel)
                 }
 
                 // On-device Core ML LocalVQE neural voice isolation toggle (strips background music/hum/echo).
@@ -549,8 +565,8 @@ struct MeetingMultitrackTimeline: View {
                 .accessibilityValue("\(MeetingFormatting.clock(audioPlayer.currentTime)) of \(MeetingFormatting.clock(snap.duration))")
                 .accessibilityAdjustableAction { direction in
                     switch direction {
-                    case .increment: audioPlayer.skip(by: 10)
-                    case .decrement: audioPlayer.skip(by: -10)
+                    case .increment: audioPlayer.skip(by: Self.skipSeconds)
+                    case .decrement: audioPlayer.skip(by: -Self.skipSeconds)
                     @unknown default: break
                     }
                 }

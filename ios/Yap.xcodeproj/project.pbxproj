@@ -213,6 +213,7 @@
 		DC12A2000000000000000005 /* YapLiveMeetingDeck.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC12A1000000000000000005 /* YapLiveMeetingDeck.swift */; };
 		A21D0A2000000000000000A2 /* YapLiveMicPicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = A21D0A1000000000000000A2 /* YapLiveMicPicker.swift */; };
 		DC13A2000000000000000001 /* YapMeetingsRecorderDeckView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC13A1000000000000000001 /* YapMeetingsRecorderDeckView.swift */; };
+		5A7C2000000000000000A001 /* YapSpeakerTrackView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A7C1000000000000000A001 /* YapSpeakerTrackView.swift */; };
 		DC12A2000000000000000006 /* YapPlaybackDeckView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC12A1000000000000000006 /* YapPlaybackDeckView.swift */; };
 		DC12A2000000000000000007 /* YapDeckStylePicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC12A1000000000000000007 /* YapDeckStylePicker.swift */; };
 		E3B13A200000000000000001 /* YapDeckStatusLight.swift in Sources */ = {isa = PBXBuildFile; fileRef = E3B13A100000000000000001 /* YapDeckStatusLight.swift */; };
@@ -757,6 +758,7 @@
 		DC12A1000000000000000005 /* YapLiveMeetingDeck.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapLiveMeetingDeck.swift"; path = "Yap/Views/YapLiveMeetingDeck.swift"; sourceTree = "<group>"; };
 		A21D0A1000000000000000A2 /* YapLiveMicPicker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapLiveMicPicker.swift"; path = "Yap/Views/YapLiveMicPicker.swift"; sourceTree = "<group>"; };
 		DC13A1000000000000000001 /* YapMeetingsRecorderDeckView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMeetingsRecorderDeckView.swift"; path = "Yap/Views/YapMeetingsRecorderDeckView.swift"; sourceTree = "<group>"; };
+		5A7C1000000000000000A001 /* YapSpeakerTrackView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapSpeakerTrackView.swift"; path = "Yap/Views/YapSpeakerTrackView.swift"; sourceTree = "<group>"; };
 		DC12A1000000000000000006 /* YapPlaybackDeckView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapPlaybackDeckView.swift"; path = "Yap/Views/YapPlaybackDeckView.swift"; sourceTree = "<group>"; };
 		DC12A1000000000000000007 /* YapDeckStylePicker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapDeckStylePicker.swift"; path = "Yap/Views/YapDeckStylePicker.swift"; sourceTree = "<group>"; };
 		E3B13A100000000000000001 /* YapDeckStatusLight.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapDeckStatusLight.swift"; path = "Yap/Views/YapDeckStatusLight.swift"; sourceTree = "<group>"; };
@@ -1209,6 +1211,7 @@
 				A21D0A1000000000000000A2 /* YapLiveMicPicker.swift */,
 				DC13A1000000000000000001 /* YapMeetingsRecorderDeckView.swift */,
 				DC12A1000000000000000006 /* YapPlaybackDeckView.swift */,
+				5A7C1000000000000000A001 /* YapSpeakerTrackView.swift */,
 				DC12A1000000000000000007 /* YapDeckStylePicker.swift */,
 				E3B13A100000000000000001 /* YapDeckStatusLight.swift */,
 				E3B13A100000000000000002 /* YapWhisperBriefCard.swift */,
@@ -1946,6 +1949,7 @@
 				A21D0A2000000000000000A2 /* YapLiveMicPicker.swift in Sources */,
 				DC13A2000000000000000001 /* YapMeetingsRecorderDeckView.swift in Sources */,
 				DC12A2000000000000000006 /* YapPlaybackDeckView.swift in Sources */,
+				5A7C2000000000000000A001 /* YapSpeakerTrackView.swift in Sources */,
 				DC12A2000000000000000007 /* YapDeckStylePicker.swift in Sources */,
 				E3B13A200000000000000001 /* YapDeckStatusLight.swift in Sources */,
 				E3B13A200000000000000002 /* YapWhisperBriefCard.swift in Sources */,

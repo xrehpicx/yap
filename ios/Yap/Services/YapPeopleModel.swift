@@ -577,6 +577,7 @@ final class YapVoiceClipPlayer {
     init() {
         // Privacy Lock, or the audio being deleted, stops this one like any other player.
         YapMeetingPlaybackGate.shared.register(self) { [weak self] in self?.unload() }
+        YapAudiblePlayback.shared.register(self) { [weak self] in self?.player != nil }
     }
 
     func play(turn: UUID, of turns: [YapTranscriptTurn], meeting: UUID) -> Bool {

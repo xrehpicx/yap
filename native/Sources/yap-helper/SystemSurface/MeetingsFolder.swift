@@ -267,7 +267,7 @@ final class MeetingsFolder {
         return shown.renderMarkdown() + "\n*Left out, being next to a dictation: \(missing)*\n"
     }
 
-    private static func reaches(_ turn: MeetingSegment, into excluded: [ClosedRange<Double>]) -> Bool {
+    static func reaches(_ turn: MeetingSegment, into excluded: [ClosedRange<Double>]) -> Bool {
         guard !excluded.isEmpty else { return false }
         let isHeard = !turn.words.isEmpty && turn.words.allSatisfy { $0.isTimed == true }
         let slack = isHeard ? 0 : MeetingASRRunner.longestPieceSeconds

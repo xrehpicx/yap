@@ -12,6 +12,9 @@ import YapCore
 //                   the slate wheel with who spoke when round it
 //   Alabaster       the white scrub wheel, dark up to the playhead; the timecode pill
 //
+// Under the timecode everybody has a track of their own, with the speed and the time left
+// (`YapSpeakerTrackView`).
+//
 // The middle of the platter plays and pauses, on every housing. It is the only thing on the
 // deck that does.
 //
@@ -38,13 +41,21 @@ struct YapPlaybackDeckData {
     var lines: [Line]
     var pins: [YapDeckPin]
     var markCount: Int
+    /// Who spoke when, a track each.
+    var tracks: YapSpeakerTracks
+    var tints: [String: YapSpeakerTint]
     /// How much was said in each of 120 parts of the conversation.
     var density: [Double]
     /// When it began: what every offset is counted from.
     var start: Date
 
-    init(entry: YapMeetingLibraryEntry, tints: [String: YapSpeakerTint], visuals: [YapVisualMoment], marks: [YapMomentBookmark]) {
-        let start = entry.session?.startedAt ?? entry.turns.first?.timestamp ?? entry.startedAt
+    /// - Parameter ends: when a turn ends, where that is known. Otherwise it is taken from its words.
+    init(
+        entry: YapMeetingLibraryEntry, tints: [String: YapSpeakerTint], visuals: [YapVisualMoment], marks: [YapMomentBookmark],
+        ends: [UUID: Double] = [:]
+    ) {
+        let start = entry.clockStart
+        self.tints = tints
         self.start = start
         lines = entry.turns.map { turn in
             Line(
@@ -66,6 +77,12 @@ struct YapPlaybackDeckData {
             turns: lines.map { (offset: $0.start, words: $0.text.split(whereSeparator: \.isWhitespace).count) },
             others: pins.map(\.time)
         )
+        for (index, line) in lines.enumerated() {
+            if let end = ends[line.id] { timeline.turns[index].end = min(max(end, line.start), timeline.span) }
+        }
+        tracks = YapSpeakerTracks(
+            turns: zip(lines, timeline.turns).map { YapSpeakerTracks.Turn(speaker: $0.speaker, start: $1.start, end: $1.end) },
+            duration: timeline.span)
         density = timeline.density(buckets: 120)
     }
 
@@ -111,6 +128,8 @@ struct YapPlaybackDeckView<Header: View>: View {
     let actions: YapPlaybackDeckActions
     /// The width the deck has: the platter is drawn smaller on a narrower iPhone.
     let width: CGFloat
+    /// What a meeting from the Mac says about its sound. `nil` for one of this iPhone's.
+    var macPage: YapMacMeetingPage?
     @ViewBuilder var header: Header
 
     @State private var isSharing = false
@@ -221,9 +240,23 @@ struct YapPlaybackDeckView<Header: View>: View {
     /// Why there is nothing to hear. Nothing is said when there is.
     @ViewBuilder
     private var silentNote: some View {
-        if !playback.hasAudio {
+        if !playback.hasAudio, macPage == nil {
             YapDeckLegend("Transcript only", size: 12, color: deck.ink2, weight: .regular)
                 .accessibilityIdentifier("playback_text_only")
+        }
+    }
+
+    /// The speaker tracks, and for a Mac's meeting where its sound is coming from.
+    @ViewBuilder
+    private var tracks: some View {
+        // The speed and the time are here too, for sound without a transcript as well.
+        if !data.tracks.lanes.isEmpty || playback.hasAudio {
+            YapSpeakerTrackView(deck: deck, tracks: data.tracks, tints: data.tints, playback: playback)
+        }
+        if let macPage {
+            YapMacMeetingStatusLine(page: macPage, playback: playback, ink: deck.ink2, retryInk: deck.ink)
+                .padding(.horizontal, 18)
+                .padding(.bottom, 8)
         }
     }
 
@@ -275,7 +308,9 @@ struct YapPlaybackDeckView<Header: View>: View {
     private func transcript(_ active: Int?) -> some View {
         VStack(alignment: .leading, spacing: 9) {
             if data.lines.isEmpty {
-                Text("This conversation's transcript is not on this iPhone. Its marks and photos are round the platter.")
+                Text(macPage == nil
+                    ? "This conversation's transcript is not on this iPhone. Its marks and photos are round the platter."
+                    : "This recording has no transcript.")
                     .font(.yap(14, relativeTo: .subheadline, limit: 1.25))
                     .foregroundStyle(deck.ink2)
                     .fixedSize(horizontal: false, vertical: true)
@@ -390,6 +425,7 @@ struct YapPlaybackDeckView<Header: View>: View {
             }
             .padding(.top, 4)
             .padding(.bottom, 14)
+            tracks
             YapDeckSeam(deck: deck)
             // Over the transcript, not under it: a longer turn must not move the key a
             // finger is on its way to.
@@ -467,6 +503,7 @@ struct YapPlaybackDeckView<Header: View>: View {
             }
             .padding(.top, 8)
             .padding(.bottom, 6)
+            tracks
             YapDeckSeam(deck: deck)
             YapDeckKeyRow(deck: deck, keys: keys)
                 .padding(.top, 12)
@@ -509,6 +546,8 @@ struct YapPlaybackDeckView<Header: View>: View {
                 silentNote
             }
             .padding(.top, 4)
+            .padding(.bottom, 10)
+            tracks
             YapDeckKeyRow(deck: deck, keys: keys)
                 .padding(.top, 14)
             transcript(active)

@@ -211,8 +211,19 @@ public struct YapMeetingLibraryEntry: Identifiable, Equatable, Sendable {
         session?.id ?? YapMeetingLibrary.sessionID(fromLocalID: id)
     }
 
+    /// What every offset into it is counted from. A Mac's recording begins before its first word.
+    public var clockStart: Date {
+        session?.startedAt ?? (source == .mac ? startedAt : turns.first?.timestamp ?? startedAt)
+    }
+
     public var hasTranscript: Bool {
         !turns.isEmpty
+    }
+
+    /// Whether there is something to move a playhead through: words, or sound without any. `hasSound`
+    /// is for a recording on this iPhone, or one the Mac lets it have.
+    public func canBePlayedBack(hasSound: Bool) -> Bool {
+        !isRecording && !isLocked && (hasTranscript || hasSound)
     }
 
     public var vibeMood: YapVibeMood? {

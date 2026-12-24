@@ -101,6 +101,267 @@ final class YapMeetingAudioDeviceTests: XCTestCase {
         XCTAssertEqual(try protection(store.timelineURL(for: meeting)), .completeUntilFirstUserAuthentication)
     }
 
+    // MARK: - A meeting from the Mac
+
+    /// A Mac with one meeting: a tone in pieces of five seconds.
+    private final class MacWithATone: YapSyncTransport, @unchecked Sendable {
+        private let lock = NSLock()
+        private var isAway = false, isLocked = false
+        private var sent: [Int] = []
+        let recording: YapMacMeetingRecording
+        private let pieces: [Data]
+
+        init(pieces count: Int, silences: [[Double]] = [], in folder: URL) throws {
+            let id = UUID().uuidString.lowercased(), revision = String(repeating: "a", count: 32)
+            let json: [String: Any] = [
+                "id": id, "revision": revision, "audioRevision": revision, "duration": Double(count) * 5, "pieceSeconds": 5,
+                "pieceCount": count, "silences": silences, "turns": []
+            ]
+            recording = try JSONDecoder().decode(YapMacMeetingRecording.self, from: JSONSerialization.data(withJSONObject: json))
+            pieces = try (0..<count).map { try Self.tone(startingAt: $0 * 80_000, in: folder) }
+        }
+
+        private static func tone(startingAt first: Int, in folder: URL) throws -> Data {
+            let url = folder.appendingPathComponent("\(UUID().uuidString).m4a")
+            try autoreleasepool {
+                let file = try AVAudioFile(
+                    forWriting: url,
+                    settings: [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 16_000.0, AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: 32_000],
+                    commonFormat: .pcmFormatFloat32, interleaved: false)
+                let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 80_000))
+                buffer.frameLength = 80_000
+                for index in 0..<80_000 { buffer.floatChannelData![0][index] = Float(sin(2 * .pi * 220 * Double(first + index) / 16_000) * 0.1) }
+                try file.write(from: buffer)
+            }
+            return try Data(contentsOf: url)
+        }
+
+        var asked: [Int] { lock.withLock { sent } }
+        func goAway(_ away: Bool = true) { lock.withLock { isAway = away } }
+        func lockMeetings() { lock.withLock { isLocked = true } }
+
+        func send(_ request: YapHTTPRequest, to endpoint: YapSyncEndpoint, timeout: TimeInterval) async throws -> YapHTTPResponse {
+            let question = try JSONSerialization.jsonObject(with: request.body) as? [String: Any] ?? [:]
+            let (away, locked) = lock.withLock { (isAway, isLocked) }
+            if away { throw YapPeerSyncError.unreachable("away") }
+            if locked { return YapHTTPResponse(status: 403, body: Data(#"{"code":"vault_locked"}"#.utf8)) }
+            guard request.path == YapMacMeetingAPI.audioPath else {
+                return question["revision"] == nil
+                    ? YapHTTPResponse(status: 200, body: try JSONEncoder().encode(recording)) : YapHTTPResponse(status: 304)
+            }
+            let index = question["piece"] as? Int ?? 0
+            lock.withLock { sent.append(index) }
+            return YapHTTPResponse(status: 200, body: pieces[index])
+        }
+    }
+
+    private func makeStream(_ wire: MacWithATone, _ store: YapSharedStore) async throws -> YapMacMeetingStream {
+        let mac = YapPairedMac(macName: "Mac Studio", token: "secret", lastHost: "192.168.1.2")
+        let locked: @Sendable () -> Bool = { store.loadPrivacyLockEnabled() }
+        let stream = YapMacMeetingStream(
+            api: YapMacMeetingAPI(transport: wire, versions: YapMacVersionCheck(gate: .lenient), isPrivacyLocked: locked),
+            cache: YapMacMeetingCache(root: store.containerURL.appendingPathComponent("mac"), isPrivacyLocked: locked),
+            isPrivacyLocked: locked, mac: { mac })
+        stream.open(wire.recording.id)
+        try await until("opened") { stream.recording != nil }
+        return stream
+    }
+
+    private func until(_ what: String, within seconds: Double = 8, _ condition: () -> Bool, line: UInt = #line) async throws {
+        let end = Date().addingTimeInterval(seconds)
+        while !condition(), Date() < end { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertTrue(condition(), what, line: line)
+    }
+
+    func testAMacsMeetingPlaysOnFromOnePieceToTheNext() async throws {
+        let store = try makeStore()
+        try FileManager.default.createDirectory(at: store.containerURL, withIntermediateDirectories: true)
+        let wire = try MacWithATone(pieces: 4, in: store.containerURL)
+        let stream = try await makeStream(wire, store)
+        let player = YapMeetingPlayback(gate: YapMeetingPlaybackGate(isLocked: false), store: store)
+        player.load(stream: stream)
+        XCTAssertTrue(player.hasAudio)
+        XCTAssertEqual(player.duration, 20)
+        XCTAssertEqual(wire.asked, [], "nothing before Play")
+
+        player.seek(to: 3.5)
+        player.play()
+        XCTAssertTrue(player.isPlaying)
+        try await until("the first piece plays") { player.position > 3.7 }
+        XCTAssertFalse(player.isBuffering)
+        // Over the seam, with the playhead never standing still or going back.
+        var last = player.position, longest = 0.0, moved = Date()
+        let began = Date(), from = last
+        while player.position < 6.5, Date().timeIntervalSince(began) < 8 {
+            try await Task.sleep(for: .milliseconds(20))
+            XCTAssertGreaterThanOrEqual(player.position, last - 0.05)
+            if player.position > last {
+                last = player.position
+                moved = Date()
+            }
+            longest = max(longest, Date().timeIntervalSince(moved))
+        }
+        XCTAssertGreaterThan(player.position, 6.4)
+        XCTAssertLessThan(longest, 0.4, "it was heard without a pause")
+        XCTAssertEqual(Date().timeIntervalSince(began), last - from, accuracy: 0.5)
+
+        // Twice as fast, over the next seam.
+        player.seek(to: 9)
+        player.setRate(2)
+        let fast = Date()
+        try await until("into the third piece") { player.position > 12 }
+        XCTAssertEqual(Date().timeIntervalSince(fast), 1.5, accuracy: 0.7)
+
+        // To its end, and no further.
+        player.seek(to: 19)
+        try await until("the end") { !player.isPlaying }
+        XCTAssertEqual(player.position, 20, accuracy: 0.01)
+    }
+
+    func testAMacsMeetingWaitsForAPieceAndGoesPastASilence() async throws {
+        let store = try makeStore()
+        try FileManager.default.createDirectory(at: store.containerURL, withIntermediateDirectories: true)
+        let wire = try MacWithATone(pieces: 4, silences: [[2, 11]], in: store.containerURL)
+        let stream = try await makeStream(wire, store)
+        let player = YapMeetingPlayback(gate: YapMeetingPlaybackGate(isLocked: false), store: store)
+        player.load(stream: stream)
+        wire.goAway()
+        player.play()
+        try await until("waiting") { player.isBuffering && stream.status == .offline }
+        XCTAssertTrue(player.isPlaying)
+        XCTAssertEqual(player.position, 0)
+        wire.goAway(false)
+        stream.retry()
+        try await until("back") { !player.isBuffering && player.position > 0.2 }
+        try await until("past the silence") { player.position > 11 }
+        XCTAssertLessThan(player.position, 12.5)
+        try await until("and on") { player.position > 11.5 && !player.isBuffering }
+        player.pause()
+        XCTAssertFalse(player.isPlaying)
+    }
+
+    /// The Lock Screen counts on by itself, so it has to be told of every wait and every jump.
+    func testTheLockScreenFollowsAMacsMeetingThroughWaitsAndSilences() async throws {
+        let store = try makeStore()
+        try FileManager.default.createDirectory(at: store.containerURL, withIntermediateDirectories: true)
+        // A silence within the first piece, and one over the seam after the second.
+        let wire = try MacWithATone(pieces: 5, silences: [[2, 3.5], [9, 11]], in: store.containerURL)
+        let stream = try await makeStream(wire, store)
+        let player = YapMeetingPlayback(gate: YapMeetingPlaybackGate(isLocked: false), store: store)
+        player.load(stream: stream)
+        func shown(_ key: String) -> Double? { MPNowPlayingInfoCenter.default().nowPlayingInfo?[key] as? Double }
+        func rate() -> Double? { shown(MPNowPlayingInfoPropertyPlaybackRate) }
+        func elapsed() -> Double { shown(MPNowPlayingInfoPropertyElapsedPlaybackTime) ?? -1 }
+
+        // Play, with nothing of it here yet.
+        wire.goAway()
+        player.play()
+        try await until("waiting") { player.isBuffering && stream.status == .offline }
+        XCTAssertEqual(rate(), 0)
+        XCTAssertEqual(elapsed(), 0)
+        wire.goAway(false)
+        stream.retry()
+        try await until("begun") { !player.isBuffering }
+        XCTAssertEqual(rate(), 1, "at once, with nothing pressed")
+        XCTAssertEqual(elapsed(), 0, accuracy: 0.3)
+
+        try await until("past the first silence") { player.position > 3.4 }
+        XCTAssertEqual(elapsed(), 3.5, accuracy: 0.1)
+        XCTAssertEqual(rate(), 1)
+
+        // Put into a silence whose end is in another piece: told where it really goes on.
+        player.seek(to: 9.5)
+        try await until("past the second") { player.position >= 11 && !player.isBuffering }
+        XCTAssertEqual(elapsed(), 11, accuracy: 0.1)
+        XCTAssertEqual(rate(), 1)
+
+        // A wait in the middle, for a piece that is not here.
+        try await until("all here") { stream.status == .saved }
+        player.pause()
+        XCTAssertEqual(rate(), 0)
+        wire.goAway()
+        let cache = YapMacMeetingCache(root: store.containerURL.appendingPathComponent("mac"), isPrivacyLocked: { false })
+        cache.removePiece(3, of: wire.recording)
+        player.seek(to: 14.6)
+        player.play()
+        XCTAssertEqual(rate(), 1)
+        try await until("waiting at the seam") { player.isBuffering }
+        XCTAssertEqual(rate(), 0)
+        XCTAssertEqual(elapsed(), 15, accuracy: 0.05)
+        wire.goAway(false)
+        stream.retry()
+        try await until("on again") { !player.isBuffering }
+        XCTAssertEqual(rate(), 1)
+        XCTAssertEqual(elapsed(), 15, accuracy: 0.3)
+        player.stop()
+        XCTAssertNil(MPNowPlayingInfoCenter.default().nowPlayingInfo)
+    }
+
+    /// Privacy Lock came on in another process: only what is saved says so.
+    func testALockThatIsOnlySavedStopsAMacsMeetingThatPlays() async throws {
+        let store = try makeStore()
+        try FileManager.default.createDirectory(at: store.containerURL, withIntermediateDirectories: true)
+        let wire = try MacWithATone(pieces: 4, in: store.containerURL)
+        let stream = try await makeStream(wire, store)
+        let player = YapMeetingPlayback(gate: YapMeetingPlaybackGate(isLocked: false), store: store)
+        player.load(stream: stream)
+        player.seek(to: 3)
+        player.play()
+        try await until("the next piece is ready") { player.position > 3.8 }
+        var settings = store.loadSettings()
+        settings.privacyLockEnabled = true
+        store.saveSettings(settings)
+        try await until("stopped", within: 1.6) { !player.isPlaying }
+        XCTAssertFalse(player.hasAudio)
+        XCTAssertEqual(player.duration, 0)
+        XCTAssertNil(MPNowPlayingInfoCenter.default().nowPlayingInfo)
+        try await Task.sleep(for: .milliseconds(1_500))
+        XCTAssertFalse(player.isPlaying)
+        XCTAssertEqual(player.position, 0, "the piece after it did not begin")
+    }
+
+    func testEitherLockStopsAMacsMeeting() async throws {
+        for macLocks in [true, false] {
+            let store = try makeStore()
+            try FileManager.default.createDirectory(at: store.containerURL, withIntermediateDirectories: true)
+            let wire = try MacWithATone(pieces: 4, in: store.containerURL)
+            let stream = try await makeStream(wire, store)
+            let gate = YapMeetingPlaybackGate(isLocked: false)
+            let player = YapMeetingPlayback(gate: gate, store: store)
+            player.load(stream: stream)
+            player.play()
+            try await until("playing") { player.position > 0.3 }
+            if macLocks {
+                wire.lockMeetings()
+                stream.retry()
+                try await until("stopped") { !player.isPlaying }
+                XCTAssertEqual(stream.status, .macLocked)
+            } else {
+                gate.setLocked(true)
+                XCTAssertFalse(player.isPlaying, "at once")
+                stream.close()
+            }
+            XCTAssertFalse(player.hasAudio)
+            XCTAssertEqual(player.duration, 0)
+            player.play()
+            XCTAssertFalse(player.isPlaying)
+        }
+        // Locked by what is saved, with the gate not told yet.
+        let store = try makeStore()
+        try FileManager.default.createDirectory(at: store.containerURL, withIntermediateDirectories: true)
+        let wire = try MacWithATone(pieces: 2, in: store.containerURL)
+        let stream = try await makeStream(wire, store)
+        let player = YapMeetingPlayback(gate: YapMeetingPlaybackGate(isLocked: false), store: store)
+        player.load(stream: stream)
+        var settings = store.loadSettings()
+        settings.privacyLockEnabled = true
+        store.saveSettings(settings)
+        player.play()
+        XCTAssertFalse(player.isPlaying)
+        XCTAssertFalse(player.hasAudio)
+        XCTAssertEqual(wire.asked, [])
+    }
+
     func testPrivacyLockStopsTheMeetingThatIsPlayingAndNothingPlaysUntilItIsOff() async throws {
         let kept = try keepAudio(seconds: 6)
         let gate = YapMeetingPlaybackGate(isLocked: false)

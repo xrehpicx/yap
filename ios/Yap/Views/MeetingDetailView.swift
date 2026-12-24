@@ -33,7 +33,9 @@ extension EnvironmentValues {
 /// field and menus, alerts and sheets, and the system's text styles.
 ///
 /// A meeting recorded here has its transcript, marks and photos. One from the Mac has what
-/// the Mac sent with its Vibes: the summary, the highlights and the moods.
+/// the Mac sent with its Vibes: the summary, the highlights and the moods. While the Mac is in
+/// reach, or once it was listened to here, it has its transcript and its sound too
+/// (`YapMacMeetingPage`).
 struct MeetingDetailView: View {
     let meetingID: String
     /// The line to open the transcript at, for one that was searched for.
@@ -93,6 +95,12 @@ struct MeetingDetailView: View {
     @StateObject private var studio = YapMacStudio()
     /// Offers this meeting, at the playhead, to the user's Mac (Handoff).
     @State private var handoff = YapPlaybackHandoffPublisher()
+    /// The sound and transcript of a meeting from the Mac.
+    @StateObject private var macPage = YapMacMeetingPage()
+    /// The deck is scrolled away, and the player is docked over the end of the page.
+    @State private var isDeckAway = false
+    /// The rows of the transcript on screen. Held, not observed.
+    @State private var onScreen = YapRowsOnScreen()
     /// The conversation has audio on this iPhone. Looked up when the page appears.
     @State private var hasAudio = false
     /// The title as it was when somebody began to edit it.
@@ -107,7 +115,7 @@ struct MeetingDetailView: View {
     }
 
     var body: some View {
-        let entry = library.entry(meetingID)
+        let entry = library.entry(meetingID).map { macPage.filled($0, isPrivacyLocked: isPrivacyLocked) }
         Group {
             if let entry, !entry.isLocked {
                 page(entry)
@@ -152,7 +160,7 @@ struct MeetingDetailView: View {
     /// transcript, or audio), it is not being recorded right now, and Privacy Lock is off.
     /// Under the lock nothing that was said is on the page, the playhead's turn included.
     private func showsDeck(_ entry: YapMeetingLibraryEntry) -> Bool {
-        !isPrivacyLocked && !entry.isRecording && (entry.hasTranscript || hasAudio)
+        !isPrivacyLocked && entry.canBePlayedBack(hasSound: hasAudio || macPage.hasSound(of: entry))
     }
 
     private func pageLayout(_ entry: YapMeetingLibraryEntry) -> some View {
@@ -173,6 +181,10 @@ struct MeetingDetailView: View {
                             .frame(maxWidth: .infinity)
                     } else {
                         hero(entry, palette: palette)
+                    }
+                    if !showsDeck, !isPrivacyLocked, YapMacMeetingPage.canStream(entry) {
+                        YapMacMeetingStatusLine(page: macPage, playback: playback)
+                            .frame(maxWidth: .infinity)
                     }
                     if !isPrivacyLocked {
                         speakersCard(entry, tints: tints, palette: palette, scroller: scroller)
@@ -291,6 +303,11 @@ struct MeetingDetailView: View {
     /// The page, kept in step with the meeting and with Privacy Lock.
     private func page(_ entry: YapMeetingLibraryEntry) -> some View {
         pageWithSheets(entry)
+        .safeAreaInset(edge: .bottom) {
+            if isDeckAway, tab == .transcript, !searchFocused, showsDeck(entry) {
+                dockedPlayer(entry)
+            }
+        }
         // Over the end of the page, where it is seen without scrolling past the deck.
         .safeAreaInset(edge: .bottom) {
             if !isPrivacyLocked, let session = entry.session {
@@ -314,6 +331,7 @@ struct MeetingDetailView: View {
             earTape.isMicrophoneInUse = { YapVisualCaptureService.shared.isMicrophoneInUse }
             earTape.releaseAudioSession = { [speech = model.speechService] in speech.releaseAudioSession($0) }
             offerHandoff(handoffID(entry))
+            macPage.open(entry, model)
             model.nameMeetingIfNeeded(id: entry.id)
         }
         .onChange(of: handoffID(entry)) { _, id in
@@ -352,6 +370,7 @@ struct MeetingDetailView: View {
                 tapeJump?.cancel()
                 playback.unload()
                 handoff.withdraw()
+                macPage.close()
                 earTape.letGo()
                 studio.cancel()
                 // What was typed a moment ago is saved before it is taken off the screen.
@@ -368,6 +387,16 @@ struct MeetingDetailView: View {
                 query = ""
                 focusedTurn = nil
                 viewing = nil
+            } else {
+                macPage.open(entry, model)
+            }
+        }
+        // The Mac locked or deleted it, or recorded over it: nothing of what was there plays on.
+        .onChange(of: macPage.recording) { _, recording in
+            if recording == nil {
+                if entry.source == .mac { playback.unload() }
+            } else if let stream = macPage.stream {
+                playback.load(stream: stream)
             }
         }
         .onChange(of: entry.notes) { _, _ in
@@ -387,6 +416,7 @@ struct MeetingDetailView: View {
             studio.cancel()
             handoff.withdraw()
             playback.stop()
+            macPage.close()
             // A page with nothing to play did not take it.
             if takesLinkedPlace, let place = model.linkedPlace, place.meetingID == entry.session?.id { model.linkedPlace = nil }
         }
@@ -400,7 +430,7 @@ struct MeetingDetailView: View {
     private func playbackDeck(
         _ entry: YapMeetingLibraryEntry, tints: [String: YapSpeakerTint], deck: YapDeck, width: CGFloat
     ) -> some View {
-        let data = YapPlaybackDeckData(entry: entry, tints: tints, visuals: photos(of: entry), marks: marks(of: entry))
+        let data = deckData(entry, tints: tints)
         // A meeting recorded here can be marked where the playhead is.
         let canMark = entry.session != nil && !entry.isRecording
         return YapPlaybackDeckView(
@@ -418,23 +448,48 @@ struct MeetingDetailView: View {
                 // The turn under the playhead gets the rail in the transcript below.
                 activeTurn: { focusedTurn = $0 }
             ),
-            width: width
+            width: width,
+            macPage: YapMacMeetingPage.canStream(entry) ? macPage : nil
         ) {
             deckHeader(entry, deck: deck)
         }
         .onAppear {
-            playback.load(meeting: entry.session?.id, startedAt: data.start, span: data.timeline.span)
+            isDeckAway = false
+            load(entry, data)
             playback.turns = data.timeline.turns
             goToLinkedPlace(entry)
         }
+        .onDisappear { isDeckAway = true }
         // The page was open already.
         .onChange(of: model.linkedPlace) { goToLinkedPlace(entry) }
         .onChange(of: data.timeline.turns) { _, turns in
             playback.turns = turns
         }
-        .onChange(of: data.timeline.span) { _, span in
-            playback.load(meeting: entry.session?.id, startedAt: data.start, span: span)
+        .onChange(of: data.timeline.span) { load(entry, data) }
+    }
+
+    private func deckData(_ entry: YapMeetingLibraryEntry, tints: [String: YapSpeakerTint]) -> YapPlaybackDeckData {
+        YapPlaybackDeckData(
+            entry: entry, tints: tints, visuals: photos(of: entry), marks: marks(of: entry),
+            ends: entry.source == .mac ? macPage.ends : [:])
+    }
+
+    /// Gets what plays ready: this iPhone's own recording, or the Mac's a piece at a time.
+    private func load(_ entry: YapMeetingLibraryEntry, _ data: YapPlaybackDeckData) {
+        if YapMacMeetingPage.canStream(entry), let stream = macPage.stream, macPage.recording != nil {
+            playback.load(stream: stream)
+        } else {
+            playback.load(meeting: entry.session?.id, startedAt: data.start, span: data.timeline.span)
         }
+    }
+
+    private func dockedPlayer(_ entry: YapMeetingLibraryEntry) -> some View {
+        YapDockedTrackPlayer(data: deckData(entry, tints: YapSpeakerPalette.tints(for: entry.speakers)), playback: playback) {
+            focusedTurn = $0
+        }
+            .padding(.horizontal, YapEditorialPalette.margin)
+            .padding(.bottom, 8)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
     }
 
     /// Puts the playhead where a link asked for (`yap://meeting/<uuid>?t=<seconds>`). Only on the
@@ -1193,7 +1248,7 @@ struct MeetingDetailView: View {
             let marked = Set(model.bookmarks
                 .filter { $0.sessionId != nil && $0.sessionId == entry.uuid }
                 .compactMap { YapMeetingLibrary.turn(for: $0, in: entry.turns)?.id })
-            let start = entry.session?.startedAt ?? entry.turns.first?.timestamp ?? entry.startedAt
+            let start = entry.clockStart
             let canRename = canRenameSpeakers(entry)
 
             VStack(alignment: .leading, spacing: 8) {
@@ -1260,17 +1315,37 @@ struct MeetingDetailView: View {
                             show("Copied")
                         },
                         onRenameSpeaker: canRename ? { beginRenaming(turn.speaker) } : nil,
+                        onSeek: showsDeck(entry) ? {
+                            YapHaptics.light()
+                            playback.seek(to: turn.timestamp.timeIntervalSince(start))
+                            focusedTurn = turn.id
+                        } : nil,
+                        onPlay: playback.hasAudio ? {
+                            playback.pause()
+                            playback.seek(to: turn.timestamp.timeIntervalSince(start))
+                            playback.play()
+                        } : nil,
                         inChat: { await $0.draft(meeting: entry, from: turn.id, to: turn.id) }
                     )
                     .id(turn.id)
+                    .onAppear { onScreen.ids.insert(turn.id) }
+                    .onDisappear { onScreen.ids.remove(turn.id) }
                 }
+            }
+            // While the transcript is read along, it goes on with the voice. Not under the deck, which
+            // would be pushed away, and not for somebody who has scrolled somewhere else.
+            .onChange(of: focusedTurn) { before, turn in
+                guard isDeckAway, playback.isPlaying, let before, let turn, onScreen.ids.contains(before) else { return }
+                withAnimation(.easeInOut(duration: 0.3)) { scroller.scrollTo(turn, anchor: .center) }
             }
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("meeting_transcript")
         } else {
             VStack(alignment: .leading, spacing: 12) {
                 Label {
-                    Text(entry.source == .mac
+                    Text(macPage.hasSound(of: entry)
+                        ? "This recording has no transcript."
+                        : entry.source == .mac
                         ? "Full transcript lives on your Mac — showing synced summary, highlights & mood timeline."
                         : "This meeting's transcript is no longer on this iPhone. Its summary and moods are kept.")
                         .fixedSize(horizontal: false, vertical: true)
@@ -1399,7 +1474,7 @@ struct MeetingDetailView: View {
             // The deck gets the audio ready as it appears.
             try? await Task.sleep(for: .milliseconds(230))
             guard mayPlay() else { return }
-            let start = entry.session?.startedAt ?? entry.turns.first?.timestamp ?? entry.startedAt
+            let start = entry.clockStart
             playback.pause()
             playback.seek(to: turn.timestamp.timeIntervalSince(start))
             // Without audio the playhead is on the line all the same, and stands there.
@@ -2177,6 +2252,10 @@ struct MeetingTurnRow: View {
     var onCopy: (() -> Void)? = nil
     /// Gives the speaker of this turn a name: a tap on the name, where that can be done.
     var onRenameSpeaker: (() -> Void)? = nil
+    /// Moves the playhead to this turn: a tap on it.
+    var onSeek: (() -> Void)? = nil
+    /// The same, and plays from there.
+    var onPlay: (() -> Void)? = nil
     /// Makes this line ready for a chat.
     var inChat: ((YapChatMediaService) async -> YapChatDraft?)? = nil
 
@@ -2231,7 +2310,13 @@ struct MeetingTurnRow: View {
         }
         .background(rail == .focused ? Color(.tertiarySystemFill) : Color.clear)
         .contentShape(Rectangle())
+        .onTapGesture { onSeek?() }
         .contextMenu {
+            if let onPlay {
+                Button(action: onPlay) {
+                    Label("Play from Here", systemImage: "play")
+                }
+            }
             if let onCopy {
                 Button(action: onCopy) {
                     Label("Copy", systemImage: "doc.on.doc")
@@ -2248,6 +2333,8 @@ struct MeetingTurnRow: View {
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(turn.speaker), \(stamp). \(turn.text)\(spokenSubtitle)")
         .accessibilityActions {
+            if let onSeek { Button("Move Playhead Here", action: onSeek) }
+            if let onPlay { Button("Play from Here", action: onPlay) }
             if let onRenameSpeaker {
                 Button("Rename Speaker", action: onRenameSpeaker)
             }
@@ -2274,6 +2361,11 @@ struct MeetingTurnRow: View {
         case nil: return tint.fillColor.opacity(0.4)
         }
     }
+}
+
+/// Which rows of a transcript are on screen.
+private final class YapRowsOnScreen {
+    var ids = Set<UUID>()
 }
 
 // MARK: - A Photo In A Meeting
