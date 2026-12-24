@@ -1467,7 +1467,253 @@ final class YapKeyboardStudioHostedTests: XCTestCase {
         XCTAssertEqual(model.asked.count, asked)
     }
 
+    /// Answers when the test says so, as iOS does while it asks the user.
+    private final class SlowClipboard: YapIncomingClipboard {
+        var changeCount = 7
+        var answer: (@MainActor (String?) -> Void)?
+        func detect(_ answer: @escaping @MainActor (Set<YapClipboardPattern>) -> Void) { MainActor.assumeIsolated { answer([]) } }
+        func read(_ answer: @escaping @MainActor (String?) -> Void) { self.answer = answer }
+    }
+
+    /// The lock is saved while iOS asks whether the clipboard may be read, and the keyboard has not
+    /// heard: the pad goes, and does not stay as it was, reading.
+    func testTheReplyPadGoesWhenTheClipboardAnswersUnderASavedLock() throws {
+        let host = showBurst(), silent = host.session.silent, clipboard = SlowClipboard(), yap = try quietStore()
+        let lane = try XCTUnwrap(silent.eyesFree)
+        lane.clipboard = clipboard
+        for text in ["Dinner on Friday?", nil] {
+            XCTAssertTrue(yap.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true))
+            silent.perform(.replyPad)
+            XCTAssertEqual(silent.panel, .replyPad)
+            XCTAssertTrue(host.deck.isHidden)
+            let round = lane.reply.round
+            XCTAssertTrue(yap.saveSettings(YapSettings(privacyLockEnabled: true)))
+            XCTAssertFalse(host.session.isPrivacyLocked, "the keyboard has not heard")
+            XCTAssertEqual(silent.panel, .replyPad)
+            try XCTUnwrap(clipboard.answer)(text)
+            XCTAssertNil(silent.panel)
+            XCTAssertFalse(host.deck.isHidden, "the letters are back")
+            XCTAssertGreaterThan(lane.reply.round, round)
+            XCTAssertEqual(lane.reply.source, "")
+            XCTAssertNil(lane.reply.text)
+            XCTAssertNil(lane.reply.copy)
+        }
+        // With the lock off again it is as it was.
+        XCTAssertTrue(yap.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true))
+        silent.perform(.replyPad)
+        try XCTUnwrap(clipboard.answer)("Dinner on Friday?")
+        XCTAssertEqual(silent.panel, .replyPad)
+        XCTAssertEqual(lane.reply.source, "Dinner on Friday?")
+    }
+
+    // MARK: One Lane and Another
+
+    /// Yap's, which tells nobody of what it saves.
+    private func quietStore() throws -> YapSharedStore {
+        YapSharedStore(
+            customContainerURL: storeFolder, customDefaults: try XCTUnwrap(UserDefaults(suiteName: defaultsSuite)),
+            enableDarwinNotifications: false
+        )
+    }
+
+    /// What the keyboard asks Yap to listen for now.
+    private var lease: YapSensorLease? { YapSensorLease(YapSensorChannel(.lease).value, now: YapKeyboardTypingSession.now()) }
+
+    /// Yap's own lanes, with Burst and both sensors on, and Yap asked to listen for a Murmur.
+    private func showSensors(_ change: (TextField) -> Void = { _ in }) throws -> (host: Host, field: UInt32) {
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true))
+        let host = showKeyboard {
+            $0.autoCorrection = false
+            $0.customization.silent.burst = true
+            $0.customization.silent.gist = true
+            $0.customization.silent.murmur = true
+            $0.customization.silent.backbeat = true
+        }
+        host.session.drawers.hasStorage = true
+        YapSensorChannel(.lease).post(0)
+        moveTo(host, change)
+        host.session.silent.reload()
+        wait("Yap is asked for a Murmur") { !host.session.silent.gate.isPrivacyLocked && self.lease?.wants.contains(.murmur) == true }
+        return (host, try XCTUnwrap(lease).field)
+    }
+
+    /// Yap says how a Murmur stands, and what it says has come.
+    private func say(_ phase: YapMurmurSignal.Phase, for field: UInt32) {
+        let until = YapKeyboardTypingSession.now() + YapMurmurSignal.duration
+        YapSensorChannel(.murmur).post(YapMurmurSignal(field: field, phase: phase, until: until).rawValue)
+        pump(0.2)
+    }
+
+    private var whisper: URL { storeFolder.appendingPathComponent("yap.shared.murmurWords.v1.json") }
+
+    private func leave(_ words: String, for field: UInt32) {
+        XCTAssertTrue(YapMurmurHandoff(directory: storeFolder).leave(words, for: field) { true })
+    }
+
+    /// The lock is saved after the words were left, and nobody told the keyboard: they do not get to
+    /// the strip, and what was whispered before goes from it.
+    func testAWhisperThatArrivesAfterASavedLockIsNotStaged() throws {
+        let (host, field) = try showSensors(), silent = host.session.silent, studio = host.session.studio, yap = try quietStore()
+        leave("see you at eight", for: field)
+        say(.ready, for: field)
+        XCTAssertEqual(studio.proof.text, "see you at eight", "with the lock off it waits there")
+
+        leave("bring the keys", for: field)
+        XCTAssertTrue(yap.saveSettings(YapSettings(privacyLockEnabled: true)))
+        XCTAssertFalse(host.session.isPrivacyLocked, "the keyboard has not heard")
+        say(.ready, for: field)
+        XCTAssertEqual(studio.proof, YapProofStrip())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: whisper.path))
+        XCTAssertTrue(yap.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true))
+        silent.gateMayHaveChanged()
+        studio.restoreProof()
+        studio.insertProof()
+        XCTAssertEqual(self.field.text, "", "nor does any of it come back with the lock off")
+    }
+
+    /// The copy of the settings in the defaults, where the lock goes on as soon as `isDue` says so.
+    private final class LockingDefaults: UserDefaults {
+        var isDue: () -> Bool = { false }
+        var locked: Data?
+        override func object(forKey key: String) -> Any? {
+            key == "yap.shared.settings.v1" && isDue() ? locked : super.object(forKey: key)
+        }
+    }
+
+    /// The lock is off as the keyboard looks, and on once it has the words: they are read in between.
+    func testALockThatGoesOnWhileAWhisperIsReadKeepsItOffTheStrip() throws {
+        let defaults = try XCTUnwrap(LockingDefaults(suiteName: defaultsSuite))
+        defaults.locked = try JSONEncoder().encode(YapSettings(privacyLockEnabled: true))
+        store = YapSharedStore(customContainerURL: storeFolder, customDefaults: defaults)
+        let (host, field) = try showSensors(), studio = host.session.studio
+        leave("see you at eight", for: field)
+        say(.ready, for: field)
+        XCTAssertEqual(studio.proof.text, "see you at eight")
+
+        leave("bring the keys", for: field)
+        let path = whisper.path
+        var looksBefore = 0, looksAfter = 0
+        defaults.isDue = {
+            let isTaken = !FileManager.default.fileExists(atPath: path)
+            if isTaken { looksAfter += 1 } else { looksBefore += 1 }
+            return isTaken
+        }
+        say(.ready, for: field)
+        XCTAssertGreaterThan(looksBefore, 0, "it was off, and the words were read")
+        XCTAssertGreaterThan(looksAfter, 0)
+        XCTAssertFalse(host.session.isPrivacyLocked, "the keyboard has not heard")
+        XCTAssertEqual(studio.proof, YapProofStrip(), "neither these words nor the ones before")
+        defaults.isDue = { false }
+        host.session.silent.gateMayHaveChanged()
+        studio.restoreProof()
+        studio.insertProof()
+        XCTAssertEqual(self.field.text, "")
+    }
+
+    /// Whatever wrote it, and whether it goes in or waits: a lock that is only saved, or that nobody can
+    /// tell of, comes before it. That is asked as it goes in, so one that went on while a whisper was
+    /// read counts.
+    func testNoLanesEditGoesInUnderASavedLock() throws {
+        let (host, _) = try showSensors(), silent = host.session.silent, studio = host.session.studio, yap = try quietStore()
+        let file = storeFolder.appendingPathComponent("yap.shared.settings.v1.json")
+        let locks: [(String, () throws -> Void)] = [
+            ("on", { XCTAssertTrue(yap.saveSettings(YapSettings(privacyLockEnabled: true))) }),
+            ("damaged", { try Data("{".utf8).write(to: file) })
+        ]
+        func whisper() -> YapSilentEdit { YapSilentEdit(source: .murmur, with: "see you at eight", commit: .staged) }
+        for (lock, turnOn) in locks {
+            for source in [YapSilentFeature.murmur, .expand, .gist, .burst] {
+                let name = "\(lock), \(source)"
+                XCTAssertTrue(yap.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true), name)
+                moveTo(host) { $0.before = "cn u" }
+                silent.gateMayHaveChanged()
+                XCTAssertTrue(silent.apply(whisper()), name)
+                XCTAssertFalse(studio.proof.text.isEmpty, name)
+                let edit = source == .murmur ? whisper() : YapSilentEdit(source: source, replacing: "cn u", with: "can you")
+
+                try turnOn()
+                XCTAssertFalse(host.session.isPrivacyLocked, "\(name): the keyboard has not heard")
+                XCTAssertFalse(silent.apply(edit), name)
+                XCTAssertEqual(field.text, "cn u", name)
+                XCTAssertNil(silent.receipt, name)
+                XCTAssertEqual(studio.proof, YapProofStrip(), "\(name): nor does the whisper of before stay")
+                studio.insertProof()
+                XCTAssertEqual(field.text, "cn u", name)
+                XCTAssertTrue(silent.gate.allows(YapSilentFeature.burst), "\(name): the gesture that ends Burst still gets there")
+            }
+        }
+        // With it off they go in.
+        XCTAssertTrue(yap.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true))
+        moveTo(host) { $0.before = "cn u" }
+        XCTAssertTrue(silent.apply(YapSilentEdit(source: .expand, replacing: "cn u", with: "can you")))
+        XCTAssertEqual(field.text, "can you")
+    }
+
+    /// A tap on the back is a Space like the one on the deck: Burst has it in its sentence, and Send
+    /// finds that sentence before the cursor.
+    func testATapOnTheBackIsInBurstsSentence() throws {
+        for ending in ["", "station"] {
+            let (host, _) = try showSensors { $0.returnKeyType = .send }, silent = host.session.silent, deck = host.deck
+            try holdTwo(host)
+            XCTAssertEqual(silent.mode, .burst)
+            try tap(deck, typing: "thr")
+            wait("Yap is asked for taps on the back") { self.lease?.wants.contains(.backbeat) == true }
+            pump(0.1)
+            YapSensorChannel(.backbeat).post(YapKeyboardTypingSession.now().bitPattern)
+            wait("the space") { self.field.text == "thr " }
+            try tap(deck, typing: ending)
+            XCTAssertEqual(field.text, "thr " + ending)
+            tap(deck, try XCTUnwrap(deck.snapshot.key(.return)))
+            XCTAssertEqual(field.text, "The " + ending, "put right, and not sent yet")
+            XCTAssertEqual(silent.receipt?.source, .burst)
+            silent.forget()
+            host.controller.viewWillDisappear(false)
+        }
+    }
+
+    /// Burst keeps the keys and what says so, or neither. A Murmur waits until it is over.
+    func testAMurmurNeverHidesABurstThatGoesOn() throws {
+        let (host, field) = try showSensors(), silent = host.session.silent, studio = host.session.studio
+        try holdTwo(host)
+        XCTAssertEqual(silent.mode, .burst)
+        try tap(host.deck, typing: "thr station")
+        // Long enough after the last key for the iPhone to be at the ear, and before the lease is renewed.
+        pump(0.7)
+        leave("see you at eight", for: field)
+        say(.listening, for: field)
+        XCTAssertEqual(silent.mode, .burst, "it is still shown")
+        XCTAssertTrue(silent.capturesKeys)
+        XCTAssertFalse(silent.ignoresTouches, "and the keys are not dead")
+        XCTAssertNotEqual(lease?.wants.contains(.murmur), true, "Yap is not asked to listen")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: whisper.path))
+        say(.ready, for: field)
+        XCTAssertEqual(silent.mode, .burst)
+        XCTAssertEqual(studio.proof, YapProofStrip())
+
+        // It ends as it does without one, and leaves nothing behind.
+        try holdTwo(host)
+        XCTAssertNil(silent.mode)
+        XCTAssertFalse(silent.capturesKeys)
+        XCTAssertEqual(self.field.text, "The station")
+
+        // Then it is the Murmur's turn, and no Burst begins under it.
+        wait("Yap is asked again") { self.lease?.wants.contains(.murmur) == true }
+        pump(0.7)
+        say(.listening, for: field)
+        XCTAssertEqual(silent.mode, .murmur)
+        silent.latch(.burst)
+        XCTAssertEqual(silent.mode, .murmur)
+        silent.perform(.burst)
+        XCTAssertEqual(silent.mode, .murmur)
+        XCTAssertFalse(silent.capturesKeys, "it did not begin out of sight")
+        say(.none, for: field)
+        XCTAssertNil(silent.mode)
+        try holdTwo(host)
+        XCTAssertEqual(silent.mode, .burst)
+    }
+
     func testAFlickOnSpaceWritesOutAndIsASpaceWhenThereIsNothingTo() throws {
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true))
         let host = showKeyboard { $0.autoCorrection = false }
         let lane = Lane(), deck = host.deck
         lane.expansions["cn u"] = "can you"

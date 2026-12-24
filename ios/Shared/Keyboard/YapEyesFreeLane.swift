@@ -292,14 +292,21 @@ final class YapEyesFreeLane: YapSilentLane {
         let asked = place, round = reply.round, copy = clipboard.changeCount
         clipboard.read { [weak self] text in
             // iOS may have asked the user first, and that takes as long as it takes.
-            guard let self, self.place == asked, self.reply.round == round, self.host.panel == .replyPad,
-                  self.host.gate.allows(YapSilentFeature.replyPad) else { return }
+            guard let self, self.place == asked, self.reply.round == round, self.host.panel == .replyPad else { return }
+            // The lock went on meanwhile, and the keyboard may not have heard of it.
+            guard self.host.gate.allows(YapSilentFeature.replyPad) else { return self.closeReplyPad() }
             guard let text, YapClipboardSafety.skipReason(text: text) == nil else {
                 return self.reply.receivedNothing(isPrivate: text?.isEmpty == false)
             }
             self.reply.received(text, copy: copy)
             self.readWhatAmbientHeard(about: text, round: round)
         }
+    }
+
+    /// The pad may no longer be there. Nothing of what was copied stays, and the letters are back.
+    private func closeReplyPad() {
+        reply.reset()
+        host.show(nil)
     }
 
     private func readWhatAmbientHeard(about message: String, round: Int) {
@@ -336,8 +343,7 @@ final class YapEyesFreeLane: YapSilentLane {
             guard !Task.isCancelled, self.place == asked, self.reply.round == round else { return }
             guard result.rejection != .privacyLocked else {
                 // The keyboard may not have heard of it: what was copied goes now.
-                self.reply.reset()
-                return self.host.show(nil)
+                return self.closeReplyPad()
             }
             if !result.text.isEmpty { self.reply.wrote(result.text, for: cell) }
         }

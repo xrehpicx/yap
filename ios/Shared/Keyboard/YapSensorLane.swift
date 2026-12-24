@@ -55,6 +55,8 @@ final class YapSensorLane: YapSilentLane {
     var ignoresTouches: Bool {
         guard renewal != nil else { return false }
         if isAtEar { return true }
+        // Yap went without a word. The keys are the user's again, and so is Burst.
+        if atEarUntil != nil { lowered() }
         touchedAt = YapKeyboardTypingSession.now()
         backbeat.touched(at: touchedAt)
         if !wasTouched {
@@ -90,8 +92,6 @@ final class YapSensorLane: YapSilentLane {
 
     /// Asked for whenever what may be done has changed. There are no words to protect.
     func tokenGuard(for gate: YapSilentGate) -> (any YapSilentTokenGuard)? {
-        // What was whispered does not wait on the bar under the lock either.
-        if gate.isPrivacyLocked { host.session?.studio.dropProof { $0 != .murmur } }
         if renewal != nil { ask(under: gate) }
         return nil
     }
@@ -115,7 +115,8 @@ final class YapSensorLane: YapSilentLane {
     private func ask(under gate: YapSilentGate) {
         var wants = YapSensorLease.wants(allowedBy: gate)
         if !wasTouched { wants.remove(.backbeat) }
-        if YapKeyboardTypingSession.now() < murmurRefusedUntil { wants.remove(.murmur) }
+        // With Burst on, the user is typing. Yap does not listen then, and is asked again after it.
+        if YapKeyboardTypingSession.now() < murmurRefusedUntil || host.mode == .burst { wants.remove(.murmur) }
         guard !wants.isEmpty else {
             if !asked.isEmpty { stopAsking() }
             return
@@ -171,6 +172,8 @@ final class YapSensorLane: YapSilentLane {
 
     private func take(_ signal: YapMurmurSignal) {
         guard murmur != nil, signal.field == field else { return }
+        // Burst was begun since Yap was asked. It is asked no more, and what it has or left goes.
+        guard host.mode != .burst else { return ask(under: host.gate) }
         switch signal.phase {
         case .listening:
             let isNew = !isAtEar
@@ -196,8 +199,10 @@ final class YapSensorLane: YapSilentLane {
     private func fetch() {
         let gate = host.gate
         let isAllowed = YapSensorLease.wants(allowedBy: gate).contains(.murmur)
-        // Taken away also when they may not be read.
-        guard let words = handoff?.take(for: field, isPrivacyLocked: !isAllowed) else { return }
+        // Taken away also when they may not be read. What was whispered before goes with them, if that is
+        // for a lock that the keyboard had not heard of.
+        guard let words = handoff?.take(for: field, isPrivacyLocked: !isAllowed) else { return host.gateMayHaveChanged() }
+        // Reading them took a while: this asks for the lock once more.
         host.apply(YapSilentEdit(source: .murmur, with: words, commit: .staged))
     }
 }

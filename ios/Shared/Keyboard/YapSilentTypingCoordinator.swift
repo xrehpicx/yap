@@ -123,12 +123,13 @@ public final class YapSilentTypingCoordinator: ObservableObject {
 
     /// Whether a lane may change the text for `feature`, asked right before it does.
     ///
-    /// Burst hides nothing, so `followsPrivacyLock` leaves it out, and the gesture that ends it still
-    /// gets to its lane under the lock. What it writes goes by what is saved all the same: only a lock
-    /// that every copy says is off is off. `keyGate` cannot say, for there the lock is always on.
-    private func mayChange(for feature: YapSilentFeature) -> Bool {
-        let gate = gateForUse()
-        return gate.allows(feature) && (feature != .burst || !gate.isPrivacyLocked)
+    /// `followsPrivacyLock` leaves out what hides nothing, so that the gesture that ends Burst still
+    /// gets to its lane under the lock. What any of them writes goes by what is saved all the same: only
+    /// a lock that every copy says is off is off. `keyGate` cannot say, for there the lock is always on.
+    private func mayChange(for feature: YapSilentFeature) -> Bool { Self.mayWrite(feature, under: gateForUse()) }
+
+    private static func mayWrite(_ feature: YapSilentFeature, under gate: YapSilentGate) -> Bool {
+        gate.allows(feature) && !gate.isPrivacyLocked
     }
 
     private func lane(for action: YapGestureAction) -> (any YapSilentLane)? {
@@ -157,12 +158,13 @@ public final class YapSilentTypingCoordinator: ObservableObject {
     }
 
     private func gateDidChange(to gate: YapSilentGate, always: Bool = false) {
+        // What waits on the bar was handed over, and is no longer a lane's to forget. Whether or not
+        // anything is new, it is only there while it could be put there now.
+        session?.studio.dropProof { Self.mayWrite($0, under: gate) }
         guard always || gate != lastGate else { return }
         let hasClosed = YapSilentFeature.allCases.contains { lastGate.allows($0) && !gate.allows($0) }
         lastGate = gate
         if hasClosed || always { forget() }
-        // What waits on the bar was handed over, and is no longer a lane's to forget.
-        session?.studio.dropProof { gate.allows($0) }
         syncTokenGuard(gate)
         syncOffers(gate)
     }
@@ -263,10 +265,11 @@ public final class YapSilentTypingCoordinator: ObservableObject {
         return true
     }
 
-    /// Exactly what a tap on Space does.
+    /// Exactly what a tap on Space does: a lane that has the keys gets this one too.
     func typeSpace() {
-        guard isFieldOpen else { return }
-        session?.space(now: YapKeyboardTypingSession.now())
+        guard isFieldOpen, let session else { return }
+        let now = YapKeyboardTypingSession.now()
+        if !takes(.space, at: .zero, now: now) { session.space(now: now) }
     }
 
     func show(_ panel: Panel?) {
@@ -282,12 +285,14 @@ public final class YapSilentTypingCoordinator: ObservableObject {
         self.panel = panel
     }
 
+    /// One mode at a time: the one that is on has to end before another begins, or its lane would go on
+    /// with nothing to show for it. Whoever asks looks at `mode` for whether it was.
     func latch(_ mode: Mode?) {
         switch mode {
         case .burst? where !keyGate.allows(YapSilentFeature.burst), .murmur? where !keyGate.allows(YapSilentFeature.murmur): return
         default: break
         }
-        guard self.mode != mode else { return }
+        guard self.mode != mode, self.mode == nil || mode == nil else { return }
         self.mode = mode
         // Letters are tapped while a lane has them, and not swiped.
         session?.silentLanesDidChange()
