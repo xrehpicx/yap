@@ -92,6 +92,9 @@ final class MeshDesk: YapMeshChats, @unchecked Sendable {
         // What Lyla said from it goes with it.
         NotificationCenter.default.publisher(for: MeetingSearchIndex.didDelete).compactMap { $0.object as? String }.receive(on: DispatchQueue.main)
             .sink { [weak self] id in self?.lyla.forget { $0.session == id } }.store(in: &observations)
+        NotificationCenter.default.publisher(for: YapGlobalSearchIndex.didRemoveVisuals).compactMap { $0.object as? Set<String> }
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] gone in self?.lyla.forget { $0.kind == .visual && gone.contains($0.item) } }.store(in: &observations)
         if isNearbyOn { wake() }
     }
 

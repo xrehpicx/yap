@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 @testable import YapCore
 @testable import YapMesh
@@ -335,6 +336,73 @@ final class YapLylaTests: XCTestCase {
         XCTAssertEqual(rig.chat.turns.map(\.isMine), [true], "the question was kept, and no answer came in")
     }
 
+    /// Not only the last one that was asked: the one somebody is writing is the first of them.
+    @MainActor
+    func testTheLockCallsOffEveryQuestionThatWaits() async {
+        let rig = Rig(self, now: now)
+        rig.open(record())
+        await rig.settle()
+        let sources = record()
+        var begun = 0, calledOff = 0
+        rig.chat.means?.writers = [.init(room: .computer) { @MainActor _ in
+            begun += 1
+            // As long as nobody calls it off.
+            for _ in 0..<2_000 where !Task.isCancelled { try? await Task.sleep(nanoseconds: 5_000_000) }
+            if Task.isCancelled { calledOff += 1 }
+            return nil
+        }]
+        for _ in 0..<2 {
+            (begun, calledOff) = (0, 0)
+            for _ in 0..<3 { rig.chat.ask("What did Pooja say about the lens hood?") }
+            for _ in 0..<400 where begun == 0 { try? await Task.sleep(nanoseconds: 5_000_000) }
+            XCTAssertEqual(begun, 1, "one after the other")
+            rig.locked.isOn = true
+            rig.chat.setLocked(true)
+            for _ in 0..<200 where calledOff == 0 { try? await Task.sleep(nanoseconds: 5_000_000) }
+            XCTAssertEqual(calledOff, 1, "the one being written, with two more behind it")
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            XCTAssertEqual(begun, 1, "nobody began on the others")
+            XCTAssertEqual(rig.chat.turns, [])
+            XCTAssertFalse(rig.chat.isAnswering)
+            rig.locked.isOn = false
+            rig.chat.setLocked(false)
+            await rig.settle()
+        }
+        // And whoever asks after that is answered.
+        rig.open(sources)
+        rig.chat.ask("What did Pooja say about the lens hood?")
+        await rig.settle()
+        XCTAssertEqual(rig.chat.turns.last?.sources.isEmpty, false)
+    }
+
+    /// What it asks the app for, and what it tells the page, also after it has waited for something.
+    @MainActor
+    func testAnAnswerIsMadeOnTheMainThread() async {
+        let rig = Rig(self, now: now)
+        rig.open(record())
+        await rig.settle()
+        var places: [Bool] = []
+        let known = rig.chat.means!.known
+        rig.chat.means?.known = { places.append(Thread.isMainThread); return known() }
+        rig.chat.means?.isCommand = { _ in places.append(Thread.isMainThread); return false }
+        let changes = rig.chat.objectWillChange.sink { places.append(Thread.isMainThread) }
+        rig.chat.ask("What did Pooja say about the lens hood?")
+        for _ in 0..<200 where rig.written.isEmpty { try? await Task.sleep(nanoseconds: 5_000_000) }
+        await rig.settle()
+        XCTAssertGreaterThan(places.count, 4)
+        XCTAssertFalse(places.contains(false))
+        // A lock that is found out about in the middle of it empties the page from there as well.
+        rig.holds = true
+        rig.chat.ask("What did Pooja say about the lens hood?")
+        for _ in 0..<200 where rig.written.count < 2 { try? await Task.sleep(nanoseconds: 5_000_000) }
+        rig.locked.isOn = true
+        rig.holds = false
+        for _ in 0..<200 where !rig.chat.turns.isEmpty { try? await Task.sleep(nanoseconds: 5_000_000) }
+        XCTAssertEqual(rig.chat.turns, [])
+        XCTAssertFalse(places.contains(false))
+        changes.cancel()
+    }
+
     /// The settings say so before the app does.
     @MainActor
     func testALockNobodyToldItOfStopsItAsWell() async {
@@ -446,13 +514,35 @@ final class YapLylaTests: XCTestCase {
         rig.chat.setLocked(false)
         await rig.settle()
         for _ in 0..<100 where rig.chat.turns.last?.sources.isEmpty == false { try? await Task.sleep(nanoseconds: 10_000_000) }
-        XCTAssertEqual(rig.chat.turns[1].text, "What this was about isn’t in Yap any more.")
+        XCTAssertEqual(rig.chat.turns[1].text, "What this was about can’t be shown any more.")
         XCTAssertEqual(rig.chat.turns[1].sources, [])
         rig.chat.clear()
         XCTAssertEqual(rig.chat.turns, [])
         await rig.settle()
         XCTAssertFalse(FileManager.default.fileExists(atPath: rig.folder.appendingPathComponent("mesh.db").path))
         XCTAssertNil(try rig.secrets.secret("lyla"))
+    }
+
+    /// Deleted right before the lock came on, and not yet written down by then.
+    @MainActor
+    func testWhatIsDeletedAsTheLockComesOnIsNotForgotten() async {
+        let rig = Rig(self, now: now)
+        rig.open(record())
+        await rig.settle()
+        rig.chat.ask("What did Pooja say about the lens hood?")
+        await rig.settle()
+        let item = rig.chat.turns[1].sources[0].item
+        rig.chat.forget { $0.item == item }
+        rig.locked.isOn = true
+        rig.chat.setLocked(true)
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(rig.chat.turns, [])
+        rig.locked.isOn = false
+        rig.chat.setLocked(false)
+        await rig.settle()
+        for _ in 0..<200 where rig.chat.turns.last?.sources.isEmpty == false { try? await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertEqual(rig.chat.turns.count, 2)
+        XCTAssertEqual(rig.chat.turns.last?.sources, [])
     }
 
     /// The same page as any other chat, and the engine never hears of it.

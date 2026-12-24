@@ -2369,12 +2369,16 @@ final class PhoneSyncEngine: @unchecked Sendable {
             guard authenticate(request) != nil else {
                 return .error(401, "Unauthorized", headers: ["WWW-Authenticate": "Bearer"])
             }
+            // What Ambient heard is in it. An old pairing is no excuse: a Yap that can ask this can seal it.
+            guard request.openedFor != nil else { return Self.needsEncryption }
             return await computeChat(request)
         case PhoneSyncParityRoute.lyla:
             guard request.method == "POST" else { return .error(405, "Method not allowed", headers: ["Allow": "POST"]) }
-            guard let device = authenticate(request) else {
+            guard authenticate(request) != nil else {
                 return .error(401, "Unauthorized", headers: ["WWW-Authenticate": "Bearer"])
             }
+            // Whoever listens on the network could read a token in the clear, and command this Mac with it.
+            guard let device = request.openedFor else { return Self.needsEncryption }
             return await remoteLyla.respond(to: request, device: device)
         case PhoneSyncComputeRoute.streamChunk, PhoneSyncComputeRoute.streamFinish, PhoneSyncComputeRoute.streamCancel:
             guard request.method == "POST" else { return .error(405, "Method not allowed", headers: ["Allow": "POST"]) }

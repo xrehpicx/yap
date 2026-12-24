@@ -5235,13 +5235,63 @@ final class PhoneSyncTests: XCTestCase {
         XCTAssertTrue(rig.engine.computeJobs.isIdle)
     }
 
+    /// The same request, sealed as an iPhone does it, and the answer opened.
+    private func sealed(_ rig: Rig, _ path: String, token: String, json: Any) async throws -> PhoneSyncHTTPResponse {
+        typealias E2EE = PhoneSyncE2EE
+        let keys = E2EE.Keys(token: token)
+        let header = E2EE.Header(
+            direction: .toMac, keys: keys, instance: rig.engine.sealedWindow.instance, sequence: 1,
+            timestamp: E2EE.milliseconds(rig.clock.now))
+        var context = E2EE.Context(method: "POST", target: path)
+        let frame = E2EE.Frame(headers: ["content-type": "application/json"], body: try JSONSerialization.data(withJSONObject: json))
+        let envelope = try E2EE.seal(frame, header: header, context: context, keys: keys)
+        context.requestSalt = header.salt
+        let response = await rig.engine.respond(
+            to: PhoneSyncHTTPRequest(
+                method: "POST", path: path, headers: ["authorization": E2EE.Header.authorization(envelope.header)], body: envelope.body),
+            connection: connection)
+        XCTAssertEqual(response.status, 200)
+        let answer = try E2EE.open(E2EE.envelope(inAnswer: response.body), direction: .toPhone, context: context, keys: keys)
+        XCTAssertEqual(answer.header.kind, .message)
+        return PhoneSyncHTTPResponse(status: answer.frame.status, body: answer.frame.body)
+    }
+
+    /// Neither what Ambient heard nor a command for this Mac is taken in the clear, from whomever it is paired with
+    /// and however long ago.
+    func testLylaTakesNothingInTheClear() async throws {
+        let rig = makeRig(), token = try await pair(rig)
+        XCTAssertNil(rig.engine.devices.devices[0].e2eeVersion, "paired as it was done before there was a seal")
+        let bodies: [(String, [String: Any])] = [
+            (PhoneSyncComputeRoute.chat, ["messages": [["role": "user", "content": "T1 | van"]]]),
+            (PhoneSyncParityRoute.lyla, ["command": "open Safari"]),
+        ]
+        for (path, body) in bodies {
+            var asked = try request("POST", path, token: token, json: body)
+            asked.headers["content-type"] = "application/json"
+            let refused = await rig.engine.respond(to: asked, connection: connection)
+            XCTAssertEqual(refused.status, PhoneSyncEngine.needsEncryption.status, path)
+            XCTAssertEqual(refused.body, PhoneSyncEngine.needsEncryption.body, path)
+        }
+        XCTAssertEqual(rig.compute.with { $0.chatJobs.count }, 0)
+        // What a dictation needs is still given to such an iPhone.
+        let polished = try await polish(rig, token: token, ["text": "so the van is booked for friday"])
+        XCTAssertEqual(polished.status, 200)
+        let answer = try await sealed(rig, bodies[0].0, token: token, json: bodies[0].1)
+        XCTAssertEqual(answer.status, 200, String(decoding: answer.body, as: UTF8.self))
+        XCTAssertEqual(rig.compute.with { $0.chatJobs.count }, 1)
+        // Past the seal, and stopped by what is off on this Mac.
+        let command = try await sealed(rig, bodies[1].0, token: token, json: bodies[1].1)
+        XCTAssertEqual(command.status, 403)
+    }
+
     /// The same request a Linux server takes, for a paired iPhone alone, and no archive of this Mac's in it.
     func testLylasQuestionIsAnsweredForAPairedIPhoneAlone() async throws {
         let rig = makeRig(), token = try await pair(rig), path = PhoneSyncComputeRoute.chat
         XCTAssertEqual(path, "/v1/compute/chat")
         XCTAssertTrue(PhoneSyncComputeRoute.isWork(path) && PhoneSyncEngine.needsPairedDevice(path))
         func ask(_ body: Any, _ token: String?) async throws -> PhoneSyncHTTPResponse {
-            await rig.engine.respond(to: try request("POST", path, token: token, json: body), connection: connection)
+            if let token { return try await sealed(rig, path, token: token, json: body) }
+            return await rig.engine.respond(to: try request("POST", path, json: body), connection: connection)
         }
         let messages = [["role": "system", "content": "Answer."], ["role": "user", "content": "T1 | van"]]
         let answer = try await ask(["messages": messages, "maxTokens": 9_000, "temperature": 0], token)
@@ -5269,15 +5319,12 @@ final class PhoneSyncTests: XCTestCase {
     func testLylaIsShutToAnIPhoneUntilTheAppOpensHer() async throws {
         let rig = makeRig(), token = try await pair(rig), path = PhoneSyncParityRoute.lyla
         XCTAssertTrue(PhoneSyncEngine.needsPairedDevice(path))
-        var asked = try request("POST", path, token: token, json: ["command": "open Safari"])
-        asked.headers["content-type"] = "application/json"
-        let refused = await rig.engine.respond(to: asked, connection: connection)
-        XCTAssertEqual(refused.status, 403)
-        asked.headers["authorization"] = nil
-        let stranger = await rig.engine.respond(to: asked, connection: connection)
-        XCTAssertEqual(stranger.status, 401)
         let said = try object(await rig.engine.respond(to: try request("GET", PhoneSyncComputeRoute.capabilities, token: token), connection: connection))
         XCTAssertEqual((said["lylaRemote"] as? [String: Any])?["available"] as? Bool, false)
+        let refused = try await sealed(rig, path, token: token, json: ["command": "open Safari"])
+        XCTAssertEqual(refused.status, 403)
+        let stranger = await rig.engine.respond(to: try request("POST", path, json: ["command": "open Safari"]), connection: connection)
+        XCTAssertEqual(stranger.status, 401)
     }
 
     private func meetingTitle(_ rig: Rig, token: String?, _ body: [String: Any]) async throws -> PhoneSyncHTTPResponse {

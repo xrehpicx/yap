@@ -149,6 +149,8 @@ final class YapLylaService {
         guard !lock.isLocked else { return nil }
         guard let mac = preferred else { return .init("Pair a Mac and I can do that there. Settings › Mac Sync.") }
         let status = await parity.status(of: mac)
+        // Called off while the Mac was looked for, also when the lock is off again by now.
+        guard !Task.isCancelled, !lock.isLocked else { return nil }
         let state = await remote.send(command, to: mac, fleet: YapMacParityFleet(route: YapComputeRoute(macs: [mac]), statuses: [status]))
         return deed(state, on: mac)
     }
@@ -175,7 +177,13 @@ final class YapLylaService {
 
     // MARK: - Forgetting
 
-    func forget(item id: UUID) { chat.forget { $0.item == id.uuidString } }
+    func forget(item id: UUID) { forget(items: [id]) }
+
+    /// Notes and photos that were deleted, covered or locked.
+    func forget(items ids: Set<UUID>) {
+        let gone = Set(ids.map(\.uuidString))
+        chat.forget { gone.contains($0.item) }
+    }
 
     /// Something was deleted by hand. What she said from it goes with it.
     func forget(_ gone: YapSearchForgotten) {

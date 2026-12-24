@@ -335,9 +335,13 @@ public final class YapExchangeTimer: @unchecked Sendable {
 /// The HTTP side of Paired Mac Compute, over the same transport as Yap Sync.
 public struct YapMacComputeAPI: Sendable {
     private let transport: YapSyncTransport
+    /// For what is never sent in the clear, however old the pairing is: what was said, for Lyla.
+    private let sealed: YapSyncTransport
 
     public init(transport: YapSyncTransport) {
         self.transport = transport
+        // Anything else is a test's, which stands in for the Mac itself.
+        sealed = (transport as? YapPhoneSyncE2EETransport)?.requiringEncryption ?? transport
     }
 
     public static func capabilitiesRequest(token: String) -> YapHTTPRequest {
@@ -433,13 +437,14 @@ public struct YapMacComputeAPI: Sendable {
 
     private func send<Answer: Decodable>(
         _ request: YapHTTPRequest,
+        over other: YapSyncTransport? = nil,
         to endpoint: YapSyncEndpoint,
         timeout: TimeInterval,
         connectTimeout: TimeInterval,
         as type: Answer.Type
     ) async -> Result<Answer, YapComputeFailure> {
         do {
-            let response = try await transport.send(
+            let response = try await (other ?? transport).send(
                 request,
                 to: endpoint,
                 timeout: timeout,
@@ -509,12 +514,12 @@ public struct YapMacComputeAPI: Sendable {
     }
 
     /// `POST /v1/compute/chat`: Lyla's question with the lines found for it in, what the language model of a Mac
-    /// or a server writes out. Neither keeps any of it.
+    /// or a server writes out. Neither keeps any of it. Sealed, or not sent.
     public func chat(
         _ endpoint: YapSyncEndpoint, token: String, request: YapComputeChatRequest, timeout: TimeInterval, connectTimeout: TimeInterval
     ) async -> Result<YapComputeChatResponse, YapComputeFailure> {
         guard let http = try? Self.chatRequest(token: token, body: request) else { return .failure(.badResponse) }
-        return await send(http, to: endpoint, timeout: timeout, connectTimeout: connectTimeout, as: YapComputeChatResponse.self)
+        return await send(http, over: sealed, to: endpoint, timeout: timeout, connectTimeout: connectTimeout, as: YapComputeChatResponse.self)
     }
 
     /// Asks every address at once whether the Mac is there (`GET /v1/ping`) and returns the

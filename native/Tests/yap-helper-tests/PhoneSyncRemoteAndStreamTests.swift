@@ -1960,7 +1960,10 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
         }
         XCTAssertEqual(json["supportsAudioFormats"] as? [String], ["m4a", "wav", "pcm16k"])
         XCTAssertEqual(json["maxStreamDictationSeconds"] as? Int, 600)
-        XCTAssertEqual(json.count, 16)
+        // Lyla's: whether this Mac can write an answer, and whether she does something here.
+        XCTAssertNotNil(json["supportsChat"] as? Bool)
+        XCTAssertNotNil(json["lylaRemote"] as? [String: Any])
+        XCTAssertEqual(json.count, 18)
 
         // `/v1/sync` carries the same object.
         let synced = try object(await rig.engine.respond(

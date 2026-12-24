@@ -30,6 +30,9 @@ final class YapGlobalSearchIndex: @unchecked Sendable {
     static let didChange = Notification.Name("yap.globalSearch.didChange")
     /// Something may not be shown any more. Posted at once, on whatever thread it happened on.
     static let didWithhold = Notification.Name("yap.globalSearch.didWithhold")
+    /// Pictures were deleted, covered or locked. Posted with what they are called here, a `Set<String>` of
+    /// `itemID`s. Any thread.
+    static let didRemoveVisuals = Notification.Name("yap.globalSearch.didRemoveVisuals")
     /// The file was damaged and is empty now. Whoever fills it has to do so again.
     static let didStartOver = Notification.Name("yap.globalSearch.didStartOver")
 
@@ -694,7 +697,7 @@ final class YapGlobalSearchIndex: @unchecked Sendable {
     /// Pictures were deleted, covered or locked, by the names of their files. Gone when this returns.
     func removeVisualsSync(ids: [String]) {
         guard !ids.isEmpty else { return }
-        let uids = ids.flatMap { ["vis:p-\($0)", "vis:a-\($0)"] }
+        let items = Set(ids.flatMap { ["p-\($0)", "a-\($0)"] }), uids = items.map { "vis:\($0)" }
         state.withLock {
             shared.removals += 1
             for uid in uids { shared.withdrawn[uid] = Shared.leaving }
@@ -703,6 +706,7 @@ final class YapGlobalSearchIndex: @unchecked Sendable {
         delete(uids, of: [YapSearchItems.photos, YapSearchItems.attachments])
         announce(now: true)
         NotificationCenter.default.post(name: Self.didWithhold, object: self)
+        NotificationCenter.default.post(name: Self.didRemoveVisuals, object: items)
     }
 
     /// Cues and open loops that were forgotten for when they were, whether or not they name a session.

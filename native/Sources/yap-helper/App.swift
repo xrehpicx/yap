@@ -1049,8 +1049,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 return Array(Set(store.meetingSessions.lazy.flatMap(\.speakerNames)).union(store.yapper.model.snapshot.book.contacts.map(\.name)))
             },
             gather: { await YapGlobalSearchIndex.shared.sources(for: $0).map { ($0, [:]) } }, writers: writers,
-            act: { [weak self] text in await MainActor.run { self?.tellLylaWhereYapIs(); return actions.act(text) } },
-            confirm: { isYes in await MainActor.run { actions.confirm(isYes) } })
+            // On the main actor, where the lock comes on. It may have since somebody asked.
+            act: { [weak self, weak store] text in
+                guard let self, store?.mesh.isLockedNow == false else { return nil }
+                self.tellLylaWhereYapIs()
+                return actions.act(text)
+            },
+            confirm: { [weak store] isYes in
+                guard store?.mesh.isLockedNow == false else { return .init("Nothing was done.") }
+                return actions.confirm(isYes)
+            })
         means.isCommand = { actions.command($0) != nil }
         store.mesh.lyla.means = means
         let voice = store.chats.voice

@@ -177,6 +177,53 @@ final class MeshChatsTests: XCTestCase {
         }
     }
 
+    /// Sealed by the Ambient Vault, deleted, or a picture that was deleted, covered or locked: an answer is not a way
+    /// to go on reading it.
+    func testWhatWasSealedOrDeletedLeavesHerAnswers() async throws {
+        let mac = try await mac(), lyla = mac.desk.lyla, index = MeetingSearchIndex(databaseURL: folder().appendingPathComponent("search.sqlite"))
+        defer { index.close() }
+        let tag = UUID().uuidString
+        func line(_ name: String, _ kind: YapLylaSource.Kind = .ambient) -> YapLylaSource {
+            YapLylaSource(
+                kind: kind, session: kind == .visual ? nil : name + tag, item: (kind == .visual ? "p-" : "") + name + tag, speaker: "Maya",
+                text: "The van is booked for Friday.", at: Date())
+        }
+        let lines = [line("sealed"), line("alsoSealed"), line("deleted"), line("photo", .visual), line("kept")]
+        var next = 0
+        lyla.means = YapLylaMeans(known: { ["Maya"] }, gather: { _ in ([lines[next]], [:]) }, writers: [])
+        mac.chats.setShown(true)
+        await eventually("read") { lyla.hasLoaded }
+        for place in lines.indices {
+            next = place
+            lyla.ask("What did Maya say about the van?")
+            await eventually("answered") { !lyla.isAnswering && lyla.turns.count == 2 * place + 2 }
+        }
+        func left() -> [YapLylaSource] { lyla.turns.flatMap(\.sources) }
+        XCTAssertEqual(left(), lines)
+
+        var told: [String] = []
+        let watch = NotificationCenter.default.addObserver(forName: MeetingSearchIndex.didDelete, object: nil, queue: nil) { note in
+            if let id = note.object as? String, id.hasSuffix(tag) { told.append(id) }
+        }
+        defer { NotificationCenter.default.removeObserver(watch) }
+        // As the vault does it, and as deleting does.
+        index.remove(ids: ["sealed" + tag, "alsoSealed" + tag])
+        XCTAssertEqual(told.sorted(), ["alsoSealed" + tag, "sealed" + tag])
+        await eventually("both sealed ones") { left() == Array(lines[2...]) }
+        index.remove(id: "deleted" + tag)
+        XCTAssertEqual(told.count, 3, "said once")
+        await eventually("the deleted one") { left() == Array(lines[3...]) }
+        index.index.removeVisualsSync(ids: ["photo" + tag])
+        await eventually("the picture") { left() == [lines[4]] }
+        XCTAssertEqual(lyla.turns.filter { $0.text == "What this was about can’t be shown any more." }.count, 4)
+
+        // The vault seals while the page is shut. What she said is gone when it opens.
+        mac.gate.setVaultOn(true)
+        index.remove(ids: ["kept" + tag])
+        mac.gate.setVaultOn(false)
+        await eventually("the last one") { lyla.turns.count == 10 && left().isEmpty }
+    }
+
     func testWhatSheMayDoOnThisMacIsWhatWasApproved() throws {
         let hook = try LylaTrigger(phrase: "morning focus", action: .app, value: "Calendar").hook(id: "focus")
         var ran: [String] = []

@@ -128,6 +128,8 @@ public enum YapMacParityFailure: Error, Equatable, Sendable {
             self = failure
         } else if let mismatch = error as? YapMacVersionCheck.Mismatch {
             self = .updateRequired(mismatch.requirement.side)
+        } else if error as? YapPeerSyncError == YapPhoneSyncE2EETransport.noLongerSealed {
+            self = .updateMac
         } else {
             self.init(YapMacComputeAPI.failure(for: error))
         }
@@ -206,9 +208,12 @@ public struct YapMacParityFleet: Equatable, Sendable {
 
 /// One request to one Mac, over the transport Yap Sync uses. One with something of the user's in it
 /// goes only to a Mac that has said that it runs a Yap that can sync with this one
-/// (`YapMacVersionCheck`).
+/// (`YapMacVersionCheck`), and none of them ever goes in the clear, however old the pairing is.
 public struct YapMacParityAPI: Sendable {
+    /// For finding a Mac, which has no token in it and so nothing to be sealed with.
     private let transport: YapSyncTransport
+    /// For everything that says who this is.
+    private let sealed: YapSyncTransport
     private let connectTimeout: TimeInterval
     private let versions: YapMacVersionCheck
 
@@ -219,6 +224,8 @@ public struct YapMacParityAPI: Sendable {
         connectTimeout: TimeInterval = YapComputeTiming.connectTimeout
     ) {
         self.transport = transport
+        // Anything else is a test's, which stands in for the Mac itself.
+        sealed = (transport as? YapPhoneSyncE2EETransport)?.requiringEncryption ?? transport
         self.versions = versions
         self.connectTimeout = connectTimeout
     }
@@ -232,6 +239,8 @@ public struct YapMacParityAPI: Sendable {
         let request = YapMacComputeAPI.capabilitiesRequest(token: mac.token)
         let answer = await exchange(request, with: mac, preferring: nil, timeout: timeout, mayGo: nil)
         var status = YapMacParityStatus(macID: mac.id, macName: mac.macName, isReachable: false, checkedAt: now())
+        // It is there, and cannot do any of this sealed: a Yap from before that.
+        if case .failure(.updateMac) = answer { (status.isReachable, status.refusal) = (true, .updateMac) }
         guard case .success(let (response, endpoint)) = answer else { return status }
         status.isReachable = true
         status.endpoint = endpoint
@@ -256,7 +265,7 @@ public struct YapMacParityAPI: Sendable {
     ) async -> Result<YapSyncEndpoint, YapMacParityFailure> {
         guard !mac.token.isEmpty else { return .failure(.unauthorized) }
         let ping = YapHTTPRequest(method: "GET", path: "/v1/ping")
-        let transport = transport, versions = versions
+        let transport = transport, sealed = sealed, versions = versions
         let candidates = Self.candidates(of: mac, preferring: preferred)
         let probe = YapComputeTiming.probeTimeout
         do {
@@ -274,7 +283,7 @@ public struct YapMacParityAPI: Sendable {
                 let checked = await YapComputeOffloader.within(probe) { () -> Result<Void, Error> in
                     do {
                         try await versions.verify(
-                            endpoint, token: mac.token, over: transport, timeout: probe, connectTimeout: probe)
+                            endpoint, token: mac.token, over: sealed, timeout: probe, connectTimeout: probe)
                         return .success(())
                     } catch {
                         return .failure(error)
@@ -319,13 +328,13 @@ public struct YapMacParityAPI: Sendable {
         guard let request = Self.request(path, body: body, token: mac.token) else { return .failure(.invalidRequest) }
         if Task.isCancelled { return .failure(.cancelled) }
         guard versions.isVerified(endpoint, token: mac.token) else { return .failure(.offline) }
-        let transport = transport, versions = versions
+        let sealed = sealed, versions = versions
         let connectTimeout = YapProximity.connectTimeout(connectTimeout, to: endpoint, timeout: timeout)
         let answer = await YapComputeOffloader.within(timeout) { () -> Result<YapHTTPResponse, YapMacParityFailure> in
             if privacy().blocksOffload { return .failure(.privacyLocked) }
             do {
                 return .success(try await versions.deliver(
-                    request, to: endpoint, token: mac.token, over: transport,
+                    request, to: endpoint, token: mac.token, over: sealed,
                     timeout: timeout, connectTimeout: connectTimeout))
             } catch let mismatch as YapMacVersionCheck.Mismatch {
                 return .failure(YapMacParityFailure(sending: mismatch))
@@ -448,7 +457,7 @@ public struct YapMacParityAPI: Sendable {
     ) async -> Result<(YapHTTPResponse, YapSyncEndpoint), YapMacParityFailure> {
         guard !mac.token.isEmpty else { return .failure(.unauthorized) }
         let candidates = Self.candidates(of: mac, preferring: preferred)
-        let transport = transport, versions = versions
+        let sealed = sealed, versions = versions
         let connectTimeout = connectTimeout
         typealias Exchanged = Result<(YapHTTPResponse, YapSyncEndpoint), YapMacParityFailure>
         let answer = await YapComputeOffloader.within(timeout) { () -> Exchanged in
@@ -458,11 +467,11 @@ public struct YapMacParityAPI: Sendable {
                     isUnreachable: { !($0 is CancellationError) && YapMacParityFailure(sending: $0) == .offline }
                 ) { endpoint, left, connect in
                     guard let mayGo else {
-                        return try await transport.send(
+                        return try await sealed.send(
                             versions.identified(request), to: endpoint, timeout: left, connectTimeout: connect)
                     }
                     return try await versions.send(
-                        request, to: endpoint, token: mac.token, over: transport, timeout: left,
+                        request, to: endpoint, token: mac.token, over: sealed, timeout: left,
                         connectTimeout: connect, mayGo: mayGo)
                 })
             } catch YapProximity.WalkFailure.outOfTime {

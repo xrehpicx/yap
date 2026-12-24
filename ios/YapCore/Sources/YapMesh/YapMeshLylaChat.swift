@@ -12,7 +12,7 @@ public enum YapLyla {
 
 // MARK: - What she works with
 
-/// What the app gives her. Nothing of it is asked while something is locked.
+/// What the app gives her. Nothing of it is asked while something is locked, and all of it but a writer on the main actor.
 public struct YapLylaMeans {
     /// Somebody who can write an answer from the lines.
     public struct Writer {
@@ -34,23 +34,24 @@ public struct YapLylaMeans {
     }
 
     /// Whoever is known by name: speakers, voices, contacts.
-    public var known: () -> [String]
+    public var known: @MainActor () -> [String]
     /// Everything that may be looked through for a question, and how close some of it is in other words. Nil when
     /// something is locked.
-    public var gather: (YapLylaQuestion) async -> (sources: [YapLylaSource], meaning: [String: Double])?
+    public var gather: @MainActor (YapLylaQuestion) async -> (sources: [YapLylaSource], meaning: [String: Double])?
     /// The best first. The next one is asked when one could not.
     public var writers: [Writer]
     /// A phrase somebody has given something to do, whatever it sounds like.
-    public var isCommand: (String) -> Bool = { _ in false }
+    public var isCommand: @MainActor (String) -> Bool = { _ in false }
     /// Has a Mac do something. Nil when it is no command after all.
-    public var act: (String) async -> Deed?
+    public var act: @MainActor (String) async -> Deed?
     /// The yes or the no to what it asked.
-    public var confirm: (Bool) async -> Deed
+    public var confirm: @MainActor (Bool) async -> Deed
 
     public init(
-        known: @escaping () -> [String], gather: @escaping (YapLylaQuestion) async -> (sources: [YapLylaSource], meaning: [String: Double])?,
-        writers: [Writer], act: @escaping (String) async -> Deed? = { _ in nil },
-        confirm: @escaping (Bool) async -> Deed = { _ in Deed("There is nothing to confirm.") }
+        known: @escaping @MainActor () -> [String],
+        gather: @escaping @MainActor (YapLylaQuestion) async -> (sources: [YapLylaSource], meaning: [String: Double])?,
+        writers: [Writer], act: @escaping @MainActor (String) async -> Deed? = { _ in nil },
+        confirm: @escaping @MainActor (Bool) async -> Deed = { _ in Deed("There is nothing to confirm.") }
     ) {
         (self.known, self.gather, self.writers, self.act, self.confirm) = (known, gather, writers, act, confirm)
     }
@@ -90,9 +91,13 @@ public enum YapLylaCommand {
 
 // MARK: - The chat
 
-/// The chat with Lyla. On the main thread. Under Privacy Lock there is nothing here, from the same turn on in
-/// which it goes on: an answer that is on its way is given up, and is not shown when it comes.
-public final class YapLylaChat: ObservableObject, @unchecked Sendable {
+/// The chat with Lyla. On the main actor, also between two waits: what looks through the lines and what writes the
+/// answer leaves it by itself. Under Privacy Lock there is nothing here, from the same turn on in which it goes on:
+/// every answer that is on its way or waits for its turn is given up, and is not shown when it comes.
+///
+/// `@preconcurrency`: the chats around it are held to the main thread by who calls them, and not by the compiler.
+@preconcurrency @MainActor
+public final class YapLylaChat: ObservableObject {
     @Published public private(set) var turns: [YapLylaTurn] = []
     @Published public private(set) var isAnswering = false
     @Published public private(set) var hasLoaded = false
@@ -108,7 +113,10 @@ public final class YapLylaChat: ObservableObject, @unchecked Sendable {
     private let now: () -> Date
     /// Another one with every lock, and whenever the chat is cleared.
     private var turn = 0
+    /// The last one that was asked. The next waits for it.
     private var work: Task<Void, Never>?
+    /// Whatever works on something or waits for its turn. All of it is called off by the lock.
+    private var live: [UUID: Task<Void, Never>] = [:]
     private var pending = 0
     private var isSeen = false
     private var isWanted = false
@@ -151,10 +159,23 @@ public final class YapLylaChat: ObservableObject, @unchecked Sendable {
 
     private func letGo() {
         turn += 1
-        work?.cancel()
+        live.values.forEach { $0.cancel() }
+        live = [:]
         (work, pending, last, speechless) = (nil, 0, nil, [])
         if !turns.isEmpty { turns = [] }
         (draft, isAnswering, hasLoaded, isLoading, problem, unread, isUnreadable) = ("", false, false, false, nil, 0, false)
+    }
+
+    /// Nothing that only keeps what was said goes through here: a question is saved although the lock came on.
+    @discardableResult
+    private func start(_ body: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
+        let id = UUID()
+        let task = Task { @MainActor [weak self] in
+            await body()
+            self?.live[id] = nil
+        }
+        live[id] = task
+        return task
     }
 
     /// Asked after every wait. The lock may be on in the settings before anybody told this.
@@ -171,7 +192,7 @@ public final class YapLylaChat: ObservableObject, @unchecked Sendable {
         guard !isLoading else { return }
         isLoading = true
         let turn = turn
-        Task { @MainActor [weak self, store] in
+        start { [weak self, store] in
             let read: Result<(turns: [YapLylaTurn], draft: String), Error>
             do { read = .success(try await store.read()) } catch { read = .failure(error) }
             guard let self, self.isCurrent(turn) else { return }
@@ -226,7 +247,7 @@ public final class YapLylaChat: ObservableObject, @unchecked Sendable {
     private func wait(for id: Data) {
         speechless.insert(id)
         let turn = turn
-        Task { @MainActor [weak self] in
+        start { [weak self] in
             try? await Task.sleep(for: Self.patienceForWords)
             guard let self, self.isCurrent(turn), self.speechless.remove(id) != nil else { return }
             self.say("I couldn’t make out any words in that.")
@@ -261,11 +282,11 @@ public final class YapLylaChat: ObservableObject, @unchecked Sendable {
     private typealias Reply = (text: String, sources: [YapLylaSource], by: String?, asks: Bool)
 
     /// One after the other, in the order they were asked.
-    private func run(for question: Data? = nil, _ body: @escaping () async -> Reply?) {
+    private func run(for question: Data? = nil, _ body: @escaping @MainActor () async -> Reply?) {
         let turn = turn, before = work
         pending += 1
         isAnswering = true
-        work = Task { @MainActor [weak self] in
+        work = start { [weak self] in
             await before?.value
             guard self?.isCurrent(turn) == true else { return }
             let reply = await body()
@@ -289,16 +310,19 @@ public final class YapLylaChat: ObservableObject, @unchecked Sendable {
         guard question.isAnswerable, let there = await means.gather(question), isCurrent(turn) else {
             return (YapLylaAnswer.nothing(question), [], nil, false)
         }
-        let most = means.writers.map(\.room.lines).max() ?? YapLylaPrompt.Room.device.lines
-        let found = await Task.detached(priority: .userInitiated) {
-            YapLylaSearch.find(question, in: there.sources, meaning: there.meaning, limit: most)
-        }.value
+        // Through everything there is, so never here.
+        func best(_ limit: Int) async -> [YapLylaSource] {
+            await Task.detached(priority: .userInitiated) {
+                YapLylaSearch.find(question, in: there.sources, meaning: there.meaning, limit: limit)
+            }.value
+        }
+        let found = await best(means.writers.map(\.room.lines).max() ?? YapLylaPrompt.Room.device.lines)
         guard isCurrent(turn) else { return nil }
         guard !found.isEmpty else { return (YapLylaAnswer.nothing(question), [], nil, false) }
         for writer in means.writers {
             // The best of them for a small one, and not the oldest.
-            let some = found.count <= writer.room.lines ? found
-                : YapLylaSearch.find(question, in: there.sources, meaning: there.meaning, limit: writer.room.lines)
+            let some = found.count <= writer.room.lines ? found : await best(writer.room.lines)
+            guard isCurrent(turn) else { return nil }
             let prompt = YapLylaPrompt(question, some, room: writer.room, now: now())
             let written = await writer.write(prompt)
             guard isCurrent(turn) else { return nil }
@@ -375,22 +399,29 @@ public final class YapLylaChat: ObservableObject, @unchecked Sendable {
         attempt { try await $0.erase() }
     }
 
-    /// Something was deleted in Yap. What she said from it goes too: an answer is not a way to keep it.
+    /// Something was deleted in Yap, or locked or covered. What she said from it goes too: an answer is not a way to
+    /// keep it.
     public func forget(where isGone: @escaping (YapLylaSource) -> Bool) {
         guard !gate.isLocked else { return owed.append(isGone) }
         guard store.isThere else { return }
         let turn = turn
         Task { @MainActor [weak self, store] in
-            // It may never have been opened since Yap was.
-            var all = self?.hasLoaded == true ? self?.turns ?? [] : (try? await store.read())?.turns ?? []
             var changed: [YapLylaTurn] = []
-            for place in all.indices where all[place].sources.contains(where: isGone) {
-                all[place].text = "What this was about isn’t in Yap any more."
-                all[place].sources = []
-                changed.append(all[place])
+            do {
+                // It may never have been opened since Yap was.
+                var all = self?.hasLoaded == true ? self?.turns ?? [] : try await store.read().turns
+                for place in all.indices where all[place].sources.contains(where: isGone) {
+                    all[place].text = "What this was about can’t be shown any more."
+                    all[place].sources = []
+                    changed.append(all[place])
+                }
+                guard !changed.isEmpty else { return }
+                try await store.save(changed)
+            } catch {
+                // The lock came on in the middle of it: done when it is off, and again if it is by now.
+                if let self, self.turn != turn || self.gate.isLocked { self.forget(where: isGone) }
+                return
             }
-            guard !changed.isEmpty else { return }
-            try? await store.save(changed)
             guard let self, self.isCurrent(turn) else { return }
             for one in changed { if let place = self.turns.firstIndex(where: { $0.id == one.id }) { self.turns[place] = one } }
         }
