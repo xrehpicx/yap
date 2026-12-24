@@ -24,6 +24,7 @@ public enum YapSettingsScreen: String, CaseIterable, Sendable {
     case models
     case shortcuts
     case privacy
+    case privacyLock = "privacy-lock"
     case yapperID = "yapper-id"
 
     // The pages without one.
@@ -308,10 +309,13 @@ public extension YapSettingsCatalog {
             "mac.pairing": .init(.macSync),
             "mac.unpair": .init(.macSync, section: "Paired Computers & Sync"),
             "mac.compute": .init(.compute),
+            "mac.compute.server": .init(.compute, "compute_add_server", section: "Linux Servers"),
             "mac.compute.streaming": .init(.compute, "compute_thin_client_streaming", section: "Streaming Offload"),
             "mac.compute.eagerLoad": .init(.compute, "compute_skip_eager_load", section: "Streaming Offload"),
 
             "privacy.lock": .init(.privacy, "settings_privacy_lock"),
+            "privacy.lock.allowMacs": .init(.privacyLock, "privacy_lock_allow_macs", section: "Allow While Locked"),
+            "privacy.lock.allowServers": .init(.privacyLock, "privacy_lock_allow_servers", section: "Allow While Locked"),
             "privacy.ghost": .init(.privacy, "settings_ghost_mode", section: "Ghost Mode"),
             "privacy.diagnostics": .init(.privacy, "privacy_sync_diagnostics", section: "Diagnostics"),
             "privacy.shareLog": .init(.privacy, "privacy_share_diagnostics", section: "Diagnostics"),

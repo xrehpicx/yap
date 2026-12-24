@@ -191,7 +191,7 @@ final class YapSettingsSearchTests: XCTestCase {
         let files: [YapSettingsScreen: String] = [
             .hub: "SettingsTabView", .keyboard: "KeyboardSettingsView", .keyboardHaptics: "KeyboardHapticsCustomizerView", .dictation: "DictationSettingsView",
             .ambient: "AmbientSettingsView", .alerts: "SettingsDetailViews", .vibes: "VibesSettingsView",
-            .compute: "ComputeSettingsView", .privacy: "PrivacySettingsView",
+            .compute: "ComputeSettingsView", .privacy: "PrivacySettingsView", .privacyLock: "YapPrivacyLockDetailView",
             .silentTyping: "YapSilentTypingSettingsView", .keyboardStudio: "YapKeyboardStudioView", .studioKeycaps: "YapStudioCraftView", .studioCanvas: "YapStudioCraftView",
             .studioErgonomics: "YapStudioDeckView", .studioCommandBar: "YapStudioDeckView", .studioVoice: "YapStudioVoiceView"
         ]

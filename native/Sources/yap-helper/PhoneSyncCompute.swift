@@ -984,7 +984,7 @@ enum PhoneSyncComputePipeline {
     static func meetingTitle(
         _ job: PhoneSyncMeetingTitleJob, keepServerWarm: Bool
     ) async throws -> PhoneSyncMeetingTitleOutput {
-        guard MeetingTitleGenerator.isAvailable, SpeechRewriter.isModelCachedOnDisk else {
+        guard SpeechRewriter.isEngineAvailable, SpeechRewriter.isModelCachedOnDisk else {
             throw PhoneSyncComputeFailure.unavailable
         }
         guard let excerpt = MeetingTitleGenerator.buildContextExcerpt(transcript: job.transcript) else {

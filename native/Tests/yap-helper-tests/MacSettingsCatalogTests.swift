@@ -74,7 +74,7 @@ final class MacSettingsCatalogTests: XCTestCase {
         }
     }
 
-    /// Where each of the 88 rows is. A row that moves has to be moved here too.
+    /// Where each of the rows is. A row that moves has to be moved here too.
     func testEveryRowIsOnItsPage() {
         let expected: [(MacSettingsSection, AppStore.SettingsCategory, [String])] = [
             (.hotkey, .shortcuts, ["hotkey-key"]),
@@ -108,6 +108,7 @@ final class MacSettingsCatalogTests: XCTestCase {
             (.tts, .voice, ["models-tts", "models-music", "models-personal-voice"]),
             (.lyla, .voice, ["lyla"]),
             (.iphone, .devices, ["general-iphone", "general-iphone-paste", "general-iphone-compute"]),
+            (.computeServers, .devices, ["compute-servers"]),
             (.nearby, .devices, ["meetings-nearby"]),
             (.ai, .agents, ["ai-skills"]),
             (.agentContext, .agents, ["ambient-agents"]),
@@ -123,9 +124,10 @@ final class MacSettingsCatalogTests: XCTestCase {
             (.resources, .models, ["resources-timeline"]),
             (.updates, .general, ["general-updates"]),
             (.history, .general, ["general-history", "general-ghost"]),
+            (.privacyLock, .general, ["privacy-lock"]),
             (.app, .general, ["general-app"]),
         ]
-        XCTAssertEqual(MacSettingsCatalog.entries.count, 89)
+        XCTAssertEqual(MacSettingsCatalog.entries.count, 91)
         XCTAssertEqual(expected.flatMap(\.2), MacSettingsCatalog.entries.map(\.id))
         XCTAssertEqual(expected.map(\.0), MacSettingsSection.allCases)
         for (section, page, ids) in expected {
@@ -250,7 +252,7 @@ final class MacSettingsCatalogTests: XCTestCase {
 
     func testSearchFindsWhatPeopleLookFor() {
         let expected = [
-            "vault": "ambient-vault", "touch id": "ambient-vault", "privacy lock": "ambient-privacy",
+            "vault": "ambient-vault", "touch id": "ambient-vault", "privacy lock": "privacy-lock", "privacy mute": "ambient-privacy", "linux server": "compute-servers",
             "encrypt": "ambient-vault", "secure enclave": "ambient-vault",
             "voice id": "meetings-nearby", "nearby": "meetings-nearby",
             "hardware deck": "ambient-deck", "hardware set": "ambient-set", "alabaster": "ambient-deck",

@@ -406,6 +406,9 @@ struct Config: Codable, Equatable {
     /// iPhone Sync: let a paired iPhone send its audio or text to this Mac's speech models and
     /// local LLM, and get the transcript back. Only matters while `phoneSyncEnabled` is on.
     var phoneSyncComputeEnabled = true
+    /// Privacy Lock: let a paired Linux server be asked while it is on. Off until somebody turns it
+    /// on, and off whenever this file cannot be read.
+    var computeServersWhileLocked = false
     /// Opt-in Always-On Ambient recording (VAD-gated episodes, AirPods HFP protected, local-only).
     var ambientEnabled = false
     // Independent opt-ins. Disabling the assistant revokes send & computer-control permissions.
@@ -548,6 +551,7 @@ struct Config: Codable, Equatable {
         phoneSyncEnabled = decode(Bool.self, forKey: .phoneSyncEnabled, default: false)
         phoneSyncAutoPasteEnabled = decode(Bool.self, forKey: .phoneSyncAutoPasteEnabled, default: true)
         phoneSyncComputeEnabled = decode(Bool.self, forKey: .phoneSyncComputeEnabled, default: true)
+        computeServersWhileLocked = decode(Bool.self, forKey: .computeServersWhileLocked, default: false)
         voiceCommandsEnabled = decode(Bool.self, forKey: .voiceCommandsEnabled, default: voiceCommandsEnabled)
         voiceCommands = decode([VoiceCommandRule].self, forKey: .voiceCommands, default: voiceCommands)
         meetingCaptureAuto = decode(Bool.self, forKey: .meetingCaptureAuto, default: meetingCaptureAuto)

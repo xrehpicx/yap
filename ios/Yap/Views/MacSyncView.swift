@@ -864,6 +864,10 @@ struct MacDiscoverySections: View {
             defer { isChecking = false }
             do {
                 let ping = try await sync.probe(endpoint)
+                guard ping.kind == .mac else {
+                    connectError = "That is a Linux server. Add it under Compute & Streaming."
+                    return
+                }
                 onFound(MacPairingTarget(
                     endpoint: endpoint,
                     macName: ping.macName,

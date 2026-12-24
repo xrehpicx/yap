@@ -361,7 +361,9 @@ struct DictateContentView: View {
     private var caption: String {
         if isAppDictation { return "Listening" }
         // The audio is with a paired Mac, which transcribes and cleans it up.
-        if sync.isOffloadingDictation { return "Processing on your Mac" }
+        if sync.isOffloadingDictation {
+            return sync.shownComputeRoute.macs.first?.kind == .linuxServer ? "Processing on your server" : "Processing on your Mac"
+        }
         // The words are in; the formatting models and the polish are at work.
         if model.isPolishingDictation { return "Polishing" }
         return engineCaption
@@ -371,7 +373,7 @@ struct DictateContentView: View {
     /// for it, "Auto · Mac Studio"; otherwise the engine on this iPhone, which is Parakeet
     /// only once its model is here.
     private var engineCaption: String {
-        if sync.computeRoute.usesMac {
+        if sync.shownComputeRoute.usesMac {
             let badge = sync.computeBadge
             if badge != YapProcessedBy.thisDevice { return badge }
         }

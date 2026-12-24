@@ -786,7 +786,7 @@ public enum YapRemoteMacSessionSelector {
     public static func isPassing(_ failure: YapComputeFailure) -> Bool {
         switch failure {
         case .unreachable, .timeout, .busy: return true
-        case .disabled, .unavailable, .unauthorized, .unsupported, .badResponse, .server, .tooLong: return false
+        case .disabled, .unavailable, .unauthorized, .unsupported, .badResponse, .server, .tooLong, .privacyLocked: return false
         }
     }
 

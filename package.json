@@ -32,6 +32,8 @@
     "NOTICE",
     "CHANGELOG.md",
     "bin",
+    "lib",
+    "docker",
     "scripts",
     "native/Package.swift",
     "native/Package.resolved",
@@ -48,13 +50,16 @@
     "build:app": "node scripts/build-native.mjs",
     "build:dmg": "node scripts/build-dmg.mjs",
     "install:app": "node scripts/build-native.mjs --install",
-    "test": "cd native && swift test"
+    "test": "cd native && swift test",
+    "test:server": "node --test lib/server/test/*.test.mjs"
   },
   "os": [
-    "darwin"
+    "darwin",
+    "linux"
   ],
   "cpu": [
-    "arm64"
+    "arm64",
+    "x64"
   ],
   "engines": {
     "node": ">=20.11"

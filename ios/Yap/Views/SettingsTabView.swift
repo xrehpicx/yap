@@ -132,6 +132,8 @@ struct SettingsTabView: View {
             ShortcutsWidgetsGuideView()
         case .privacy:
             PrivacySettingsView()
+        case .privacyLock:
+            YapPrivacyLockDetailView()
         case .sounds:
             SoundPackSettingsView()
         case .camera:

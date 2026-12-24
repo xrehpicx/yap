@@ -585,7 +585,8 @@ final class YapWidgetsCaptureSuiteTests: XCTestCase {
         let launchpad = YapWidgetSnapshotBuilder.launchpad(store: store, now: now)
         XCTAssertTrue(launchpad.isPrivacyLocked)
         XCTAssertEqual(launchpad.computerLabel, "Paired computer")
-        XCTAssertEqual(launchpad.computeLine, "Paired computer · Auto")
+        // The lock sends nothing out until that is allowed, so this is where a dictation runs.
+        XCTAssertEqual(launchpad.computeLine, "Paired computer · On-Device")
         // Still a launchpad: what is running is not what the lock hides.
         XCTAssertEqual(launchpad.activeMode, .meeting)
         XCTAssertTrue(launchpad.canMarkMoment)

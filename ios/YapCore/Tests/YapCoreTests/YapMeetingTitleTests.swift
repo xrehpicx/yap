@@ -511,5 +511,29 @@ final class YapMeetingTitleTests: XCTestCase {
         })
         XCTAssertNil(report.title)
         XCTAssertEqual(failing.titled.map(\.host), ["10.0.0.1"])
+
+        // Switched on while the Mac was thinking: what it says then is not used, and nobody else is asked.
+        lock.looks = 0
+        let late = await ask(transport, [mac("10.0.0.1"), mac("10.0.0.2")], maySend: {
+            lock.looks += 1
+            return lock.looks <= 2
+        })
+        XCTAssertNil(late.title)
+        XCTAssertEqual(late.attempts.map(\.failure), [.privacyLocked])
+        XCTAssertEqual(transport.titled.map(\.host), ["10.0.0.1"])
+    }
+
+    /// What the app adds to that: no route under the lock, and the lock looked at both as it is on
+    /// screen and as it is saved, each time.
+    func testTheAppAsksNobodyForATitleUnderTheLock() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let bridge = try String(contentsOf: root.appendingPathComponent("Yap/Services/YapDictationBridge.swift"), encoding: .utf8)
+        XCTAssertTrue(bridge.contains("guard mayAskForTitles, route.usesMac else { return nil }"))
+        XCTAssertTrue(bridge.contains("await self?.mayAskForTitles ?? false"))
+        XCTAssertTrue(bridge.contains(
+            "!settings.privacyLockEnabled && !store.loadPrivacyLockEnabled() && !store.isPrivacyLockOnOrUnknown"))
+        let manager = try String(contentsOf: root.appendingPathComponent("Yap/Services/YapSyncManager.swift"), encoding: .utf8)
+        XCTAssertTrue(manager.contains("filter { gate.allows($0, for: work) && $0.does(work) }"))
     }
 }

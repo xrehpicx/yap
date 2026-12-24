@@ -21,7 +21,7 @@ enum MacSettingsSection: String, CaseIterable, Identifiable, Sendable {
     // Read Aloud & LYLA
     case tts, lyla
     // iPhone & Nearby
-    case iphone, nearby
+    case iphone, computeServers, nearby
     // Agents
     case ai, agentContext
     // Appearance & Sound
@@ -29,7 +29,7 @@ enum MacSettingsSection: String, CaseIterable, Identifiable, Sendable {
     // Models
     case storage, model, localllm, imggen, resources
     // General
-    case updates, history, app
+    case updates, history, privacyLock, app
 
     var id: String { rawValue }
 
@@ -41,11 +41,11 @@ enum MacSettingsSection: String, CaseIterable, Identifiable, Sendable {
         case .meetings, .recordedApps, .meetingSpeakers, .meetingNotes, .vibesMood, .meetingStorage, .meetingSurfaces, .meetingAdvanced: return .meetings
         case .ambient, .subtitles, .trace, .ambientPrivacy, .ambientNotices, .ambientPower: return .ambient
         case .tts, .lyla: return .voice
-        case .iphone, .nearby: return .devices
+        case .iphone, .computeServers, .nearby: return .devices
         case .ai, .agentContext: return .agents
         case .hardwareDeck, .sounds, .homeHeader, .vibesLayout, .feedback: return .appearance
         case .storage, .model, .localllm, .imggen, .resources: return .models
-        case .updates, .history, .app: return .general
+        case .updates, .history, .privacyLock, .app: return .general
         }
     }
 
@@ -207,6 +207,7 @@ enum MacSettingsCatalog {
         Entry("general-iphone", .iphone, "iPhone Sync", "iphone ios phone sync pair pairing code pin tailscale wifi bonjour devices unpair dictations vocabulary snippets sync history revert undo"),
         Entry("general-iphone-paste", .iphone, "Allow iPhone Action Button auto-paste", "iphone action button auto-paste autopaste paste"),
         Entry("general-iphone-compute", .iphone, "Allow iPhone compute offload", "mac compute offload iphone remote ios phone transcription transcribe polish speech models local llm mac studio macbook"),
+        Entry("compute-servers", .computeServers, "Linux compute servers", "linux server gpu nvidia docker self-hosted ollama vllm llama yap server compute offload pair pairing code titles briefs"),
         Entry("meetings-nearby", .nearby, "Nearby Yappers & Voice ID sync", "meetings nearby yappers collab collaborative multi-mic multi mic voice id voiceprint sync trusted mac pairing code local network bonjour other macs auto-sync speakers shared rooms"),
         // Agents
         Entry("ai-skills", .ai, "Coding agents & Yap Skill", "ai skill agents claude code codex cursor antigravity opencode gemini copilot windsurf cline roo goose kiro droid symlink global install custom advanced hooks"),
@@ -229,6 +230,7 @@ enum MacSettingsCatalog {
         Entry("general-updates", .updates, "Software updates", "check for update install updates automatically release notes automatic version changelog change log what’s new whats new"),
         Entry("general-history", .history, "Keep a history", "history dictations saved privacy recordings"),
         Entry("general-ghost", .history, "Ghost Mode", "ghost bluetooth nearby announce do not record me stop recording people around privacy"),
+        Entry("privacy-lock", .privacyLock, "Privacy Lock", "privacy lock locked mute vault what is blocked allow linux servers while locked strict"),
         Entry("general-app", .app, "App, login & files", "start login config json log data folder walkthrough onboarding"),
     ]
 

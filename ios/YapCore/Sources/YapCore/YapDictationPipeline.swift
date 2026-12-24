@@ -243,6 +243,23 @@ public enum YapDictationPipeline {
         runThroughPersonalization(rawText, options: options, stages: stages)
     }
 
+    /// What to run on a dictation that a Linux server read. It has no vocabulary, no learned
+    /// corrections and no formatter, so all of that is still to be done here.
+    ///
+    /// Its polish takes the place of Stage 5, and is held to what the model on this iPhone is held
+    /// to: one that does not pass is dropped, and the dictation goes on from what was heard.
+    public static func continuing(
+        rawText: String, polishedText: String?, options: YapDictationOptions
+    ) -> (text: String, options: YapDictationOptions) {
+        guard options.runsRewrite, let polishedText, formatter.wholeSnippet(rawText, snippets: options.snippets) == nil,
+              let request = YapDictationRewriter.makeRequest(rawText, style: options.style),
+              case .accepted(let text) = YapDictationRewriter.resolve(request: request, response: polishedText)
+        else { return (rawText, options) }
+        var options = options
+        options.smartRewriteEnabled = false
+        return (text, options)
+    }
+
     // MARK: - Stages 1 to 4
 
     private static func runThroughPersonalization(

@@ -9,11 +9,20 @@ struct ComputeSettingsView: View {
     @EnvironmentObject private var sync: YapSyncManager
 
     @State private var isPairingAnother = false
+    @State private var isAddingServer = false
     @State private var showsTestResults = false
     @State private var editMode: EditMode = .inactive
 
     private var macs: [YapPairedMac] {
         sync.pairedMacs
+    }
+
+    private var servers: [YapPairedMac] {
+        sync.computeServers
+    }
+
+    private var nodes: [YapPairedMac] {
+        macs + servers
     }
 
     private var mode: YapComputeMode {
@@ -25,6 +34,7 @@ struct ComputeSettingsView: View {
             modeSection
             streamingSection
             macsSection
+            serversSection
             fallbackSection
         }
         .yapSettingsPage()
@@ -53,6 +63,14 @@ struct ComputeSettingsView: View {
             PairMacSheet()
                 .environmentObject(sync)
         }
+        .sheet(isPresented: $isAddingServer) {
+            AddLinuxServerSheet()
+                .environmentObject(sync)
+        }
+        .sheet(item: $model.serverPairing) { link in
+            AddLinuxServerSheet(link: link)
+                .environmentObject(sync)
+        }
     }
 
     // MARK: - Where Yap Processes Voice
@@ -62,7 +80,9 @@ struct ComputeSettingsView: View {
             ComputeChoiceRow(
                 title: "Automatic",
                 badge: "Recommended",
-                detail: "Uses your highest-priority reachable paired Mac (Wi\u{2011}Fi or Tailscale), and falls back to this iPhone seamlessly.",
+                detail: servers.isEmpty
+                    ? "Uses your highest-priority reachable paired Mac (Wi\u{2011}Fi or Tailscale), and falls back to this iPhone seamlessly."
+                    : "Uses your paired Macs, then your Linux servers, and falls back to this iPhone seamlessly.",
                 isSelected: mode == .automatic
             ) {
                 sync.setComputeMode(.automatic)
@@ -70,18 +90,18 @@ struct ComputeSettingsView: View {
             .accessibilityIdentifier("compute_mode_automatic")
 
             ComputeChoiceRow(
-                title: "Specific Paired Mac",
-                detail: macs.isEmpty ? "Pair a Mac to choose it." : "Always prefer one Mac.",
+                title: servers.isEmpty ? "Specific Paired Mac" : "Specific Mac or Server",
+                detail: nodes.isEmpty ? "Pair a Mac to choose it." : "Always prefer one.",
                 isSelected: mode.kind == .specificMac
             ) {
-                guard mode.kind != .specificMac, let first = macs.first else { return }
+                guard mode.kind != .specificMac, let first = nodes.first else { return }
                 sync.setComputeMode(.specificMac(first.id))
             }
-            .disabled(macs.isEmpty)
+            .disabled(nodes.isEmpty)
             .accessibilityIdentifier("compute_mode_specific")
 
             if case .specificMac(let chosen) = mode {
-                ForEach(macs) { mac in
+                ForEach(nodes) { mac in
                     Button {
                         sync.setComputeMode(.specificMac(mac.id))
                     } label: {
@@ -129,21 +149,20 @@ struct ComputeSettingsView: View {
         }
     }
 
-    /// Where audio goes in the mode that is selected, and what Privacy Lock has to do with
-    /// it: nothing. It hides what is on screen; it does not keep audio on this iPhone.
+    /// Where audio goes in the mode that is selected, and what Privacy Lock has to do with it.
     private var modeFooter: String {
         switch mode {
         case .thisDeviceOnly:
             return "Nothing you dictate is sent to a Mac. Audio never leaves this iPhone."
         case .automatic, .specificMac:
-            guard !macs.isEmpty else {
+            guard !nodes.isEmpty else {
                 return "With no Mac paired, everything runs on this iPhone."
             }
             var lines: [String] = []
             if mode.kind == .specificMac, !sync.computePreference.fallbackToDeviceIfUnavailable {
                 lines.append("Without the fallback, a dictation made while that Mac is out of reach is not transcribed.")
             }
-            lines.append("What you dictate is sent as audio straight to your own paired Mac over your private network, and is never sent to third-party servers.")
+            lines.append("What you dictate is sent as audio straight to your own \(macs.isEmpty ? "server" : servers.isEmpty ? "paired Mac" : "Mac or server") over your private network, and is never sent to third-party servers.")
             lines.append(YapPrivacyLock.computeNote)
             return lines.joined(separator: "\n\n")
         }
@@ -267,6 +286,33 @@ struct ComputeSettingsView: View {
             } else if macs.count == 1 {
                 Text("Pair a second Mac, such as a Mac Studio at your desk and a MacBook on the go, and Yap uses whichever answers.")
             }
+        }
+    }
+
+    // MARK: - Linux Servers
+
+    private var serversSection: some View {
+        Section {
+            ForEach(servers) { server in
+                NavigationLink {
+                    ComputeServerDetailView(serverID: server.id)
+                } label: {
+                    ComputeServerRow(
+                        server: server, probe: sync.computeProbes[server.id], isAllowed: sync.shownComputeGate.allows(server))
+                }
+                .accessibilityIdentifier("compute_server_\(server.macName)")
+            }
+
+            Button {
+                isAddingServer = true
+            } label: {
+                Label("Add Linux Server", systemImage: "plus")
+            }
+            .yapSettingRow("compute_add_server")
+        } header: {
+            Text("Linux Servers")
+        } footer: {
+            Text("Your own Linux machine, running yap server, can transcribe and title meetings too. It keeps nothing, and your history, notes, and photos are never sent to it.")
         }
     }
 

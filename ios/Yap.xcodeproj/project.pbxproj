@@ -70,6 +70,8 @@
 		B8B0A2000000000000000006 /* ModelStorageSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8B0A1000000000000000006 /* ModelStorageSettingsView.swift */; };
 		B8B0A2000000000000000007 /* ShortcutsWidgetsGuideView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8B0A1000000000000000007 /* ShortcutsWidgetsGuideView.swift */; };
 		B8B0A2000000000000000008 /* PrivacySettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8B0A1000000000000000008 /* PrivacySettingsView.swift */; };
+		5EC0A2000000000000000001 /* ComputeServerViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5EC0A1000000000000000001 /* ComputeServerViews.swift */; };
+		5EC0A2000000000000000002 /* YapPrivacyLockDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5EC0A1000000000000000002 /* YapPrivacyLockDetailView.swift */; };
 		6057A2000000000000000002 /* YapGhostViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6057A1000000000000000002 /* YapGhostViews.swift */; };
 		B8B0A2000000000000000009 /* RemoteMacSessionBanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8B0A1000000000000000009 /* RemoteMacSessionBanner.swift */; };
 		5CF0940CEF7A149E7C6E3985 /* YapTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7983520F16C604C1A98BFB93 /* YapTheme.swift */; };
@@ -639,6 +641,8 @@
 		B8B0A1000000000000000007 /* ShortcutsWidgetsGuideView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ShortcutsWidgetsGuideView.swift"; path = "Yap/Views/ShortcutsWidgetsGuideView.swift"; sourceTree = "<group>"; };
 		4B7AB6A82C405647D9EC9869 /* YapChangelogView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapChangelogView.swift"; path = "Yap/Views/YapChangelogView.swift"; sourceTree = "<group>"; };
 		B8B0A1000000000000000008 /* PrivacySettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "PrivacySettingsView.swift"; path = "Yap/Views/PrivacySettingsView.swift"; sourceTree = "<group>"; };
+		5EC0A1000000000000000001 /* ComputeServerViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ComputeServerViews.swift"; path = "Yap/Views/ComputeServerViews.swift"; sourceTree = "<group>"; };
+		5EC0A1000000000000000002 /* YapPrivacyLockDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapPrivacyLockDetailView.swift"; path = "Yap/Views/YapPrivacyLockDetailView.swift"; sourceTree = "<group>"; };
 		6057A1000000000000000002 /* YapGhostViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapGhostViews.swift"; path = "Yap/Views/YapGhostViews.swift"; sourceTree = "<group>"; };
 		B8B0A1000000000000000009 /* RemoteMacSessionBanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "RemoteMacSessionBanner.swift"; path = "Yap/Views/RemoteMacSessionBanner.swift"; sourceTree = "<group>"; };
 		7983520F16C604C1A98BFB93 /* YapTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapTheme.swift"; path = "Shared/YapTheme.swift"; sourceTree = "<group>"; };
@@ -1099,6 +1103,8 @@
 				B8B0A1000000000000000007 /* ShortcutsWidgetsGuideView.swift */,
 				4B7AB6A82C405647D9EC9869 /* YapChangelogView.swift */,
 				B8B0A1000000000000000008 /* PrivacySettingsView.swift */,
+				5EC0A1000000000000000001 /* ComputeServerViews.swift */,
+				5EC0A1000000000000000002 /* YapPrivacyLockDetailView.swift */,
 				6057A1000000000000000002 /* YapGhostViews.swift */,
 				B8B0A1000000000000000009 /* RemoteMacSessionBanner.swift */,
 				7004E8EAC00E785DB07FA246 /* YapSyncManager.swift */,
@@ -1843,6 +1849,8 @@
 				B8B0A2000000000000000006 /* ModelStorageSettingsView.swift in Sources */,
 				B8B0A2000000000000000007 /* ShortcutsWidgetsGuideView.swift in Sources */,
 				B8B0A2000000000000000008 /* PrivacySettingsView.swift in Sources */,
+				5EC0A2000000000000000001 /* ComputeServerViews.swift in Sources */,
+				5EC0A2000000000000000002 /* YapPrivacyLockDetailView.swift in Sources */,
 				6057A2000000000000000002 /* YapGhostViews.swift in Sources */,
 				B8B0A2000000000000000009 /* RemoteMacSessionBanner.swift in Sources */,
 				316BB36EE886677C30C2B7C0 /* YapSyncManager.swift in Sources */,

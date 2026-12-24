@@ -114,6 +114,8 @@ Usage: yap <command>
                            canary-1b-v2: --lang <code>, --translate-to <code> (en <-> 25 European languages)
   speak [text]             Read text aloud locally (stdin when no text; --tts-engine, --emotion, --speaker,
                            --lang, --output <file.wav>, --no-play, --json; --engines lists them)
+  server <subcommand>      Let this Linux machine transcribe and polish for your paired devices
+                           (init | start | pair | status | revoke; yap server help)
   ambient search <terms>   Search saved Ambient speech (yap ambient search --help)
   meeting <subcommand>     Record, list, show, rename, recover, or diarize long meetings
                            (start | stop | status | list | show <id> | transcribe <file> | rename | recover | panel)
@@ -1117,6 +1119,10 @@ function doctor() {
 
 const [command, ...args] = process.argv.slice(2)
 
+if (process.platform === 'linux' && command && !['server', 'help', '--help', '-h', '--version', '-v'].includes(command)) {
+  die('dictation needs a Mac. On Linux, Yap is a compute server for your devices: `yap server help`.')
+}
+
 switch (command) {
   case 'start':
     await start()
@@ -1207,6 +1213,16 @@ switch (command) {
   case 'sync':
     forward(command, args)
     break
+  case 'server': {
+    const { serverCommand, UsageError } = await import('../lib/server/cli.js')
+    try {
+      await serverCommand(args)
+    } catch (error) {
+      if (error instanceof UsageError) die(error.message)
+      throw error
+    }
+    break
+  }
   case 'lyla': {
     requireHelper()
     const result = spawnSync(helper, ['lyla', ...args], { stdio: 'inherit' })

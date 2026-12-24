@@ -12,9 +12,9 @@ import Foundation
 /// Privacy Lock as it is right now, and whether the user has said the Mac may be sent
 /// things all the same.
 ///
-/// This is stricter than Paired Mac Compute for a dictation, which Privacy Lock leaves
-/// alone (`YapPrivacyLock.computeNote`): what goes out here is what was saved, not what is
-/// being said.
+/// This is stricter than Paired Mac Compute for a dictation, which the user may allow while
+/// Privacy Lock is on (`YapComputeLockGate`): what goes out here is what was saved, not what
+/// is being said.
 public struct YapMacParityPrivacy: Equatable, Sendable {
     public var isLocked: Bool
     public var allowsOffloadWhileLocked: Bool
@@ -117,6 +117,7 @@ public enum YapMacParityFailure: Error, Equatable, Sendable {
         case .unsupported: self = .updateMac
         // Only a dictation stream ends for this.
         case .badResponse, .tooLong: self = .badResponse
+        case .privacyLocked: self = .privacyLocked
         case .server(let status):
             self = [400, 413, 415, 422].contains(status) ? .invalidRequest : .server(status)
         }
@@ -172,7 +173,8 @@ public struct YapMacParityFleet: Equatable, Sendable {
     public var statuses: [UUID: YapMacParityStatus]
 
     public init(route: YapComputeRoute, statuses: [YapMacParityStatus]) {
-        macs = route.macs
+        // A server that only computes has none of this.
+        macs = route.macs.filter { $0.kind == .mac }
         self.statuses = Dictionary(statuses.map { ($0.macID, $0) }, uniquingKeysWith: { a, b in
             a.checkedAt >= b.checkedAt ? a : b
         })

@@ -558,17 +558,27 @@ public extension YapThinClientStream.Outcome {
 
 public extension YapThinClientStream.Transport {
     /// The stream's three requests against `mac`, over `api`. `finishTimeout` is for a `finish`
-    /// that does not say how long it may take.
+    /// that does not say how long it may take. `maySend` is asked before every piece and after
+    /// every answer: Privacy Lock coming on ends the stream there, and this iPhone reads the rest.
     static func remoteMac(
         _ mac: YapPairedMac,
         api: YapRemoteMacAPI,
-        finishTimeout: TimeInterval = YapComputeTiming.computeBudget
+        finishTimeout: TimeInterval = YapComputeTiming.computeBudget,
+        maySend: @escaping @Sendable () -> Bool = { true }
     ) -> YapThinClientStream.Transport {
-        YapThinClientStream.Transport(
-            sendChunk: { try await api.sendStreamChunk($0, to: mac) },
-            finish: {
-                try await api.finishStream(
-                    $0, on: mac, timeout: $0.budgetMs.map { TimeInterval($0) / 1000 } ?? finishTimeout)
+        @Sendable func whileAllowed<Answer>(_ ask: () async throws -> Answer) async throws -> Answer {
+            guard maySend() else { throw YapComputeFailure.privacyLocked }
+            let answer = try await ask()
+            guard maySend() else { throw YapComputeFailure.privacyLocked }
+            return answer
+        }
+        return YapThinClientStream.Transport(
+            sendChunk: { chunk in try await whileAllowed { try await api.sendStreamChunk(chunk, to: mac) } },
+            finish: { request in
+                try await whileAllowed {
+                    try await api.finishStream(
+                        request, on: mac, timeout: request.budgetMs.map { TimeInterval($0) / 1000 } ?? finishTimeout)
+                }
             },
             cancel: { await api.cancelStream(sessionId: $0, on: mac) }
         )

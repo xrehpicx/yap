@@ -51,6 +51,7 @@ public extension YapPeerSyncClient {
     ///   - allowsLegacy: a Mac from before this may be paired with the way it knows, with the PIN
     ///     and the token in the clear. Only ever at an address that was typed in, never at a
     ///     Mac that was found nearby: anyone close by can say that they are an old Mac.
+    ///   - serverKey: the lasting key the other end has to hold, when a QR code said which.
     ///   - confirm: shown the match code, says whether the Mac shows the same one. Nothing the
     ///     Mac sent is used before that. Without anyone to ask, the answer is no.
     func pair(
@@ -60,12 +61,16 @@ public extension YapPeerSyncClient {
         deviceId: String,
         tokens: YapSyncTokenStoring = YapInMemoryTokenStore(),
         allowsLegacy: Bool = true,
+        serverKey: Data? = nil,
         confirm: @escaping @Sendable (_ matchCode: String) async -> Bool = { _ in false }
     ) async throws -> YapSyncPairResponse {
         let phone = YapPhoneSyncPairV2.Phone(lasting: YapSyncIdentity.key(in: tokens))
         let challenged = try await transport.send(
             YapHTTPRequest(
-                method: "POST", path: YapPhoneSyncPairV2.challengePath, body: try JSONEncoder().encode(phone.request)),
+                method: "POST", path: YapPhoneSyncPairV2.challengePath,
+                // A server that only computes pairs with nobody who would take it for a Mac.
+                headers: ["X-Yap-Accepts": YapComputeNodeKind.linuxServer.rawValue],
+                body: try JSONEncoder().encode(phone.request)),
             to: endpoint, timeout: timeout)
         if challenged.status == 404 || challenged.status == 405 {
             guard allowsLegacy, !endpoint.isNearby else { throw Self.needsNewerMac }
@@ -84,6 +89,7 @@ public extension YapPeerSyncClient {
         } catch {
             throw YapPeerSyncError.badResponse
         }
+        guard serverKey == nil || serverKey == mac.macE2EEPubKey else { throw YapPeerSyncError.unauthenticatedRefusal }
         guard let sealing = transport as? YapSealingTransport else { throw YapPeerSyncError.badResponse }
 
         let finish = YapHTTPRequest(

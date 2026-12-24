@@ -482,6 +482,10 @@ public enum YapSettingsCatalog {
                .privacyAndStorage, .primary, \.settings.privacyLockEnabled, resetsWithSection: false) {
             $0.settings.privacyLockEnabled ? "Lock On" : "Lock Off"
         },
+        toggle("privacy.lock.allowMacs", "Allow Your Macs While Locked", ["privacy lock", "compute", "offload", "details"],
+               .privacyAndStorage, .primary, \.settings.lockAllowsPairedMacs),
+        toggle("privacy.lock.allowServers", "Allow Linux Servers While Locked", ["privacy lock", "compute", "remote", "gpu", "details"],
+               .privacyAndStorage, .primary, \.settings.lockAllowsComputeServers),
         toggle("privacy.diagnostics", "Sync Diagnostic Logs to Mac", ["debug", "telemetry"],
                .privacyAndStorage, .primary, \.settings.syncDiagnosticLogsToMac)
     ]
@@ -547,6 +551,8 @@ public enum YapSettingsCatalog {
         .init(id: "mac.compute", title: "Compute & Streaming", keywords: ["mac", "offload", "remote", "fallback"], page: .mac),
         .init(id: "mac.compute.streaming", title: "Thin-Client Streaming Offload", keywords: ["compute", "live"], page: .mac),
         .init(id: "mac.compute.eagerLoad", title: "Skip Eager iPhone Model Load", keywords: ["compute", "memory"], page: .mac),
+        .init(id: "mac.compute.server", title: "Add Linux Server",
+              keywords: ["compute", "gpu", "docker", "self-hosted", "yap server", "nvidia", "whisper", "ollama"], page: .mac),
         .init(id: "storage.models", title: "On-Device Models & Storage",
               keywords: ["download", "parakeet", "tier", "disk space"], page: .privacyAndStorage),
         .init(id: "privacy.ghost", title: "Ghost Mode",

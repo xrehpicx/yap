@@ -78,6 +78,8 @@ enum YapSettingsRoute: String, Hashable, CaseIterable {
     case models
     case shortcuts
     case privacy
+    /// What Privacy Lock does, and what it lets through. Reached through `privacy`.
+    case privacyLock = "privacy-lock"
     case sounds
     /// The camera's themes.
     case camera
@@ -89,6 +91,7 @@ enum YapSettingsRoute: String, Hashable, CaseIterable {
         switch self {
         case .keyboardSandbox, .keyboardThemes: return [.keyboard, self]
         case .silentTyping: return [.keyboard, self]
+        case .privacyLock: return [.privacy, self]
         default: return [self]
         }
     }
@@ -158,6 +161,8 @@ final class YapAppModel: ObservableObject {
     @Published private(set) var sampleMacMeetings: [YapVibesMeeting] = []
     /// What is pushed in the Settings tab, the page on screen last.
     @Published var settingsPath: [YapSettingsRoute] = []
+    /// A QR code of `yap server pair` was opened: Compute & Streaming shows what it says.
+    @Published var serverPairing: YapServerPairingLink?
     @Published var history: [YapDictationItem] = []
     @Published var turns: [YapTranscriptTurn] = []
     @Published var meetings: [YapMeetingSession] = []
@@ -699,6 +704,12 @@ final class YapAppModel: ObservableObject {
         }
         sync.isAutoSyncEnabled = { [weak self] in
             self?.settings.autoSyncEnabled ?? true
+        }
+        sync.computeGateInMemory = { [weak self] in
+            guard let settings = self?.settings else { return .closed }
+            return YapComputeLockGate(
+                isLocked: settings.privacyLockEnabled, allowsPairedMacs: settings.lockAllowsPairedMacs,
+                allowsComputeServers: settings.lockAllowsComputeServers)
         }
         sync.extraHost = { [weak self] in
             guard let self else { return "" }
@@ -1321,6 +1332,7 @@ final class YapAppModel: ObservableObject {
     // place in Yap (`YapWidgetLink.destination(for:)`). And `yap://notes`, the wall of notes.
     // `yap://id/…`, the same card as `https://yap.raj.how/id#…`, and a `.yapper` file are somebody's
     // Yapper ID (`openYapperID`).
+    // `yap://pair-server?…` is the QR code of `yap server pair`: it fills in Add Linux Server.
     // From Spotlight: `yap://meeting/<uuid>?t=<seconds>`, and `yap://moment/<uuid>`.
 
     func handleIncomingURL(_ url: URL) {
@@ -1390,6 +1402,12 @@ final class YapAppModel: ObservableObject {
             // `yap://settings/compute`, `yap://settings/mac-sync`, `yap://settings/shortcuts`…
             let name = url.pathComponents.first(where: { $0 != "/" }) ?? ""
             openSettings(YapSettingsRoute(linkName: name))
+        case YapServerPairingLink.host:
+            // Anybody can make such a link. Nothing is contacted before Pair is tapped, and nothing
+            // is paired before both ends are said to show the same number.
+            guard let link = YapServerPairingLink(url) else { break }
+            openSettings(.compute)
+            serverPairing = link
         case "camera":
             YapVisualCaptureService.shared.openCamera(from: .link)
         case YapLipReadLink.host:
@@ -1891,7 +1909,7 @@ final class YapAppModel: ObservableObject {
         // The Mac ran the whole pipeline: nothing is left for this iPhone's models to do,
         // unless the dictation is to be translated, which only happens here.
         let translation = YapOfflineTranslationService.shared
-        if let remote, !translation.dictation.isEnabled {
+        if let remote, !remote.needsLocalFormatting, !translation.dictation.isEnabled {
             deliverRemoteDictation(
                 remote,
                 usedEngine: usedEngine,
@@ -1916,13 +1934,19 @@ final class YapAppModel: ObservableObject {
             options.smartRewriteEnabled = false
             yapLog(.app, "polish.skipped", ["why": "mac_miss", "waited_ms": Int(macMiss * 1000)])
         }
+        // A Linux server heard it, and that is all: the user's own words are only known here.
+        var spoken = rawText
+        if let remote, remote.needsLocalFormatting {
+            (spoken, options) = YapDictationPipeline.continuing(
+                rawText: remote.rawText, polishedText: remote.polishApplied ? remote.formattedText : nil, options: options)
+        }
         let id = UUID()
-        let task = Task { @MainActor [weak self] in
+        let task = Task { @MainActor [weak self, spoken, options] in
             var result: YapDictationResult
-            if let remote {
+            if let remote, !remote.needsLocalFormatting {
                 result = Self.result(of: remote)
             } else {
-                result = await YapNeuralPipeline.finish(rawText, options: options, source: context.source.rawValue)
+                result = await YapNeuralPipeline.finish(spoken, options: options, source: context.source.rawValue)
             }
             // Here, in the app, before the text goes anywhere: the keyboard is handed words
             // that are ready to type. As they were said when there is no pack for them.
@@ -4073,17 +4097,22 @@ final class YapAppModel: ObservableObject {
     }
 
     private func macTitle(for excerpt: String, meeting id: UUID) async -> String? {
-        let route = sync.computeRoute
-        guard !settings.privacyLockEnabled, route.usesMac else { return nil }
+        let route = sync.route(for: .meetingTitle)
+        guard mayAskForTitles, route.usesMac else { return nil }
         let compute = sync.compute
         let request = Task { [weak self] in
             await compute.meetingTitle(transcript: excerpt, route: route) { [weak self] in
-                await self?.settings.privacyLockEnabled == false
+                await self?.mayAskForTitles ?? false
             }
         }
         macTitleRequests[id] = request
         defer { macTitleRequests[id] = nil }
         return await request.value
+    }
+
+    /// Privacy Lock is off here and in what is saved, which another process may have changed.
+    private var mayAskForTitles: Bool {
+        !settings.privacyLockEnabled && !store.loadPrivacyLockEnabled() && !store.isPrivacyLockOnOrUnknown
     }
 
     /// Saves a meeting's notes. The meeting being recorded keeps them as it goes.

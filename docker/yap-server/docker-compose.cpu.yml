@@ -1,0 +1,13 @@
+# A machine without a graphics card: smaller models, and one job at a time.
+services:
+  yap:
+    environment:
+      YAP_ASR_MODEL: whisper ${WHISPER_MODEL:-base}
+      YAP_LLM_MODEL: ${LLM_MODEL:-gemma4:e2b}
+      YAP_SERVER_MAX_JOBS: "1"
+  speech:
+    environment:
+      MODEL: ${WHISPER_MODEL:-base}
+  fetch-speech:
+    environment:
+      MODEL: ${WHISPER_MODEL:-base}

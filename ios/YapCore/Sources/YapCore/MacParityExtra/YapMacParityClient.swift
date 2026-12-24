@@ -143,6 +143,7 @@ public enum YapMacParityExtraFailure: Error, Equatable, Sendable {
         case .unsupported: self = .unsupported
         // Only a dictation stream ends for this.
         case .badResponse, .tooLong: self = .badResponse
+        case .privacyLocked: self = .privacyLocked
         case .server(let status): self = .server(status)
         }
     }
