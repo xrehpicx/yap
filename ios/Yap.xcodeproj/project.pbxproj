@@ -2347,7 +2347,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = Yap/Yap.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 24;
+				CURRENT_PROJECT_VERSION = 25;
 				DEVELOPMENT_TEAM = R9QFK9NM3Y;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Yap/Info.plist;
@@ -2356,7 +2356,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.1.87;
+				MARKETING_VERSION = 0.1.88;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.yap-dictate.ios";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -2372,7 +2372,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = Yap/Yap.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 24;
+				CURRENT_PROJECT_VERSION = 25;
 				DEVELOPMENT_TEAM = R9QFK9NM3Y;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Yap/Info.plist;
@@ -2381,7 +2381,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.1.87;
+				MARKETING_VERSION = 0.1.88;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.yap-dictate.ios";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -2396,7 +2396,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = YapKeyboard/YapKeyboard.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 24;
+				CURRENT_PROJECT_VERSION = 25;
 				DEVELOPMENT_TEAM = R9QFK9NM3Y;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = YapKeyboard/Info.plist;
@@ -2406,7 +2406,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.1.87;
+				MARKETING_VERSION = 0.1.88;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.yap-dictate.ios.keyboard";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -2422,7 +2422,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = YapKeyboard/YapKeyboard.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 24;
+				CURRENT_PROJECT_VERSION = 25;
 				DEVELOPMENT_TEAM = R9QFK9NM3Y;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = YapKeyboard/Info.plist;
@@ -2432,7 +2432,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.1.87;
+				MARKETING_VERSION = 0.1.88;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.yap-dictate.ios.keyboard";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -2446,7 +2446,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 24;
+				CURRENT_PROJECT_VERSION = 25;
 				DEVELOPMENT_TEAM = R9QFK9NM3Y;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
@@ -2455,7 +2455,7 @@
 					"@executable_path/Frameworks",
 					"@loader_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.1.87;
+				MARKETING_VERSION = 0.1.88;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.yap-dictate.ios.tests";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_VERSION = 5.0;
@@ -2467,7 +2467,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 24;
+				CURRENT_PROJECT_VERSION = 25;
 				DEVELOPMENT_TEAM = R9QFK9NM3Y;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
@@ -2476,7 +2476,7 @@
 					"@executable_path/Frameworks",
 					"@loader_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.1.87;
+				MARKETING_VERSION = 0.1.88;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.yap-dictate.ios.tests";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_VERSION = 5.0;
@@ -2490,7 +2490,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = YapLiveActivity/YapLiveActivity.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 24;
+				CURRENT_PROJECT_VERSION = 25;
 				DEVELOPMENT_TEAM = R9QFK9NM3Y;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = YapLiveActivity/Info.plist;
@@ -2500,7 +2500,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.1.87;
+				MARKETING_VERSION = 0.1.88;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.yap-dictate.ios.widgets";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -2516,7 +2516,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = YapLiveActivity/YapLiveActivity.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 24;
+				CURRENT_PROJECT_VERSION = 25;
 				DEVELOPMENT_TEAM = R9QFK9NM3Y;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = YapLiveActivity/Info.plist;
@@ -2526,7 +2526,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.1.87;
+				MARKETING_VERSION = 0.1.88;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.yap-dictate.ios.widgets";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -2542,7 +2542,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = YapLockedCameraCapture/YapLockedCameraCapture.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 24;
+				CURRENT_PROJECT_VERSION = 25;
 				DEVELOPMENT_TEAM = R9QFK9NM3Y;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = YapLockedCameraCapture/Info.plist;
@@ -2552,7 +2552,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.1.87;
+				MARKETING_VERSION = 0.1.88;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.yap-dictate.ios.locked-camera";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -2568,7 +2568,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = YapLockedCameraCapture/YapLockedCameraCapture.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 24;
+				CURRENT_PROJECT_VERSION = 25;
 				DEVELOPMENT_TEAM = R9QFK9NM3Y;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = YapLockedCameraCapture/Info.plist;
@@ -2578,7 +2578,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.1.87;
+				MARKETING_VERSION = 0.1.88;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.yap-dictate.ios.locked-camera";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -2594,7 +2594,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = YapShareExtension/YapShareExtension.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 24;
+				CURRENT_PROJECT_VERSION = 25;
 				DEVELOPMENT_TEAM = R9QFK9NM3Y;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = YapShareExtension/Info.plist;
@@ -2604,7 +2604,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.1.87;
+				MARKETING_VERSION = 0.1.88;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.yap-dictate.ios.share";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -2620,7 +2620,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = YapShareExtension/YapShareExtension.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 24;
+				CURRENT_PROJECT_VERSION = 25;
 				DEVELOPMENT_TEAM = R9QFK9NM3Y;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = YapShareExtension/Info.plist;
@@ -2630,7 +2630,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.1.87;
+				MARKETING_VERSION = 0.1.88;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.yap-dictate.ios.share";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;

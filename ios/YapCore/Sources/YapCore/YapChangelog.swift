@@ -209,14 +209,28 @@ public enum YapChangelog {
     /// Every build, the newest first.
     public static let entries: [YapChangelogEntry] = [
         YapChangelogEntry(
+            version: "0.1.88",
+            build: 25,
+            date: "2026-12-24",
+            headline: "Offline Encrypted Chats (voice notes, photos & moments), Automatic Yapper ID & Profile Photo Sync, Yap Server Linux Compute Nodes & Privacy Lock Detail Config, Ambient Editorial Redesign, Camera Optics Pack B & 60fps Viewfinder, Theme-Matched Locked Camera, and Dictation Bar & Next-Message Prediction.",
+            highlights: [
+                YapChangelogHighlight("Offline Chats, Voice Notes, Photos & Moments", "Send encrypted 1:1 messages, AAC voice notes, EXIF-stripped photos, and Ambient moments nearby over local links with fail-closed Privacy Lock and Ghost Mode silence.", category: .sync),
+                YapChangelogHighlight("Automatic Yapper ID, Contacts & Profile Photo Sync", "Your Yapper ID, contacts, and EXIF-stripped profile photo stay automatically synced across your paired Mac and iPhone over sealed local handoff.", category: .privacy),
+                YapChangelogHighlight("Yap Server Linux Compute Nodes & Privacy Lock Detail", "Pair self-hosted Linux GPU/CPU compute servers by QR over end-to-end encrypted sessions, and review granular Allow While Locked controls (strictly off by default).", category: .compute),
+                YapChangelogHighlight("Ambient Timeline Editorial Redesign", "A calmer editorial day header, week strip, and moment cards with fail-closed Privacy Lock day filtering.", category: .ambient),
+                YapChangelogHighlight("Camera Optics Pack B, 60fps Viewfinder & Theme-Matched Locked Camera", "Adds Long Exposure, Manual Focus with peaking, exposure zebras, a 3× loupe, smoother 60fps viewfinder rendering, a live theme picker, and theme-matched locked capture.", category: .capture),
+                YapChangelogHighlight("Dictation Bar Redesign, Scratchpad Drafts & Next-Message Prediction", "Capture quick local drafts from the redesigned Dictate bar and get post-send next-message suggestions in Yap Keyboard without ever touching sensitive fields.", category: .keyboard)
+            ]
+        ),
+        YapChangelogEntry(
             version: "0.1.87",
             build: 24,
             date: "2026-12-24",
-            headline: "Ghost Mode live Bluetooth radio, Control Center toggle & Ambient pause states, plus the encrypted YapMesh offline chat core foundation.",
+            headline: "Ghost Mode live Bluetooth radio, Control Center toggle & Ambient pause states, plus the encrypted offline chat core foundation.",
             highlights: [
                 YapChangelogHighlight("Ghost Mode Bluetooth Radio & Controls", "Broadcasts anonymous zero-identity Ghost Mode tokens over Bluetooth, pauses nearby Ambient Listening cleanly with clear status pills, and adds a live Control Center switch.", category: .privacy),
                 YapChangelogHighlight("Fail-Closed Bluetooth & Privacy Lock Parity", "Stops advertising and clears pending frames immediately on Privacy Lock or Bluetooth off, with clean background state restoration.", category: .ambient),
-                YapChangelogHighlight("Offline E2EE Chat Core Foundation", "Ships the local-first encrypted YapMesh protocol core, Double Ratchet sessions, and sealed local storage behind a rehearsal gate ahead of Chats.", category: .sync)
+                YapChangelogHighlight("Offline E2EE Chat Core Foundation", "Ships the local-first encrypted peer-to-peer chat protocol core, Double Ratchet sessions, and sealed local storage behind a rehearsal gate ahead of Chats.", category: .sync)
             ]
         ),
         YapChangelogEntry(

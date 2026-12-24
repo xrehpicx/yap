@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.95 · Dec 24, 2026
+
+- **Offline Chats Tab — Voice Notes, Photos & Moments (macOS + iOS):** Opens the local-first encrypted Chats tab across iPhone and Mac with 1:1 text, AAC voice notes with playback arbitration, EXIF-stripped photos, direct Send-in-Chat from Ambient moments, automatic nearby Bonjour/AWDL delivery, strict fail-closed Privacy Lock & Ghost Mode silence, and zero iOS extension leakage.
+- **Automatic E2EE Yapper ID, Contacts & Profile Photo Sync (macOS ↔ iOS):** Automatically keeps your Yapper ID, verified contact cards, and EXIF-stripped profile photos in sync between paired Macs and iPhones over sealed local handoff with fail-closed Privacy Lock and Privacy Mute enforcement.
+- **Yap Server (Linux Compute Nodes) & Privacy Lock Detail Config (macOS + iOS + Node/Docker):** Run self-hosted `yap server` Linux GPU/CPU compute nodes (with Docker Compose presets for NVIDIA, ROCm, and CPU) paired over QR with pinned E2EE sessions for dictation, streaming, and meeting titles/briefs, plus granular iOS Privacy Lock detail settings ("Allow While Locked" for Your Macs and Linux Servers, both strictly off by default).
+- **Yap for iOS `0.1.88` (Build 25):**
+  - **Ambient Timeline Editorial Redesign:** Cleaner editorial day header, week strip, and moment cards with fail-closed Privacy Lock day filtering.
+  - **Camera UI, Theme Picker, 60fps Viewfinder & Optics Pack B:** Redesigned camera deck and live theme picker, 60fps Metal viewfinder optimizations, Long Exposure, Manual Focus with focus peaking, exposure zebras, and a 3× focus loupe.
+  - **Theme-Matched Locked Camera, Provenance & Search:** Matches your chosen camera theme on the Lock Screen capture extension, preserves locked provenance, and surfaces captured shots cleanly in search when unlocked.
+  - **Dictation Bar Redesign, Scratchpad Drafts & Next-Message Prediction:** Refined Dictate bar with local Scratchpad drafts and post-send next-message prediction in Yap Keyboard (strictly respecting Privacy Lock and sensitive fields).
+
 ## 0.1.94 · Dec 24, 2026
 
 - **Ghost Mode Pack B — Live BLE Nearby "Don't Record Me" Radio & Controls (macOS + iOS):** Broadcasts and detects anonymous 50-byte rotating Ghost Mode tokens over CoreBluetooth BLE with zero identity in advertisements, fresh per-read GATT frames, Control Center and live inline Bluetooth status controls, paused Ambient Listening state & status pill, and synchronous fail-closed teardown on Privacy Lock / Privacy Mute.

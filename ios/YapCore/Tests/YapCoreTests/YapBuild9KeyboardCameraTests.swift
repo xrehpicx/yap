@@ -1195,7 +1195,7 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
             XCTAssertTrue(settings.contains("PRODUCT_BUNDLE_IDENTIFIER = \"com.yap-dictate.ios.locked-camera\";"), id)
             XCTAssertTrue(settings.contains("DEVELOPMENT_TEAM = R9QFK9NM3Y;"), id)
             XCTAssertTrue(settings.contains("IPHONEOS_DEPLOYMENT_TARGET = 18.0;"), id)
-            XCTAssertTrue(settings.contains("MARKETING_VERSION = 0.1.87;"), id)
+            XCTAssertTrue(settings.contains("MARKETING_VERSION = \(YapChangelog.entries.first?.version ?? "0.1.88");"), id)
             XCTAssertTrue(settings.contains("CURRENT_PROJECT_VERSION = \(YapChangelog.entries.first?.build ?? 18);"), id)
             XCTAssertTrue(settings.contains("INFOPLIST_FILE = YapLockedCameraCapture/Info.plist;"), id)
             XCTAssertTrue(settings.contains("CODE_SIGN_ENTITLEMENTS = YapLockedCameraCapture/YapLockedCameraCapture.entitlements;"), id)
@@ -1396,7 +1396,7 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
             for setting in [
                 "APPLICATION_EXTENSION_API_ONLY = YES;", "CODE_SIGN_ENTITLEMENTS = YapShareExtension/YapShareExtension.entitlements;",
                 "CODE_SIGN_STYLE = Automatic;", "DEVELOPMENT_TEAM = R9QFK9NM3Y;", "GENERATE_INFOPLIST_FILE = NO;",
-                "INFOPLIST_FILE = YapShareExtension/Info.plist;", "IPHONEOS_DEPLOYMENT_TARGET = 17.0;", "MARKETING_VERSION = 0.1.87;",
+                "INFOPLIST_FILE = YapShareExtension/Info.plist;", "IPHONEOS_DEPLOYMENT_TARGET = 17.0;", "MARKETING_VERSION = \(YapChangelog.entries.first?.version ?? "0.1.88");",
                 "CURRENT_PROJECT_VERSION = \(YapChangelog.entries.first?.build ?? 19);",
                 "PRODUCT_BUNDLE_IDENTIFIER = \"com.yap-dictate.ios.share\";", "SKIP_INSTALL = YES;", "SWIFT_VERSION = 5.0;",
                 "TARGETED_DEVICE_FAMILY = \"1,2\";"
