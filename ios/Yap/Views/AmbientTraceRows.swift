@@ -1,47 +1,31 @@
 import SwiftUI
 import YapCore
 
-/// A line of the timeline from Ambient Trace: an arrival, a place over what was done there, or a
-/// span of work.
+/// A line of the timeline from Ambient Trace: a place over what was done there, or a span of work.
 struct AmbientTraceRowView: View {
     let row: YapAmbientTraceRow
     @ObservedObject private var trace = YapTraceService.shared
 
     var body: some View {
         switch row {
-        case .arrived(let stay):
-            AmbientRailBreak(time: row.start) { AmbientQuietRule(label: "Arrived at \(stay.label)") }
-                .accessibilityElement(children: .combine)
-                .accessibilityIdentifier("ambient_trace_arrived")
-        case .left(let stay, _):
-            AmbientRailBreak(time: row.start) { AmbientQuietRule(label: "Left \(stay.label)") }
-                .accessibilityElement(children: .combine)
-                .accessibilityIdentifier("ambient_trace_left")
         case .place(let stay, _): placeHeader(stay)
         case .work(let event): workRow(event)
+        // These are in an interlude (`YapAmbientInterlude`).
+        case .arrived, .left: EmptyView()
         }
     }
 
     private func placeHeader(_ stay: YapTraceStay) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            // In the gutter, where the times are: the rail goes on between it and the name.
-            Image(systemName: "mappin.and.ellipse")
-                .font(.yap(12, .medium, relativeTo: .caption1, limit: 1.3))
-                .foregroundStyle(.secondary)
-                .frame(width: AmbientRailMetrics.gutter, alignment: .trailing)
-                .padding(.trailing, AmbientRailMetrics.contentX - AmbientRailMetrics.gutter - 8)
-                .accessibilityHidden(true)
+        VStack(alignment: .leading, spacing: 2) {
             Text(stay.label)
-                .font(.yap(14, .semibold, relativeTo: .subheadline))
+                .font(.yap(15, .semibold, relativeTo: .subheadline, limit: 2.4))
                 .foregroundStyle(YapEditorialPalette.ink)
-                .lineLimit(1)
             Text(Self.hours(stay))
-                .font(.yap(12, relativeTo: .caption1).monospacedDigit())
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-            Spacer(minLength: 0)
+                .font(YapJournalType.meta)
+                .foregroundStyle(YapEditorialPalette.ink2)
         }
-        .padding(.top, 16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.top, 14)
         .padding(.bottom, 4)
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isHeader)
@@ -56,40 +40,27 @@ struct AmbientTraceRowView: View {
     }
 
     private func workRow(_ event: YapTraceEvent) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 0) {
-            Text(YapEditorialFormat.railTime(row.start))
-                .font(.yap(11, mono: true, relativeTo: .caption2, limit: 1.2))
-                .foregroundStyle(.tertiary)
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(Self.title(event))
+                .font(.yap(15, .medium, relativeTo: .subheadline, limit: 2.4))
+                .foregroundStyle(YapEditorialPalette.ink)
                 .lineLimit(1)
-                .minimumScaleFactor(0.8)
-                .frame(width: AmbientRailMetrics.gutter, alignment: .trailing)
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(Self.title(event))
-                    .font(.yap(14, .medium, relativeTo: .subheadline))
-                    .foregroundStyle(YapEditorialPalette.ink)
-                    .lineLimit(1)
-                    .layoutPriority(1)
-                Text(Self.detail(event))
-                    .font(.yap(14, relativeTo: .subheadline))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Spacer(minLength: 4)
-                if event.kind == .work, let end = event.end {
-                    Text(YapTraceCoalescer.duration(end - event.start))
-                        .font(.yap(12, relativeTo: .caption1).monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .fixedSize()
-                }
-                Image(systemName: Self.symbol(event))
-                    .font(.yap(11, relativeTo: .caption2, limit: 1.2))
-                    .foregroundStyle(.tertiary)
-                    .frame(width: 18)
-                    .accessibilityHidden(true)
+                .layoutPriority(1)
+            Text(Self.detail(event))
+                .font(YapJournalType.excerpt)
+                .foregroundStyle(YapEditorialPalette.ink2)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer(minLength: 4)
+            if event.kind == .work, let end = event.end {
+                Text(YapTraceCoalescer.duration(end - event.start))
+                    .font(YapJournalType.meta)
+                    .foregroundStyle(YapEditorialPalette.ink2)
+                    .fixedSize()
+                    .layoutPriority(2)
             }
-            .padding(.leading, AmbientRailMetrics.contentX - AmbientRailMetrics.gutter)
         }
-        .frame(minHeight: 34)
+        .frame(minHeight: 40)
         .contentShape(Rectangle())
         .contextMenu {
             Button(role: .destructive) { trace.forget(event) } label: { Label("Forget This", systemImage: "eraser") }
@@ -118,14 +89,5 @@ struct AmbientTraceRowView: View {
         if let work = event.work { return work.title ?? work.host ?? work.topic ?? "" }
         guard let words = event.device?.words, words > 0 else { return "" }
         return YapEditorialFormat.count(words, "word")
-    }
-
-    static func symbol(_ event: YapTraceEvent) -> String {
-        switch event.deviceClass {
-        case .mac: return "desktopcomputer"
-        case .macPortable: return "laptopcomputer"
-        case .iphone: return "iphone"
-        case .ipad: return "ipad"
-        }
     }
 }

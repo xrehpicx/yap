@@ -20,11 +20,22 @@ public struct YapAmbientTimelineSnapshot: Equatable, Sendable {
         var activity: [YapAmbientTimelineRow] = []
         /// What was going on around each item, for the ones Trace knows something of.
         var contexts: [String: String] = [:]
+        /// The rows of each filter as the page draws them.
+        var blocks: [YapAmbientFilter: [YapAmbientJournalBlock]] = [:]
+        /// The block of the whole day that each item is in.
+        var places: [String: String] = [:]
 
         init(key: String, items: [YapAmbientTimelineItem], gaps: [YapTimelineGapSpan], trace: YapAmbientTraceDay?) {
             all = YapAmbientTimeline.rows(items, gaps: gaps, filter: .all)
             bookmarked = YapAmbientTimeline.rows(items, gaps: gaps, filter: .bookmarked)
             visuals = YapAmbientTimeline.rows(items, gaps: gaps, filter: .visuals)
+            defer {
+                blocks = [
+                    .all: YapAmbientJournal.blocks(all), .bookmarked: YapAmbientJournal.blocks(bookmarked),
+                    .visuals: YapAmbientJournal.blocks(visuals), .activity: YapAmbientJournal.blocks(activity),
+                ]
+                places = YapAmbientJournal.places(in: blocks[.all] ?? [])
+            }
             guard let trace else { return }
             if let start = YapVibesDates.date(fromDayKey: key, calendar: .current),
                let day = Calendar.current.dateInterval(of: .day, for: start)
@@ -198,6 +209,31 @@ public struct YapAmbientTimelineSnapshot: Equatable, Sendable {
         case .visuals: return rail.visuals
         case .activity: return rail.activity
         }
+    }
+
+    /// One day as the page draws it, newest first.
+    public func blocks(on key: String, filter: YapAmbientFilter = .all) -> [YapAmbientJournalBlock] {
+        rails[key]?.blocks[filter] ?? []
+    }
+
+    /// The block an item is in with nothing filtered away. A photo in a group is not a row of its own, and
+    /// a page told to scroll to it would stay where it is: every jump to an item asks here first.
+    public func blockID(ofItem id: String, on key: String) -> String? { rails[key]?.places[id] }
+
+    /// Something was kept from the day.
+    public func hasSomething(on key: String) -> Bool { !day(key).isEmpty }
+
+    /// Whether the day can be shown. Today always can.
+    public func canShow(_ key: String, today: String) -> Bool { key == today || rails[key] != nil }
+
+    /// Every week from the first day there is something from to today, oldest first.
+    public func weeks(today: String, calendar: Calendar = .current) -> [YapAmbientWeek] {
+        YapAmbientWeek.weeks(from: min(dayKeys.first ?? today, today), to: max(dayKeys.last ?? today, today), calendar: calendar)
+    }
+
+    /// The same as months.
+    public func months(today: String, calendar: Calendar = .current) -> [YapAmbientMonth] {
+        YapAmbientMonth.months(from: min(dayKeys.first ?? today, today), to: max(dayKeys.last ?? today, today), calendar: calendar)
     }
 
     /// There is something from Trace on some day, so its filter has something to show.

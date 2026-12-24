@@ -1170,13 +1170,18 @@ struct YapDeckVisualThumb: View {
     @State private var picture: YapDecodedPicture?
     @ObservedObject private var looks = YapLookSwitches.shared
 
-    init(moment: YapVisualMoment, width: CGFloat? = nil, height: CGFloat, radius: CGFloat = 7, showsDuration: Bool = true) {
+    /// `isJournal`: as large as the page is wide, and decoded with the pixels for it.
+    init(
+        moment: YapVisualMoment, width: CGFloat? = nil, height: CGFloat, radius: CGFloat = 7, showsDuration: Bool = true, isJournal: Bool = false
+    ) {
         self.moment = moment
         self.width = width
         self.height = height
         self.radius = radius
         self.showsDuration = showsDuration
-        maxPixel = YapThumbnailBucket.pixels(points: max(width ?? 0, height), scale: UITraitCollection.current.displayScale)
+        let points = max(width ?? 0, height), scale = UITraitCollection.current.displayScale
+        maxPixel = isJournal
+            ? YapThumbnailBucket.journalPixels(points: points, scale: scale) : YapThumbnailBucket.pixels(points: points, scale: scale)
         _picture = State(initialValue: .ready(for: moment, maxPixel: maxPixel))
     }
 

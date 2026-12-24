@@ -318,7 +318,7 @@ final class YapAppModel: ObservableObject {
 
     // Marked Moments (Ambient & Meetings)
     @Published private(set) var bookmarks: [YapMomentBookmark] = []
-    /// When nothing was recorded, and why, for the timelines (`YapTimelineGapHairlineView`).
+    /// When nothing was recorded, and why, for the timelines (`YapAmbientInterlude`).
     @Published private(set) var timelineGaps: [YapTimelineGapSpan] = []
     /// Sound-alikes learned on the Mac and synced here, without the forgotten ones.
     @Published private(set) var learnedCorrections: [YapLearnedCorrection] = []

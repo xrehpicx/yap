@@ -248,6 +248,7 @@
 		5EA2CA200000000000000001 /* YapGlobalSearchModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5EA2CA100000000000000001 /* YapGlobalSearchModel.swift */; };
 		5EA2CA200000000000000002 /* YapGlobalSearchSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5EA2CA100000000000000002 /* YapGlobalSearchSheet.swift */; };
 		5EA2CA200000000000000003 /* YapGlobalSearchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5EA2CA100000000000000003 /* YapGlobalSearchTests.swift */; };
+		DA7A42000000000000000002 /* YapAmbientJournalTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA7A41000000000000000002 /* YapAmbientJournalTests.swift */; };
 		5EA2CA200000000000000004 /* YapSearchExtensionLeakTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5EA2CA100000000000000004 /* YapSearchExtensionLeakTests.swift */; };
 		5EA2CA400000000000000001 /* YapSearch in Frameworks */ = {isa = PBXBuildFile; productRef = 5EA2CA300000000000000001 /* YapSearch */; };
 		5EA2CA400000000000000002 /* YapSearch in Frameworks */ = {isa = PBXBuildFile; productRef = 5EA2CA300000000000000002 /* YapSearch */; };
@@ -382,6 +383,7 @@
 		6057A2000000000000000004 /* YapGhostTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6057A1000000000000000004 /* YapGhostTests.swift */; };
 		7ACEA2000000000000000003 /* YapTraceService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7ACEA1000000000000000003 /* YapTraceService.swift */; };
 		7ACEA2000000000000000004 /* AmbientTraceRows.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7ACEA1000000000000000004 /* AmbientTraceRows.swift */; };
+		DA7A42000000000000000001 /* AmbientDayNavigator.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA7A41000000000000000001 /* AmbientDayNavigator.swift */; };
 		7ACEA2000000000000000005 /* TraceSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7ACEA1000000000000000005 /* TraceSettingsView.swift */; };
 		7ACEA2000000000000000006 /* TracePlacesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7ACEA1000000000000000006 /* TracePlacesView.swift */; };
 		7ACEA2000000000000000007 /* YapTraceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7ACEA1000000000000000007 /* YapTraceTests.swift */; };
@@ -512,6 +514,7 @@
 		5EA2CA100000000000000001 /* YapGlobalSearchModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapGlobalSearchModel.swift"; path = "Yap/Services/YapGlobalSearchModel.swift"; sourceTree = "<group>"; };
 		5EA2CA100000000000000002 /* YapGlobalSearchSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapGlobalSearchSheet.swift"; path = "Yap/Views/YapGlobalSearchSheet.swift"; sourceTree = "<group>"; };
 		5EA2CA100000000000000003 /* YapGlobalSearchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapGlobalSearchTests.swift"; path = "YapCore/Tests/YapCoreTests/YapGlobalSearchTests.swift"; sourceTree = "<group>"; };
+		DA7A41000000000000000002 /* YapAmbientJournalTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapAmbientJournalTests.swift"; path = "YapCore/Tests/YapCoreTests/YapAmbientJournalTests.swift"; sourceTree = "<group>"; };
 		5EA2CA100000000000000004 /* YapSearchExtensionLeakTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapSearchExtensionLeakTests.swift"; path = "YapCore/Tests/YapCoreTests/YapSearchExtensionLeakTests.swift"; sourceTree = "<group>"; };
 		4E5AA1000000000000000001 /* YapMeshService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMeshService.swift"; path = "Yap/Services/YapMeshService.swift"; sourceTree = "<group>"; };
 		4E5AA1000000000000000002 /* YapMeshRehearsalView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMeshRehearsalView.swift"; path = "Yap/Views/YapMeshRehearsalView.swift"; sourceTree = "<group>"; };
@@ -824,6 +827,7 @@
 		6057A1000000000000000004 /* YapGhostTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapGhostTests.swift"; path = "YapCore/Tests/YapCoreTests/YapGhostTests.swift"; sourceTree = "<group>"; };
 		7ACEA1000000000000000003 /* YapTraceService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapTraceService.swift"; path = "Yap/Services/YapTraceService.swift"; sourceTree = "<group>"; };
 		7ACEA1000000000000000004 /* AmbientTraceRows.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AmbientTraceRows.swift"; path = "Yap/Views/AmbientTraceRows.swift"; sourceTree = "<group>"; };
+		DA7A41000000000000000001 /* AmbientDayNavigator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AmbientDayNavigator.swift"; path = "Yap/Views/AmbientDayNavigator.swift"; sourceTree = "<group>"; };
 		7ACEA1000000000000000005 /* TraceSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "TraceSettingsView.swift"; path = "Yap/Views/TraceSettingsView.swift"; sourceTree = "<group>"; };
 		7ACEA1000000000000000006 /* TracePlacesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "TracePlacesView.swift"; path = "Yap/Views/TracePlacesView.swift"; sourceTree = "<group>"; };
 		7ACEA1000000000000000007 /* YapTraceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapTraceTests.swift"; path = "YapCore/Tests/YapCoreTests/YapTraceTests.swift"; sourceTree = "<group>"; };
@@ -959,6 +963,7 @@
 				7ACEA1000000000000000006 /* TracePlacesView.swift */,
 				7ACEA1000000000000000005 /* TraceSettingsView.swift */,
 				7ACEA1000000000000000004 /* AmbientTraceRows.swift */,
+				DA7A41000000000000000001 /* AmbientDayNavigator.swift */,
 				7ACEA1000000000000000003 /* YapTraceService.swift */,
 				4E5AA1000000000000000001 /* YapMeshService.swift */,
 				4E5AA1000000000000000002 /* YapMeshRehearsalView.swift */,
@@ -1301,6 +1306,7 @@
 				6057A1000000000000000007 /* YapGhostRadioTests.swift */,
 				6057A1000000000000000004 /* YapGhostTests.swift */,
 				5EA2CA100000000000000003 /* YapGlobalSearchTests.swift */,
+				DA7A41000000000000000002 /* YapAmbientJournalTests.swift */,
 				5EA2CA100000000000000004 /* YapSearchExtensionLeakTests.swift */,
 				4E5AA1000000000000000003 /* YapMeshBench.swift */,
 				4E5AA1000000000000000004 /* YapMeshVectorTests.swift */,
@@ -1666,6 +1672,7 @@
 				7ACEA2000000000000000006 /* TracePlacesView.swift in Sources */,
 				7ACEA2000000000000000005 /* TraceSettingsView.swift in Sources */,
 				7ACEA2000000000000000004 /* AmbientTraceRows.swift in Sources */,
+				DA7A42000000000000000001 /* AmbientDayNavigator.swift in Sources */,
 				7ACEA2000000000000000003 /* YapTraceService.swift in Sources */,
 				4E5AA2000000000000000001 /* YapMeshService.swift in Sources */,
 				4E5AA2000000000000000002 /* YapMeshRehearsalView.swift in Sources */,
@@ -2000,6 +2007,7 @@
 				6057A2000000000000000007 /* YapGhostRadioTests.swift in Sources */,
 				6057A2000000000000000004 /* YapGhostTests.swift in Sources */,
 				5EA2CA200000000000000003 /* YapGlobalSearchTests.swift in Sources */,
+				DA7A42000000000000000002 /* YapAmbientJournalTests.swift in Sources */,
 				5EA2CA200000000000000004 /* YapSearchExtensionLeakTests.swift in Sources */,
 				4E5AA2000000000000000003 /* YapMeshBench.swift in Sources */,
 				4E5AA2000000000000000004 /* YapMeshVectorTests.swift in Sources */,

@@ -5,7 +5,8 @@ import YapCore
 
 /// The Simulator has no camera. `-YapSampleMoments 1` fills the gallery once, through the same doors
 /// the camera uses: nine drawn photos and two clips over three days, three of them in a meeting, with
-/// something said around most of them. Debug builds on the Simulator only.
+/// something said around most of them, and then groups of three, four and six taken a minute apart. Debug
+/// builds on the Simulator only.
 @MainActor
 enum YapSampleMoments {
     static func addIfAsked(to app: YapAppModel) {
@@ -50,6 +51,35 @@ enum YapSampleMoments {
             said += lines(around: at.addingTimeInterval(3), meeting: nil, spacing: 5)
             _ = await visual.capture(
                 clip: YapRecordedClip(url: url, startedAt: at, hasAudio: sound), kind: .ambientPhoto, permit: visual.lookPermit()
+            )
+        }
+        for (count, first, caption) in [
+            (3, now.addingTimeInterval(-45 * 60), "The new sign is up"), (4, now.addingTimeInterval(-day - 9 * hour), nil),
+            (6, now.addingTimeInterval(-day - 6 * hour), nil)
+        ] as [(Int, Date, String?)] {
+            for place in 0..<count {
+                let size = place % 2 == 0 ? CGSize(width: 1600, height: 1200) : CGSize(width: 1200, height: 1600)
+                let data = draw(size: size, hue: CGFloat(count * 3 + place * 2) / 26, text: nil).jpegData(compressionQuality: 0.95) ?? Data()
+                _ = await visual.capture(
+                    photoData: data, kind: .ambientPhoto, useAsDayCover: false, capturedAt: first.addingTimeInterval(Double(place) * 60),
+                    meetingId: nil, flattensPage: false
+                )
+                // Read one at a time: thirteen at once leave the Simulator nothing to run anything else on.
+                for _ in 0..<200 where !visual.readingIDs.isEmpty {
+                    guard await YapPolling.pause(0.05) else { return }
+                }
+            }
+            if let caption, let newest = visual.moments.first(where: { abs($0.capturedAt.timeIntervalSince(first)) < 1 }) {
+                visual.setCaption(newest.id, caption)
+            }
+        }
+        // A long talk, for what is not laid out at once, with one line far down in it to search for.
+        let long = ["We could walk the long way round.", "It is quieter by the water.", "I like that idea.", "What about the tickets?", "I have them already."]
+        said += (0..<70).map { place in
+            YapTranscriptTurn(
+                speaker: ["Priya", "Priya", "Alex", "You", "You"][place % 5], text: place == 58 ? "The lighthouse closes at six." : long[place % 5],
+                timestamp: now.addingTimeInterval(-day - 14 * hour + Double(place) * 25), source: .ambient,
+                soundTags: place % 9 == 0 ? [.laughter] : [], moodTag: [.calm, .upbeat, .focused][place / 24 % 3]
             )
         }
         app.store.saveTurns((app.turns + said).sorted { $0.timestamp < $1.timestamp })

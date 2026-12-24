@@ -1719,7 +1719,7 @@ enum YapPhotosSaveOutcome: Equatable {
 /// Decodes stored photos at the size they are drawn at, away from the main thread, and keeps
 /// the decoded ones in memory so a timeline of thumbnails scrolls without reading the disk.
 ///
-/// The small ones and the pages of the viewer are kept apart: looking at a few photos does not
+/// The small ones, the ones on the Ambient timeline and the pages of the viewer are kept apart: looking at a few photos does not
 /// cost the grid behind them its thumbnails. Only so many are decoded at a time, and one nobody
 /// waits for any more is not decoded at all.
 ///
@@ -1733,6 +1733,9 @@ final class YapVisualImageLoader: @unchecked Sendable {
 
     private let thumbs = YapVisualImageLoader.cache(count: 400, megabytes: 48)
     private let pages = YapVisualImageLoader.cache(count: 4, megabytes: 48)
+    /// As wide as the Ambient timeline. Among the pages, scrolling past a few would push out what the
+    /// viewer has ready.
+    private let journal = YapVisualImageLoader.cache(count: 12, megabytes: 72)
     private let thumbLane = YapVisualImageLoader.lane("thumbs", atOnce: 3)
     private let pageLane = YapVisualImageLoader.lane("pages", atOnce: 2)
     /// What a photo was decoded as, at each size and in each look, so all of it can be dropped with
@@ -1748,7 +1751,10 @@ final class YapVisualImageLoader: @unchecked Sendable {
         // The pages are read again as they are turned to.
         NotificationCenter.default.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: nil
-        ) { [pages] _ in pages.removeAllObjects() }
+        ) { [pages, journal] _ in
+            pages.removeAllObjects()
+            journal.removeAllObjects()
+        }
     }
 
     private static func cache(count: Int, megabytes: Int) -> NSCache<NSString, UIImage> {
@@ -1768,12 +1774,17 @@ final class YapVisualImageLoader: @unchecked Sendable {
 
     private func isThumbnail(_ maxPixel: Int) -> Bool { maxPixel <= Self.largestThumbnail }
 
+    private func cache(for maxPixel: Int) -> NSCache<NSString, UIImage> {
+        if isThumbnail(maxPixel) { return thumbs }
+        return YapThumbnailBucket.journalSizes.contains(maxPixel) ? journal : pages
+    }
+
     private static func key(_ filename: String, _ maxPixel: Int, _ look: YapLookRecipe?) -> String {
         "\(filename)@\(maxPixel)" + (look.map { "|\($0.drawingKey)" } ?? "")
     }
 
     private func cached(_ filename: String, _ maxPixel: Int, _ look: YapLookRecipe?) -> UIImage? {
-        (isThumbnail(maxPixel) ? thumbs : pages).object(forKey: Self.key(filename, maxPixel, look) as NSString)
+        cache(for: maxPixel).object(forKey: Self.key(filename, maxPixel, look) as NSString)
     }
 
     /// What was found in memory, unless Privacy Lock is on: then nothing of it stays there either. The
@@ -1796,7 +1807,7 @@ final class YapVisualImageLoader: @unchecked Sendable {
 
     /// The largest there is of it already, at whatever size. `nil` under Privacy Lock.
     func anyMemoryImage(filename: String, look: YapLookRecipe? = nil, store: YapSharedStore = .shared) -> UIImage? {
-        let sizes = [YapVisualImageProcessor.maxLongEdge] + YapThumbnailBucket.sizes.reversed()
+        let sizes = [YapVisualImageProcessor.maxLongEdge] + YapThumbnailBucket.journalSizes.reversed() + YapThumbnailBucket.sizes.reversed()
         return allowed(sizes.lazy.compactMap { [self] in cached(filename, $0, look) }.first, store)
     }
 
@@ -1822,7 +1833,7 @@ final class YapVisualImageLoader: @unchecked Sendable {
         guard forgetCount(filename) == (generation, purge) else { return decoded }
         let pixels = Int(decoded.size.width * decoded.scale) * Int(decoded.size.height * decoded.scale)
         let key = Self.key(filename, maxPixel, look)
-        (isThumbnail(maxPixel) ? thumbs : pages).setObject(decoded, forKey: key as NSString, cost: max(1, pixels * 4))
+        cache(for: maxPixel).setObject(decoded, forKey: key as NSString, cost: max(1, pixels * 4))
         remember(filename, key)
         // Either may have run between the check and the two lines above.
         let now = forgetCount(filename)
@@ -1853,6 +1864,7 @@ final class YapVisualImageLoader: @unchecked Sendable {
         for key in known {
             thumbs.removeObject(forKey: key as NSString)
             pages.removeObject(forKey: key as NSString)
+            journal.removeObject(forKey: key as NSString)
         }
     }
 
@@ -1864,6 +1876,7 @@ final class YapVisualImageLoader: @unchecked Sendable {
         lock.unlock()
         thumbs.removeAllObjects()
         pages.removeAllObjects()
+        journal.removeAllObjects()
     }
 
     private func forgetCount(_ filename: String) -> (generation: Int, purge: Int) {

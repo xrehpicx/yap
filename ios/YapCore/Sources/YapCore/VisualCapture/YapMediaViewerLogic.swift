@@ -307,6 +307,18 @@ public enum YapThumbnailBucket {
         let needed = points.isFinite && scale.isFinite ? points * scale : 0
         return sizes.first { Double($0) >= needed } ?? sizes[sizes.count - 1]
     }
+
+    /// What a photo is decoded at to be shown as wide as a page. They are kept apart from the small ones:
+    /// one of these is as large as twenty of them.
+    public static let journalSizes = [960, 1_440]
+
+    /// The small one while it is enough, or else one of `journalSizes`.
+    public static func journalPixels(points: Double, scale: Double) -> Int {
+        let small = pixels(points: points, scale: scale)
+        let needed = points.isFinite && scale.isFinite ? points * scale : 0
+        guard needed > Double(small) else { return small }
+        return journalSizes.first { Double($0) >= needed } ?? journalSizes[journalSizes.count - 1]
+    }
 }
 
 public enum YapMomentGridLayout {

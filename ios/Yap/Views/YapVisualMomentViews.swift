@@ -83,13 +83,16 @@ struct YapVisualThumbnail: View {
     @State private var picture: YapDecodedPicture?
     @ObservedObject private var looks = YapLookSwitches.shared
 
-    init(moment: YapVisualMoment, side: CGFloat = 64, cornerRadius: CGFloat = 12, width: CGFloat? = nil, showsDuration: Bool = true) {
+    /// `detail`: how many times the pixels of its size, for a square cut out of a long photo.
+    init(
+        moment: YapVisualMoment, side: CGFloat = 64, cornerRadius: CGFloat = 12, width: CGFloat? = nil, showsDuration: Bool = true, detail: CGFloat = 1
+    ) {
         self.moment = moment
         self.side = side
         self.cornerRadius = cornerRadius
         self.width = width
         self.showsDuration = showsDuration
-        maxPixel = YapThumbnailBucket.pixels(points: max(side, width ?? 0), scale: UITraitCollection.current.displayScale)
+        maxPixel = YapThumbnailBucket.pixels(points: max(side, width ?? 0) * detail, scale: UITraitCollection.current.displayScale)
         _picture = State(initialValue: .ready(for: moment, maxPixel: maxPixel))
     }
 
