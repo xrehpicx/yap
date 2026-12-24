@@ -1150,8 +1150,120 @@ public enum YapBridgeTiming {
     public static let holdThreshold: TimeInterval = 0.2
     /// A start command older than this is ignored by the host app.
     public static let staleCommandAge: TimeInterval = 6.0
-    /// How long the keyboard waits for text after asking the host app to finish.
+    /// How long the keyboard waits for text after asking the host app to finish, when Yap says
+    /// nothing meanwhile. While Yap says that it is working on it: `YapFinishWatch`.
     public static let finishTimeout: TimeInterval = 12.0
+    /// How often Yap says that it is still working on a dictation that was stopped.
+    public static let progressInterval: TimeInterval = 2.0
+}
+
+// MARK: - Finishing a Dictation
+
+/// How far Yap is with a dictation that was stopped.
+public enum YapFinishStage: String, Codable, Sendable {
+    /// The rest of the audio is on its way to a paired Mac, which then reads it.
+    case mac
+    /// This iPhone reads it, alone or beside the Mac.
+    case local
+    case formatting
+}
+
+/// Yap is at work on a dictation the keyboard waits for. Written every
+/// `YapBridgeTiming.progressInterval` seconds and at every new stage. It holds nothing of what
+/// was said, only for which request it is, how far it is and when that was.
+public struct YapKeyboardProgress: Codable, Equatable, Sendable {
+    public var requestId: UUID
+    public var stage: YapFinishStage
+    /// Seconds since 1970, to the fraction, as in `YapBridgeStatus`.
+    public var stampedAt: TimeInterval
+    /// About how long the recording is.
+    public var audioSeconds: Double
+
+    public init(requestId: UUID, stage: YapFinishStage, audioSeconds: Double, stampedAt: Date = Date()) {
+        self.requestId = requestId
+        self.stage = stage
+        self.audioSeconds = audioSeconds
+        self.stampedAt = stampedAt.timeIntervalSince1970
+    }
+
+    /// Yap was at work on `request` a moment ago. One from the future means a clock change.
+    public func isFresh(for request: UUID, now: Date, maxAge: TimeInterval = YapFinishWatch.staleAfter) -> Bool {
+        let age = now.timeIntervalSince1970 - stampedAt
+        return requestId == request && age >= -1 && age < maxAge
+    }
+}
+
+/// How long the keyboard waits for the text of a dictation it has asked Yap to finish.
+public enum YapFinishWatch {
+    /// Yap says something every two seconds. After this long without a word it is gone.
+    public static let staleAfter: TimeInterval = 8
+    /// Nobody is kept waiting for longer, whatever Yap says.
+    public static let ceiling: TimeInterval = 28
+
+    /// How long a dictation of `audioSeconds` may take while Yap says that it is at work.
+    public static func limit(audioSeconds: Double) -> TimeInterval {
+        min(ceiling, 16 + 0.1 * max(0, audioSeconds))
+    }
+
+    public enum Verdict: Equatable, Sendable {
+        /// Look again after this many seconds.
+        case wait(TimeInterval)
+        /// Yap has gone quiet.
+        case gone
+        /// Yap is still at it, and it has been long enough.
+        case tooLong
+    }
+
+    public static func verdict(
+        request: UUID, askedAt: Date, progress: YapKeyboardProgress?, now: Date = Date()
+    ) -> Verdict {
+        let waited = now.timeIntervalSince(askedAt)
+        guard let progress, progress.isFresh(for: request, now: now) else {
+            let left = YapBridgeTiming.finishTimeout - waited
+            return left > 0 ? .wait(left) : .gone
+        }
+        let left = limit(audioSeconds: progress.audioSeconds) - waited
+        guard left > 0 else { return .tooLong }
+        // Nothing is read more often than it is written.
+        let quiet = YapBridgeTiming.finishTimeout - waited
+        return .wait(quiet > 0 ? quiet : min(left, YapBridgeTiming.progressInterval))
+    }
+}
+
+/// A dictation whose text came after the keyboard had stopped waiting for it.
+public enum YapLateDelivery {
+    /// It is still offered this long after the keyboard gave up, and this long after it was done.
+    public static let window: TimeInterval = 120
+
+    /// The keyboard still looks out for it.
+    public static func isAwaited(_ request: YapKeyboardPendingRequest, now: Date = Date()) -> Bool {
+        guard let gaveUpAt = request.gaveUpAt else { return false }
+        let age = now.timeIntervalSince1970 - gaveUpAt
+        return age >= -1 && age <= window
+    }
+
+    /// Whether text that was done at `completedAt` is still worth offering.
+    public static func isOffered(
+        _ request: YapKeyboardPendingRequest, completedAt: Date, now: Date = Date()
+    ) -> Bool {
+        guard let gaveUpAt = request.gaveUpAt else { return false }
+        // `completedAt` is kept to the second.
+        let age = now.timeIntervalSince(completedAt)
+        return completedAt.timeIntervalSince1970 - gaveUpAt <= window && age >= -1 && age <= window
+    }
+
+    /// Whether it may still go in by itself. The user was told that it did not work and may have
+    /// written it by hand: so only where nothing at all has changed, down to the text before the
+    /// cursor, and never with Privacy Lock on. Otherwise it waits behind Insert.
+    public static func insertsByItself(
+        _ request: YapKeyboardPendingRequest, current: YapDocumentAnchor?, completedAt: Date,
+        isPrivacyLocked: Bool, now: Date = Date()
+    ) -> Bool {
+        guard !isPrivacyLocked, let anchor = request.anchor, let current, anchor.isSameDocument(as: current),
+              anchor.hasIdenticalContext(as: current) else { return false }
+        return YapPendingDeliveryLogic.decide(
+            anchor: anchor, current: current, completedAt: completedAt, now: now) == .insert
+    }
 }
 
 public enum YapBridgeStartDecision: Equatable, Sendable {
@@ -1243,6 +1355,26 @@ public struct YapKeyboardPendingRequest: Codable, Equatable, Sendable {
     /// The note it is spoken into, from the keyboard's note card. None of it is typed. `nil` for
     /// a dictation into the field.
     public var noteID: UUID?
+    /// Why there is no `anchor`, for the log.
+    public var anchorLoss: AnchorLoss?
+    /// When the keyboard stopped waiting for its text, in seconds since 1970. It is kept so that
+    /// text that comes after all is still offered (`YapLateDelivery`). `nil` while it is awaited.
+    public var gaveUpAt: TimeInterval?
+
+    public enum AnchorLoss: String, Codable, Sendable {
+        /// The cursor has been in another field since: another app, or another box in this one.
+        case fieldChanged = "field_changed"
+        /// Some of the words are in the field already.
+        case inkLeft = "ink_left"
+        /// It was started in Yap, and Yap was left for the app the keyboard is in.
+        case startedInYap = "started_in_yap"
+    }
+
+    /// The field it was asked for in no longer stands for where the text goes.
+    public mutating func dropAnchor(_ why: AnchorLoss) {
+        anchor = nil
+        anchorLoss = anchorLoss ?? why
+    }
 
     public init(
         id: UUID = UUID(),

@@ -120,6 +120,14 @@ final class KeyboardExtensionViewModel: ObservableObject {
     private var keyboardPreferencesGeneration: UInt64 = 0
     private var idlePhaseGeneration: UInt64 = 0
     private var activeRequest: YapKeyboardPendingRequest?
+    /// The last dictation, when the keyboard has stopped waiting for its text. It may still come,
+    /// and is then offered (`takeOverdue`).
+    private var overdue: YapKeyboardPendingRequest?
+    /// What of its words was in the field by then.
+    private var overdueInk: String?
+    /// When Yap was asked to finish the dictation that is being waited for. `nil` while nobody
+    /// waits.
+    private(set) var finishAskedAt: Date?
     private var lastHandledFinalId: UUID?
     enum InkState {
         case none
@@ -183,8 +191,9 @@ final class KeyboardExtensionViewModel: ObservableObject {
     /// An app may take this long to show that Delete emptied the field.
     private static let deleteSettleSeconds: Double = 1
 
-    /// A request older than this is abandoned rather than resumed.
-    private static let requestLifetime: TimeInterval = 10 * 60
+    /// A request older than this is abandoned rather than resumed: the longest dictation there
+    /// is, and a while to come back to it.
+    private static let requestLifetime: TimeInterval = 12 * 60
     /// What was read from the store this recently is not read again as the keyboard
     /// appears: the view model is built a few milliseconds before `keyboardWillAppear`, and
     /// decoding the same files twice on the main thread is time the first frame waits for.
@@ -264,23 +273,54 @@ final class KeyboardExtensionViewModel: ObservableObject {
                 logger.log(.keyboard, "appear", ["full_access": fullAccess, "warm": warm])
             }
         }
-        if activeRequest == nil, fullAccess,
-           let saved = store.loadPendingKeyboardRequest(),
-           Date().timeIntervalSince1970 - saved.startedAt < Self.requestLifetime {
-            // The keyboard process was recreated while Yap was in front: pick the session back up.
-            activeRequest = saved
-            onNoteDictation?(saved.noteID)
-        }
+        if fullAccess { adoptSavedRequest() }
         refreshSession()
         warmthTimer?.invalidate()
         let timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.refreshIdlePhaseAsync()
+                // Yap says so when it is done. In case that was missed.
+                if self?.overdue != nil { self?.refreshSession() }
                 self?.onHeartbeat?()
             }
         }
         timer.tolerance = 0.5
         warmthTimer = timer
+    }
+
+    /// The dictation as the shared store has it. The keyboard process may have been recreated
+    /// while Yap was in front, or this is the keyboard in another app than the one the dictation
+    /// was asked for in: either way the session is picked up where it is.
+    private func adoptSavedRequest() {
+        let saved = store.loadPendingKeyboardRequest()
+        if let mine = activeRequest, saved?.id != mine.id {
+            // The keyboard in another app took this one over, and is done with it. The text is
+            // not put in here as well.
+            log("request.gone", ["request": mine.id])
+            endInk()
+            activeRequest = nil
+            onNoteDictation?(nil)
+            liveText = ""
+            audioLevel = 0
+            watchdog?.cancel()
+            watchdog = nil
+            finishAskedAt = nil
+        }
+        if let late = overdue, saved?.id != late.id {
+            overdue = nil
+            overdueInk = nil
+        }
+        if let mine = activeRequest, mine.anchor != nil, inkLeft == nil, let saved, saved.anchor == nil {
+            // The user has been in another field with it since.
+            activeRequest = saved
+        }
+        guard activeRequest == nil, let saved else { return }
+        if saved.gaveUpAt != nil {
+            if overdue == nil { overdue = saved }
+        } else if Date().timeIntervalSince1970 - saved.startedAt < Self.requestLifetime {
+            activeRequest = saved
+            onNoteDictation?(saved.noteID)
+        }
     }
 
     /// The keyboard is fully on screen and its text field is known: a dictation that
@@ -688,7 +728,8 @@ final class KeyboardExtensionViewModel: ObservableObject {
             // `YapSettings` too, and reading it falls back there, so the two agree.
             autoListenEnabled: keyboardPreferences.autoListenOnKeyboardOpen,
             isWarm: YapBridgeLogic.isWarm(status),
-            isBusy: phase.isBusy || activeRequest != nil,
+            // One whose text may still come would be replaced by a new one.
+            isBusy: phase.isBusy || activeRequest != nil || overdue.map { YapLateDelivery.isAwaited($0) } == true,
             isQwerty: isQwerty,
             hostIsCapturing: status?.isCapturing ?? false
         ) else { return }
@@ -771,6 +812,12 @@ final class KeyboardExtensionViewModel: ObservableObject {
             log("start.refused", ["trigger": trigger.rawValue])
             if trigger != .autoListen { flash("Can't dictate in this field") }
             return
+        }
+        // A new one would cut off the one that Yap is still reading, and all that was said in it.
+        if let late = overdue, YapLateDelivery.isAwaited(late),
+           store.loadKeyboardProgress()?.isFresh(for: late.id, now: Date()) == true {
+            log("start.refused", ["trigger": trigger.rawValue, "why": "still_finishing"])
+            return flash("Still working on the last one", duration: 3)
         }
         let startedAt = YapDictationSendClock.now()
         let decision = YapBridgeLogic.decideStart(
@@ -894,6 +941,9 @@ final class KeyboardExtensionViewModel: ObservableObject {
     private func begin(_ request: YapKeyboardPendingRequest) {
         endInk()
         activeRequest = request
+        finishAskedAt = nil
+        overdue = nil
+        overdueInk = nil
         store.savePendingKeyboardRequest(request)
         liveText = ""
         audioLevel = 0
@@ -924,11 +974,139 @@ final class KeyboardExtensionViewModel: ObservableObject {
             requestId: requestId
         ))
         phase = .processing
-        armWatchdog(after: YapBridgeTiming.finishTimeout) { model in
-            model.log("finish.timeout", ["request": requestId])
-            model.abandonRequest()
-            model.refreshIdlePhase()
-            model.flash("Yap didn't answer")
+        watchFinish(of: requestId)
+    }
+
+    // MARK: - Waiting for the Text
+
+    /// Waits for as long as Yap says that it is at work, and a little for a Yap that says
+    /// nothing. See `YapFinishWatch`.
+    private func watchFinish(of requestId: UUID) {
+        watchdog?.cancel()
+        finishAskedAt = Date()
+        watchdog = Task { @MainActor [weak self] in
+            var pause = YapBridgeTiming.finishTimeout
+            while true {
+                try? await Task.sleep(for: .seconds(pause))
+                guard !Task.isCancelled, let next = self?.lookAtFinish(of: requestId) else { return }
+                pause = next
+            }
+        }
+    }
+
+    /// Looks whether the text is there, or still coming. The store is read first, so an answer
+    /// that arrived while the keyboard was suspended is never mistaken for a timeout.
+    ///
+    /// - Returns: when to look again. `nil` once there is nothing to wait for.
+    func lookAtFinish(of requestId: UUID, now: Date = Date()) -> TimeInterval? {
+        refreshSession()
+        guard phase == .processing, activeRequest?.id == requestId, let askedAt = finishAskedAt else { return nil }
+        // Text that is ready but waiting for the keyboard to come back is not a timeout, and
+        // nobody is looking at a keyboard that is away. It is watched again when it is back.
+        let session = store.loadKeyboardSession()
+        guard isVisible, session.status != .completed || session.requestId != requestId else {
+            watchdog = nil
+            finishAskedAt = nil
+            return nil
+        }
+        let progress = store.loadKeyboardProgress()
+        let verdict = YapFinishWatch.verdict(request: requestId, askedAt: askedAt, progress: progress, now: now)
+        if case .wait(let pause) = verdict { return max(0.25, pause) }
+        log("finish.timeout", [
+            "request": requestId,
+            "why": verdict == .gone ? "gone" : "too_long",
+            "stage": progress?.requestId == requestId ? progress?.stage.rawValue : nil,
+            "waited_ms": Int(now.timeIntervalSince(askedAt) * 1000)
+        ])
+        giveUpWaiting()
+        flash(verdict == .gone ? "Yap didn't answer" : "Still working on it", duration: 4)
+        return nil
+    }
+
+    /// Stops waiting, and keeps the request: its text may be a second away.
+    private func giveUpWaiting() {
+        guard var request = activeRequest else { return }
+        // The words that are in the field stay. They are noted before the request goes.
+        if inkRequest != nil { leaveInk?() }
+        let left = inkLeft
+        if left != nil { request.dropAnchor(.inkLeft) }
+        request.gaveUpAt = Date().timeIntervalSince1970
+        watchdog = nil
+        abandonRequest()
+        overdue = request
+        overdueInk = left
+        store.savePendingKeyboardRequest(request)
+        refreshIdlePhase()
+    }
+
+    /// The text the keyboard had stopped waiting for, if it has come: behind Insert, and by
+    /// itself only where nothing has changed since it was asked for (`YapLateDelivery`).
+    private func takeOverdue(now: Date = Date()) {
+        guard let request = overdue else { return }
+        let session = store.loadKeyboardSession()
+        let isAnswer = session.requestId == request.id
+        guard isAnswer, session.status == .completed else {
+            // Nothing was heard, or it failed: the user has been told as much. Or it is too late.
+            if isAnswer && (session.status == .idle || session.status == .error)
+                || !YapLateDelivery.isAwaited(request, now: now) { forgetOverdue() }
+            return
+        }
+        // As for any other: the field and Privacy Lock have to be known.
+        guard isVisible, isOnScreen, knowsPrivacyLock else { return }
+        let ink = overdueInk
+        forgetOverdue()
+        let text = session.finalText ?? ""
+        guard YapLateDelivery.isOffered(request, completedAt: session.updatedAt, now: now),
+              session.finalTextId == nil || session.finalTextId != lastHandledFinalId else { return }
+        lastHandledFinalId = session.finalTextId
+        if request.noteID != nil { return flash("Added to the note") }
+        guard !text.isEmpty else { return }
+        placeLate(text, for: request, ink: ink, completedAt: session.updatedAt, now: now)
+    }
+
+    private func forgetOverdue() {
+        overdue = nil
+        overdueInk = nil
+        // Only its own: a new dictation may have been started in another app meanwhile.
+        if let saved = store.loadPendingKeyboardRequest(), saved.gaveUpAt != nil { store.clearPendingKeyboardRequest() }
+    }
+
+    private func placeLate(
+        _ text: String, for request: YapKeyboardPendingRequest, ink: String?, completedAt: Date, now: Date
+    ) {
+        var text = text
+        if let ink {
+            switch YapLiveInkRest.rest(of: text, after: ink) {
+            case .nothing:
+                log("deliver.late", ["request": request.id, "decision": "ink_left", "chars": 0])
+                lastResult = text
+                return
+            case .words(let rest):
+                text = rest
+            case .different:
+                break
+            }
+        }
+        guard isInOrdinaryField else {
+            pendingIsInHistory = true
+            return withhold(text)
+        }
+        let goesIn = YapLateDelivery.insertsByItself(
+            request, current: currentAnchor?(), completedAt: completedAt,
+            isPrivacyLocked: settings.privacyLockEnabled, now: now)
+        log("deliver.late", [
+            "request": request.id,
+            "decision": goesIn ? "auto_insert" : "ask",
+            "lost": request.anchorLoss?.rawValue,
+            "late_ms": request.gaveUpAt.map { Int((now.timeIntervalSince1970 - $0) * 1000) },
+            "chars": text.count
+        ])
+        if goesIn {
+            land(text, offersUndo: true)
+        } else {
+            pendingText = text
+            pendingIsInHistory = true
+            showsResultActions = false
         }
     }
 
@@ -937,11 +1115,12 @@ final class KeyboardExtensionViewModel: ObservableObject {
     /// Insert and Discard. A trip to Yap is another matter: iOS gives the field a new name for
     /// it, and `YapPendingDeliveryLogic` weighs what else there is.
     private func checkFieldOfRequest() {
-        guard isVisible, isOnScreen, var request = activeRequest, request.wake == nil,
+        // One that is overdue as well: its text would not go in by itself any more.
+        guard isVisible, isOnScreen, var request = activeRequest ?? overdue, request.wake == nil,
               let asked = request.anchor, let here = currentAnchor?(), asked.isAnotherField(than: here) else { return }
         log("field_changed", ["request": request.id])
-        request.anchor = nil
-        activeRequest = request
+        request.dropAnchor(.fieldChanged)
+        if activeRequest != nil { activeRequest = request } else { overdue = request }
         // A keyboard that is started again has to ask as well.
         store.savePendingKeyboardRequest(request)
     }
@@ -968,6 +1147,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
     private func abandonRequest() {
         endInk()
         activeRequest = nil
+        finishAskedAt = nil
         onNoteDictation?(nil)
         store.clearPendingKeyboardRequest()
         liveText = ""
@@ -995,7 +1175,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
         guard inkRequest != nil, var request = activeRequest, request.id == inkRequest else { return }
         inkLeft = [inkLeft, words].compactMap { $0 }.joined(separator: " ")
         // A keyboard that is started again knows nothing of these words: it has to ask.
-        request.anchor = nil
+        request.dropAnchor(.inkLeft)
         store.savePendingKeyboardRequest(request)
     }
 
@@ -1004,7 +1184,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
     func inkWasLeftBehind() {
         guard inkRequest != nil, var request = activeRequest, request.id == inkRequest else { return }
         inkRequest = nil
-        request.anchor = nil
+        request.dropAnchor(.fieldChanged)
         activeRequest = request
         store.savePendingKeyboardRequest(request)
     }
@@ -1127,6 +1307,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
     func refreshSession() {
         checkFieldOfRequest()
         guard let request = activeRequest else {
+            takeOverdue()
             refreshIdlePhase()
             return
         }
@@ -1156,12 +1337,21 @@ final class KeyboardExtensionViewModel: ObservableObject {
             if phase != .processing {
                 phase = .processing
             }
+            // It ended by itself, or the keyboard has come back to it: nobody pressed Done here.
+            if finishAskedAt == nil, isVisible { watchFinish(of: request.id) }
         case .completed:
             // Wait until the keyboard is on screen and knows which field it is typing into, and
             // how Privacy Lock stands.
             guard isVisible, isOnScreen, knowsPrivacyLock else { return }
             watchdog?.cancel()
             let text = session.finalText ?? ""
+            if request.anchorLoss == .startedInYap,
+               Date().timeIntervalSince(session.updatedAt) > YapLateDelivery.window {
+                // Nobody asked this keyboard for it, and it was a while ago.
+                abandonRequest()
+                refreshIdlePhase()
+                return
+            }
             if request.noteID != nil {
                 // Yap has written it down.
                 abandonRequest()
@@ -1280,10 +1470,11 @@ final class KeyboardExtensionViewModel: ObservableObject {
             }
         }
         let decision: YapPendingDeliveryDecision
-        if let currentAnchor {
+        let current = currentAnchor?()
+        if let current {
             decision = YapPendingDeliveryLogic.decide(
                 anchor: request.anchor,
-                current: currentAnchor(),
+                current: current,
                 completedAt: completedAt,
                 wake: request.wake
             )
@@ -1300,7 +1491,13 @@ final class KeyboardExtensionViewModel: ObservableObject {
             log("deliver", ["request": request.id, "decision": "auto_insert", "chars": text.count])
             land(text, offersUndo: true)
         case .askFirst(let reason):
-            log("deliver", ["request": request.id, "decision": "ask", "reason": reason.rawValue, "chars": text.count])
+            log("deliver", [
+                "request": request.id, "decision": "ask", "reason": reason.rawValue,
+                "branch": reason == .unverifiable
+                    ? YapPendingDeliveryLogic.unverifiableBranch(anchor: request.anchor, current: current) : nil,
+                "lost": request.anchorLoss?.rawValue,
+                "chars": text.count
+            ])
             pendingText = text
             pendingIsInHistory = request.isLipReading != true
             showsResultActions = false

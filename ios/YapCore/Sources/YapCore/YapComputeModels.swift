@@ -42,6 +42,9 @@ public struct YapMacComputeCapabilities: Codable, Equatable, Sendable {
     /// The Mac takes audio in pieces while the user talks (`/v1/compute/stream/…`). `nil`
     /// from a Mac from before streaming, which is taken not to.
     public var supportsStreaming: Bool?
+    /// The most audio one dictation stream may hold there. `nil` from a Mac that does not say,
+    /// which holds `YapComputeTiming.oldestStreamLimit`.
+    public var maxStreamDictationSeconds: Int?
     /// The Mac says what session it is running and takes its controls (`/v1/remote/…`).
     /// `nil` from a Mac that does not say.
     public var supportsRemoteSession: Bool?
@@ -64,6 +67,7 @@ public struct YapMacComputeCapabilities: Codable, Equatable, Sendable {
         supportsAudioFormats: [String] = [],
         busy: Bool? = nil,
         supportsStreaming: Bool? = nil,
+        maxStreamDictationSeconds: Int? = nil,
         supportsRemoteSession: Bool? = nil
     ) {
         self.enabled = enabled
@@ -80,6 +84,7 @@ public struct YapMacComputeCapabilities: Codable, Equatable, Sendable {
         self.supportsAudioFormats = supportsAudioFormats
         self.busy = busy
         self.supportsStreaming = supportsStreaming
+        self.maxStreamDictationSeconds = maxStreamDictationSeconds
         self.supportsRemoteSession = supportsRemoteSession
     }
 
@@ -102,6 +107,7 @@ public struct YapMacComputeCapabilities: Codable, Equatable, Sendable {
         supportsAudioFormats = (try? c.decodeIfPresent([String].self, forKey: .supportsAudioFormats)) ?? []
         busy = try? c.decodeIfPresent(Bool.self, forKey: .busy)
         supportsStreaming = try? c.decodeIfPresent(Bool.self, forKey: .supportsStreaming)
+        maxStreamDictationSeconds = try? c.decodeIfPresent(Int.self, forKey: .maxStreamDictationSeconds)
         supportsRemoteSession = try? c.decodeIfPresent(Bool.self, forKey: .supportsRemoteSession)
     }
 
@@ -113,6 +119,12 @@ public struct YapMacComputeCapabilities: Codable, Equatable, Sendable {
     /// Ready for a live stream: usable, and it said it takes one.
     public var canStream: Bool {
         isUsable && supportsStreaming == true
+    }
+
+    /// How long a dictation this Mac takes as a stream.
+    public var streamDictationLimit: TimeInterval {
+        guard let seconds = maxStreamDictationSeconds, seconds > 0 else { return YapComputeTiming.oldestStreamLimit }
+        return TimeInterval(seconds)
     }
 
     /// The model this Mac polishes with. `nil` when it has none, and when its polish is
@@ -1104,6 +1116,9 @@ public struct YapComputeTranscribeRequest: Codable, Equatable, Sendable {
     public var smartPunctuation: Bool
     public var autoCapitalization: Bool
     public var enablePolish: Bool
+    /// How long this iPhone still waits once the Mac has all of this. A Mac that knows it leaves
+    /// out a polish that would come too late.
+    public var budgetMs: Int?
 
     public init(
         requestId: String? = nil,
@@ -1115,7 +1130,8 @@ public struct YapComputeTranscribeRequest: Codable, Equatable, Sendable {
         cleanRestarts: Bool = true,
         smartPunctuation: Bool = true,
         autoCapitalization: Bool = true,
-        enablePolish: Bool = true
+        enablePolish: Bool = true,
+        budgetMs: Int? = nil
     ) {
         self.requestId = requestId
         self.format = format
@@ -1127,6 +1143,7 @@ public struct YapComputeTranscribeRequest: Codable, Equatable, Sendable {
         self.smartPunctuation = smartPunctuation
         self.autoCapitalization = autoCapitalization
         self.enablePolish = enablePolish
+        self.budgetMs = budgetMs
     }
 
     /// The request for one dictation, with the switches the user has set in Settings.
@@ -1135,7 +1152,8 @@ public struct YapComputeTranscribeRequest: Codable, Equatable, Sendable {
         format: YapOffloadWireFormat,
         audio: Data,
         settings: YapSettings,
-        style: YapDictationStyle = .standard
+        style: YapDictationStyle = .standard,
+        budgetMs: Int? = nil
     ) {
         self.init(
             requestId: requestId.uuidString,
@@ -1146,7 +1164,8 @@ public struct YapComputeTranscribeRequest: Codable, Equatable, Sendable {
             cleanRestarts: settings.formatting.cleanSelfRepairs,
             smartPunctuation: settings.formatting.smartPunctuation,
             autoCapitalization: settings.formatting.autoCapitalize,
-            enablePolish: YapDictationOptions(settings: settings).runsRewrite
+            enablePolish: YapDictationOptions(settings: settings).runsRewrite,
+            budgetMs: budgetMs
         )
     }
 }
@@ -1159,8 +1178,14 @@ public struct YapComputeTimings: Codable, Equatable, Sendable {
     public var neural: Int?
     public var polish: Int?
     public var total: Int?
+    /// Waiting for the recognizer to be free. Only a finished stream says so.
+    public var wait: Int?
 
-    public init(decode: Int? = nil, asr: Int? = nil, neural: Int? = nil, polish: Int? = nil, total: Int? = nil) {
+    public init(
+        decode: Int? = nil, asr: Int? = nil, neural: Int? = nil, polish: Int? = nil, total: Int? = nil,
+        wait: Int? = nil
+    ) {
+        self.wait = wait
         self.decode = decode
         self.asr = asr
         self.neural = neural
@@ -1182,6 +1207,7 @@ public struct YapComputeTimings: Codable, Equatable, Sendable {
         neural = whole(.neural)
         polish = whole(.polish)
         total = whole(.total)
+        wait = whole(.wait)
     }
 }
 

@@ -267,7 +267,7 @@ final class PhoneSyncParityHandler: @unchecked Sendable {
     func inComputeSlot<Output>(
         _ kind: PhoneSyncComputeJobs.Kind, _ work: @escaping () async throws -> Output
     ) async throws -> Output {
-        guard let id = jobs.begin(kind) else { throw PhoneSyncParityFailure.busy }
+        guard let id = await jobs.beginPastPreview(kind) else { throw PhoneSyncParityFailure.busy }
         // Asked with the slot taken: a dictation that starts from here on finds the job and stops it.
         if await host.isDictating() {
             jobs.end(id)

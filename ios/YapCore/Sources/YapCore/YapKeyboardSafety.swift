@@ -304,6 +304,22 @@ public enum YapPendingDeliveryLogic {
         return .askFirst(bothKnown ? .documentChanged : .unverifiable)
     }
 
+    /// What was missing when `decide` said `.askFirst(.unverifiable)`, for the log: which of the
+    /// two fields is not known, and whether the text before the cursor could have told.
+    public static func unverifiableBranch(anchor: YapDocumentAnchor?, current: YapDocumentAnchor?) -> String {
+        guard let current else { return "no_current" }
+        guard let anchor else { return "no_anchor" }
+        let unnamed: String
+        switch (anchor.documentID == nil, current.documentID == nil) {
+        case (true, true): unnamed = "both_unnamed"
+        case (true, false): unnamed = "anchor_unnamed"
+        case (false, true): unnamed = "current_unnamed"
+        case (false, false): unnamed = "named"
+        }
+        let hasEvidence = anchor.contextLength >= YapDocumentAnchor.minimumEvidenceLength
+        return "\(unnamed)_\(hasEvidence ? "context_differs" : "context_short")"
+    }
+
     /// Coming back from waking Yap, iOS hands the field the user left a new identifier, so
     /// "the same document" can never be shown. All four of these together are taken as
     /// good enough to insert, with Undo one tap away:

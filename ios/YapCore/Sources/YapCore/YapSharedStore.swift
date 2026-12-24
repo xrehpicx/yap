@@ -117,6 +117,7 @@ public final class YapSharedStore: @unchecked Sendable {
         case learnedCorrections = "yap.shared.learnedCorrections.v1"
         case vibes = "yap.shared.vibes.v1"
         case keyboardPresence = "yap.shared.keyboardPresence.v1"
+        case keyboardProgress = "yap.shared.keyboardProgress.v1"
         case keyboardDelivery = "yap.shared.keyboardDelivery.v1"
         case keyboardDeliveryAck = "yap.shared.keyboardDeliveryAck.v1"
         case dictationActivity = "yap.shared.dictationActivity.v1"
@@ -789,6 +790,22 @@ public final class YapSharedStore: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         removeUnlocked(for: .keyboardRequest)
+    }
+
+    /// Says that Yap is at work on a dictation the keyboard waits for. The small file only: no
+    /// `UserDefaults`, no notification. The keyboard looks at it when it would give up.
+    public func saveKeyboardProgress(_ progress: YapKeyboardProgress) {
+        save(progress, for: .keyboardProgress, mirrorToDefaults: false)
+    }
+
+    public func loadKeyboardProgress() -> YapKeyboardProgress? {
+        load(YapKeyboardProgress.self, for: .keyboardProgress)
+    }
+
+    public func clearKeyboardProgress() {
+        lock.lock()
+        defer { lock.unlock() }
+        removeUnlocked(for: .keyboardProgress)
     }
 
     // MARK: - Action Button Straight Into Yap Keyboard

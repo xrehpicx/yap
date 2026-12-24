@@ -1532,6 +1532,256 @@ final class YapBuild8IntegrationTests: XCTestCase {
         XCTAssertEqual(state, .finished)
     }
 
+    /// A Mac that holds on to the first piece until it is told to go on, as one from before
+    /// 0.1.88 does while it previews the take.
+    private actor StallingMac {
+        private(set) var chunks: [YapComputeStreamChunkRequest] = []
+        private(set) var finishes: [YapComputeStreamFinishRequest] = []
+        private var gate: CheckedContinuation<Void, Never>?
+        private var isOpen = false
+
+        func take(_ chunk: YapComputeStreamChunkRequest) async -> YapComputeStreamChunkResponse {
+            chunks.append(chunk)
+            if !isOpen { await withCheckedContinuation { gate = $0 } }
+            return YapComputeStreamChunkResponse(sessionId: chunk.sessionId, seq: chunk.seq, partialText: "")
+        }
+
+        func open() {
+            isOpen = true
+            gate?.resume()
+            gate = nil
+        }
+
+        func finish(_ request: YapComputeStreamFinishRequest) -> YapComputeStreamFinishResponse {
+            finishes.append(request)
+            return YapComputeStreamFinishResponse(
+                sessionId: request.sessionId, rawText: "all of it",
+                timingsMs: YapComputeTimings(asr: 40, neural: 9, polish: 120, total: 180, wait: 3))
+        }
+
+        nonisolated var transport: YapThinClientStream.Transport {
+            YapThinClientStream.Transport(
+                sendChunk: { await self.take($0) }, finish: { await self.finish($0) }, cancel: { _ in })
+        }
+    }
+
+    func testWhatWaitsAtStopGoesOverInFewRequestsAndIsNotPreviewed() async throws {
+        let mac = StallingMac()
+        let stream = YapThinClientStream(
+            macID: studioID, sessionId: "long-1", maxDictationSeconds: 600, transport: mac.transport)
+        let spoken = audio(seconds: 61.4)
+        // A minute was said while the Mac was still at the first second.
+        await stream.append(Array(spoken[..<(60 * 16_000)]))
+        while await mac.chunks.isEmpty { await Task.yield() }
+        let rest = Array(spoken[(60 * 16_000)...])
+        async let finishing = stream.finish(appending: rest, applyPolish: true, within: 7.4)
+        while await stream.state != .finishing { await Task.yield() }
+        await mac.open()
+        guard case .text(let answer) = await finishing else { return XCTFail("no text") }
+        XCTAssertEqual(answer.rawText, "all of it")
+
+        let chunks = await mac.chunks
+        XCTAssertEqual(chunks.count, 4, "the one on its way, and 60.4 seconds in three")
+        XCTAssertEqual(chunks.map(\.isSpeech), [true, false, false, false], "nobody watches the words any more")
+        XCTAssertEqual(chunks.map(\.seq), [0, 1, 26, 51], "each by its first number, and they only go up")
+        for chunk in chunks {
+            let seconds = Double(try XCTUnwrap(chunk.audio).count) / 32_000
+            XCTAssertLessThan(seconds, 30)
+            XCTAssertLessThan(try YapRemoteMacAPI.encodedBody(chunk).count, 2 * 1024 * 1024)
+        }
+        XCTAssertEqual(
+            chunks.reduce(into: Data()) { $0.append($1.audio ?? Data()) }, YapComputeAudio.pcm16(spoken),
+            "every sample, once and in order")
+
+        // The Mac hears how long this iPhone still waits, less what the audio took.
+        let asked = await mac.finishes.first
+        let budget = try XCTUnwrap(asked?.budgetMs)
+        XCTAssertLessThanOrEqual(budget, 7_400)
+        XCTAssertGreaterThan(budget, 3_000)
+        let report = await stream.finishReport
+        XCTAssertEqual(report.queuedPieces, 61)
+        XCTAssertEqual(report.queuedSeconds, 60.4, accuracy: 0.01)
+        XCTAssertEqual(report.sentPieces, 3)
+        XCTAssertEqual(report.mac?.wait, 3)
+        XCTAssertNotNil(report.finishMs)
+        for (key, value) in report.logFields {
+            XCTAssertTrue(value == nil || value is Int || value is Double, "\(key) could hold a word")
+        }
+    }
+
+    func testAnAmbientStreamIsNeverMerged() async {
+        // Its pieces are read as they come: one that says nobody spoke would lose its words.
+        let mac = FakeMac()
+        let stream = YapThinClientStream(macID: studioID, mode: .ambient, transport: mac.transport)
+        await stream.append(audio(seconds: 9))
+        _ = await stream.finish(applyPolish: false)
+        let chunks = await mac.chunks
+        XCTAssertEqual(chunks.map(\.seq), [0, 1, 2, 3, 4])
+        XCTAssertTrue(chunks.allSatisfy(\.isSpeech))
+    }
+
+    func testAStreamGoesByWhatTheMacSaysItHolds() async throws {
+        // One that says nothing holds a minute. What would not fit is not sent, and it is not
+        // the Mac's failure.
+        func capabilities(_ json: String) throws -> YapMacComputeCapabilities {
+            try JSONDecoder().decode(YapMacComputeCapabilities.self, from: Data(json.utf8))
+        }
+        XCTAssertEqual(try capabilities(#"{"enabled":true}"#).streamDictationLimit, 60)
+        XCTAssertEqual(try capabilities(#"{"enabled":true,"maxStreamDictationSeconds":600}"#).streamDictationLimit, 600)
+        for odd in ["0", "-4", "\"ten\"", "null"] {
+            XCTAssertEqual(
+                try capabilities(#"{"enabled":true,"maxStreamDictationSeconds":\#(odd)}"#).streamDictationLimit, 60, odd)
+        }
+
+        let old = FakeMac()
+        let short = YapThinClientStream(macID: studioID, sessionId: "old", transport: old.transport)
+        await short.append(audio(seconds: 60))
+        await short.drain()
+        var failure = await short.failure
+        XCTAssertNil(failure, "a minute fits")
+        await short.append(audio(seconds: 1))
+        failure = await short.failure
+        XCTAssertEqual(failure, .tooLong)
+        let taken = await old.sentSamples
+        XCTAssertEqual(taken, 60 * 16_000, "no piece it would refuse")
+        guard case .fallBack(let samples, .tooLong) = await short.finish() else { return XCTFail("not handed back") }
+        XCTAssertEqual(samples.count, 61 * 16_000)
+
+        // Over the limit with the very last of it.
+        let edge = YapThinClientStream(macID: studioID, sessionId: "edge", transport: FakeMac().transport)
+        await edge.append(audio(seconds: 59.8))
+        guard case .fallBack(let kept, .tooLong) = await edge.finish(appending: audio(seconds: 0.4)) else {
+            return XCTFail("sent all the same")
+        }
+        XCTAssertEqual(kept.count, Int(60.2 * 16_000))
+
+        let new = FakeMac()
+        let long = YapThinClientStream(macID: studioID, sessionId: "new", maxDictationSeconds: 600, transport: new.transport)
+        await long.append(audio(seconds: 180))
+        guard case .text = await long.finish() else { return XCTFail("three minutes are streamed") }
+        let all = await new.sentSamples
+        XCTAssertEqual(all, 180 * 16_000)
+    }
+
+    // MARK: - Two Readers
+
+    private actor Tally {
+        private(set) var started: [String] = []
+        private(set) var cancelled: [String] = []
+        func start(_ name: String) { started.append(name) }
+        func cancel(_ name: String) { cancelled.append(name) }
+    }
+
+    /// Answers with `text` after `seconds`, and notes when it was called off before that.
+    private func reader(
+        _ name: String, _ text: String?, after seconds: Double, _ tally: Tally
+    ) -> @Sendable () async -> String? {
+        {
+            await tally.start(name)
+            do {
+                try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            } catch {
+                await tally.cancel(name)
+                return "late words of \(name)"
+            }
+            return text
+        }
+    }
+
+    private func race(
+        delay: Double?, mac: (String?, Double), phone: (String?, Double)
+    ) async -> (won: String, tally: Tally) {
+        let tally = Tally()
+        let winner = await YapHedgedRead.run(
+            hedgeAfter: delay,
+            primary: reader("mac", mac.0, after: mac.1, tally), backup: reader("phone", phone.0, after: phone.1, tally))
+        // Whoever lost is told at once. Give it the moment that takes.
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        switch winner {
+        case .primary(let text): return ("mac:\(text)", tally)
+        case .backup(let text): return ("phone:\(text)", tally)
+        case .neither: return ("neither", tally)
+        }
+    }
+
+    func testTheFirstToHaveTheWordsGivesThemAndTheOtherIsCalledOff() async {
+        // The Mac is quick: this iPhone never begins.
+        var result = await race(delay: 0.5, mac: ("a", 0.01), phone: ("b", 0))
+        XCTAssertEqual(result.won, "mac:a")
+        var started = await result.tally.started
+        XCTAssertEqual(started, ["mac"])
+
+        // The Mac takes a while: both read, and the slower one is stopped, whichever it is.
+        result = await race(delay: 0.05, mac: ("a", 20), phone: ("b", 0.05))
+        XCTAssertEqual(result.won, "phone:b")
+        var cancelled = await result.tally.cancelled
+        XCTAssertEqual(cancelled, ["mac"])
+        result = await race(delay: 0.05, mac: ("a", 0.4), phone: ("b", 20))
+        XCTAssertEqual(result.won, "mac:a")
+        cancelled = await result.tally.cancelled
+        XCTAssertEqual(cancelled, ["phone"])
+
+        // The Mac comes to nothing: this iPhone begins then and not after the delay.
+        let asked = Date()
+        result = await race(delay: 10, mac: (nil, 0.01), phone: ("b", 0.01))
+        XCTAssertEqual(result.won, "phone:b")
+        XCTAssertLessThan(Date().timeIntervalSince(asked), 5)
+        started = await result.tally.started
+        XCTAssertEqual(started, ["mac", "phone"], "once")
+
+        // This iPhone heard nothing: the Mac still has its time. And the other way around.
+        result = await race(delay: 0.02, mac: ("a", 0.4), phone: (nil, 0.01))
+        XCTAssertEqual(result.won, "mac:a")
+        result = await race(delay: 0.02, mac: (nil, 0.2), phone: ("b", 0.5))
+        XCTAssertEqual(result.won, "phone:b")
+        started = await result.tally.started
+        XCTAssertEqual(started, ["mac", "phone"], "not begun again when the Mac let go")
+        result = await race(delay: 0.02, mac: (nil, 0.2), phone: (nil, 0.01))
+        XCTAssertEqual(result.won, "neither")
+
+        // Not to be read here unless the Mac fails: a slow Mac is waited for alone.
+        result = await race(delay: nil, mac: ("a", 0.3), phone: ("b", 0))
+        XCTAssertEqual(result.won, "mac:a")
+        started = await result.tally.started
+        XCTAssertEqual(started, ["mac"])
+    }
+
+    func testADictationThrownAwayStopsBothReaders() async {
+        let tally = Tally()
+        let mac = reader("mac", "a", after: 20, tally), phone = reader("phone", "b", after: 20, tally)
+        let reading = Task { await YapHedgedRead.run(hedgeAfter: 0.01, primary: mac, backup: phone) }
+        while await tally.started.count < 2 { try? await Task.sleep(nanoseconds: 5_000_000) }
+        let asked = Date()
+        reading.cancel()
+        guard case .neither = await reading.value else { return XCTFail("it still gave words") }
+        XCTAssertLessThan(Date().timeIntervalSince(asked), 5)
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        let cancelled = await tally.cancelled
+        XCTAssertEqual(Set(cancelled), ["mac", "phone"])
+    }
+
+    func testAKeyboardDictationGetsTheTimeItsLengthTakes() {
+        func deadline(_ seconds: Double, intent: Bool = false, keyboard: Bool = true, background: Bool = true) -> Double {
+            YapComputeTiming.deadline(
+                insideIntent: intent, forKeyboard: keyboard, inBackground: background, audioSeconds: seconds)
+        }
+        XCTAssertEqual(deadline(36.6), 6.464, accuracy: 0.001)
+        XCTAssertEqual(deadline(88), 8.52, accuracy: 0.001)
+        XCTAssertEqual(deadline(180), 9)
+        XCTAssertEqual(deadline(0), 5)
+        // An intent keeps Yap awake for twelve seconds, whatever was said.
+        XCTAssertEqual(deadline(180, intent: true), 6)
+        XCTAssertEqual(deadline(180, intent: true, keyboard: false), 6)
+        XCTAssertEqual(deadline(180, keyboard: false), 6)
+        XCTAssertEqual(deadline(180, keyboard: false, background: false), 12)
+        XCTAssertLessThan(YapComputeTiming.hedgeDelay, deadline(0), "both have time")
+        // A Mac that is not there costs a second, and the polish is not lost over that.
+        XCTAssertGreaterThan(YapComputeTiming.missThatSkipsPolish, YapComputeTiming.reachTimeout)
+        XCTAssertLessThan(YapComputeTiming.missThatSkipsPolish, YapComputeTiming.hedgeDelay)
+        // Known again well before it is forgotten.
+        XCTAssertLessThanOrEqual(YapComputeTiming.routeRefreshInterval * 2, YapComputeTiming.knownRouteLifetime)
+    }
+
     func testABusyMacHandsTheWholeDictationBackToThisIPhone() async {
         // The Mac's owner starts dictating there after the first second: `503 busy`.
         let mac = FakeMac(failingSeq: 1, chunkError: YapComputeFailure.busy)
@@ -1630,6 +1880,8 @@ final class YapBuild8IntegrationTests: XCTestCase {
         let finishes = await mac.finishes
         XCTAssertEqual(finishes.map(\.applyPolish), [false], "Ambient is recognized, not polished")
         XCTAssertEqual(finishes.map(\.mode), [.ambient])
+        // Nobody waits for the Mac to hear of it, but this does.
+        await stream.farewell?.value
         let cancelled = await mac.cancelled
         XCTAssertEqual(cancelled, ["utterance-1"])
         let state = await stream.state
@@ -2307,16 +2559,22 @@ final class YapBuild8IntegrationTests: XCTestCase {
 
         // The Mac lets go while the user talks: told, and the model is loaded on demand.
         let failed = block(in: speech, from: "private func dictationStreamFailed(")
-        XCTAssertTrue(failed.contains("pairedMacCompute?.streamEnded(handle.macID, failure)"))
+        XCTAssertTrue(failed.contains("pairedMacCompute?.streamEnded(handle.macID, failure == .tooLong ? nil : failure)"))
         XCTAssertTrue(failed.contains("if handle.skipsEagerLocalModelLoad {\n            startLocalRecognition(id: id, captureMode: captureMode)"))
 
-        // Stopped: the rest goes over and the Mac is asked; anything else is `onDevice`
-        // with the whole recording.
+        // Stopped: the rest goes over and the Mac is asked; anything else is `nil`, and this
+        // iPhone then reads the whole recording.
         let finish = block(in: speech, from: "private func finishDictationStream(")
-        XCTAssertTrue(finish.contains("let rest = Array(samples.dropFirst(self.streamFedSamples))"))
-        XCTAssertTrue(finish.contains("return await stream.finish(applyPolish: true)"))
+        XCTAssertTrue(finish.contains("let rest = Array(samples.dropFirst(streamFedSamples))"))
+        XCTAssertTrue(finish.contains("await stream.finish(appending: rest, applyPolish: true, within: deadline)"))
         XCTAssertTrue(finish.contains("_ = await stream.abandon(.timeout)"))
-        XCTAssertTrue(finish.contains("onDevice()"))
+        XCTAssertTrue(finish.contains("guard !handle.fallsBackToDevice else { return nil }"))
+        let offer = block(in: speech, from: "private func offerToPairedMac(")
+        XCTAssertTrue(offer.contains("guard let reading = await onDevice(), reading.hasWords else { return nil }"))
+        // The live words are part of a dictation. A Mac that is still reading all of it is not
+        // beaten to it by those.
+        XCTAssertTrue(offer.contains("guard reading.path != .liveTranscript else {"))
+        XCTAssertEqual(offer.components(separatedBy: "YapHedgedRead.run(").count - 1, 1, "completed in one place")
         // Thrown away: the Mac drops it.
         let discard = block(in: speech, from: "private func discardActiveDictation() {")
         XCTAssertTrue(discard.contains("dropDictationStream()"))

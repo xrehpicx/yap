@@ -338,6 +338,8 @@ final class YapAppModel: ObservableObject {
         var keyboardNote: YapNoteSpeech?
         /// When the microphone closed; `nil` while it is recording.
         var endedAt: Date?
+        /// Started in Yap, which was then left for another app: Yap Keyboard can finish it there.
+        var isHandedToKeyboard = false
 
         /// `text` as it is typed, copied or sent. History keeps it as it was said.
         func textForDelivery(_ text: String) -> String {
@@ -391,6 +393,11 @@ final class YapAppModel: ObservableObject {
     /// Those that Raise to Talk started. Kept here and not on the Dictation page, which may be
     /// gone before their words are in.
     private var raisedDictations = YapRaisedDictations()
+    /// What the keyboard is told while it waits for a dictation that was stopped, and what keeps
+    /// Yap awake until it is done.
+    private var keyboardProgress: YapKeyboardProgress?
+    private var progressTask: Task<Void, Never>?
+    private var progressHold: YapBackgroundHold?
     private var ambientDemoTask: Task<Void, Never>?
     private var bridgeTimer: Timer?
     private var observerTokens: [(UUID, YapDarwinNotification)] = []
@@ -622,7 +629,13 @@ final class YapAppModel: ObservableObject {
             guard let context = self?.context else { return false }
             return context.isIsland || context.source == .actionButton
         }
+        // One the keyboard waits for has as long as it takes, within reason, and this iPhone
+        // reads it as well when the Mac takes a while.
+        computeHook.isForKeyboard = { [weak self] in self?.context?.requestId != nil }
         speechService.pairedMacCompute = computeHook
+        speechService.onFinishStage = { [weak self] stage in
+            self?.noteFinishing(stage, requestId: self?.context?.requestId)
+        }
         // "Streaming to Mac Studio" on the Ambient tab, while a Mac is doing the recognizing.
         speechService.onAmbientStreamTargetChanged = { [weak self] macName in
             self?.setAmbientStreamingMac(macName)
@@ -728,6 +741,7 @@ final class YapAppModel: ObservableObject {
             "engine_hot": speechService.isEngineHot,
             "ambient": isAmbientListening
         ])
+        takeDictationBack()
         reloadFromStore()
         // Yap may have been suspended while its keyboard wrote in them.
         notes.refresh()
@@ -741,6 +755,90 @@ final class YapAppModel: ObservableObject {
         Task { @MainActor in
             await self.modelStorage.refresh()
         }
+    }
+
+    // MARK: - Leaving Yap in the Middle of a Dictation
+
+    /// Yap was left while it was taking a dictation of its own. It goes on, and the keyboard in
+    /// the app that is in front now shows it, finishes it and has the text behind Insert. Without
+    /// that the microphone key there would start another, and cut this one off.
+    func sceneDidEnterBackground() {
+        guard isDictating, let mine = context, mine.source == .app, mine.requestId == nil, !mine.isSandbox,
+              !mine.isIsland, mine.note == nil, mine.keyboardNote == nil,
+              // Asked of the store too: the lock may have come on without Yap having heard yet.
+              !settings.privacyLockEnabled, !store.loadPrivacyLockEnabled() else { return }
+        // It names no field: nobody has said where the words go. The keyboard always asks.
+        var request = YapKeyboardPendingRequest(startedAt: mine.startedAt)
+        request.anchorLoss = .startedInYap
+        context?.requestId = request.id
+        context?.isHandedToKeyboard = true
+        store.savePendingKeyboardRequest(request)
+        publishSession(status: .listening, requestId: request.id, partial: livePartialText, level: audioLevel)
+        yapLog(.app, "dictation.handed_to_keyboard", ["request": request.id])
+    }
+
+    /// Back in Yap, and still talking: it is Yap's own again. One that was finished on the
+    /// keyboard stays the keyboard's.
+    private func takeDictationBack() {
+        guard isDictating, let mine = context, mine.isHandedToKeyboard, let requestId = mine.requestId,
+              keyboardSession.status == .listening else { return }
+        context?.requestId = nil
+        context?.isHandedToKeyboard = false
+        if store.loadPendingKeyboardRequest()?.id == requestId {
+            store.clearPendingKeyboardRequest()
+        }
+        publishSession(status: .idle, requestId: requestId)
+        yapLog(.app, "dictation.taken_back", ["request": requestId])
+    }
+
+    // MARK: - Telling the Keyboard That It Is Being Worked On
+
+    /// However it was ended: the keyboard knows of its own Done, and not of a long quiet.
+    private func keyboardDictationIsFinishing() {
+        guard let requestId = context?.requestId, keyboardSession.status == .listening else { return }
+        publishSession(status: .processing, requestId: requestId, partial: livePartialText)
+    }
+
+    /// A stopped dictation has come this far. From the first of these on the keyboard is told
+    /// every couple of seconds that Yap is at work, until the session says how it ended: one that
+    /// hears nothing gives up after a while (`YapFinishWatch`). Nothing of what was said is in it.
+    private func noteFinishing(_ stage: YapFinishStage, requestId: UUID?) {
+        guard let requestId else { return }
+        if keyboardProgress?.requestId != requestId {
+            endFinishing()
+            let startedAt = context?.startedAt ?? Date()
+            keyboardProgress = YapKeyboardProgress(
+                requestId: requestId, stage: stage, audioSeconds: Date().timeIntervalSince(startedAt))
+            progressHold = YapBackgroundHold(name: "yap.dictation.finish")
+            progressTask = Task { @MainActor [weak self] in
+                // Longer than any keyboard waits.
+                for _ in 0..<30 {
+                    try? await Task.sleep(for: .seconds(YapBridgeTiming.progressInterval))
+                    guard !Task.isCancelled, let self, self.keyboardProgress?.requestId == requestId else { return }
+                    self.stampProgress()
+                }
+                self?.endFinishing()
+            }
+        }
+        keyboardProgress?.stage = stage
+        stampProgress()
+    }
+
+    private func stampProgress() {
+        guard var progress = keyboardProgress else { return }
+        progress.stampedAt = Date().timeIntervalSince1970
+        keyboardProgress = progress
+        store.saveKeyboardProgress(progress)
+    }
+
+    private func endFinishing() {
+        guard keyboardProgress != nil else { return }
+        keyboardProgress = nil
+        progressTask?.cancel()
+        progressTask = nil
+        progressHold?.end()
+        progressHold = nil
+        store.clearKeyboardProgress()
     }
 
     /// Brings the microphone engine back if iOS took it while Yap was in the background.
@@ -1426,6 +1524,7 @@ final class YapAppModel: ObservableObject {
             onFinishing: { [weak self] in
                 self?.dictationMoments.send(.recordingEnded)
                 self?.islandDictationIsFinishing()
+                self?.keyboardDictationIsFinishing()
             },
             onSpeechHeard: { [weak self] in
                 self?.dictationMoments.send(.heardSpeech)
@@ -1530,6 +1629,7 @@ final class YapAppModel: ObservableObject {
     private func finishDictation(rawText: String, usedEngine: YapSpeechEngine, recordedSeconds: TimeInterval) {
         // Set when a paired Mac has already transcribed and cleaned this one up.
         let remote = speechService.takeRemoteComputeResult()
+        let macMiss = speechService.takeMacMissSeconds()
         guard let context else { return }
         let lastPartial = livePartialText
         self.context = nil
@@ -1570,11 +1670,18 @@ final class YapAppModel: ObservableObject {
         if let requestId = context.requestId {
             publishSession(status: .processing, requestId: requestId, partial: lastPartial)
         }
+        noteFinishing(.formatting, requestId: context.requestId)
         if context.source == .actionButton, !context.isIsland, quickDictate == .listening {
             quickDictate = .formatting
         }
 
-        let options = YapDictationOptions(settings: settings, learned: store.loadLearnedCorrections())
+        var options = YapDictationOptions(settings: settings, learned: store.loadLearnedCorrections())
+        if let macMiss, macMiss >= YapComputeTiming.missThatSkipsPolish, options.runsRewrite {
+            // A Mac was waited for, in vain. The polish would be up to five seconds more: the
+            // text goes out as the rules and the small models leave it.
+            options.smartRewriteEnabled = false
+            yapLog(.app, "polish.skipped", ["why": "mac_miss", "waited_ms": Int(macMiss * 1000)])
+        }
         let id = UUID()
         let task = Task { @MainActor [weak self] in
             var result: YapDictationResult
@@ -1678,6 +1785,7 @@ final class YapAppModel: ObservableObject {
             "source": context.source.rawValue,
             "request": context.requestId,
             "engine": usedEngine.rawValue,
+            "processor": processedBy == nil ? "iphone" : "mac",
             "ms": Int(duration * 1000),
             "words": YapLiveActivityFormat.wordCount(formatted),
             "empty": formatted.isEmpty
@@ -1747,6 +1855,7 @@ final class YapAppModel: ObservableObject {
                 requestId: requestId
             )
             store.saveKeyboardSession(keyboardSession)
+            endFinishing()
             extendVoiceBridge()
         }
 
@@ -1845,6 +1954,8 @@ final class YapAppModel: ObservableObject {
             requestId: requestId
         )
         store.saveKeyboardSession(keyboardSession)
+        // Anything but this is an end to it, or a new dictation.
+        if status != .processing { endFinishing() }
     }
 
     func clearCurrentOutput() {

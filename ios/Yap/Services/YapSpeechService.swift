@@ -1084,6 +1084,16 @@ final class YapSpeechService: NSObject, ObservableObject {
     private var streamFeedTask: Task<Void, Never>?
     /// How much of the recording has been handed to the stream, in samples.
     private var streamFedSamples = 0
+    /// A stopped dictation being read, by a Mac, by this iPhone, or by both.
+    private var readingTask: Task<Void, Never>?
+    /// `takeMacMissSeconds`.
+    private var macMissSeconds: TimeInterval?
+    /// `keepMacRoutesKnown`.
+    private var macRouteTask: Task<Void, Never>?
+    /// How long the microphone stayed open for the last word of the dictation being stopped.
+    private var releaseTailMs: Int?
+    /// Who is reading a stopped dictation now. Told at every change.
+    var onFinishStage: (@MainActor (YapFinishStage) -> Void)?
     /// Ambient Listening and meetings are being recognized on this Mac, or (`nil`) on this
     /// iPhone again. Told only when it changes.
     var onAmbientStreamTargetChanged: ((String?) -> Void)?
@@ -1146,6 +1156,14 @@ final class YapSpeechService: NSObject, ObservableObject {
         /// It did so during a pause, with the dictation still open. What it heard is only
         /// the part before the pause, so the whole recording is read again at the end.
         var recognizerEndedEarly = false
+    }
+
+    /// What this iPhone made of a recording.
+    private struct OnDeviceReading: Sendable {
+        var text: String
+        var engine: YapSpeechEngine
+        var path: YapTranscriptionPath?
+        var hasWords: Bool { text.contains(where: { !$0.isWhitespace }) }
     }
 
     /// Longest single dictation; keeps a forgotten hands-free session from running for hours.
@@ -2288,7 +2306,8 @@ final class YapSpeechService: NSObject, ObservableObject {
         guard dictationStream?.stream === handle.stream else { return }
         dictationStream = nil
         streamFeedTask = nil
-        pairedMacCompute?.streamEnded(handle.macID, failure)
+        // Longer than that Mac takes as a stream: it is offered the whole recording at the end.
+        pairedMacCompute?.streamEnded(handle.macID, failure == .tooLong ? nil : failure)
         yapLog(.audio, "stream.dictation_fallback", [
             "why": failure.logValue,
             "audio_ms": Int(box.snapshot().elapsed * 1000),
@@ -2318,94 +2337,87 @@ final class YapSpeechService: NSObject, ObservableObject {
         }
     }
 
-    /// The dictation was stopped with its stream alive: the rest of the audio goes over
-    /// and the Mac is asked for the text. Whatever goes wrong, `onDevice` runs with the
-    /// whole recording.
+    /// What a paired Mac made of a stopped dictation.
+    private enum MacReading: Sendable {
+        case read(YapRemoteComputeResult)
+        /// It did not take it, and "Fall back to this iPhone" is off: what the user is told.
+        case refused(String)
+    }
+
+    /// The dictation was stopped with its stream alive: the rest of the audio goes over and the
+    /// Mac is asked for the text. `nil` when it has none, for whatever reason. This iPhone then
+    /// reads the whole recording.
     private func finishDictationStream(
         _ handle: YapThinClientStreamHandle,
-        id: UUID,
+        feeder: Task<Void, Never>?,
         samples: [Float],
-        orElse onDevice: @escaping @MainActor () -> Void
-    ) {
-        let feeder = streamFeedTask
-        feeder?.cancel()
-        streamFeedTask = nil
-        dictationStream = nil
+        compute: YapPairedMacComputeHook,
+        deadline: TimeInterval
+    ) async -> MacReading? {
         let stream = handle.stream
-        let compute = pairedMacCompute
-        let isShortOfTime = UIApplication.shared.applicationState != .active || (compute?.finishesInsideIntent() ?? false)
-        let deadline = YapComputeTiming.deadline(inBackground: isShortOfTime)
         let startedAt = CFAbsoluteTimeGetCurrent()
-        Task { @MainActor in
-            // The piece that was on its way when Stop was pressed goes first.
-            await feeder?.value
-            let rest = Array(samples.dropFirst(self.streamFedSamples))
-            let outcome = await yapWithDeadline(deadline) {
-                await stream.append(rest)
-                return await stream.finish(applyPolish: true)
-            }
-            // Cancelled or replaced while the Mac was working: its answer is not wanted.
-            guard let dictation = self.active, dictation.id == id else {
-                await stream.cancel()
-                return
-            }
-            let failure: YapComputeFailure
-            switch outcome {
-            case .text(let answer)? where !answer.rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
-                compute?.streamEnded(handle.macID, nil)
-                let seconds = YapComputeAudio.seconds(sampleCount: samples.count)
-                let roundTrip = Int((CFAbsoluteTimeGetCurrent() - startedAt) * 1000)
-                let transport = handle.transport() ?? .wifi
-                // What was sent and how long the Mac took over the end of it. Never the words.
-                yapLog(.audio, "stream.dictation_finished", [
-                    "transport": transport.rawValue,
-                    "polished": answer.polishApplied,
-                    "audio_s": seconds,
-                    "finish_ms": roundTrip
-                ])
-                self.remoteComputeResult = YapRemoteComputeResult(
-                    rawText: answer.rawText,
-                    formattedText: answer.finalText,
-                    macID: handle.macID,
-                    macName: handle.macName,
-                    llmModel: answer.polishApplied ? answer.modelUsed : nil,
-                    polishApplied: answer.polishApplied,
-                    audioSeconds: seconds,
-                    transport: transport,
-                    roundTripMs: roundTrip,
-                    processedBy: [handle.macName, answer.polishApplied ? answer.modelUsed : nil]
-                        .compactMap { $0 }
-                        .joined(separator: " · ")
-                )
-                self.complete(id: id, text: answer.rawText, engine: dictation.engine)
-                return
-            case .text?:
-                // The Mac heard nothing in it. This iPhone has the recording and listens too,
-                // rather than telling the user nothing was said on one machine's word.
-                compute?.streamEnded(handle.macID, nil)
-                yapLog(.audio, "stream.dictation_empty")
-                onDevice()
-                return
-            case .fallBack(_, let why)?:
-                failure = why
-            case .cancelled?, nil:
-                _ = await stream.abandon(.timeout)
-                failure = .timeout
-            }
-            compute?.streamEnded(handle.macID, failure)
-            yapLog(.audio, "stream.dictation_fallback", ["why": failure.logValue, "at": "finish"])
-            if handle.fallsBackToDevice {
-                onDevice()
-            } else {
-                // "Fall back to this iPhone" is off: the one-shot offload has the say, and
-                // tells the user when the Mac could not take it.
-                guard let compute else {
-                    onDevice()
-                    return
-                }
-                self.offerRecordingToPairedMac(id: id, samples: samples, compute: compute, orElse: onDevice)
-            }
+        func elapsed() -> TimeInterval { CFAbsoluteTimeGetCurrent() - startedAt }
+        // The piece that was on its way when Stop was pressed goes first.
+        await feeder?.value
+        let rest = Array(samples.dropFirst(streamFedSamples))
+        let outcome = await yapWithDeadline(deadline) {
+            await stream.finish(appending: rest, applyPolish: true, within: deadline)
         }
+        // Thrown away, or this iPhone was first. That says nothing about the Mac.
+        guard !Task.isCancelled else { return nil }
+        // Counts and times. Never the words.
+        yapLog(.audio, "stream.stages", await stream.finishReport.logFields)
+        let failure: YapComputeFailure
+        switch outcome {
+        case .text(let answer)? where !answer.rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
+            compute.streamEnded(handle.macID, nil)
+            let seconds = YapComputeAudio.seconds(sampleCount: samples.count)
+            let roundTrip = Int(elapsed() * 1000)
+            let transport = handle.transport() ?? .wifi
+            // What was sent and how long the Mac took over the end of it. Never the words.
+            yapLog(.audio, "stream.dictation_finished", [
+                "transport": transport.rawValue,
+                "polished": answer.polishApplied,
+                "audio_s": seconds,
+                "finish_ms": roundTrip
+            ])
+            return .read(YapRemoteComputeResult(
+                rawText: answer.rawText,
+                formattedText: answer.finalText,
+                macID: handle.macID,
+                macName: handle.macName,
+                llmModel: answer.polishApplied ? answer.modelUsed : nil,
+                polishApplied: answer.polishApplied,
+                audioSeconds: seconds,
+                timings: answer.timingsMs,
+                transport: transport,
+                roundTripMs: roundTrip,
+                processedBy: [handle.macName, answer.polishApplied ? answer.modelUsed : nil]
+                    .compactMap { $0 }
+                    .joined(separator: " · ")
+            ))
+        case .text?:
+            // The Mac heard nothing in it. This iPhone has the recording and listens too,
+            // rather than telling the user nothing was said on one machine's word.
+            compute.streamEnded(handle.macID, nil)
+            yapLog(.audio, "stream.dictation_empty")
+            return nil
+        case .fallBack(_, let why)?:
+            failure = why
+        case .cancelled?, nil:
+            _ = await stream.abandon(.timeout)
+            failure = .timeout
+        }
+        // One that is too long for a stream is not the Mac's failure.
+        compute.streamEnded(handle.macID, failure == .tooLong ? nil : failure)
+        yapLog(.audio, "stream.dictation_fallback", ["why": failure.logValue, "at": "finish"])
+        if failure == .tooLong {
+            return await offerRecordingToPairedMac(samples, compute: compute, deadline: deadline - elapsed())
+        }
+        // "Fall back to this iPhone" is off: the one-shot offload has the say, and tells the
+        // user when the Mac could not take it.
+        guard !handle.fallsBackToDevice else { return nil }
+        return await offerRecordingToPairedMac(samples, compute: compute, deadline: deadline)
     }
 
     // MARK: - Dictation Lifecycle
@@ -2476,6 +2488,11 @@ final class YapSpeechService: NSObject, ObservableObject {
         remoteComputeResult = nil
         if usesPairedMac {
             pairedMacCompute?.prewarm()
+        }
+        macMissSeconds = nil
+        releaseTailMs = nil
+        if usesPairedMac, pairedMacCompute != nil {
+            keepMacRoutesKnown(id: id)
         }
 
         if isRunningOnSimulator {
@@ -2636,7 +2653,7 @@ final class YapSpeechService: NSObject, ObservableObject {
             )
             // The Simulator has no microphone: a quiet stand-in goes to the Mac instead.
             offerToPairedMac(id: id, samples: Self.simulatorSamples(since: dictation.startedAt)) {
-                self.complete(id: id, text: dictation.simulatedRaw ?? dictation.latestText, engine: dictation.engine)
+                OnDeviceReading(text: dictation.simulatedRaw ?? dictation.latestText, engine: dictation.engine)
             }
             return
         }
@@ -2652,9 +2669,9 @@ final class YapSpeechService: NSObject, ObservableObject {
             await over.wait()
             // Cancelled, or replaced by another dictation.
             guard self.active?.id == id else { return }
-            yapLog(.audio, "capture.release_tail", [
-                "ms": Int((YapAudioTapQueue.now() - releasedAt) * 1000)
-            ])
+            let tail = Int((YapAudioTapQueue.now() - releasedAt) * 1000)
+            self.releaseTailMs = tail
+            yapLog(.audio, "capture.release_tail", ["ms": tail])
             self.finishCapture(id: id)
         }
     }
@@ -2674,40 +2691,33 @@ final class YapSpeechService: NSObject, ObservableObject {
         // A paired Mac gets the audio first. Without one that takes it, this iPhone goes on
         // exactly as it always has.
         offerToPairedMac(id: id, samples: mode == .idle ? [] : samples) {
-            self.finishOnDevice(id: id, mode: mode, samples: samples, dictation: dictation)
+            await self.readOnDevice(id: id, mode: mode, samples: samples, dictation: dictation)
         }
     }
 
-    /// The on-device end of a dictation: Parakeet or Apple's recognizer, on this iPhone.
-    private func finishOnDevice(id: UUID, mode: YapCaptureBox.Mode, samples: [Float], dictation: ActiveDictation) {
+    /// The on-device end of a dictation: Parakeet or Apple's recognizer, on this iPhone. `nil`
+    /// when the dictation is not there any more.
+    private func readOnDevice(
+        id: UUID, mode: YapCaptureBox.Mode, samples: [Float], dictation: ActiveDictation
+    ) async -> OnDeviceReading? {
         switch mode {
         case .apple:
             recognitionRequest?.endAudio()
-            finishAppleRecognition(id: id, samples: samples)
+            return await readAppleRecognition(id: id, samples: samples)
         case .appleBuffered:
-            guard samples.count >= 1_600 else {
-                complete(id: id, text: "", engine: .appleOnDevice)
-                return
-            }
+            guard samples.count >= 1_600 else { return OnDeviceReading(text: "", engine: .appleOnDevice) }
             // Record first is the Dynamic Island's dictation: nobody is watching Yap.
             let recordsFirst = !dictation.livePartials
-            Task { @MainActor in
-                let text = await self.transcribeBufferWithSystem(samples, isIsland: recordsFirst)
-                self.complete(id: id, text: text, engine: .appleOnDevice, path: .system)
-            }
+            let text = await transcribeBufferWithSystem(samples, isIsland: recordsFirst)
+            return OnDeviceReading(text: text, engine: .appleOnDevice, path: .system)
         case .parakeet:
-            guard samples.count >= 1_600 else {
-                complete(id: id, text: "", engine: .parakeetLocal)
-                return
-            }
-            let liveTranscript = dictation.latestText
-            Task { @MainActor in
-                let result = await self.transcribeWithParakeet(samples, liveTranscript: liveTranscript, allowsSystem: true)
-                self.complete(id: id, text: result.text, engine: result.engine, path: result.path)
-            }
+            guard samples.count >= 1_600 else { return OnDeviceReading(text: "", engine: .parakeetLocal) }
+            let result = await transcribeWithParakeet(
+                samples, liveTranscript: dictation.latestText, allowsSystem: true)
+            return OnDeviceReading(text: result.text, engine: result.engine, path: result.path)
         case .idle:
             // Stopped before capture began (still waiting on a permission prompt).
-            complete(id: id, text: "", engine: dictation.engine)
+            return OnDeviceReading(text: "", engine: dictation.engine)
         }
     }
 
@@ -2763,6 +2773,11 @@ final class YapSpeechService: NSObject, ObservableObject {
         partialTask = nil
         // Thrown away, or replaced by another dictation: the Mac drops what it holds.
         dropDictationStream()
+        // And whoever is reading it stops.
+        readingTask?.cancel()
+        readingTask = nil
+        macRouteTask?.cancel()
+        macRouteTask = nil
         vadTask?.cancel()
         vadTask = nil
         demoTask?.cancel()
@@ -2790,6 +2805,7 @@ final class YapSpeechService: NSObject, ObservableObject {
         yapLog(.audio, "capture.finished", [
             "engine": engine == .parakeetLocal ? "parakeet" : "apple",
             "path": path?.rawValue,
+            "processor": remoteComputeResult == nil ? "iphone" : "mac",
             "ms": Int(Date().timeIntervalSince(dictation.startedAt) * 1000),
             "empty": text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         ])
@@ -2962,6 +2978,8 @@ final class YapSpeechService: NSObject, ObservableObject {
         allowsSystem: Bool
     ) async -> YapTranscriptionAttempt {
         let engine = parakeetEngine
+        // The Mac was first, or the dictation was thrown away. Nothing more is begun.
+        guard !Task.isCancelled else { return .skipped }
         switch path {
         case .neuralEngine:
             // The model first. A dictation can be stopped while it is still loading
@@ -2984,6 +3002,8 @@ final class YapSpeechService: NSObject, ObservableObject {
                 try? await engine.transcribe(samples: samples, units: .neuralEngine, purpose: .final)
             }
             guard let result else {
+                // Called off is not stalled: that would keep the next dictations off it.
+                guard !Task.isCancelled else { return .skipped }
                 await neuralEngineTimedOut(inBackground: isInBackground, during: "final")
                 return .timedOut
             }
@@ -2995,6 +3015,7 @@ final class YapSpeechService: NSObject, ObservableObject {
             }
             scheduleCPUFallbackRelease()
             guard let result else {
+                guard !Task.isCancelled else { return .skipped }
                 await engine.replaceManagers(.cpu)
                 return .timedOut
             }
@@ -3090,52 +3111,50 @@ final class YapSpeechService: NSObject, ObservableObject {
     /// it comes; on iOS 26 and later the buffered audio is also read by the newer
     /// on-device dictation model, seeded with the user's vocabulary, and that answer is
     /// preferred when it is there in time. If neither has anything, nothing was said.
-    private func finishAppleRecognition(id: UUID, samples: [Float]) {
+    private func readAppleRecognition(id: UUID, samples: [Float]) async -> OnDeviceReading? {
         let audioSeconds = Double(samples.count) / YapCaptureBox.sampleRate
         let utterance = YapUtterance(samples: samples, sampleRate: YapCaptureBox.sampleRate)
         let hasAudio = samples.count >= 1_600
 
-        Task { @MainActor in
-            // Both read the same audio at once. Neither is waited for longer than it takes.
-            async let modern = Self.modernReading(of: utterance, hasAudio: hasAudio)
+        // Both read the same audio at once. Neither is waited for longer than it takes.
+        async let modern = Self.modernReading(of: utterance, hasAudio: hasAudio)
 
-            // The classic recognizer normally answers with a final result well inside this.
-            let waitUntil = Date().addingTimeInterval(1.5)
-            while Date() < waitUntil, let current = self.active, current.id == id, !current.recognizerFinished {
-                try? await Task.sleep(for: .milliseconds(40))
-            }
-            let modernText = await modern
-            guard let current = self.active, current.id == id else { return }
-
-            let heard = current.latestText.trimmingCharacters(in: .whitespacesAndNewlines)
-            // A recognizer that stopped during a pause only heard what came before it.
-            let classic = current.recognizerEndedEarly ? "" : heard
-            if let chosen = YapUtteranceRecognizer.preferred(modern: modernText, classic: classic) {
-                self.complete(id: id, text: chosen.text, engine: .appleOnDevice, path: .system)
-                yapLog(.audio, "transcribe.path", [
-                    "path": chosen.isModern ? "speech_analyzer" : "sf_speech",
-                    "audio_ms": Int(audioSeconds * 1000)
-                ])
-                return
-            }
-
-            // Nothing from either. The audio is still here: one more, unhurried, reading
-            // before this is called silence.
-            var text = ""
-            if hasAudio {
-                let deadline = YapTranscriptionPlan.systemDeadline(audioSeconds: audioSeconds)
-                let reading = await yapWithDeadline(deadline) {
-                    await YapUtteranceRecognizer.transcribe(utterance, timeout: deadline, prefersModern: true)
-                }
-                text = (reading ?? nil) ?? ""
-                guard self.active?.id == id else { return }
-            }
-            if text.isEmpty {
-                // Part of a dictation is better than none of it.
-                text = heard
-            }
-            self.complete(id: id, text: text, engine: .appleOnDevice, path: .system)
+        // The classic recognizer normally answers with a final result well inside this. Once this
+        // is called off there is nothing to wait for, and a sleep does not wait either.
+        let waitUntil = Date().addingTimeInterval(1.5)
+        while !Task.isCancelled, Date() < waitUntil, let current = active, current.id == id, !current.recognizerFinished {
+            try? await Task.sleep(for: .milliseconds(40))
         }
+        let modernText = await modern
+        guard !Task.isCancelled, let current = active, current.id == id else { return nil }
+
+        let heard = current.latestText.trimmingCharacters(in: .whitespacesAndNewlines)
+        // A recognizer that stopped during a pause only heard what came before it.
+        let classic = current.recognizerEndedEarly ? "" : heard
+        if let chosen = YapUtteranceRecognizer.preferred(modern: modernText, classic: classic) {
+            yapLog(.audio, "transcribe.path", [
+                "path": chosen.isModern ? "speech_analyzer" : "sf_speech",
+                "audio_ms": Int(audioSeconds * 1000)
+            ])
+            return OnDeviceReading(text: chosen.text, engine: .appleOnDevice, path: .system)
+        }
+
+        // Nothing from either. The audio is still here: one more, unhurried, reading
+        // before this is called silence.
+        var text = ""
+        if hasAudio {
+            let deadline = YapTranscriptionPlan.systemDeadline(audioSeconds: audioSeconds)
+            let reading = await yapWithDeadline(deadline) {
+                await YapUtteranceRecognizer.transcribe(utterance, timeout: deadline, prefersModern: true)
+            }
+            text = (reading ?? nil) ?? ""
+            guard active?.id == id else { return nil }
+        }
+        if text.isEmpty {
+            // Part of a dictation is better than none of it.
+            text = heard
+        }
+        return OnDeviceReading(text: text, engine: .appleOnDevice, path: .system)
     }
 
     /// The newer dictation model's reading of the audio, if it has one soon enough to be
@@ -3560,7 +3579,8 @@ extension YapSpeechService: AVSpeechSynthesizerDelegate {
 // MARK: - Paired Mac Compute
 
 extension YapSpeechService {
-    /// Offers the captured audio to a paired Mac before anything runs on this iPhone.
+    /// Has a stopped dictation read: by a paired Mac before anything runs on this iPhone, when
+    /// there is one to ask, and by `onDevice` otherwise. Completes it with what came of that.
     ///
     /// With "This iPhone Only", no Mac paired, or nothing worth sending, `onDevice` runs
     /// straight away and nothing is different. Otherwise the Macs are asked in order; the
@@ -3569,26 +3589,107 @@ extension YapSpeechService {
     /// slow), `onDevice` runs then, and the user never sees that a Mac was tried.
     ///
     /// All of the Macs together get one deadline, however many there are. A dictation that
-    /// finishes in the background, or inside an App Intent (the Action Button, the Dynamic
-    /// Island), has `YapIslandDictationTiming.finishSafetyCap` for everything: there the
-    /// Macs get half of it, so this iPhone's own recognizer and clean-up still fit in the
-    /// rest when no Mac answers.
-    private func offerToPairedMac(id: UUID, samples: [Float], orElse onDevice: @escaping @MainActor () -> Void) {
+    /// finishes inside an App Intent (the Action Button, the Dynamic Island) has
+    /// `YapIslandDictationTiming.finishSafetyCap` for everything: there the Macs get half of it,
+    /// so this iPhone's own recognizer and clean-up still fit in the rest when no Mac answers.
+    ///
+    /// One from Yap Keyboard gets longer the longer it is, and is not left to the Mac alone for
+    /// all of that: after `YapComputeTiming.hedgeDelay` this iPhone reads it as well, and the
+    /// first to have the words gives them. There is one place where the dictation is completed,
+    /// and it is passed once (`YapHedgedRead`), so the other's words go nowhere.
+    private func offerToPairedMac(
+        id: UUID, samples: [Float], onDevice: @escaping @MainActor () async -> OnDeviceReading?
+    ) {
         // A recording that stays on this iPhone is never offered, whatever Compute says.
         guard active?.usesPairedMac != false,
-              let compute = pairedMacCompute, samples.count >= 1_600 else {
+              let compute = pairedMacCompute, samples.count >= 1_600,
+              dictationStream != nil || compute.isWanted() else {
             // Nothing worth sending: a stream that was opened for it is dropped on the Mac.
             dropDictationStream()
-            onDevice()
+            onFinishStage?(.local)
+            readingTask = Task { @MainActor in
+                guard let reading = await onDevice(), self.active?.id == id else { return }
+                self.readingTask = nil
+                self.complete(id: id, text: reading.text, engine: reading.engine, path: reading.path)
+            }
             return
         }
-        // A paired Mac has been hearing this dictation as it was spoken: it gets the rest
-        // and is asked for the text. Only if that fails does anything else happen.
-        if let handle = dictationStream {
-            finishDictationStream(handle, id: id, samples: samples, orElse: onDevice)
-            return
+        // A paired Mac may have been hearing this dictation as it was spoken: it then gets the
+        // rest and is asked for the text. Only if that fails does anything else happen.
+        let handle = dictationStream
+        let feeder = streamFeedTask
+        feeder?.cancel()
+        streamFeedTask = nil
+        dictationStream = nil
+
+        let isForKeyboard = compute.isForKeyboard()
+        let deadline = YapComputeTiming.deadline(
+            insideIntent: compute.finishesInsideIntent(),
+            forKeyboard: isForKeyboard,
+            inBackground: UIApplication.shared.applicationState != .active,
+            audioSeconds: YapComputeAudio.seconds(sampleCount: samples.count)
+        )
+        let fallsBack = handle?.fallsBackToDevice ?? compute.fallsBackToDevice()
+        let startedAt = CFAbsoluteTimeGetCurrent()
+        onFinishStage?(.mac)
+        readingTask = Task { @MainActor in
+            // No recognizer here could read it, and these are the live words: part of what was
+            // said. They do not beat a Mac that is still at all of it.
+            var liveWords: OnDeviceReading?
+            let first = await YapHedgedRead.run(
+                hedgeAfter: isForKeyboard && fallsBack ? YapComputeTiming.hedgeDelay : nil,
+                primary: { @MainActor () async -> MacReading? in
+                    guard let handle else {
+                        return await self.offerRecordingToPairedMac(samples, compute: compute, deadline: deadline)
+                    }
+                    return await self.finishDictationStream(
+                        handle, feeder: feeder, samples: samples, compute: compute, deadline: deadline)
+                },
+                backup: { @MainActor () async -> OnDeviceReading? in
+                    guard self.active?.id == id else { return nil }
+                    self.macMissSeconds = CFAbsoluteTimeGetCurrent() - startedAt
+                    self.onFinishStage?(.local)
+                    // Nothing heard here: the Mac may still have something.
+                    guard let reading = await onDevice(), reading.hasWords else { return nil }
+                    guard reading.path != .liveTranscript else {
+                        liveWords = reading
+                        return nil
+                    }
+                    return reading
+                }
+            )
+            // Cancelled or replaced while they were working: no answer is wanted.
+            guard let dictation = self.active, dictation.id == id else {
+                await handle?.stream.cancel()
+                return
+            }
+            self.readingTask = nil
+            yapLog(.audio, "dictation.read", [
+                "processor": first.isPrimary ? "mac" : "iphone",
+                "local_ran": self.macMissSeconds != nil,
+                "waited_ms": self.macMissSeconds.map { Int($0 * 1000) },
+                "tail_ms": self.releaseTailMs,
+                "ms": Int((CFAbsoluteTimeGetCurrent() - startedAt) * 1000),
+                "deadline_ms": Int(deadline * 1000)
+            ])
+            switch first {
+            case .primary(.read(let result)):
+                self.macMissSeconds = nil
+                self.remoteComputeResult = result
+                self.complete(id: id, text: result.rawText, engine: dictation.engine)
+            case .primary(.refused(let message)):
+                self.fail(id: id, message: message)
+            case .backup(let reading):
+                self.complete(id: id, text: reading.text, engine: reading.engine, path: reading.path)
+                // The Mac may still be at it: it drops what it holds. It was only slower, so
+                // nothing is held against it.
+                _ = await handle?.stream.abandon(.timeout)
+            case .neither:
+                self.complete(
+                    id: id, text: liveWords?.text ?? "", engine: liveWords?.engine ?? dictation.engine,
+                    path: liveWords?.path)
+            }
         }
-        offerRecordingToPairedMac(id: id, samples: samples, compute: compute, orElse: onDevice)
     }
 
     /// Lets go of the dictation's live stream, if there is one, and has the Mac drop it.
@@ -3600,36 +3701,44 @@ extension YapSpeechService {
         Task { await abandoned.stream.cancel() }
     }
 
-    /// The finished recording, offered to the paired Macs in one piece.
+    /// The finished recording, offered to the paired Macs in one piece. `nil` when this iPhone is
+    /// to read it.
     private func offerRecordingToPairedMac(
-        id: UUID,
-        samples: [Float],
-        compute: YapPairedMacComputeHook,
-        orElse onDevice: @escaping @MainActor () -> Void
-    ) {
-        guard compute.isWanted() else {
-            onDevice()
-            return
+        _ samples: [Float], compute: YapPairedMacComputeHook, deadline: TimeInterval
+    ) async -> MacReading? {
+        guard compute.isWanted() else { return nil }
+        switch await compute.run(samples, deadline) {
+        case .processed(let result):
+            // A Mac that heard nothing is not taken at its word, as with a stream.
+            return result.rawText.contains(where: { !$0.isWhitespace }) ? .read(result) : nil
+        case .runOnDevice:
+            return nil
+        case .unavailable(let macName):
+            return .refused(
+                "\(macName) couldn't take this dictation. Turn on “Fall back to this iPhone if offline” in Settings → Compute & Streaming to dictate without it."
+            )
         }
-        let isShortOfTime = UIApplication.shared.applicationState != .active || compute.finishesInsideIntent()
-        let deadline = YapComputeTiming.deadline(inBackground: isShortOfTime)
-        Task { @MainActor in
-            let outcome = await compute.run(samples, deadline)
-            // Cancelled or replaced while the Mac was working: its answer is not wanted.
-            guard let dictation = self.active, dictation.id == id else { return }
-            switch outcome {
-            case .processed(let result):
-                self.remoteComputeResult = result
-                self.complete(id: id, text: result.rawText, engine: dictation.engine)
-            case .runOnDevice:
-                onDevice()
-            case .unavailable(let macName):
-                self.fail(
-                    id: id,
-                    message: "\(macName) couldn't take this dictation. Turn on “Fall back to this iPhone if offline” in Settings → Compute & Streaming to dictate without it."
-                )
+    }
+
+    /// Keeps it known where the Macs are while the user talks. What was found when the dictation
+    /// began is not trusted any more by the time a long one is stopped, and finding a Mac then
+    /// takes up to a second.
+    private func keepMacRoutesKnown(id: UUID) {
+        macRouteTask?.cancel()
+        macRouteTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(YapComputeTiming.routeRefreshInterval))
+                guard !Task.isCancelled, let self, self.active?.id == id, self.active?.isStopping == false else { return }
+                self.pairedMacCompute?.refreshRoutes()
             }
         }
+    }
+
+    /// How long a paired Mac kept the dictation that has just completed waiting before this
+    /// iPhone began to read it, once. `nil` when none was asked, or one did the work.
+    func takeMacMissSeconds() -> TimeInterval? {
+        defer { macMissSeconds = nil }
+        return macMissSeconds
     }
 
     /// What a paired Mac made of the dictation that has just completed, once. `nil` when

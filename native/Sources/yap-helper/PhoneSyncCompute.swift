@@ -91,6 +91,9 @@ struct PhoneSyncComputeCapabilities: Codable, Equatable, Sendable {
     /// This Mac takes audio a piece at a time (`/v1/compute/stream/…`). Left out by a Mac from
     /// before it did.
     var supportsStreaming: Bool?
+    /// The most audio one dictation stream may hold. Left out by a Mac from before it said so,
+    /// which holds 60 seconds.
+    var maxStreamDictationSeconds: Int?
     /// This Mac answers `/v1/remote/status` and `/v1/remote/action`. Left out by a Mac from
     /// before it did.
     var supportsRemoteSession: Bool?
@@ -110,6 +113,7 @@ struct PhoneSyncComputeCapabilities: Codable, Equatable, Sendable {
         llmEnabled = status.llmEnabled
         supportsAudioFormats = PhoneSyncAudioFormat.allCases.map(\.rawValue)
         supportsStreaming = true
+        maxStreamDictationSeconds = Int(PhoneSyncProtocol.maxStreamDictationSeconds)
         supportsRemoteSession = true
     }
 
@@ -133,6 +137,7 @@ struct PhoneSyncComputeCapabilities: Codable, Equatable, Sendable {
         try c.encode(supportsAudioFormats, forKey: .supportsAudioFormats)
         try c.encode(busy ?? false, forKey: .busy)
         try c.encode(supportsStreaming ?? false, forKey: .supportsStreaming)
+        try c.encodeIfPresent(maxStreamDictationSeconds, forKey: .maxStreamDictationSeconds)
         try c.encode(supportsRemoteSession ?? false, forKey: .supportsRemoteSession)
     }
 }
@@ -149,6 +154,9 @@ struct PhoneSyncTranscribeRequest: Decodable, Equatable, Sendable {
     var smartPunctuation: Bool?
     var autoCapitalization: Bool?
     var enablePolish: Bool?
+    /// How long the iPhone still waits for the answer, from when it sent this. Left out by one
+    /// that does not say.
+    var budgetMs: Int?
 
     var options: PhoneSyncComputeOptions {
         PhoneSyncComputeOptions(
@@ -292,6 +300,8 @@ struct PhoneSyncTranscribeJob: Sendable {
     /// The language the iPhone says was spoken, as a tag like `en` or `pt-BR`. The speech models
     /// this Mac has work the language out themselves, so today nothing reads it.
     var language: String?
+    /// When the iPhone stops waiting. A polish that could not be done by then is not begun.
+    var answerBy: Date?
     /// Asked before each step that takes the recognizer or the LLM. Throws when the job was
     /// stopped or a dictation has started on this Mac, so the step is never entered.
     var checkpoint: @Sendable () async throws -> Void = {}
@@ -377,6 +387,9 @@ final class PhoneSyncComputeJobs: @unchecked Sendable {
         /// A Quick Catch-Up asked for from an iPhone: the recognizer for audio not yet
         /// transcribed, then the LLM.
         case recap
+        /// A look at a take that is still being spoken. Nobody waits for it, and it makes way
+        /// for every other kind.
+        case preview
     }
 
     private let lock = NSLock()
@@ -394,6 +407,20 @@ final class PhoneSyncComputeJobs: @unchecked Sendable {
         cancel = nil
         stopped = false
         return id
+    }
+
+    /// `begin`, for work that does not wait its turn: only a preview is called off for it, and
+    /// waited for until it has let go.
+    func beginPastPreview(_ kind: Kind) async -> UUID? {
+        let started = Date()
+        while true {
+            if let id = begin(kind) { return id }
+            guard current == .preview, Date().timeIntervalSince(started) < PhoneSyncProtocol.streamFinishWait,
+                  !Task.isCancelled
+            else { return nil }
+            cancelPreview()
+            try? await Task.sleep(for: .milliseconds(25), tolerance: .milliseconds(5))
+        }
     }
 
     /// How to stop the job. Called at once when the job was already told to stop.
@@ -458,6 +485,14 @@ final class PhoneSyncComputeJobs: @unchecked Sendable {
         lock.unlock()
         stop?()
         return true
+    }
+
+    /// Stops the job in the slot if it is a preview. The slot is free once it has let go.
+    func cancelPreview() {
+        lock.lock()
+        let id = running?.kind == .preview ? running?.id : nil
+        lock.unlock()
+        if let id { cancel(id) }
     }
 
     /// The kind of job in the slot, nil when it is free.
@@ -757,6 +792,28 @@ enum PhoneSyncComputePipeline {
     /// asks for itself. `low` is the lowest `yap-mlx` knows (its name for `speculative`); a
     /// label it does not know, `background` among them, would count as `normal`.
     static let llmPriority = "low"
+    /// The same for a dictation somebody is waiting for. It goes ahead of what this Mac does in
+    /// the background (Ambient, meeting briefs, titles, covers: all `normal` or lower there). It
+    /// is level with a dictation on this Mac, which stops an iPhone's work before it begins.
+    static let dictationLLMPriority = "final"
+    /// What is left of the time an iPhone waits, for the rest of the pipeline and the way back.
+    static let answerMargin: TimeInterval = 0.5
+    /// A polish with less time than this seldom comes to an end.
+    static let minimumPolishTime: TimeInterval = 1
+
+    /// When an iPhone that waits `budgetMs` from `started` gives up. Nil when it did not say.
+    static func answerBy(budgetMs: Int?, from started: Date) -> Date? {
+        guard let budgetMs, budgetMs > 0 else { return nil }
+        return started.addingTimeInterval(min(Double(budgetMs) / 1000, 120))
+    }
+
+    /// How long a polish may take in all, for an iPhone that stops waiting at `answerBy`. Nil
+    /// when there is too little time: the text then goes out as it is, and in time.
+    static func polishAllowance(answerBy: Date?, now: Date = Date()) -> TimeInterval? {
+        guard let answerBy else { return PhoneSyncProtocol.computePolishWait }
+        let left = answerBy.timeIntervalSince(now) - answerMargin
+        return left >= minimumPolishTime ? min(left, PhoneSyncProtocol.computePolishWait) : nil
+    }
 
     static func milliseconds(since date: Date) -> Int {
         max(0, Int((Date().timeIntervalSince(date) * 1000).rounded()))
@@ -831,12 +888,18 @@ enum PhoneSyncComputePipeline {
 
         if job.options.wantsPolish, config.localPolish, !text.isEmpty {
             try await job.checkpoint()
-            let polishStarted = Date()
-            let polished = await polish(text, style: job.options.style, hints: formatted.hints)
-            output.polishApplied = polished != text
-            text = polished
-            output.polishMs = milliseconds(since: polishStarted)
-            try Task.checkCancellation()
+            if let allowance = polishAllowance(answerBy: job.answerBy) {
+                let polishStarted = Date()
+                let polished = await polish(
+                    text, style: job.options.style, hints: formatted.hints, wait: allowance,
+                    isStrict: job.answerBy != nil, priority: dictationLLMPriority)
+                output.polishApplied = polished != text
+                text = polished
+                output.polishMs = milliseconds(since: polishStarted)
+                try Task.checkCancellation()
+            } else {
+                Log.info("phone sync: compute polish skipped (too little time left)")
+            }
         }
         if config.localPolish { output.llmModel = await llmLabel() }
 
@@ -886,17 +949,22 @@ enum PhoneSyncComputePipeline {
     /// rewriter would leave alone anyway (under its five words, say) waits for nothing. The text
     /// comes back unchanged when there is no engine, when its weights would have to be
     /// downloaded, or when the edit fails the rewriter's checks.
+    ///
+    /// `isStrict`: `wait` is for the engine and the pass together. Otherwise an engine that took
+    /// all of it still gets a moment for the pass.
     static func polish(
         _ text: String, style: DictationStyle, hints: [(heard: String, intended: String)] = [],
-        wait: TimeInterval = PhoneSyncProtocol.computePolishWait,
+        wait: TimeInterval = PhoneSyncProtocol.computePolishWait, isStrict: Bool = false,
+        priority: String = llmPriority,
         engineReady: (TimeInterval) async -> Bool = { await PhoneSyncComputePipeline.engineReady(within: $0) }
     ) async -> String {
         guard !Task.isCancelled, DictationRewriter.shouldPolish(text) else { return text }
         let started = Date()
         guard await engineReady(wait), !Task.isCancelled else { return text }
-        let left = max(1.5, wait - Date().timeIntervalSince(started))
+        let left = max(isStrict ? 0 : 1.5, wait - Date().timeIntervalSince(started))
+        guard !isStrict || left >= minimumPolishTime / 2 else { return text }
         return await DictationRewriter.polish(
-            text, style: style, hints: hints, timeoutSeconds: left, priority: llmPriority,
+            text, style: style, hints: hints, timeoutSeconds: left, priority: priority,
             logsRejectedWords: false)
     }
 
@@ -1036,8 +1104,9 @@ struct PhoneSyncStreamChunkRequest: Decodable, Equatable, Sendable {
 struct PhoneSyncStreamDictationChunk: Codable, Equatable, Sendable {
     var sessionId: String
     var seq: Int
-    /// What the take so far reads as, when this Mac had a moment to look. Empty until then, and
-    /// never the last word: `finish` recognizes the whole take again.
+    /// What the take so far read as when this Mac last had a moment to look: the piece itself is
+    /// answered without waiting for that. Empty until then, and never the last word: `finish`
+    /// recognizes the whole take again.
     var partialText: String
     /// Bytes of audio this piece added. Zero for one sent twice.
     var acceptedBytes: Int
@@ -1064,12 +1133,25 @@ struct PhoneSyncStreamFinishRequest: Decodable, Equatable, Sendable {
     /// False for the recognizer's words as they are. Otherwise the whole dictation pipeline.
     var applyPolish: Bool?
     var language: String?
+    /// How long the iPhone still waits for the answer, from when it sent this. Left out by one
+    /// that does not say.
+    var budgetMs: Int?
 }
 
 /// `POST /v1/compute/stream/finish` reply. The stream is gone whatever this says. The iPhone
 /// reads it as `YapComputeStreamFinishResponse`, where `polishedText` and `modelUsed` may be
 /// `null` and a `polishedText` that is there means the LLM had the last word.
 struct PhoneSyncStreamFinishResponse: Codable, Equatable, Sendable {
+    /// Where the time went, in milliseconds.
+    struct Timings: Codable, Equatable, Sendable {
+        /// For the compute slot, a preview letting go of it included.
+        var wait: Int
+        var asr: Int
+        var neural: Int
+        var polish: Int
+        var total: Int
+    }
+
     var sessionId: String
     /// The recognizer's words.
     var rawText: String
@@ -1082,6 +1164,8 @@ struct PhoneSyncStreamFinishResponse: Codable, Equatable, Sendable {
     var elapsedMs: Int
     var audioSeconds: Double
     var polishApplied: Bool
+    /// Left out when nothing was recognized.
+    var timingsMs: Timings?
 
     /// Writes `polishedText` and `modelUsed` as `null` rather than leaving them out.
     func encode(to encoder: Encoder) throws {
@@ -1093,12 +1177,14 @@ struct PhoneSyncStreamFinishResponse: Codable, Equatable, Sendable {
         try c.encode(elapsedMs, forKey: .elapsedMs)
         try c.encode(audioSeconds, forKey: .audioSeconds)
         try c.encode(polishApplied, forKey: .polishApplied)
+        try c.encodeIfPresent(timingsMs, forKey: .timingsMs)
     }
 
     /// What a finished take is told. `output` nil is a take with nothing in it. `polishedText`
     /// is there only when polish was asked for and the LLM changed the text.
     static func make(
-        sessionId: String, output: PhoneSyncTranscribeOutput?, applyPolish: Bool, elapsedMs: Int, audioSeconds: Double
+        sessionId: String, output: PhoneSyncTranscribeOutput?, applyPolish: Bool, elapsedMs: Int, audioSeconds: Double,
+        waitMs: Int = 0
     ) -> PhoneSyncStreamFinishResponse {
         let polished = applyPolish && output?.polishApplied == true
         var models: [String] = []
@@ -1107,7 +1193,10 @@ struct PhoneSyncStreamFinishResponse: Codable, Equatable, Sendable {
         return PhoneSyncStreamFinishResponse(
             sessionId: sessionId, rawText: output?.rawText ?? "", polishedText: polished ? output?.formattedText : nil,
             modelUsed: models.isEmpty ? nil : models.joined(separator: " + "), elapsedMs: elapsedMs,
-            audioSeconds: audioSeconds, polishApplied: polished)
+            audioSeconds: audioSeconds, polishApplied: polished,
+            timingsMs: output.map {
+                Timings(wait: waitMs, asr: $0.asrMs, neural: $0.neuralMs, polish: $0.polishMs, total: elapsedMs)
+            })
     }
 }
 
@@ -1156,6 +1245,12 @@ enum PhoneSyncStream {
     static func finishLogLine(mode: PhoneSyncStreamMode, audioSeconds: Double, words: Int, ms: Int) -> String {
         "phone sync: stream \(mode.rawValue) finished \(String(format: "%.1f", audioSeconds))s audio → "
             + "\(words) words in \(ms)ms"
+    }
+
+    /// Where the time of a finished dictation went.
+    static func stagesLogLine(_ timings: PhoneSyncStreamFinishResponse.Timings) -> String {
+        "phone sync: stream dictation stages wait=\(timings.wait)ms asr=\(timings.asr)ms "
+            + "neural=\(timings.neural)ms polish=\(timings.polish)ms total=\(timings.total)ms"
     }
 
     /// The same for one Ambient or meeting piece.
@@ -1250,6 +1345,14 @@ final class PhoneSyncStreamStore: @unchecked Sendable {
         var state = State()
         /// How much of `samples` the preview in `state.partialText` has read.
         var previewedSamples = 0
+        /// What previews made of the first `settledSamples`. That audio is not read for one again.
+        var settledText = ""
+        var settledSamples = 0
+        /// A preview is reading this stream.
+        var isPreviewing = false
+        /// Somebody spoke in the newest piece. An iPhone that is only sending what it has left
+        /// says nobody did, and no preview is begun for it.
+        var wantsPreview = false
         var touchedAt: Date
         /// Requests working on this stream right now. One with any is not dropped as idle.
         var requests = 0
@@ -1270,6 +1373,9 @@ final class PhoneSyncStreamStore: @unchecked Sendable {
             samples = []
             state = State()
             previewedSamples = 0
+            settledText = ""
+            settledSamples = 0
+            wantsPreview = false
         }
     }
 
@@ -1371,7 +1477,8 @@ final class PhoneSyncStreamStore: @unchecked Sendable {
     /// Adds a piece to a dictation, unless it was sent before, there is no room for it, or this
     /// Mac is dictating: then nothing is added, and nothing about the stream changes.
     func append(
-        _ key: Key, token: UUID, seq: Int, samples: [Float], unless dictating: Dictating = { false }
+        _ key: Key, token: UUID, seq: Int, samples: [Float], isSpeech: Bool = true,
+        unless dictating: Dictating = { false }
     ) -> Appended {
         lock.lock()
         defer { lock.unlock() }
@@ -1380,33 +1487,88 @@ final class PhoneSyncStreamStore: @unchecked Sendable {
         if let last = session.state.lastSeq, seq <= last { return .duplicate(session.state) }
         guard session.samples.count + samples.count <= maxSamples else { return .tooLong }
         let isFirst = session.state.lastSeq == nil
+        let count = session.samples.count + samples.count
+        if count > session.samples.capacity {
+            // A minute at a time. Left to itself the buffer doubles, and one of ten minutes
+            // would take up the room of twenty.
+            session.samples.reserveCapacity(min(maxSamples, count + Int(60 * PhoneSyncAudioDecoder.sampleRate)))
+        }
         session.samples.append(contentsOf: samples)
         session.state.lastSeq = seq
         session.state.bufferedSamples = session.samples.count
+        session.wantsPreview = isSpeech
+        return .added(session.state, previewDue: previewIsDue(session), isFirstAcceptedChunk: isFirst)
+    }
+
+    /// Enough was said since the last preview for another.
+    private func previewIsDue(_ session: Session) -> Bool {
         let unread = session.samples.count - session.previewedSamples
-        let due = Double(unread) >= PhoneSyncProtocol.streamPreviewSeconds * PhoneSyncAudioDecoder.sampleRate
-        return .added(session.state, previewDue: due, isFirstAcceptedChunk: isFirst)
+        return session.wantsPreview
+            && Double(unread) >= PhoneSyncProtocol.streamPreviewSeconds * PhoneSyncAudioDecoder.sampleRate
     }
 
-    /// A copy of a dictation's audio for a preview to read: its own memory, so the stream's
-    /// buffer stays the stream's alone and can be overwritten in place when it is dropped.
-    func previewAudio(_ key: Key, token: UUID) -> [Float]? {
+    /// The stretch of a dictation one preview reads.
+    struct PreviewWindow: Equatable, Sendable {
+        /// Its own memory, so the stream's buffer stays the stream's alone and can be overwritten
+        /// in place when it is dropped.
+        var samples: [Float]
+        /// Where it ends in the take.
+        var end: Int
+        /// The window is full. What it says is settled, and the next one begins where it ends.
+        var isFull: Bool
+    }
+
+    /// The next preview's audio: what was said since the last full window, and never more than
+    /// `streamPreviewWindowSeconds`. Nil when no preview is due or one is under way. Whoever takes
+    /// it gives it back with `endPreview`.
+    func beginPreview(_ key: Key, token: UUID) -> PreviewWindow? {
         lock.lock()
         defer { lock.unlock() }
-        guard let session = sessions[key], session.token == token, !session.samples.isEmpty else { return nil }
-        return session.samples.withUnsafeBufferPointer { Array($0) }
+        guard let session = sessions[key], session.token == token, !session.isPreviewing, previewIsDue(session)
+        else { return nil }
+        let limit = Int(PhoneSyncProtocol.streamPreviewWindowSeconds * PhoneSyncAudioDecoder.sampleRate)
+        let start = session.settledSamples
+        let isFull = session.samples.count - start >= limit
+        let end = isFull
+            ? Self.quietestCut(in: session.samples, from: start, limit: start + limit) : session.samples.count
+        session.isPreviewing = true
+        return PreviewWindow(
+            samples: session.samples.withUnsafeBufferPointer { Array($0[start..<end]) }, end: end, isFull: isFull)
     }
 
-    /// Keeps a preview, unless a later one got there first or the stream is gone.
+    /// The preview is over, with what it read or nil. False when the stream is gone.
     @discardableResult
-    func setPartial(_ key: Key, token: UUID, text: String, coveredSamples: Int) -> Bool {
+    func endPreview(_ key: Key, token: UUID, window: PreviewWindow, text: String?) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        guard let session = sessions[key], session.token == token, coveredSamples >= session.previewedSamples
-        else { return false }
-        session.previewedSamples = coveredSamples
-        session.state.partialText = text
+        guard let session = sessions[key], session.token == token else { return false }
+        session.isPreviewing = false
+        guard let text else { return true }
+        let words = [session.settledText, text].filter { !$0.isEmpty }.joined(separator: " ")
+        session.previewedSamples = window.end
+        session.state.partialText = words
+        if window.isFull {
+            session.settledText = words
+            session.settledSamples = window.end
+        }
         return true
+    }
+
+    /// The middle of the quietest tenth of a second in the last quarter of `start..<limit`, so
+    /// that a window does not end in the middle of a word when it can be helped.
+    static func quietestCut(in samples: [Float], from start: Int, limit: Int) -> Int {
+        let frame = Int(PhoneSyncAudioDecoder.sampleRate / 10)
+        var best = (energy: Float.infinity, cut: limit)
+        var at = limit - (limit - start) / 4
+        samples.withUnsafeBufferPointer { buffer in
+            while at + frame <= limit {
+                var energy: Float = 0
+                for index in at..<(at + frame) { energy += buffer[index] * buffer[index] }
+                if energy < best.energy { best = (energy, at + frame / 2) }
+                at += frame
+            }
+        }
+        return best.cut
     }
 
     /// Remembers what an Ambient or meeting piece said, so the same piece sent again is
@@ -1751,8 +1913,8 @@ extension PhoneSyncEngine {
         return Self.computeBusy
     }
 
-    /// A dictation's piece: added to the stream, and the take so far looked at when this Mac has
-    /// nothing else to do. A dictation on this Mac turns the piece away, as it does every other
+    /// A dictation's piece: added to the stream and answered at once. The take so far is looked at
+    /// afterwards, when this Mac has nothing else to do. A dictation on this Mac turns the piece away, as it does every other
     /// piece: asked again here, since decoding the audio took a moment, and in the one step that
     /// adds the piece, so a dictation cannot begin between the asking and the adding.
     ///
@@ -1763,7 +1925,9 @@ extension PhoneSyncEngine {
         body: PhoneSyncStreamChunkRequest, samples: [Float], bytes: Int, started: Date, polishes: Bool
     ) async -> PhoneSyncHTTPResponse {
         let appended = await beforeDictation { [streams] dictating in
-            streams.append(key, token: ticket.token, seq: body.seq, samples: samples, unless: dictating)
+            streams.append(
+                key, token: ticket.token, seq: body.seq, samples: samples, isSpeech: body.isSpeech != false,
+                unless: dictating)
         }
         switch appended {
         case .dictating:
@@ -1780,41 +1944,41 @@ extension PhoneSyncEngine {
                 let compute = host.compute
                 Task(priority: .userInitiated) { await compute.prewarmPolish() }
             }
-            var partial = state.partialText
-            if previewDue, body.isSpeech != false, let text = await streamPreview(key, token: ticket.token) {
-                partial = text
+            // The iPhone sends its next piece when it has this answer, so nothing is waited for.
+            if previewDue {
+                Task.detached(priority: .utility) { [self] in await streamPreview(key, token: ticket.token) }
             }
-            // Cancelled while the preview ran: the piece went with the rest of the stream. A
-            // dictation that began while it ran only stopped the preview: the piece was added
-            // before it, this Mac holds it, and saying `busy` now would have the iPhone take
-            // back a piece that is here.
-            guard streams.holds(key, token: ticket.token) else { return Self.streamCancelled }
             return .json(200, PhoneSyncStreamDictationChunk(
-                sessionId: sessionId, seq: body.seq, partialText: partial, acceptedBytes: bytes,
+                sessionId: sessionId, seq: body.seq, partialText: state.partialText, acceptedBytes: bytes,
                 bufferedSeconds: PhoneSyncStream.seconds(state.bufferedSamples)))
         }
     }
 
-    /// What the take so far reads as, if the one compute slot is free this instant. It never
-    /// waits for the slot, runs below everything a person is waiting for, and is stopped the
-    /// moment a dictation starts on this Mac. Nil when there was no preview to be had.
-    private func streamPreview(_ key: PhoneSyncStreamStore.Key, token: UUID) async -> String? {
-        guard let id = await admitCompute(.transcribe, wait: 0) else { return nil }
-        guard streams.beginWork(key, token: token, job: id), let audio = streams.previewAudio(key, token: token)
-        else {
-            computeJobs.end(id)
-            return nil
-        }
+    /// Reads the end of the take so far for as long as there is more of it to read, if the one
+    /// compute slot is free this instant. One at a time, since there is one slot. It never waits
+    /// for that, runs below everything a person is waiting for, makes way for every other job, and
+    /// is stopped the moment the stream is finished or a dictation starts on this Mac. The next
+    /// piece's answer carries what it read.
+    private func streamPreview(_ key: PhoneSyncStreamStore.Key, token: UUID) async {
         let compute = host.compute
-        let covered = audio.count
-        let outcome = await runCompute(id, priority: .utility) { checkpoint in
-            try await compute.transcribe(
-                PhoneSyncTranscribeJob(samples: audio, options: .recognizeOnly, checkpoint: checkpoint))
+        while let id = await admitCompute(.preview, wait: 0) {
+            guard streams.beginWork(key, token: token, job: id), let window = streams.beginPreview(key, token: token)
+            else {
+                streams.endWork(key, token: token, job: id)
+                computeJobs.end(id)
+                return
+            }
+            let outcome = await runCompute(id, priority: .utility) { checkpoint in
+                try await compute.transcribe(
+                    PhoneSyncTranscribeJob(samples: window.samples, options: .recognizeOnly, checkpoint: checkpoint))
+            }
+            streams.endWork(key, token: token, job: id)
+            var text: String?
+            if case .finished(let output) = outcome {
+                text = output.rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            guard streams.endPreview(key, token: token, window: window, text: text), text != nil else { return }
         }
-        streams.endWork(key, token: token, job: id)
-        guard case .finished(let output) = outcome else { return nil }
-        let text = output.rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-        return streams.setPartial(key, token: token, text: text, coveredSamples: covered) ? text : nil
     }
 
     /// An Ambient or meeting piece: recognized now, with the one compute slot, and dropped. This
@@ -1941,6 +2105,7 @@ extension PhoneSyncEngine {
 
         let seconds = PhoneSyncStream.seconds(audio.count)
         let applyPolish = body.applyPolish != false
+        var waitMs = 0
         func done(_ output: PhoneSyncTranscribeOutput?) async -> PhoneSyncHTTPResponse {
             // One last look, for every end there is: an empty take, a stream with nothing to
             // gather, a take the recognizer has just read. A dictation that began since the
@@ -1951,17 +2116,22 @@ extension PhoneSyncEngine {
             let ms = PhoneSyncComputePipeline.milliseconds(since: started)
             Log.info(PhoneSyncStream.finishLogLine(
                 mode: mode, audioSeconds: seconds, words: PhoneSyncText.wordCount(output?.formattedText ?? ""), ms: ms))
-            return .json(200, PhoneSyncStreamFinishResponse.make(
-                sessionId: sessionId, output: output, applyPolish: applyPolish, elapsedMs: ms, audioSeconds: seconds))
+            let answer = PhoneSyncStreamFinishResponse.make(
+                sessionId: sessionId, output: output, applyPolish: applyPolish, elapsedMs: ms, audioSeconds: seconds,
+                waitMs: waitMs)
+            if let timings = answer.timingsMs { Log.info(PhoneSyncStream.stagesLogLine(timings)) }
+            return .json(200, answer)
         }
         // Nothing gathered, or nothing long enough to hold a word: an empty take, not an error.
         guard mode.gathers, Double(audio.count) >= PhoneSyncAudioDecoder.minSeconds * PhoneSyncAudioDecoder.sampleRate
         else { return await done(nil) }
         guard allowed.ready else { return Self.streamNotReady }
-        guard let id = await admitCompute(.transcribe) else {
+        let asked = Date()
+        guard let id = await admitCompute(.transcribe, slotWait: PhoneSyncProtocol.streamFinishWait) else {
             Log.info("phone sync: stream finish declined (busy)")
             return Self.computeBusy
         }
+        waitMs = PhoneSyncComputePipeline.milliseconds(since: asked)
         guard streams.setFinishJob(key, job: id) else {
             computeJobs.end(id)
             return Self.streamCancelled
@@ -1969,11 +2139,13 @@ extension PhoneSyncEngine {
 
         let compute = host.compute
         let options = applyPolish ? PhoneSyncComputeOptions() : PhoneSyncComputeOptions.recognizeOnly
+        let answerBy = PhoneSyncComputePipeline.answerBy(budgetMs: body.budgetMs, from: started)
         let outcome = await runCompute(id) { checkpoint async throws -> PhoneSyncTranscribeOutput in
             // The job takes the audio and nothing else keeps it, so it is gone when the job is.
             guard let samples = audio.take() else { throw CancellationError() }
             return try await compute.transcribe(
-                PhoneSyncTranscribeJob(samples: samples, options: options, language: language, checkpoint: checkpoint))
+                PhoneSyncTranscribeJob(
+                    samples: samples, options: options, language: language, answerBy: answerBy, checkpoint: checkpoint))
         }
         switch outcome {
         case .finished(let output):

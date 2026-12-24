@@ -4133,7 +4133,7 @@ final class PhoneSyncTests: XCTestCase {
     private let capabilityKeys: Set<String> = [
         "enabled", "macName", "macModel", "asrModel", "asrReady", "formatterReady", "repairReady", "llmModel",
         "llmRunning", "llmInstalled", "llmEnabled", "supportsAudioFormats", "busy", "supportsStreaming",
-        "supportsRemoteSession",
+        "maxStreamDictationSeconds", "supportsRemoteSession",
     ]
     private let transcribeKeys: Set<String> = [
         "rawText", "formattedText", "macName", "asrModel", "llmModel", "polishApplied", "audioSeconds", "timingsMs",
@@ -4991,6 +4991,38 @@ final class PhoneSyncTests: XCTestCase {
             backend: .mlx(model: .gemma4_e2b, binary: URL(fileURLWithPath: "/Applications/Yap.app/Contents/MacOS/yap-mlx")),
             priority: PhoneSyncComputePipeline.llmPriority)
         XCTAssertEqual(body["priority"] as? String, "low")
+        // A dictation somebody is waiting for goes ahead of all that is `normal` there: Ambient,
+        // meeting briefs, covers.
+        XCTAssertEqual(PhoneSyncComputePipeline.dictationLLMPriority, "final")
+    }
+
+    func testAPolishIsOnlyBegunWithTimeToFinishIt() async {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        func left(_ seconds: Double) -> TimeInterval? {
+            PhoneSyncComputePipeline.polishAllowance(answerBy: now.addingTimeInterval(seconds), now: now)
+        }
+        // An iPhone that does not say how long it waits is served as it always was.
+        XCTAssertEqual(PhoneSyncComputePipeline.polishAllowance(answerBy: nil, now: now), PhoneSyncProtocol.computePolishWait)
+        XCTAssertEqual(left(20), PhoneSyncProtocol.computePolishWait, "never more than it was")
+        XCTAssertEqual(left(3) ?? 0, 2.5, accuracy: 0.001, "less what the way back takes")
+        XCTAssertEqual(left(1.5) ?? 0, 1, accuracy: 0.001)
+        for tight in [1.4, 0.5, 0, -2] { XCTAssertNil(left(tight), "\(tight)") }
+
+        XCTAssertNil(PhoneSyncComputePipeline.answerBy(budgetMs: nil, from: now))
+        XCTAssertNil(PhoneSyncComputePipeline.answerBy(budgetMs: 0, from: now))
+        XCTAssertNil(PhoneSyncComputePipeline.answerBy(budgetMs: -5, from: now))
+        XCTAssertEqual(PhoneSyncComputePipeline.answerBy(budgetMs: 6_500, from: now), now.addingTimeInterval(6.5))
+        XCTAssertEqual(PhoneSyncComputePipeline.answerBy(budgetMs: .max, from: now), now.addingTimeInterval(120))
+
+        // A cold engine that takes all of the time leaves none for the pass: the text goes out.
+        let asked = Date()
+        let text = "one two three four five six"
+        let answer = await PhoneSyncComputePipeline.polish(text, style: .standard, wait: 1, isStrict: true) { _ in
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            return true
+        }
+        XCTAssertEqual(answer, text)
+        XCTAssertLessThan(Date().timeIntervalSince(asked), 1.5)
     }
 
     /// Stands in for the local LLM engine: takes requests, answers `GET /ok`, and otherwise
