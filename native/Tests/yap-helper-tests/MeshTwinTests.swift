@@ -18,7 +18,7 @@ final class MeshTwinTests: XCTestCase {
         func names(_ folder: URL) throws -> Set<String> { Set(try FileManager.default.contentsOfDirectory(atPath: folder.path)) }
         let shared = try names(mine).filter { $0.hasPrefix("YapMesh") }
         XCTAssertEqual(shared, try names(theirs).subtracting(["YapMeshFolder.swift"]))
-        XCTAssertEqual(shared.count, 33)
+        XCTAssertEqual(shared.count, 36)
         for name in shared {
             let source = try Data(contentsOf: mine.appendingPathComponent(name))
             XCTAssertTrue(source == (try Data(contentsOf: theirs.appendingPathComponent(name))), name)

@@ -2052,6 +2052,8 @@ struct YapCameraCaptureView: View {
     @State private var stageCaption: CGFloat = 116
     /// Privacy Lock is why the camera is off: it is started again as the lock goes off.
     @State private var isHeldByPrivacyLock = false
+    /// What was just taken, on its way to people.
+    @State private var sendingTo: YapVisualMoment?
     @State private var themes = YapCameraThemeBrowser()
     @State private var lookMemo = YapCameraLookMemo()
 
@@ -2184,6 +2186,13 @@ struct YapCameraCaptureView: View {
                 }
             }
         }
+        .sheet(item: $sendingTo) { moment in
+            YapChatSendToSheet(chats: model.chats, title: "Send To", isInAmbient: true) {
+                moment.isVideo ? await $0.draft(clip: moment) : await $0.draft(visual: moment)
+            }
+            .environment(\.colorScheme, .dark)
+        }
+        .onChange(of: isPrivacyLocked) { _, isLocked in if isLocked { sendingTo = nil } }
         .sheet(isPresented: $craft.isShowingRecipes) {
             YapFilmRecipePage(craft: craft, store: craft.store, isPrivacyLocked: isPrivacyLocked)
         }
@@ -3182,7 +3191,8 @@ struct YapCameraCaptureView: View {
                 onThumbnailFrame: { pillThumbnailFrame = $0 },
                 onOpen: { open(saved.moment) },
                 onUndo: { undo(saved.moment) },
-                onLock: { lock(saved.moment) }
+                onLock: { lock(saved.moment) },
+                onSend: canSendTo ? { sendTo(saved.moment) } : nil
             )
             // Undone or locked, it does not fade out with the photo in it.
             .transition(.identity)
@@ -3206,6 +3216,16 @@ struct YapCameraCaptureView: View {
             .yapCameraGlass(in: Capsule())
             .accessibilityIdentifier(notice == .undone ? "camera_undone_pill" : "camera_locked_pill")
         }
+    }
+
+    /// There is somebody to send it to, and nothing is locked.
+    private var canSendTo: Bool { model.chats.isTabShown && !isPrivacyLocked }
+
+    /// The photo is as good as kept: Undo is over, and it goes wherever it is due.
+    private func sendTo(_ moment: YapVisualMoment) {
+        guard canSendTo, !isLockedNow(), let now = visual.moment(moment.id), !now.isLocked else { return }
+        dropNotice()
+        sendingTo = now
     }
 
     /// Shows `notice` and takes it away again after `seconds`, unless Undo or the next
@@ -3714,6 +3734,8 @@ private struct YapCaptureUndoPill: View {
     let onOpen: () -> Void
     let onUndo: () -> Void
     let onLock: () -> Void
+    /// Nil without a Chats tab, and under Privacy Lock.
+    let onSend: (() -> Void)?
 
     @MainActor static var lockFailure: String {
         YapMomentAuthenticator.isAvailable ? "Couldn't lock it" : "Set a passcode to lock it"
@@ -3790,6 +3812,17 @@ private struct YapCaptureUndoPill: View {
             .accessibilityLabel(hasLockFailed ? "Try Locking Again" : "Lock with \(YapMomentAuthenticator.name)")
             .accessibilityHint("Nothing of it leaves this iPhone")
             .accessibilityIdentifier("camera_lock_button")
+
+            if let onSend, !isLocked, !hasLockFailed {
+                Button(action: onSend) {
+                    Image(systemName: "paperplane.fill").font(.system(size: 15, weight: .semibold))
+                        .frame(width: 32, height: 32).background(Color.white.opacity(0.18), in: Circle()).padding(6).contentShape(Rectangle()).padding(-6)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Send To")
+                .accessibilityHint("Send it to people and groups")
+                .accessibilityIdentifier("camera_send_to_button")
+            }
         }
         .foregroundStyle(.white)
         .padding(.leading, isLocked ? 14 : 7)

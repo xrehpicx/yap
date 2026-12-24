@@ -27,6 +27,9 @@ struct YapChatBubble: View {
 
     var body: some View {
         VStack(alignment: isMine ? .trailing : .leading, spacing: 4) {
+            if isFirst, !isMine, !message.authorName.isEmpty {
+                Text(name).font(.yap(12, .semibold, relativeTo: .caption1, limit: 2)).foregroundStyle(.secondary).padding(.leading, 12)
+            }
             content
                 .foregroundStyle(ink)
                 .background { background }
@@ -55,9 +58,18 @@ struct YapChatBubble: View {
             case .photo: photo(media)
             case .voice: padded { voice(media) }
             case .moment, .clip: padded { card(media) }
+            case .video, .file, .meeting:
+                padded {
+                    YapChatFileCard(
+                        message: message, media: media, name: name, width: maxWidth - 24, ink: ink, quiet: quiet, thread: thread, chats: chats,
+                        onOpen: onOpen)
+                    strip(media)
+                }
+                .frame(width: maxWidth)
             }
         case .removed(let why, let kind):
             padded { stub(YapMeshWords.stub(why, kind, isMine: isMine, name: name)) }
+        case .event(let event): padded { stub(YapMeshWords.line(event, isMine: isMine, name: name)) }
         case .unsupported: padded { stub("Update Yap to see this.") }
         }
     }
@@ -99,13 +111,15 @@ struct YapChatBubble: View {
         .fixedSize()
     }
 
+    private func quoteName(_ quote: YapMeshQuote) -> String { quote.authorName.isEmpty ? name : quote.authorName }
+
     private func quoted(_ quote: YapMeshQuote) -> some View {
         Button { onQuote(quote.id) } label: {
             HStack(spacing: 8) {
                 RoundedRectangle(cornerRadius: 1).fill(quote.isMine ? ink : thread.contact.tint).frame(width: 2)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(quote.isMine ? "You" : name).font(.yap(13, .semibold, relativeTo: .footnote, limit: 2.6))
-                    Text(quote.body.map { YapMeshWords.line($0, isMine: quote.isMine, name: name).text } ?? "Message not available")
+                    Text(quote.isMine ? "You" : quoteName(quote)).font(.yap(13, .semibold, relativeTo: .footnote, limit: 2.6))
+                    Text(quote.body.map { YapMeshWords.line($0, isMine: quote.isMine, name: quoteName(quote)).text } ?? "Message not available")
                         .font(.yap(13, relativeTo: .footnote, limit: 2.6)).foregroundStyle(quiet).lineLimit(1)
                 }
             }
@@ -220,20 +234,31 @@ struct YapChatBubble: View {
     private func photo(_ media: YapMeshMedia) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             if let quote = message.quote { quoted(quote).padding(.horizontal, 12).padding(.top, 6) }
-            Button { media.standing == .asks ? thread.attempt { try await $0.fetch(message.id) } : onOpen(message) } label: {
+            Button { media.standing == .asks || isStopped(media) ? thread.attempt { try await $0.fetch(message.id) } : onOpen(message) } label: {
                 YapChatPhoto(message: message, media: media, chats: chats, width: maxWidth)
             }
             .buttonStyle(.plain)
             VStack(alignment: .leading, spacing: 6) {
+                if let progress = YapMeshWords.progress(media, name: name, isNear: chats.status.linked.contains(message.author)), !isMine {
+                    Text(progress).font(.yap(12, relativeTo: .caption1, limit: 2)).foregroundStyle(quiet).accessibilityIdentifier("chat_file_progress")
+                }
                 if !media.caption.isEmpty {
                     Text(media.caption).font(.yap(16, relativeTo: .body, limit: 3)).fixedSize(horizontal: false, vertical: true)
                 }
+                if media.standing == .here, YapChatKeeper.mayKeep(message) != nil { YapChatAddToAmbient(message: message, name: name, thread: thread, chats: chats) }
                 strip(media)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
         }
         .frame(width: maxWidth)
+    }
+
+    private func isStopped(_ media: YapMeshMedia) -> Bool {
+        switch media.standing {
+        case .paused, .noRoom: return true
+        default: return false
+        }
     }
 
     // MARK: Reactions
@@ -312,7 +337,7 @@ struct YapChatSoundBar: View {
     private var symbol: String {
         switch media.standing {
         case .here: return isPlaying ? "pause.fill" : "play.fill"
-        case .asks: return "arrow.down.circle"
+        case .asks, .paused, .noRoom: return "arrow.down.circle"
         case .coming, .waiting: return "clock"
         }
     }
@@ -340,7 +365,7 @@ struct YapChatSpoken: ViewModifier {
 
     func body(content: Content) -> some View {
         let one = content.accessibilityElement(children: .ignore).accessibilityLabel(YapMeshWords.spoken(message, name: name))
-        if let attachment, attachment.kind == .photo {
+        if let attachment, attachment.kind == .photo || attachment.kind.isFile {
             one.accessibilityAddTraits(.isButton).accessibilityAction { onOpen(message) }
         } else if let attachment, attachment.bytes > 0 {
             one.accessibilityValue(
@@ -378,7 +403,7 @@ private struct YapChatPhoto: View {
             case .coming(let part):
                 ProgressView(value: part).progressViewStyle(.circular).padding(12).background(.regularMaterial, in: Circle())
             case .waiting: badge("clock")
-            case .asks: badge("arrow.down")
+            case .asks, .paused, .noRoom: badge("arrow.down")
             }
         }
         .frame(width: width, height: width / ratio)
@@ -395,6 +420,37 @@ private struct YapChatPhoto: View {
     }
 }
 
+/// A copy in this person's Ambient, with who it is from. There only when the sender allows it.
+struct YapChatAddToAmbient: View {
+    let message: YapMeshMessage
+    let name: String
+    let thread: YapChatThreadModel
+    let chats: YapChatsModel
+    @EnvironmentObject private var model: YapAppModel
+    @ObservedObject private var visual = YapVisualCaptureService.shared
+    @State private var isWorking = false
+
+    /// Asked of Ambient: deleted there, it can be added again.
+    private var isKept: Bool { YapChatKeeper.mayKeep(message).map { YapChatKeeper.isInAmbient($0, visual.moments) } ?? false }
+
+    var body: some View {
+        Button {
+            isWorking = true
+            Task {
+                do {
+                    try await YapChatKeeper(app: model, chats: chats).addToAmbient(message, from: name)
+                    YapHaptics.light()
+                } catch { thread.show(YapMeshWords.problem(error)) }
+                isWorking = false
+            }
+        } label: {
+            Label(isKept ? "In My Ambient" : "Add to My Ambient", systemImage: isKept ? "checkmark" : "plus.rectangle.on.rectangle")
+                .font(.yap(14, .semibold, relativeTo: .subheadline, limit: 2.4)).frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).disabled(isKept || isWorking).accessibilityIdentifier("chat_add_ambient")
+    }
+}
+
 // MARK: - The whole photo
 
 /// A photo from a chat on the whole screen. It is on loan: there is nothing here to save it, share it or pass it
@@ -403,7 +459,8 @@ struct YapChatPhotoViewer: View {
     let message: YapMeshMessage
     let name: String
     @ObservedObject var thread: YapChatThreadModel
-    let chats: YapChatsModel
+    @ObservedObject var chats: YapChatsModel
+    @EnvironmentObject private var model: YapAppModel
     @Environment(\.dismiss) private var dismiss
     @State private var picture: UIImage?
     @State private var pull: CGFloat = 0
@@ -415,7 +472,32 @@ struct YapChatPhotoViewer: View {
         return media
     }
 
+    /// Asked of both: whichever hears of the lock first empties the page.
+    private var isLocked: Bool { chats.isLocked || model.settings.privacyLockEnabled }
+
     var body: some View {
+        Group {
+            if isLocked { YapChatsLockedView() } else {
+                YapChatShield(isOn: !thread.allowsScreenshots, onScreenshot: thread.screenshotTaken) { picturePage }.ignoresSafeArea()
+            }
+        }
+        .environment(\.colorScheme, .dark)
+        .statusBarHidden(!showsWords)
+        .task(id: media?.standing == .here) {
+            let read = await chats.media.picture(message, engine: chats.engine)
+            if !isLocked { picture = read }
+        }
+        .onChange(of: isLocked, initial: true) { _, isLocked in
+            guard isLocked else { return }
+            picture = nil
+            dismiss()
+        }
+        .onChange(of: media == nil) { _, isGone in if isGone { dismiss() } }
+        .accessibilityAction(.escape) { dismiss() }
+        .accessibilityIdentifier("chat_photo_viewer")
+    }
+
+    private var picturePage: some View {
         ZStack {
             Color.black.opacity(1 - min(0.5, abs(pull) / 500)).ignoresSafeArea()
             if let media, let image = picture ?? UIImage(data: media.attachment.thumbnail) {
@@ -432,12 +514,6 @@ struct YapChatPhotoViewer: View {
                 if showsWords { words(media) }
             }
         }
-        .environment(\.colorScheme, .dark)
-        .statusBarHidden(!showsWords)
-        .task(id: media?.standing == .here) { picture = await chats.media.picture(message, engine: chats.engine) }
-        .onChange(of: media == nil) { _, isGone in if isGone { dismiss() } }
-        .accessibilityAction(.escape) { dismiss() }
-        .accessibilityIdentifier("chat_photo_viewer")
     }
 
     private func words(_ media: YapMeshMedia) -> some View {

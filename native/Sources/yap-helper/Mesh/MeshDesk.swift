@@ -73,7 +73,7 @@ final class MeshDesk: YapMeshChats, @unchecked Sendable {
             secrets: secrets ?? (TestDataGuard.isRunningUnderXCTest
                 ? YapperMemorySecrets() : YapperKeychain(service: YapMeshEngine.keychainService) as YapperSecretStoring),
             transport: transport, app: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "",
-            people: { YapMeshPeople(keys: try vault.meshKeys(), contacts: try vault.snapshot().book.contacts.map(\.card)) },
+            people: { YapMeshPeople(keys: try vault.meshKeys(), contacts: try vault.snapshot().book.contacts) },
             conditions: {
                 // Without the vault nobody knows whether this Mac may be seen.
                 let snapshot = try? vault.snapshot()
@@ -187,6 +187,11 @@ final class MeshDesk: YapMeshChats, @unchecked Sendable {
     // MARK: People
 
     func contact(_ id: String) -> YapperContact? { yapper.snapshot.book.contact(id) }
+    var myID: String? { yapper.snapshot.card?.yapperID }
+    func group(_ id: String) -> YapMeshGroup? { YapMeshGroup.isKey(id) ? conversation(id)?.group : nil }
+    /// The name in the contacts, before the one they gave themselves in a group.
+    func name(_ member: YapMeshMember) -> String { contact(member.id)?.name ?? member.name }
+    func isNear(_ member: YapMeshMember) -> Bool { status.linked.contains(member.id) }
     func card(_ id: String) -> YapperCard? { id == YapLyla.id ? YapLyla.card : contact(id)?.card ?? conversation(id)?.card }
 
     func messages(with contact: YapperCard) async throws -> [YapMeshMessage] {

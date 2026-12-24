@@ -147,7 +147,7 @@ struct ChatLylaRow: View {
         Button { model.showLyla() } label: {
             ChatRow(
                 chat: lyla.conversation, contact: nil, isNearby: false, isSelected: model.selected == YapLyla.id,
-                invitation: "Ask about anything you heard")
+                invitation: "Ask about anything you heard", desk: model.desk)
         }
         .buttonStyle(.plain)
         .contextMenu { if !lyla.turns.isEmpty { Button("Clear Chat…") { isClearing = true } } }

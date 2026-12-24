@@ -4,7 +4,7 @@ import UIKit
 import YapCore
 import YapMesh
 
-/// The Simulator has nobody near it. `-YapSampleChats 1` makes a Yapper ID and three contacts when there are none,
+/// The Simulator has nobody near it. `-YapSampleChats 1` makes a Yapper ID and four contacts when there are none,
 /// and one of them, Maya, is in the room: a second engine in this process, linked to the app's own over a pipe in
 /// memory. What is on the screen then came the way everything comes. Debug builds on the Simulator only.
 @MainActor
@@ -53,11 +53,14 @@ enum YapChatSamples {
         app.yapper.reload()
         guard app.yapper.snapshot.card == nil else { return }
         let maya = try Person("Maya Rao", color: 4), dev = try Person("Dev Patel", color: 1), sana = try Person("Sana", color: 5)
+        // From a link alone, and so in no group.
+        let noor = try Person("Noor", color: 2)
         app.yapper.attempt { vault in
             try vault.create(name: "Ada")
             _ = try vault.take(maya.share, trust: .scannedInPerson)
-            _ = try vault.take(dev.share, trust: .addedViaLink)
+            _ = try vault.take(dev.share, trust: .scannedInPerson)
             _ = try vault.take(sana.share, trust: .verifiedInPerson)
+            _ = try vault.take(noor.share, trust: .addedViaLink)
         }
         guard let me = app.yapper.snapshot.card, let share = app.yapper.snapshot.share else { return }
         _ = try maya.vault.take(share, trust: .scannedInPerson)
@@ -66,7 +69,7 @@ enum YapChatSamples {
         let engine = YapMeshEngine(
             gate: YapMeshGate { false }, folder: YapMeshFolder(directory: folder), secrets: YapperMemorySecrets(),
             transport: YapMeshLoopbackTransport(room: room), app: "sample",
-            people: { YapMeshPeople(keys: try maya.vault.meshKeys(), contacts: [me]) },
+            people: { YapMeshPeople(keys: try maya.vault.meshKeys(), contacts: [me], met: []) },
             conditions: { YapMeshConditions(isPrivacyLocked: false, visibility: YapperVisibility(), isGhostModeOn: false, isNearbyOn: true) })
         self.maya = engine
         engine.unlock()
@@ -93,7 +96,57 @@ enum YapChatSamples {
         fill(&clip)
         try await mine.send(clip, to: maya.card)
         try await engine.send("Got it. Leaving at six?", to: me)
+        try await addGroup(mine, engine, maya: maya.card, dev: dev.card, me: me, chats)
         app.selectedTab = .chats
+        // `-YapSampleChat trip` opens the group, and `maya` the other one.
+        switch UserDefaults.standard.string(forKey: "YapSampleChat") {
+        case "trip": if let trip = chats.conversations.first(where: { $0.group != nil }) { chats.show(trip.peer) }
+        case "maya": chats.show(maya.card.yapperID)
+        default: break
+        }
+    }
+
+    /// A group with a meeting, a large file that was stopped half way, a video, and somebody's screenshot.
+    private static func addGroup(
+        _ mine: YapMeshEngine, _ engine: YapMeshEngine, maya: YapperCard, dev: YapperCard, me: YapperCard, _ chats: YapChatsModel
+    ) async throws {
+        let id = try await mine.makeGroup("Lake Trip", with: [maya, dev]), group = YapMeshAddress.group(id)
+        try await until { try await engine.conversations().contains { $0.id == id } }
+        try await engine.joinGroup(id)
+        let question = try await mine.send("Who can bring the big tent?", to: group)
+        try await until { try await engine.messages(in: group).contains { $0.id == question } }
+        try await engine.send("Me. Here is how we split it all.", to: group, replyTo: question)
+        let start = Date().addingTimeInterval(-90_000), folder = try YapChatMediaService.folder()
+        let meeting = YapMeshMeeting(
+            title: "Trip Planning", startedAt: start, duration: 1_480, notes: "Lake road, not the highway. Maya brings the tent, Dev the stove. Leave at six.",
+            lines: [("You", "Shall we take the lake road?"), ("Dev", "Only if we stop for the view."), ("You", "Then we leave at six.")].enumerated().map {
+                .init(speaker: $1.0, text: $1.1, time: start + Double($0) * 9, isMe: $1.0 == "You")
+            }).named("Maya Rao")
+        let shared = try meeting.outgoing(audio: nil, in: folder)
+        try await engine.send(shared, to: group)
+        let map = folder.appendingPathComponent("map")
+        try Data(repeating: 7, count: 48_000_000).write(to: map)
+        var file = YapMeshOutgoing(kind: .file, file: Data(), mime: "application/pdf", source: .library, time: Date())
+        (file.url, file.name, file.maySave) = (map, "Lake District Map.pdf", true)
+        let large = try await engine.send(file, to: group)
+        try await until { try await mine.messages(in: group).contains { $0.id == large } }
+        try await mine.fetch(large)
+        for _ in 0..<2_000 {
+            guard case .media(let media)? = try await mine.messages(in: group).first(where: { $0.id == large })?.body else { break }
+            if case .coming(let part) = media.standing, part > 0.25 {
+                try await mine.pause(large)
+                break
+            }
+        }
+        if var photo = await photo() {
+            (photo.caption, photo.maySave) = ("Our spot", true)
+            try await engine.send(photo, to: group)
+        }
+        try await engine.tellOfScreenshot(in: group)
+        try await until { try await mine.messages(in: group).last?.body == .event(.screenshotTaken) }
+        for url in [shared.url, map].compactMap({ $0 }) { YapChatMediaService.discard(url) }
+        chats.reload()
+        try await until { await MainActor.run { chats.conversations.contains { $0.group != nil } } }
     }
 
     private static func until(_ isSo: () async throws -> Bool) async throws {

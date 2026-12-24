@@ -15,6 +15,7 @@ public enum YapMeshWords {
             let what = kind(media.attachment)
             return (symbol(media.attachment.kind), media.caption.isEmpty ? what : "\(what) · \(media.caption)")
         case .removed(let why, let kind): return (nil, stub(why, kind, isMine: isMine, name: name))
+        case .event(let event): return (nil, line(event, isMine: isMine, name: name))
         case .unsupported: return (nil, "Update Yap to see this.")
         }
     }
@@ -25,6 +26,9 @@ public enum YapMeshWords {
         case .voice: return "mic"
         case .moment: return "waveform"
         case .clip: return "person.2.wave.2"
+        case .video: return "video"
+        case .file: return "doc"
+        case .meeting: return "person.2.wave.2"
         }
     }
 
@@ -34,6 +38,9 @@ public enum YapMeshWords {
         case .voice: return "voice note"
         case .moment: return "moment"
         case .clip: return "meeting clip"
+        case .video: return "video"
+        case .file: return "file"
+        case .meeting: return "meeting"
         case nil: return "message"
         }
     }
@@ -45,8 +52,67 @@ public enum YapMeshWords {
         case .voice: return "Voice note · \(clock(attachment.duration))"
         case .moment: return "Moment · \(moment(attachment.attribution.time))"
         case .clip: return "Meeting clip · \(clock(attachment.duration))"
+        case .video: return "Video · \(clock(attachment.duration))"
+        case .file: return attachment.name.isEmpty ? "File" : attachment.name
+        case .meeting: return attachment.attribution.title.isEmpty ? "Meeting" : "Meeting · \(attachment.attribution.title)"
         }
     }
+
+    /// What happened, in a line of the chat.
+    public static func line(_ event: YapMeshEvent, isMine: Bool, name: String) -> String {
+        let who = isMine ? "You" : name
+        switch event {
+        case .screenshotsAllowed: return "\(who) allowed screenshots."
+        case .screenshotsOff: return "\(who) turned screenshots off."
+        case .screenshotTaken: return "\(who) took a screenshot."
+        case .left: return "\(who) left the group."
+        case .groupMade(let title): return "\(who) made the group “\(title)”."
+        case .groupJoined(let title): return isMine ? "You are in “\(title)”." : "\(name) added you to “\(title)”."
+        case .groupRenamed(let title): return "\(who) named the group “\(title)”."
+        case .groupAdded(let names, let sharesHistory):
+            return "\(who) added \(list(names))\(sharesHistory ? ", who can read what was said before" : "")."
+        case .groupRemoved(let names): return "\(who) removed \(list(names))."
+        case .groupEnded: return "\(who) ended the group."
+        }
+    }
+
+    /// "Maya, Arjun and Sana".
+    public static func list(_ names: [String]) -> String {
+        guard names.count > 1, let last = names.last else { return names.first ?? "" }
+        return "\(names.dropLast().joined(separator: ", ")) and \(last)"
+    }
+
+    /// No path, and nothing that is not seen: a file is called what somebody else called it.
+    public static func fileName(_ name: String) -> String {
+        let last = name.replacingOccurrences(of: "\\", with: "/").split(separator: "/").last.map(String.init) ?? ""
+        let shown = String(String.UnicodeScalarView(last.unicodeScalars.filter {
+            !CharacterSet.controlCharacters.contains($0) && $0.properties.generalCategory != .format && $0 != ":"
+        })).trimmingCharacters(in: .whitespaces)
+        let clean = String(shown.drop { $0 == "." })
+        guard clean.utf8.count > 200 else { return clean }
+        // The end says what kind of file it is.
+        let end = (clean as NSString).pathExtension.prefix(12)
+        return String(clean.prefix(60)) + (end.isEmpty ? "" : ".\(end)")
+    }
+
+    // MARK: A file on its way
+
+    public static func bytes(_ count: Int64) -> String { ByteCountFormatter.string(fromByteCount: count, countStyle: .file) }
+
+    /// Under a file: what is here of it, and what has to happen for the rest.
+    public static func progress(_ media: YapMeshMedia, name: String, isNear: Bool) -> String? {
+        let size = bytes(Int64(media.attachment.bytes))
+        switch media.standing {
+        case .here: return nil
+        case .coming(let part): return isNear ? "\(percent(part)) of \(size)" : "\(percent(part)) of \(size) · goes on when \(name) is nearby"
+        case .paused(let part): return "Paused · \(percent(part)) of \(size)"
+        case .waiting: return isNear ? size : "\(size) · comes when \(name) is nearby"
+        case .asks: return isNear ? size : "Available when \(name) is nearby"
+        case .noRoom(let needed): return "Not enough room. It needs \(bytes(needed))."
+        }
+    }
+
+    public static func percent(_ part: Double) -> String { "\(Int((min(max(part, 0), 1) * 100).rounded(.down)))%" }
 
     /// What stands in the place of a message that is gone.
     public static func stub(_ why: YapMeshRemoval, _ kind: YapMeshAttachment.Kind?, isMine: Bool, name: String) -> String {
@@ -74,6 +140,9 @@ public enum YapMeshWords {
         case .clip:
             let title = from.title.isEmpty ? "meeting" : "meeting “\(from.title)”"
             parts += ["From \(name)’s \(title)", "\(clock(from.start)) to \(clock(from.end))"]
+        case .video: parts.append("\(name)’s video")
+        case .file: parts.append("\(name)’s file")
+        case .meeting: parts.append("Shared by \(name)")
         }
         if let expires = attachment.expires { parts.append(remaining(until: expires, now: now)) }
         return parts.joined(separator: " · ")
@@ -201,7 +270,8 @@ public enum YapMeshWords {
     public static func spoken(_ message: YapMeshMessage, name: String, now: Date = Date()) -> String {
         var parts = ["\(message.isMine ? "You" : name), \(time(message.date))"]
         if let quote = message.quote {
-            parts.append("Answers \(quote.isMine ? "you" : name): \(quote.body.map { line($0, isMine: quote.isMine, name: name).text } ?? "a message that is gone")")
+            let other = quote.authorName.isEmpty ? name : quote.authorName
+            parts.append("Answers \(quote.isMine ? "you" : other): \(quote.body.map { line($0, isMine: quote.isMine, name: other).text } ?? "a message that is gone")")
         }
         parts.append(line(message.body, isMine: message.isMine, name: name).text)
         if case .media(let media) = message.body {
@@ -226,7 +296,11 @@ public enum YapMeshWords {
         case .gone: return "That isn’t there any more."
         case .notHere: return "It isn’t on this device yet. It comes when you’re near each other."
         case .notAContact: return "They aren’t in your contacts any more."
+        case .notMet: return "Compare codes with them first. A group is for people you’ve met."
         case .empty: return "There is nothing to send."
+        case .noRoom: return "There isn’t enough room on this device."
+        case .notInGroup: return "You can’t change that in this group."
+        case .tooManyMembers: return "A group can have 32 people."
         default: return "That couldn’t be saved. Try again."
         }
     }
@@ -239,6 +313,8 @@ public struct YapMeshRow: Identifiable, Equatable, Sendable {
         case new
         /// Whether it is the first and the last of those that one person sent one after the other.
         case message(YapMeshMessage, isFirst: Bool, isLast: Bool)
+        /// Something that happened, in the middle.
+        case event(YapMeshMessage, YapMeshEvent)
     }
 
     public let id: String
@@ -252,7 +328,8 @@ public struct YapMeshRow: Identifiable, Equatable, Sendable {
     ) -> [YapMeshRow] {
         var rows: [YapMeshRow] = []
         func isTogether(_ a: YapMeshMessage?, _ b: YapMeshMessage?) -> Bool {
-            guard let a, let b, a.isMine == b.isMine, b.id != firstNew else { return false }
+            guard let a, let b, a.isMine == b.isMine, a.author == b.author, b.id != firstNew else { return false }
+            for one in [a, b] { if case .event = one.body { return false } }
             return abs(b.date.timeIntervalSince(a.date)) <= gap && calendar.isDate(a.date, inSameDayAs: b.date)
         }
         for (index, message) in messages.enumerated() {
@@ -263,6 +340,10 @@ public struct YapMeshRow: Identifiable, Equatable, Sendable {
                     content: .day(YapMeshWords.day(message.date, now: now, calendar: calendar))))
             }
             if message.id == firstNew { rows.append(YapMeshRow(id: "new", content: .new)) }
+            if case .event(let event) = message.body {
+                rows.append(YapMeshRow(id: message.id.hex, content: .event(message, event)))
+                continue
+            }
             rows.append(YapMeshRow(
                 id: message.id.hex, content: .message(message, isFirst: !isTogether(before, message), isLast: !isTogether(message, after))))
         }

@@ -13,6 +13,15 @@ public struct YapMeshAttachment: Equatable, Sendable, YapperSecret {
         case voice = 2
         case moment = 3
         case clip = 4
+        case video = 5
+        case file = 6
+        /// All of a meeting: its notes, its words, and its sound when that was chosen. See `YapMeshMeeting`.
+        case meeting = 7
+
+        /// Those that a Yap from before files of any size does not know.
+        var isLater: Bool { rawValue > 4 }
+        /// Opens on a page of its own.
+        public var isFile: Bool { isLater }
     }
 
     /// What was said, by whom as far as the sender chose to say.
@@ -126,8 +135,11 @@ public struct YapMeshAttachment: Equatable, Sendable, YapperSecret {
     }
 
     static let version: UInt8 = 1
+    /// Of any size: the length has eight bytes, and more is said at the end.
+    static let largeVersion: UInt8 = 2
     public static let maxThumbnail = 12 * 1_024
-    /// Of the file, before it is sealed.
+    /// Of a file that goes in small pieces, before it is sealed. A larger one goes in large pieces, and its bytes are
+    /// never in memory all at once.
     public static let maxBytes = 64 * 1_024 * 1_024
     /// What is fetched without being asked for.
     public static let autoBytes = 5 * 1_024 * 1_024
@@ -151,10 +163,18 @@ public struct YapMeshAttachment: Equatable, Sendable, YapperSecret {
     public var attribution: Attribution
     /// When every device deletes it. Nil for never.
     public var expires: Date?
-    /// Nobody may keep a copy: there is no such choice yet.
-    public let maySave = false
+    /// Whether whoever gets it may keep a copy.
+    public var maySave = false
+    /// What the file is called. Only of a file.
+    public var name = ""
+    /// So much from the beginning is fetched without being asked for: the words of a meeting before its sound.
+    public var headBytes = 0
 
-    var pieces: Int { YapMeshBlob.pieces(bytes) }
+    /// Goes in large pieces.
+    var isLarge: Bool { kind.isLater || bytes > Self.maxBytes }
+    var pieceBytes: Int { isLarge ? YapMeshBlob.maxPiece : YapMeshBlob.pieceBytes }
+    var pieces: Int { (bytes + pieceBytes - 1) / pieceBytes }
+    var headPieces: Int { min(pieces, (headBytes + pieceBytes - 1) / pieceBytes) }
 
     init(
         id: Data = YapMesh.randomBytes(16), kind: Kind, mime: String, bytes: Int, digest: Data, key: Data, width: Int = 0, height: Int = 0,
@@ -185,10 +205,10 @@ public struct YapMeshAttachment: Equatable, Sendable, YapperSecret {
 
     var data: Data {
         var writer = YapMeshWriter()
-        writer.byte(Self.version)
+        writer.byte(isLarge ? Self.largeVersion : Self.version)
         writer.raw(id)
         writer.byte(kind.rawValue)
-        writer.number(UInt32(clamping: bytes))
+        isLarge ? writer.number(UInt64(clamping: bytes)) : writer.number(UInt32(clamping: bytes))
         writer.raw(digest)
         writer.raw(key)
         writer.short(mime)
@@ -211,18 +231,25 @@ public struct YapMeshAttachment: Equatable, Sendable, YapperSecret {
         names.forEach { writer.short($0) }
         writer.number(expires.map(YapMesh.milliseconds) ?? 0)
         writer.byte(maySave ? 1 : 0)
+        if isLarge {
+            writer.short(name)
+            writer.number(UInt64(clamping: headBytes))
+        }
         return writer.data
     }
 
     init(data: Data) throws {
         var reader = YapMeshReader(data)
-        guard try reader.byte() == Self.version else { throw YapMesh.Failure.unsupportedVersion }
+        let version = try reader.byte()
+        guard [Self.version, Self.largeVersion].contains(version) else { throw YapMesh.Failure.unsupportedVersion }
         id = try reader.take(16)
         guard let kind = Kind(rawValue: try reader.byte()) else { throw YapMesh.Failure.unsupportedVersion }
         self.kind = kind
         func number() throws -> Int { Int(try reader.number() as UInt32) }
-        bytes = try number()
-        guard bytes <= Self.maxBytes else { throw YapMesh.Failure.tooLarge }
+        bytes = version == Self.largeVersion ? Int(try reader.bounded()) : try number()
+        // Said the one way there is for it, and no more pieces than can be counted.
+        guard kind.isLater || bytes > Self.maxBytes ? version == Self.largeVersion : version == Self.version,
+              bytes / YapMeshBlob.maxPiece < Int(UInt32.max) else { throw YapMesh.Failure.tooLarge }
         digest = try reader.take(32)
         key = try reader.take(YapMesh.keyBytes)
         mime = try reader.short()
@@ -247,8 +274,12 @@ public struct YapMeshAttachment: Equatable, Sendable, YapperSecret {
             owner: owner, source: source, time: time, device: device, title: title, start: start, end: end, voices: voices, names: names)
         let expires = try reader.bounded()
         self.expires = expires == 0 ? nil : YapMesh.date(expires)
-        // Whether it may be kept. Nothing but no is known yet, and that is what anything else is taken for.
-        _ = try reader.byte()
+        // Whether it may be kept. Anything but yes is no.
+        maySave = try reader.byte() == 1
+        if version == Self.largeVersion {
+            name = YapMeshWords.fileName(try reader.short())
+            headBytes = min(Int(try reader.bounded()), bytes)
+        }
         // What a later Yap puts after this is left alone.
     }
 }
@@ -256,8 +287,13 @@ public struct YapMeshAttachment: Equatable, Sendable, YapperSecret {
 /// Something of one's own that is about to go into a chat.
 public struct YapMeshOutgoing: Sendable, YapperSecret {
     public var kind: YapMeshAttachment.Kind
-    /// Empty when there is no file.
+    /// Empty when there is no file, or when it is at `url`.
     public var file: Data
+    /// Read from there piece by piece, and never whole into memory. Left as it is.
+    public var url: URL?
+    public var name = ""
+    public var headBytes = 0
+    public var maySave = false
     public var mime: String
     public var width = 0
     public var height = 0

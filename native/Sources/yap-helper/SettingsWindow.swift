@@ -1005,7 +1005,12 @@ final class AppStore: ObservableObject {
     /// Chats with devices nearby. Shut until Privacy Mute can be asked (`MeshDesk.follow(mute:)`).
     lazy var mesh = MeshDesk(gate: peopleVoices.gate, yapper: yapper.model)
     /// What the Chats tab has open.
-    lazy var chats = ChatsModel(desk: mesh)
+    lazy var chats: ChatsModel = {
+        let chats = ChatsModel(desk: mesh)
+        chats.takePhoto = { [weak self] body in await self?.phoneSync.onKeepPhoto?(body) ?? false }
+        chats.meetingsChanged = { [weak self] in self?.reloadMeetings() }
+        return chats
+    }()
     /// Quick Sort is to open in People & Voices, for one meeting or for all.
     @Published var wantsQuickSort = false
     var quickSortMeeting: String?

@@ -106,8 +106,10 @@ public final class YapMeshLoopbackChannel: YapMeshChannel, @unchecked Sendable {
     private var isClosed = false
     /// Until it is closed.
     private var other: YapMeshLoopbackChannel?
-    /// For a test: all that this end has sent.
+    /// For a test: what this end has sent, but for what comes after the first megabytes.
     private var log: [Data] = []
+    private var logged = 0
+    private static let mostLogged = 8 * 1_024 * 1_024
 
     public init() {}
 
@@ -123,7 +125,10 @@ public final class YapMeshLoopbackChannel: YapMeshChannel, @unchecked Sendable {
     public func send(_ bytes: Data) async throws {
         let other = try lock.withLock { () -> YapMeshLoopbackChannel in
             guard !isClosed, let other = self.other else { throw YapMesh.Failure.closed }
-            log.append(bytes)
+            if logged < Self.mostLogged {
+                log.append(bytes)
+                logged += bytes.count
+            }
             return other
         }
         other.take(bytes)

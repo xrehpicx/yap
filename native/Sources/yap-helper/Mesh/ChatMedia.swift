@@ -9,12 +9,19 @@ struct ChatDraft: Identifiable {
     var outgoing: YapMeshOutgoing
     var image: NSImage?
     var lines: [YapMeshSpoken] = []
+    /// A whole meeting, and where its sound is. Its file is made once it is known whether the sound goes too.
+    var meeting: YapMeshMeeting?
+    var sound: URL?
 
     var notice: String? { YapMeshShare.notice(lines) }
     var namesOthers: Bool { lines.contains { !$0.isMe && !$0.isUnnamed } }
 
-    func finished(caption: String, expires: Date?, myName: String, givesNames: Bool) -> YapMeshOutgoing {
+    /// What was put on the disk for it. The original stays where it is.
+    func discard() { if let url = outgoing.url { ChatMedia.discard(url) } }
+
+    func finished(caption: String, expires: Date?, myName: String, givesNames: Bool, maySave: Bool = false) -> YapMeshOutgoing {
         var outgoing = outgoing
+        outgoing.maySave = maySave
         if !lines.isEmpty { YapMeshShare.fill(&outgoing, with: lines, myName: myName, givesNames: givesNames) }
         outgoing.caption = String(caption.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1_000))
         outgoing.expires = expires
@@ -54,10 +61,11 @@ enum ChatMedia {
         @Sendable func finish(_ make: () -> ChatDraft?) {
             guard !isLocked() else { return }
             let draft = make()
-            DispatchQueue.main.async { if !isLocked() { done(draft) } }
+            // The lock may have come on while it was read: what was copied for it does not stay.
+            DispatchQueue.main.async { isLocked() ? draft?.discard() : done(draft) }
         }
         if let item = items.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) {
-            _ = item.loadObject(ofClass: URL.self) { url, _ in finish { url.flatMap { photo(at: $0) } } }
+            _ = item.loadObject(ofClass: URL.self) { url, _ in finish { url.flatMap { file(at: $0) } } }
             return true
         }
         guard let item = items.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.image.identifier) }) else { return false }
@@ -96,7 +104,81 @@ enum ChatMedia {
         return CGImageDestinationFinalize(target) ? data as Data : nil
     }
 
+    // MARK: Files of any size
+
+    /// What lies on the disk until it has gone. A clone, which takes no room of its own.
+    private static var waiting: URL { FileManager.default.temporaryDirectory.appendingPathComponent("yap-chat-out", isDirectory: true) }
+
+    static func waitingFolder() throws -> URL {
+        try FileManager.default.createDirectory(at: waiting, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        return waiting
+    }
+
+    static func discard(_ url: URL) {
+        guard url.standardizedFileURL.path.hasPrefix(waiting.standardizedFileURL.path + "/") else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    static func removeWaiting() { try? FileManager.default.removeItem(at: waiting) }
+
+    static func file(at picked: URL) -> ChatDraft? {
+        guard picked.isFileURL else { return nil }
+        let url = picked.resolvingSymlinksInPath()
+        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentTypeKey]), values.isRegularFile == true,
+              values.fileSize ?? 0 > 0 else { return nil }
+        let type = values.contentType ?? .data
+        if type.conforms(to: .image), let photo = photo(at: url) { return photo }
+        guard let copy = try? waitingFolder().appendingPathComponent(UUID().uuidString + "." + url.pathExtension),
+              (try? FileManager.default.copyItem(at: url, to: copy)) != nil else { return nil }
+        let isFilm = type.conforms(to: .movie)
+        var outgoing = YapMeshOutgoing(
+            kind: isFilm ? .video : .file, file: Data(), mime: type.preferredMIMEType ?? "application/octet-stream", source: .library, time: Date())
+        (outgoing.url, outgoing.name) = (copy, YapMeshWords.fileName(picked.lastPathComponent))
+        var image: NSImage?
+        if isFilm {
+            let asset = AVURLAsset(url: copy), maker = AVAssetImageGenerator(asset: asset)
+            maker.appliesPreferredTrackTransform = true
+            maker.maximumSize = CGSize(width: 640, height: 640)
+            let seconds = CMTimeGetSeconds(asset.duration)
+            outgoing.duration = seconds.isFinite ? max(0, seconds) : 0
+            if let frame = try? maker.copyCGImage(at: .zero, actualTime: nil), let data = jpeg(frame, 0.8), let small = photo(data) {
+                (outgoing.width, outgoing.height, outgoing.thumbnail, image) = (frame.width, frame.height, small.outgoing.thumbnail, small.image)
+            }
+        }
+        return ChatDraft(outgoing: outgoing, image: image)
+    }
+
     // MARK: Meetings and moments
+
+    /// All of a meeting, with the notes the person wrote.
+    static func meeting(_ doc: MeetingTranscriptDocument, in folder: URL) -> ChatDraft? {
+        guard !doc.isAmbient, let (lines, _, start) = spoken(doc) else { return nil }
+        let notes = MeetingStore.loadNotes(in: folder), sound = folder.appendingPathComponent("audio.m4a")
+        guard !lines.isEmpty || !notes.isEmpty else { return nil }
+        let length = MeetingStorageTier.audioDurationSeconds(of: sound) ?? 0
+        let meeting = YapMeshMeeting(
+            title: doc.title, startedAt: start, duration: max(doc.metrics.durationSeconds, length), notes: notes,
+            lines: lines.map { .init(speaker: $0.speaker, text: $0.text, time: $0.time, isMe: $0.isMe) },
+            stretches: length > 0 ? [.init(start: start, offset: 0, duration: length)] : [])
+        var outgoing = YapMeshOutgoing(kind: .meeting, file: Data(), mime: YapMeshMeeting.mime, source: .meeting, time: start)
+        (outgoing.title, outgoing.duration) = (doc.title, meeting.duration)
+        return ChatDraft(outgoing: outgoing, lines: lines, meeting: meeting, sound: length > 0 ? sound : nil)
+    }
+
+    /// Its file. Off the main thread: the sound may be long.
+    static func finished(_ draft: ChatDraft, withSound: Bool, myName: String, givesNames: Bool) -> YapMeshOutgoing? {
+        guard var meeting = draft.meeting else { return nil }
+        if !givesNames {
+            var others: [String: String] = [:]
+            meeting.lines = meeting.lines.map { line in
+                guard !line.isMe else { return line }
+                let name = others[line.speaker.lowercased()] ?? "Speaker \(others.count + 2)"
+                others[line.speaker.lowercased()] = name
+                return .init(speaker: name, text: line.text, time: line.time, isMe: false)
+            }
+        }
+        return try? meeting.named(myName).outgoing(audio: withSound ? draft.sound : nil, in: waitingFolder())
+    }
 
     /// What was said, as it was kept. A turn that only says that somebody muted themselves is none.
     static func spoken(_ doc: MeetingTranscriptDocument) -> (lines: [YapMeshSpoken], segments: [MeetingSegment], start: Date)? {

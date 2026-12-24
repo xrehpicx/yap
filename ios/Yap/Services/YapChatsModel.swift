@@ -4,7 +4,7 @@ import UIKit
 import YapCore
 import YapMesh
 
-/// A page of the Chats tab, pushed on `YapAppModel.chatsNavigation`. By Yapper ID.
+/// A page of the Chats tab, pushed on `YapAppModel.chatsNavigation`. By Yapper ID, or by `YapMeshGroup.key`.
 enum YapChatsRoute: Hashable {
     case thread(String)
     case info(String)
@@ -28,6 +28,12 @@ final class YapChatsModel: YapMeshChats, @unchecked Sendable {
     @Published private(set) var isGhost = false
     /// Something from another tab, waiting for whom it is to go to.
     @Published var sharing: YapChatDraft?
+    /// Something of one's own that is being made ready to go, and how far that is.
+    @Published private(set) var preparing: Double?
+    /// All of a meeting, waiting for whom it is to go to.
+    @Published var sharingMeeting: YapMeetingLibraryEntry?
+    /// A file of a chat, opened to be looked at. Removed when that is over.
+    let opened = YapChatOpenedFiles()
 
     let voice: YapChatVoiceService
     let player: YapChatPlayer
@@ -79,7 +85,7 @@ final class YapChatsModel: YapMeshChats, @unchecked Sendable {
             gate: YapMeshGate { lock.isLocked }, folder: YapMeshFolder(directory: folder),
             secrets: YapperKeychain(service: YapMeshEngine.keychainService), transport: Self.makeTransport(),
             app: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "",
-            people: { YapMeshPeople(keys: try vault.meshKeys(), contacts: try vault.snapshot().book.contacts.map(\.card)) },
+            people: { YapMeshPeople(keys: try vault.meshKeys(), contacts: try vault.snapshot().book.contacts) },
             conditions: {
                 // Without the vault nobody knows whether this iPhone may be seen.
                 let snapshot = try? vault.snapshot()
@@ -144,6 +150,9 @@ final class YapChatsModel: YapMeshChats, @unchecked Sendable {
     // MARK: - What it is held to
 
     private var isLockedNow: Bool { lock.isLocked }
+    /// For a sheet that sends: the lock as it is saved, and as it was told.
+    var isLockedForSending: Bool { lock.isLocked || (isAwake && isLocked) }
+    var myID: String? { app.yapper.snapshot.card?.yapperID }
 
     /// When this returns with the lock on, nothing is seen, heard, open or in memory.
     override func setLocked(_ locked: Bool) {
@@ -170,12 +179,19 @@ final class YapChatsModel: YapMeshChats, @unchecked Sendable {
         MainActor.assumeIsolated { letGoOfWhatIsHere() }
     }
 
+    /// Another one with every lock.
+    private var turnNow = 0
+
     private func letGoOfWhatIsHere() {
+        turnNow += 1
         voice.cancel()
         player.stop()
         media?.letGo()
+        opened.removeAll()
+        preparing = nil
         kept = [:]
         sharing = nil
+        sharingMeeting = nil
         if !app.chatsNavigation.path.isEmpty { app.chatsNavigation.path = [] }
     }
 
@@ -212,11 +228,45 @@ final class YapChatsModel: YapMeshChats, @unchecked Sendable {
     func card(_ id: String) -> YapperCard? { id == YapLyla.id ? YapLyla.card : contact(id)?.card ?? conversation(id)?.card }
 
     /// The same one as long as it is on the screen, or under another page of the same chat.
-    func thread(_ card: YapperCard) -> YapChatThreadModel {
-        if let known = kept[card.yapperID] { return known }
-        let made = YapChatThreadModel(contact: card, chats: self, app: app, lyla: card.yapperID == YapLyla.id ? lyla.chat : nil)
-        kept[card.yapperID] = made
+    func thread(_ card: YapperCard) -> YapChatThreadModel { thread(.person(card), card, nil) }
+
+    /// Nil when there is no such chat, or its people are no contacts any more.
+    func thread(_ id: String) -> YapChatThreadModel? {
+        guard let group = group(id) else { return card(id).map { thread($0) } }
+        guard let admin = group.member(group.admin)?.card else { return nil }
+        return thread(.group(group.id), admin, group)
+    }
+
+    private func thread(_ address: YapMeshAddress, _ card: YapperCard, _ group: YapMeshGroup?) -> YapChatThreadModel {
+        if let known = kept[address.key] { return known }
+        let made = YapChatThreadModel(
+            contact: card, group: group, chats: self, app: app, lyla: group == nil && card.yapperID == YapLyla.id ? lyla.chat : nil)
+        kept[address.key] = made
         return made
+    }
+
+    func group(_ id: String) -> YapMeshGroup? { YapMeshGroup.isKey(id) ? conversation(id)?.group : nil }
+    /// By which name somebody goes here: the one in the contacts, before the one they gave themselves in a group.
+    func name(_ member: YapMeshMember) -> String { contact(member.id)?.name ?? member.name }
+    func isNear(_ member: YapMeshMember) -> Bool { status.linked.contains(member.id) }
+
+    /// Makes a group, and opens it.
+    func makeGroup(_ name: String, with members: [YapperCard]) {
+        attempt { [weak self] engine in
+            let id = try await engine.makeGroup(name, with: members)
+            // It is listed before its page is opened, which goes by the list.
+            guard let list = try? await engine.conversations(), list.contains(where: { $0.id == id }) else { return }
+            await MainActor.run {
+                self?.reload()
+                self?.openWhenListed(YapMeshGroup.key(id))
+            }
+        }
+    }
+
+    private func openWhenListed(_ id: String) {
+        guard group(id) == nil else { return show(id) }
+        $conversations.first { $0.contains { $0.peer == id } }.receive(on: DispatchQueue.main).sink { [weak self] _ in self?.show(id) }
+            .store(in: &observations)
     }
 
     func leave(_ id: String) {
@@ -260,6 +310,32 @@ final class YapChatsModel: YapMeshChats, @unchecked Sendable {
         do { try engine.erase() } catch { problem = "They couldn’t be deleted. Try again." }
     }
 
+    // MARK: - Sending
+
+    /// The same to each of them. What was made for it goes from the disk afterwards.
+    func send(_ draft: YapChatDraft, to addresses: [YapMeshAddress], replyTo: Data? = nil, failed: @escaping (String) -> Void) {
+        guard !isLockedNow, !addresses.isEmpty else { return draft.discard() }
+        let engine = engine, turn = turnNow
+        if draft.outgoing.url != nil { preparing = 0 }
+        Task { @MainActor [weak self] in
+            defer { draft.discard() }
+            do {
+                let progress: @Sendable (Double) -> Void = { part in
+                    Task { @MainActor in if let self, self.turnNow == turn, self.preparing != nil { self.preparing = part } }
+                }
+                if let only = addresses.first, addresses.count == 1 {
+                    try await engine.send(draft.outgoing, to: only, replyTo: replyTo, progress: progress)
+                } else {
+                    let sent = try await engine.send(draft.outgoing, toEach: addresses, progress: progress)
+                    if sent.count < addresses.count { failed("It didn’t go to everybody. Some aren’t in your contacts any more.") }
+                }
+            } catch {
+                if let self, self.turnNow == turn, !self.isLocked { failed(YapMeshWords.problem(error)) }
+            }
+            if let self, self.turnNow == turn { self.preparing = nil }
+        }
+    }
+
     // MARK: - Sending from another tab
 
     func share(_ make: @escaping (YapChatMediaService) async -> YapChatDraft?) {
@@ -268,7 +344,10 @@ final class YapChatsModel: YapMeshChats, @unchecked Sendable {
         Task { @MainActor [weak self] in
             let draft = await make(media)
             // The lock may have come on while it was being made.
-            guard let self, !self.isLockedNow, !self.isLocked, let draft else { return }
+            guard let self, !self.isLockedNow, !self.isLocked, let draft else {
+                draft?.discard()
+                return
+            }
             self.sharing = draft
         }
     }

@@ -17,6 +17,13 @@ struct YapMeshOpKind: RawRepresentable, Equatable, Hashable, Sendable {
     static let reaction = YapMeshOpKind(rawValue: 7)
     static let read = YapMeshOpKind(rawValue: 8)
     static let privateState = YapMeshOpKind(rawValue: 9)
+    /// Something that happened in the chat and is told in a line of it: see `YapMeshEvent`.
+    static let event = YapMeshOpKind(rawValue: 10)
+    /// The first of a log of a group: who is in it from here on.
+    static let manifest = YapMeshOpKind(rawValue: 11)
+
+    /// What a message says in a group as well as between two.
+    var isOfAGroup: Bool { self != .privateState }
 
     /// Does something to the chat and is not a message in it.
     var isQuiet: Bool { [.edit, .transcript, .delete, .revoke, .reaction, .read, .privateState].contains(self) }

@@ -291,6 +291,11 @@
 		4E5AA2000000000000000025 /* YapChatDesign.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E5AA1000000000000000025 /* YapChatDesign.swift */; };
 		4E5AA2000000000000000026 /* YapChatsTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E5AA1000000000000000026 /* YapChatsTabView.swift */; };
 		4E5AA2000000000000000027 /* YapChatListView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E5AA1000000000000000027 /* YapChatListView.swift */; };
+		4E5AA2000000000000000105 /* YapChatSendTo.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E5AA1000000000000000105 /* YapChatSendTo.swift */; };
+		4E5AA2000000000000000104 /* YapChatFileViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E5AA1000000000000000104 /* YapChatFileViews.swift */; };
+		4E5AA2000000000000000103 /* YapChatGroupViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E5AA1000000000000000103 /* YapChatGroupViews.swift */; };
+		4E5AA2000000000000000102 /* YapChatShield.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E5AA1000000000000000102 /* YapChatShield.swift */; };
+		4E5AA2000000000000000101 /* YapChatKeeper.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E5AA1000000000000000101 /* YapChatKeeper.swift */; };
 		4E5AA2000000000000000028 /* YapChatRowView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E5AA1000000000000000028 /* YapChatRowView.swift */; };
 		4E5AA2000000000000000029 /* YapChatThreadView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E5AA1000000000000000029 /* YapChatThreadView.swift */; };
 		4E5AA200000000000000002A /* YapChatBubbleViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E5AA100000000000000002A /* YapChatBubbleViews.swift */; };
@@ -302,6 +307,9 @@
 		4E5AA2000000000000000030 /* YapChatCodesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E5AA1000000000000000030 /* YapChatCodesView.swift */; };
 		4E5AA2000000000000000031 /* YapChatNewView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E5AA1000000000000000031 /* YapChatNewView.swift */; };
 		4E5AA2000000000000000032 /* YapMeshBlobTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E5AA1000000000000000032 /* YapMeshBlobTests.swift */; };
+		4E5AA200000000000000010A /* YapKeptMeetingsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E5AA100000000000000010A /* YapKeptMeetingsTests.swift */; };
+		4E5AA2000000000000000109 /* YapMeshHostedFileTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E5AA1000000000000000109 /* YapMeshHostedFileTests.swift */; };
+		4E5AA2000000000000000108 /* YapMeshGroupTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E5AA1000000000000000108 /* YapMeshGroupTests.swift */; };
 		4E5AA2000000000000000033 /* YapMeshOwnershipTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E5AA1000000000000000033 /* YapMeshOwnershipTests.swift */; };
 		4E5AA2000000000000000034 /* YapMeshEditDeleteTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E5AA1000000000000000034 /* YapMeshEditDeleteTests.swift */; };
 		4E5AA2000000000000000035 /* YapChatVoiceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E5AA1000000000000000035 /* YapChatVoiceTests.swift */; };
@@ -593,6 +601,11 @@
 		4E5AA1000000000000000025 /* YapChatDesign.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapChatDesign.swift"; path = "Yap/Views/YapChatDesign.swift"; sourceTree = "<group>"; };
 		4E5AA1000000000000000026 /* YapChatsTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapChatsTabView.swift"; path = "Yap/Views/YapChatsTabView.swift"; sourceTree = "<group>"; };
 		4E5AA1000000000000000027 /* YapChatListView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapChatListView.swift"; path = "Yap/Views/YapChatListView.swift"; sourceTree = "<group>"; };
+		4E5AA1000000000000000105 /* YapChatSendTo.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapChatSendTo.swift"; path = "Yap/Views/YapChatSendTo.swift"; sourceTree = "<group>"; };
+		4E5AA1000000000000000104 /* YapChatFileViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapChatFileViews.swift"; path = "Yap/Views/YapChatFileViews.swift"; sourceTree = "<group>"; };
+		4E5AA1000000000000000103 /* YapChatGroupViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapChatGroupViews.swift"; path = "Yap/Views/YapChatGroupViews.swift"; sourceTree = "<group>"; };
+		4E5AA1000000000000000102 /* YapChatShield.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapChatShield.swift"; path = "Yap/Views/YapChatShield.swift"; sourceTree = "<group>"; };
+		4E5AA1000000000000000101 /* YapChatKeeper.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapChatKeeper.swift"; path = "Yap/Services/YapChatKeeper.swift"; sourceTree = "<group>"; };
 		4E5AA1000000000000000028 /* YapChatRowView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapChatRowView.swift"; path = "Yap/Views/YapChatRowView.swift"; sourceTree = "<group>"; };
 		4E5AA1000000000000000029 /* YapChatThreadView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapChatThreadView.swift"; path = "Yap/Views/YapChatThreadView.swift"; sourceTree = "<group>"; };
 		4E5AA100000000000000002A /* YapChatBubbleViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapChatBubbleViews.swift"; path = "Yap/Views/YapChatBubbleViews.swift"; sourceTree = "<group>"; };
@@ -604,6 +617,9 @@
 		4E5AA1000000000000000030 /* YapChatCodesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapChatCodesView.swift"; path = "Yap/Views/YapChatCodesView.swift"; sourceTree = "<group>"; };
 		4E5AA1000000000000000031 /* YapChatNewView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapChatNewView.swift"; path = "Yap/Views/YapChatNewView.swift"; sourceTree = "<group>"; };
 		4E5AA1000000000000000032 /* YapMeshBlobTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMeshBlobTests.swift"; path = "YapCore/Tests/YapCoreTests/YapMeshBlobTests.swift"; sourceTree = "<group>"; };
+		4E5AA100000000000000010A /* YapKeptMeetingsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapKeptMeetingsTests.swift"; path = "YapCore/Tests/YapCoreTests/YapKeptMeetingsTests.swift"; sourceTree = "<group>"; };
+		4E5AA1000000000000000109 /* YapMeshHostedFileTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMeshHostedFileTests.swift"; path = "YapCore/Tests/YapCoreTests/YapMeshHostedFileTests.swift"; sourceTree = "<group>"; };
+		4E5AA1000000000000000108 /* YapMeshGroupTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMeshGroupTests.swift"; path = "YapCore/Tests/YapCoreTests/YapMeshGroupTests.swift"; sourceTree = "<group>"; };
 		4E5AA1000000000000000033 /* YapMeshOwnershipTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMeshOwnershipTests.swift"; path = "YapCore/Tests/YapCoreTests/YapMeshOwnershipTests.swift"; sourceTree = "<group>"; };
 		4E5AA1000000000000000034 /* YapMeshEditDeleteTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMeshEditDeleteTests.swift"; path = "YapCore/Tests/YapCoreTests/YapMeshEditDeleteTests.swift"; sourceTree = "<group>"; };
 		4E5AA1000000000000000035 /* YapChatVoiceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapChatVoiceTests.swift"; path = "YapCore/Tests/YapCoreTests/YapChatVoiceTests.swift"; sourceTree = "<group>"; };
@@ -1082,6 +1098,11 @@
 				4E5AA1000000000000000025 /* YapChatDesign.swift */,
 				4E5AA1000000000000000026 /* YapChatsTabView.swift */,
 				4E5AA1000000000000000027 /* YapChatListView.swift */,
+				4E5AA1000000000000000105 /* YapChatSendTo.swift */,
+				4E5AA1000000000000000104 /* YapChatFileViews.swift */,
+				4E5AA1000000000000000103 /* YapChatGroupViews.swift */,
+				4E5AA1000000000000000102 /* YapChatShield.swift */,
+				4E5AA1000000000000000101 /* YapChatKeeper.swift */,
 				4E5AA1000000000000000028 /* YapChatRowView.swift */,
 				4E5AA1000000000000000029 /* YapChatThreadView.swift */,
 				4E5AA100000000000000002A /* YapChatBubbleViews.swift */,
@@ -1464,6 +1485,9 @@
 				FACE00000000000000000001 /* YapperPhotoTests.swift */,
 				4E5AA100000000000000000D /* YapMeshExtensionLeakTests.swift */,
 				4E5AA1000000000000000032 /* YapMeshBlobTests.swift */,
+				4E5AA100000000000000010A /* YapKeptMeetingsTests.swift */,
+				4E5AA1000000000000000109 /* YapMeshHostedFileTests.swift */,
+				4E5AA1000000000000000108 /* YapMeshGroupTests.swift */,
 				4E5AA1000000000000000033 /* YapMeshOwnershipTests.swift */,
 				4E5AA1000000000000000034 /* YapMeshEditDeleteTests.swift */,
 				4E5AA1000000000000000035 /* YapChatVoiceTests.swift */,
@@ -1838,6 +1862,11 @@
 				4E5AA2000000000000000025 /* YapChatDesign.swift in Sources */,
 				4E5AA2000000000000000026 /* YapChatsTabView.swift in Sources */,
 				4E5AA2000000000000000027 /* YapChatListView.swift in Sources */,
+				4E5AA2000000000000000105 /* YapChatSendTo.swift in Sources */,
+				4E5AA2000000000000000104 /* YapChatFileViews.swift in Sources */,
+				4E5AA2000000000000000103 /* YapChatGroupViews.swift in Sources */,
+				4E5AA2000000000000000102 /* YapChatShield.swift in Sources */,
+				4E5AA2000000000000000101 /* YapChatKeeper.swift in Sources */,
 				4E5AA2000000000000000028 /* YapChatRowView.swift in Sources */,
 				4E5AA2000000000000000029 /* YapChatThreadView.swift in Sources */,
 				4E5AA200000000000000002A /* YapChatBubbleViews.swift in Sources */,
@@ -2213,6 +2242,9 @@
 				FACE00000000000000000002 /* YapperPhotoTests.swift in Sources */,
 				4E5AA200000000000000000D /* YapMeshExtensionLeakTests.swift in Sources */,
 				4E5AA2000000000000000032 /* YapMeshBlobTests.swift in Sources */,
+				4E5AA200000000000000010A /* YapKeptMeetingsTests.swift in Sources */,
+				4E5AA2000000000000000109 /* YapMeshHostedFileTests.swift in Sources */,
+				4E5AA2000000000000000108 /* YapMeshGroupTests.swift in Sources */,
 				4E5AA2000000000000000033 /* YapMeshOwnershipTests.swift in Sources */,
 				4E5AA2000000000000000034 /* YapMeshEditDeleteTests.swift in Sources */,
 				4E5AA2000000000000000035 /* YapChatVoiceTests.swift in Sources */,

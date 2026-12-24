@@ -126,6 +126,10 @@ struct YapMomentInspector: View {
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
+            if let sharedBy = moment.sharedBy {
+                Label("From \(sharedBy)", systemImage: "person.crop.circle.badge.checkmark").font(.subheadline.weight(.medium))
+                    .accessibilityIdentifier("visual_detail_from")
+            }
             Button { model.jump(toMeeting: moment.meetingId) } label: {
                 HStack(spacing: 8) {
                     Image(systemName: moment.meetingId == nil ? "waveform" : "person.2.wave.2")

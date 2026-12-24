@@ -96,7 +96,7 @@ final class MeshInteropTests: XCTestCase {
         let transport = YapMeshLoopbackTransport(room: room), keys = try ada.keys(.iPhone), conditions = Conditions()
         let phone = YapMeshEngine(
             gate: YapMeshGate { false }, folder: MeshFolder(directory: folder()), secrets: YapperMemorySecrets(), transport: transport,
-            app: "iPhone", people: { YapMeshPeople(keys: keys, contacts: [ben]) }, conditions: { conditions.now })
+            app: "iPhone", people: { YapMeshPeople(keys: keys, contacts: [ben], met: []) }, conditions: { conditions.now })
         addTeardownBlock { phone.lock() }
         phone.unlock()
         try await phone.send("Are you coming tonight?", to: ben)

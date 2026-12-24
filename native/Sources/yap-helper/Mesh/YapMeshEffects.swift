@@ -41,6 +41,8 @@ extension YapMeshMailroom {
         case .edit, .transcript, .delete, .revoke, .reaction: _ = try YapMeshAbout(body: op.body, op.kind)
         case .read: _ = try YapMeshReach(data: op.body)
         case .privateState: _ = try YapMeshPrivate(body: op.body)
+        case .event: guard !op.body.isEmpty, op.body.count <= 64 else { throw YapMesh.Failure.malformed }
+        case .manifest: guard try YapMeshManifest(data: op.body).admin == author else { throw YapMesh.Failure.notAuthentic }
         default: break
         }
     }
@@ -49,40 +51,51 @@ extension YapMeshMailroom {
 
     /// Puts what a message says into its row, unless there is a reason not to.
     func show(_ op: YapMeshOp, by author: Data, isStruck: Bool = false) throws {
-        let id = op.id
+        let id = op.id, thread = try store.thread(of: op.conversation)
         var body = YapMeshDatabase.Value.null, reply = YapMeshDatabase.Value.null
         if !op.isStripped {
             if op.kind == .text {
                 body = try db.seal(op.body, "messages", id)
                 reply = try YapMeshText(body: op.body).replyTo.map { .blob($0) } ?? .null
+            } else if op.kind == .event || op.kind == .manifest {
+                body = try db.seal(op.body, "messages", id)
             } else if op.kind == .media, let media = try? YapMeshMediaBody(body: op.body) {
                 body = try db.seal(op.body, "messages", id)
                 reply = media.replyTo.map { .blob($0) } ?? .null
                 let attachment = media.attachment
-                // A file of one's own goes to all of one's devices, however large: they pass it on.
+                // A file of one's own goes to all of one's devices, which pass it on. A very large one once it is asked for there.
                 try db.run(
                     """
-                    INSERT OR IGNORE INTO attachments (message, conversation, mine, kind, bytes, pieces, wanted, expires, opened)
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?3, ?7, ?8)
+                    INSERT OR IGNORE INTO attachments (message, conversation, mine, kind, bytes, pieces, wanted, expires, opened, large, head)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?11, ?7, ?8, ?9, ?10)
                     """,
-                    [.blob(id), .blob(op.conversation), .int(author == me ? 1 : 0), .int(Int64(attachment.kind.rawValue)),
-                     .int(Int64(attachment.bytes)), .int(Int64(attachment.pieces)), attachment.expires.map { .date($0) } ?? .null, .date(now())])
+                    [.blob(id), .blob(thread), .int(author == me ? 1 : 0), .int(Int64(attachment.kind.rawValue)),
+                     .int(Int64(attachment.bytes)), .int(Int64(attachment.pieces)), attachment.expires.map { .date($0) } ?? .null, .date(now()),
+                     .int(attachment.isLarge ? 1 : 0), .int(Int64(attachment.headPieces)),
+                     .int(author == me && attachment.bytes <= YapMeshAttachment.maxBytes ? 1 : 0)])
             }
         }
         let isRead = try author == me || reaches(.read, op.conversation, me).streams[op.stream] ?? 0 >= op.number
         let removed = op.isStripped ? op.content == .expired ? YapMeshRemoval.expired : .missing : nil
-        let isNew = !isRead && !isStruck && removed == nil
+        // A line about the chat is not something to be read, but for the ones somebody has to know of.
+        let isNew = try !isRead && !isStruck && removed == nil && (![.event, .manifest].contains(op.kind) || isTold(op))
         try db.run(
             "UPDATE messages SET body_sealed = ?2, reply_to = ?3, unread = ?4, removed = ?5 WHERE id = ?1",
             [.blob(id), body, reply, .int(isNew ? 1 : 0), .int(Int64(removed?.rawValue ?? 0))])
-        if try store.value(op.conversation, .hide, id) != nil
+        if try store.value(thread, .hide, id) != nil
             || reaches(.cleared, op.conversation, me).streams[op.stream] ?? 0 >= op.number {
             try wipe(id, .hidden)
         } else if isNew {
             arrivals.append(id)
         }
+        if op.kind == .event, !isStruck { try happen(op, by: author) }
         try catchUp(op, by: author)
         try expire(id)
+    }
+
+    private func isTold(_ op: YapMeshOp) throws -> Bool {
+        guard op.kind == .event else { return try store.logs(of: store.thread(of: op.conversation)).count <= 1 }
+        return YapMeshHappening(body: op.body) == .screenshotTaken
     }
 
     /// What was said about a message before the message itself was here.
@@ -90,10 +103,10 @@ extension YapMeshMailroom {
         guard try db.int("SELECT EXISTS (SELECT 1 FROM ops WHERE target = ?1)", [.blob(op.id)]) == 1 else { return }
         for kind in try db.all(
             """
-            SELECT DISTINCT kind FROM ops WHERE target = ?1 AND kind IN (?2, ?3) AND conversation = ?4 AND struck = 0 AND stripped = 0
+            SELECT DISTINCT kind FROM ops WHERE target = ?1 AND kind IN (?2, ?3) AND thread = ?4 AND struck = 0 AND stripped = 0
                 AND author_device IN (SELECT device FROM devices WHERE identity = ?5)
             """,
-            [.blob(op.id), .int(Int64(YapMeshOpKind.delete.rawValue)), .int(Int64(YapMeshOpKind.revoke.rawValue)), .blob(op.conversation),
+            [.blob(op.id), .int(Int64(YapMeshOpKind.delete.rawValue)), .int(Int64(YapMeshOpKind.revoke.rawValue)), .blob(store.thread(of: op.conversation)),
              .blob(author)], { YapMeshOpKind(rawValue: UInt8(clamping: $0.int(0))) }) where kind == .delete || op.kind == .media {
             arrivals.removeAll { $0 == op.id }
             try wipe(op.id, kind == .delete ? .deleted : .takenBack)
@@ -120,15 +133,16 @@ extension YapMeshMailroom {
 
     func takeEffect(_ op: YapMeshOp, by author: Data, time: UInt64) throws {
         guard !op.isStripped else { return }
+        let thread = try store.thread(of: op.conversation)
         switch op.kind {
         case .delete, .revoke:
             let target = try YapMeshAbout(body: op.body, op.kind).target
-            guard let message = try shown(target), message.conversation == op.conversation, message.author == author,
+            guard let message = try shown(target), message.conversation == thread, message.author == author,
                   op.kind == .delete || message.kind == .media else { return }
             try wipe(target, op.kind == .delete ? .deleted : .takenBack)
         case .edit, .transcript, .reaction:
             let target = try YapMeshAbout(body: op.body, op.kind).target
-            guard let message = try shown(target), message.conversation == op.conversation else { return }
+            guard let message = try shown(target), message.conversation == thread else { return }
             // Late: the message is gone, and what was said of it goes as well.
             if let removed = message.removed, removed != .missing { return try strip(op.id, removed == .hidden ? .withheld : .gone) }
             try workOut(target)
@@ -156,7 +170,7 @@ extension YapMeshMailroom {
         try db.first(
             """
             SELECT id, t FROM ops WHERE target = ?1 AND kind = ?2 AND struck = 0 AND stripped = 0
-                AND conversation = (SELECT conversation FROM messages WHERE id = ?1)
+                AND thread = (SELECT conversation FROM messages WHERE id = ?1)
                 AND author_device IN (SELECT device FROM devices WHERE identity = ?3)
             ORDER BY t DESC, depth DESC, author_device DESC, seq DESC, id DESC LIMIT 1
             """, [.blob(target), .int(Int64(kind.rawValue)), .blob(identity)]) { ($0.blob(0), $0.number(1)) }.flatMap { id, time in
@@ -195,6 +209,11 @@ extension YapMeshMailroom {
     /// Takes the words, the picture, the transcript, the reactions and the file out of a message.
     func wipe(_ id: Data, _ reason: YapMeshRemoval) throws {
         guard let message = try shown(id) else { return }
+        if [.event, .manifest].contains(message.kind) {
+            // What the chat goes by is not forgotten when its line is deleted.
+            try db.run("UPDATE messages SET hidden = 1, unread = 0 WHERE id = ?1", [.blob(id)])
+            return try store.refresh(message.conversation)
+        }
         if message.removed.map({ $0.weight < reason.weight }) ?? true {
             try db.run("UPDATE messages SET removed = ?2 WHERE id = ?1", [.blob(id), .int(Int64(reason.rawValue))])
         }
@@ -348,14 +367,28 @@ extension YapMeshMailroom {
         guard let key = state.key else { return }
         switch key {
         case .clear:
-            let reach = try YapMeshReach(data: state.value)
-            try take(reach, .cleared, state.chat, me)
+            let reach = try YapMeshReach(data: state.value), log = state.item == YapMeshPrivate.nothing ? state.chat : state.item
+            try take(reach, .cleared, log, me)
             for (stream, number) in reach.streams {
                 let base = UInt64(stream.epoch) << 32
                 for id in try db.all(
-                    "SELECT id FROM messages WHERE conversation = ?1 AND author_device = ?2 AND seq > ?3 AND seq <= ?4 AND hidden = 0",
-                    [.blob(state.chat), .blob(stream.device), .number(base), .number(base + UInt64(number))], { $0.blob(0) }) { try wipe(id, .hidden) }
+                    "SELECT id FROM messages WHERE log = ?1 AND author_device = ?2 AND seq > ?3 AND seq <= ?4 AND hidden = 0",
+                    [.blob(log), .blob(stream.device), .number(base), .number(base + UInt64(number))], { $0.blob(0) }) { try wipe(id, .hidden) }
             }
+        case .read:
+            let reach = try YapMeshReach(data: state.value)
+            try take(reach, .read, state.item, me)
+            for (stream, number) in reach.streams {
+                let base = UInt64(stream.epoch) << 32
+                try db.run(
+                    "UPDATE messages SET unread = 0 WHERE unread = 1 AND log = ?1 AND author_device = ?2 AND seq > ?3 AND seq <= ?4",
+                    [.blob(state.item), .blob(stream.device), .number(base), .number(base + UInt64(number))])
+            }
+            try store.refresh(state.chat)
+        case .join:
+            if let known = try store.value(state.chat, key), (time, op.hex) <= (known.time, known.op.hex) { return }
+            try store.save(state.value, state.chat, key, time: time, op: op)
+            try findCompanions()
         case .hide:
             try store.save(Data([1]), state.chat, key, state.item, time: time, op: op)
             if try shown(state.item)?.conversation == state.chat { try wipe(state.item, .hidden) }
@@ -372,7 +405,7 @@ extension YapMeshMailroom {
 
     // MARK: - Doing it
 
-    private func chat(_ conversation: Data) throws -> YapMeshStore.Chat {
+    func chat(_ conversation: Data) throws -> YapMeshStore.Chat {
         guard let chat = try store.chat(conversation) else { throw YapMesh.Failure.gone }
         return chat
     }
@@ -381,7 +414,7 @@ extension YapMeshMailroom {
     private func tell(_ kind: YapMeshOpKind, about id: Data, _ rest: Data = Data(), onlyMine: Bool) throws {
         try change {
             guard let message = try shown(id), message.removed == nil, !onlyMine || message.isMine else { throw YapMesh.Failure.gone }
-            try write(kind, in: message.conversation, YapMeshAbout(id, rest).body, with: chat(message.conversation).card)
+            try write(kind, into: message.conversation, YapMeshAbout(id, rest).body)
             try store.refresh(message.conversation)
             guard !isLocked() else { throw YapMesh.Failure.locked }
         }
@@ -424,6 +457,7 @@ extension YapMeshMailroom {
     func markRead(_ conversation: Data) throws {
         guard try db.int("SELECT EXISTS (SELECT 1 FROM messages WHERE conversation = ?1 AND unread = 1 AND hidden = 0)", [.blob(conversation)]) == 1
         else { return }
+        if try chat(conversation).manifest != nil { return try markGroupRead(conversation) }
         try change {
             let chat = try chat(conversation)
             let theirs = Set(try store.devices(of: chat.peer).map(\.id))
@@ -436,7 +470,7 @@ extension YapMeshMailroom {
 
     // MARK: Told to one's own devices
 
-    private func tellMyself(_ state: YapMeshPrivate) throws {
+    func tellMyself(_ state: YapMeshPrivate) throws {
         try change {
             try write(.privateState, in: privateLog, state.body, with: nil)
             try store.refresh(state.chat)
@@ -461,7 +495,11 @@ extension YapMeshMailroom {
 
     /// Everything that is in it now, for oneself. It comes back with the next message.
     func clear(_ conversation: Data) throws {
-        try tellMyself(YapMeshPrivate(conversation, .clear, YapMeshReach(store.known(conversation).streams).data))
+        if try store.chat(conversation)?.manifest != nil {
+            for log in try store.logs(of: conversation) {
+                try tellMyself(YapMeshPrivate(conversation, .clear, item: log.id, YapMeshReach(store.known(log.id).streams).data))
+            }
+        } else { try tellMyself(YapMeshPrivate(conversation, .clear, YapMeshReach(store.known(conversation).streams).data)) }
         if try store.value(conversation, .draft)?.value.isEmpty == false {
             try keepDraft("", in: conversation)
             try tellDraft(conversation)

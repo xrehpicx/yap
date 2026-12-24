@@ -175,7 +175,7 @@ final class YapMeshLinkTests: XCTestCase {
         XCTAssertMeshFailure(.notAuthentic, try theirs.open(changed))
         XCTAssertEqual(try theirs.open(message), Data([1]))
         XCTAssertMeshFailure(.notAuthentic, try theirs.open(message), "not twice")
-        XCTAssertMeshFailure(.tooLarge, try mine.seal(Data(count: 300_000), now: now))
+        XCTAssertMeshFailure(.tooLarge, try mine.seal(Data(count: 1_100_000), now: now))
     }
 
     func testFramesAreReadAsTheyWereWritten() throws {
@@ -184,7 +184,7 @@ final class YapMeshLinkTests: XCTestCase {
         let frames: [YapMeshFrame] = [
             .roster(Data([1, 2])), .offer(ids), .offer([]), .want(ids), .envelope(from: YapMesh.randomBytes(32), Data([7])),
             .slip(.init(kind: .reset, toward: YapMesh.randomBytes(32), data: Data([3]))), .bye, .done, .known([known]), .known([]),
-            .delivered([YapMesh.randomBytes(16)]), .token(token), .unknown(16), .unknown(200),
+            .delivered([YapMesh.randomBytes(16)]), .token(token), .unknown(40), .unknown(200),
             .blobWant(YapMesh.randomBytes(16), from: 8), .blob(YapMesh.randomBytes(16), 3, Data([1, 2])), .blob(YapMesh.randomBytes(16), 0, Data()),
             .blobHave([YapMesh.randomBytes(16)]), .lacking([YapMesh.randomBytes(16)]), .live(.typing),
         ]

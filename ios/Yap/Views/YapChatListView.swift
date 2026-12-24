@@ -28,7 +28,9 @@ struct YapChatListView: View {
     private func name(_ chat: YapMeshConversation) -> String { chats.contact(chat.peer)?.name ?? chat.title }
 
     var body: some View {
-        list
+        // A row has a line of its chat.
+        YapChatShield(isOn: chats.conversations.contains { !$0.allowsScreenshots }) { list.environment(\.editMode, $editMode) }
+            .ignoresSafeArea(.container)
             .yapEditorialCanvas()
             .navigationTitle(isPicking ? "\(picked.count) Selected" : "Chats")
             .navigationBarTitleDisplayMode(.inline)
@@ -43,7 +45,7 @@ struct YapChatListView: View {
             }
             .fullScreenCover(isPresented: $isSwapping) { YapYapperSwapView(yapper: model.yapper, isLocked: { model.yapperLock.isLocked }) }
             .confirmationDialog(
-                deleting.count == 1 ? "Delete the chat with \(deleting.first.map(name) ?? "")?" : "Delete \(deleting.count) chats?",
+                deleting.count == 1 ? deleting[0].group == nil ? "Delete the chat with \(name(deleting[0]))?" : "Delete what is in “\(name(deleting[0]))”?" : "Delete \(deleting.count) chats?",
                 isPresented: Binding(get: { !deleting.isEmpty }, set: { if !$0 { deleting = [] } }), titleVisibility: .visible
             ) {
                 Button("Delete for Me", role: .destructive) {
@@ -64,7 +66,7 @@ struct YapChatListView: View {
     private var list: some View {
         List(selection: $picked) {
             if !isPicking, filter.isEmpty {
-                YapChatLylaRow(lyla: chats.lyla.chat, isSelected: selected == YapLyla.id) { chats.show(YapLyla.id) }
+                YapChatLylaRow(lyla: chats.lyla.chat, chats: chats, isSelected: selected == YapLyla.id) { chats.show(YapLyla.id) }
                     .selectionDisabled()
                     .listRowInsets(EdgeInsets(top: 0, leading: YapEditorialPalette.margin, bottom: 0, trailing: YapEditorialPalette.margin))
                     .listRowBackground(selected == YapLyla.id ? YapEditorialPalette.control : Color.clear)
@@ -106,7 +108,8 @@ struct YapChatListView: View {
     private func row(_ chat: YapMeshConversation) -> some View {
         Button { chats.show(chat.peer) } label: {
             YapChatRowView(
-                chat: chat, contact: chats.contact(chat.peer), isNearby: chats.status.linked.contains(chat.peer), isSelected: selected == chat.peer)
+                chat: chat, contact: chats.contact(chat.peer), isNearby: chats.status.linked.contains(chat.peer), isSelected: selected == chat.peer,
+                chats: chats)
         }
         .buttonStyle(.plain)
         .tag(chat.id)
@@ -137,7 +140,7 @@ struct YapChatListView: View {
     }
 
     private func readButton(_ chat: YapMeshConversation) -> some View {
-        Button("Read", systemImage: "checkmark.message") { chats.attempt { try await $0.markRead(chat.card) } }.tint(.blue)
+        Button("Read", systemImage: "checkmark.message") { chats.attempt { try await $0.markRead(chat.address) } }.tint(.blue)
     }
 
     private func pinButton(_ chat: YapMeshConversation) -> some View {
@@ -294,7 +297,7 @@ struct YapChatListView: View {
         let chosen = chats.conversations.filter { picked.contains($0.id) }
         return HStack {
             Button("Read") {
-                for chat in chosen { chats.attempt { try await $0.markRead(chat.card) } }
+                for chat in chosen { chats.attempt { try await $0.markRead(chat.address) } }
                 stopPicking()
             }
             Spacer()

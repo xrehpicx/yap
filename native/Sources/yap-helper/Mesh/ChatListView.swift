@@ -19,7 +19,10 @@ struct ChatListView: View {
                 .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Surface.stage(scheme)))
                 if desk.hasIdentity { Button { model.isStarting = true } label: { Image(systemName: "square.and.pencil").font(.system(size: 13)).frame(width: 28, height: 26) }
                     .buttonStyle(.plain).keyboardShortcut("n", modifiers: .command).help("New Chat").accessibilityLabel("New Chat")
-                    .popover(isPresented: $model.isStarting, arrowEdge: .bottom) { ChatNewList(model: model) } }
+                    .popover(isPresented: $model.isStarting, arrowEdge: .bottom) { ChatNewList(model: model) }
+                    .sheet(isPresented: $model.isMakingGroup) {
+                        ChatGroupSheet(desk: desk, group: nil, made: { model.openWhenListed($0) }) { model.isMakingGroup = false }
+                    } }
             }
             .padding(.horizontal, 10)
             .padding(.top, 10)
@@ -54,11 +57,11 @@ struct ChatListView: View {
 
     private func row(_ chat: YapMeshConversation) -> some View {
         Button { model.open(chat.peer) } label: {
-            ChatRow(chat: chat, contact: desk.contact(chat.peer), isNearby: desk.status.linked.contains(chat.peer), isSelected: model.selected == chat.peer)
+            ChatRow(chat: chat, contact: desk.contact(chat.peer), isNearby: desk.status.linked.contains(chat.peer), isSelected: model.selected == chat.peer, desk: desk)
         }
         .buttonStyle(.plain)
         .contextMenu {
-            if chat.unreadCount > 0 { Button("Mark as Read") { desk.attempt { try await $0.markRead(chat.card) } } }
+            if chat.unreadCount > 0 { Button("Mark as Read") { desk.attempt { try await $0.markRead(chat.address) } } }
             Button(chat.isPinned ? "Unpin" : "Pin") { desk.attempt { try await $0.setPinned(chat.id, !chat.isPinned) } }
             Button(chat.isMuted ? "Unmute" : "Mute") { desk.attempt { try await $0.setMuted(chat.id, !chat.isMuted) } }
             Divider()
@@ -139,13 +142,16 @@ struct ChatRow: View {
     let isSelected: Bool
     /// Where nothing has been said yet.
     var invitation = ""
+    let desk: MeshDesk
     @Environment(\.colorScheme) private var scheme
 
     private var name: String { contact?.name ?? chat.title }
 
     var body: some View {
         HStack(spacing: 9) {
-            ChatAvatar(card: contact?.card ?? chat.card, isNearby: isNearby)
+            if let group = chat.group { ChatGroupAvatar(group: group, desk: desk) } else if let card = contact?.card ?? chat.card {
+                ChatAvatar(card: card, isNearby: isNearby)
+            }
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) {
                     Text(name).font(.system(size: 13, weight: .semibold)).lineLimit(1)
@@ -179,9 +185,12 @@ struct ChatRow: View {
     private var preview: Text {
         if !chat.draft.isEmpty { return Text("Draft: \(chat.draft)").foregroundColor(ChatInk.ochre) }
         guard let last = chat.lastMessage else { return Text(invitation).foregroundColor(.secondary) }
-        let line = YapMeshWords.line(last.body, isMine: last.isMine, name: name).text
-        if case .removed = last.body { return Text(line).foregroundColor(.secondary) }
-        return Text(last.isMine ? "You: \(line)" : line).foregroundColor(.secondary)
+        let author = chat.group == nil ? name : desk.contact(last.author)?.name ?? last.authorName
+        let line = YapMeshWords.line(last.body, isMine: last.isMine, name: author).text
+        switch last.body {
+        case .removed, .event: return Text(line).foregroundColor(.secondary)
+        default: return Text(last.isMine ? "You: \(line)" : chat.group == nil ? line : "\(author): \(line)").foregroundColor(.secondary)
+        }
     }
 }
 
@@ -192,6 +201,16 @@ private struct ChatNewList: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             if model.contacts.isEmpty { YapperHint("Nobody yet. Add somebody in People → My Yapper ID.").padding(10) }
+            if !model.contacts.isEmpty {
+                Button {
+                    model.isStarting = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { if !model.desk.isLockedNow { model.isMakingGroup = true } }
+                } label: {
+                    Label("New Group…", systemImage: "person.3").font(.system(size: 13)).padding(.horizontal, 8).padding(.vertical, 6).frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
             ScrollView {
                 ForEach(model.contacts) { contact in
                     Button {
@@ -210,6 +229,6 @@ private struct ChatNewList: View {
             }
         }
         .padding(6)
-        .frame(width: 240, height: min(CGFloat(max(model.contacts.count, 1)) * 38 + 14, 320))
+        .frame(width: 240, height: min(CGFloat(max(model.contacts.count, 1)) * 38 + 46, 340))
     }
 }

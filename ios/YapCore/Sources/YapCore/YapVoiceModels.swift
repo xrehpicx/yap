@@ -440,6 +440,8 @@ public struct YapMeetingSession: Identifiable, Codable, Equatable, Sendable {
     /// How often somebody has given the meeting a title. A title Yap is still working out is
     /// dropped when this moves on, whatever was typed (`YapMeetingTitle.apply`).
     public private(set) var titleRevision = 0
+    /// Who shared it from their Yap, by name. `nil` for one recorded here.
+    public var sharedBy: String?
 
     public init(
         id: UUID = UUID(),
@@ -450,7 +452,8 @@ public struct YapMeetingSession: Identifiable, Codable, Equatable, Sendable {
         participants: [String] = ["You"],
         notes: String = "",
         speakerEngine: YapSpeakerEngine? = nil,
-        titleOrigin: YapMeetingTitleOrigin? = nil
+        titleOrigin: YapMeetingTitleOrigin? = nil,
+        sharedBy: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -461,6 +464,7 @@ public struct YapMeetingSession: Identifiable, Codable, Equatable, Sendable {
         self.notes = notes
         self.speakerEngine = speakerEngine
         self.titleOrigin = titleOrigin
+        self.sharedBy = sharedBy
     }
 
     /// A meeting saved by an older build has no speaker engine, and one saved by a newer
@@ -477,6 +481,7 @@ public struct YapMeetingSession: Identifiable, Codable, Equatable, Sendable {
         speakerEngine = (try? c.decodeIfPresent(String.self, forKey: .speakerEngine)).flatMap(YapSpeakerEngine.init(rawValue:))
         titleOrigin = (try? c.decodeIfPresent(String.self, forKey: .titleOrigin)).flatMap(YapMeetingTitleOrigin.init(rawValue:))
         titleRevision = (try? c.decodeIfPresent(Int.self, forKey: .titleRevision)) ?? 0
+        sharedBy = (try? c.decodeIfPresent(String.self, forKey: .sharedBy)) ?? nil
     }
 
     /// Gives the meeting a title somebody typed.

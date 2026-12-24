@@ -19,6 +19,8 @@ struct YapChatSendPreview: View {
     @State private var keep = Keep.always
     /// Nobody is named to somebody else unless it was said.
     @State private var givesNames = false
+    /// Nobody keeps a copy unless it was said.
+    @State private var maySave = false
 
     var body: some View {
         ScrollView {
@@ -43,7 +45,12 @@ struct YapChatSendPreview: View {
                     Picker("Keep", selection: $keep) { ForEach(Keep.allCases) { Text($0.rawValue).tag($0) } }
                         .pickerStyle(.menu).frame(minHeight: 44).accessibilityIdentifier("chat_keep")
                 }
-                Text("It stays yours. \(name) can’t save it or pass it on, and you can take it back.")
+                if [.photo, .video, .file].contains(draft.outgoing.kind) {
+                    Toggle("\(name) can keep a copy", isOn: $maySave).font(.yap(15, relativeTo: .subheadline, limit: 2.6))
+                        .frame(minHeight: 44).accessibilityIdentifier("chat_may_save")
+                }
+                Text(maySave ? "A copy they keep stays with them when you take yours back."
+                    : "It stays yours. \(name) can’t save it or pass it on, and you can take it back.")
                     .font(.yap(13, relativeTo: .footnote, limit: 2.6)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             .padding(YapEditorialPalette.margin)
@@ -53,6 +60,7 @@ struct YapChatSendPreview: View {
                 var finished = draft.lines.isEmpty ? draft : media.finished(draft, givesNames: givesNames)
                 finished.outgoing.caption = String(caption.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1_000))
                 finished.outgoing.expires = keep.expires
+                finished.outgoing.maySave = maySave
                 send(finished)
             }
             .buttonStyle(YapPrimaryButtonStyle())
@@ -72,9 +80,12 @@ struct YapChatSendPreview: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Image(systemName: YapMeshWords.symbol(draft.outgoing.kind))
-                    Text(draft.outgoing.title.isEmpty ? YapMeshWords.moment(draft.outgoing.time) : draft.outgoing.title).fontWeight(.semibold)
+                    Text(!draft.outgoing.name.isEmpty ? draft.outgoing.name
+                        : draft.outgoing.title.isEmpty ? YapMeshWords.moment(draft.outgoing.time) : draft.outgoing.title).fontWeight(.semibold)
                     Spacer()
-                    Text(YapMeshWords.clock(draft.outgoing.duration)).monospacedDigit().foregroundStyle(.secondary)
+                    if draft.outgoing.kind != .file {
+                        Text(YapMeshWords.clock(draft.outgoing.duration)).monospacedDigit().foregroundStyle(.secondary)
+                    }
                 }
                 .font(.yap(15, relativeTo: .subheadline, limit: 2.6))
                 if draft.outgoing.kind == .clip, draft.outgoing.file.isEmpty {

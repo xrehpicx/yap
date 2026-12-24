@@ -55,7 +55,7 @@ final class MeshChatsTests: XCTestCase {
         let chats = ChatsModel(desk: desk), keys = try maya.keys(), me = yapper.snapshot.card!
         let phone = YapMeshEngine(
             gate: YapMeshGate { false }, folder: MeshFolder(directory: folder()), secrets: YapperMemorySecrets(),
-            transport: YapMeshLoopbackTransport(room: room), app: "iPhone", people: { YapMeshPeople(keys: keys, contacts: [me]) },
+            transport: YapMeshLoopbackTransport(room: room), app: "iPhone", people: { YapMeshPeople(keys: keys, contacts: [me], met: []) },
             conditions: { YapMeshConditions(isPrivacyLocked: false, visibility: YapperVisibility(), isGhostModeOn: false, isNearbyOn: true) })
         addTeardownBlock { @MainActor in
             desk.stop()
@@ -469,8 +469,10 @@ final class MeshChatsTests: XCTestCase {
         await eventually("the photo") { taken.drafts.count == 1 }
         XCTAssertEqual(taken.drafts[0]?.outgoing.width, 1_200)
         XCTAssertTrue(drop(NSItemProvider(object: words as NSURL)))
-        await eventually("no picture") { taken.drafts.count == 2 }
-        XCTAssertNil(taken.drafts[1])
+        await eventually("a file") { taken.drafts.count == 2 }
+        XCTAssertEqual(taken.drafts[1]?.outgoing.kind, .file)
+        XCTAssertEqual(taken.drafts[1]?.outgoing.name, "notes.txt")
+        ChatMedia.removeWaiting()
         let data = try picture(), browser = NSItemProvider()
         browser.registerDataRepresentation(forTypeIdentifier: "public.png", visibility: .all) { $0(data, nil); return nil }
         XCTAssertTrue(drop(browser))
@@ -491,6 +493,64 @@ final class MeshChatsTests: XCTestCase {
         XCTAssertEqual(taken.drafts.count, 3)
     }
 
+    /// Copied to be sent, and then the lock, Cancel, or a second one in its place.
+    func testNothingThatWasNotSentStaysOnTheDisk() async throws {
+        ChatMedia.removeWaiting()
+        let folder = folder(), words = folder.appendingPathComponent("notes.txt")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data("a secret".utf8).write(to: words)
+        func waiting() throws -> [String] { try FileManager.default.contentsOfDirectory(atPath: ChatMedia.waitingFolder().path) }
+        func draft() throws -> ChatDraft { try XCTUnwrap(ChatMedia.file(at: words)) }
+        // Dropped, and locked while it was copied: asked for the third time, on the main thread, the lock is on.
+        final class Asked: @unchecked Sendable {
+            private let lock = NSLock()
+            private var count = 0
+            var isLocked: Bool { lock.withLock { count += 1; return count > 2 } }
+            var times: Int { lock.withLock { count } }
+        }
+        let asked = Asked()
+        XCTAssertTrue(ChatMedia.take([NSItemProvider(object: words as NSURL)], isLocked: { asked.isLocked }, done: { _ in XCTFail("given under the lock") }))
+        try await eventually("dropped again") { try asked.times >= 3 && waiting().isEmpty }
+
+        let mac = try await mac()
+        mac.desk.setNearby(true)
+        mac.chats.setShown(true)
+        await eventually("linked") { !mac.desk.status.linked.isEmpty }
+        mac.chats.open(mac.maya.card.yapperID)
+        let thread = try XCTUnwrap(mac.chats.thread)
+        // Cancel, as the sheet does it.
+        thread.preview(try draft())
+        XCTAssertEqual(try waiting().count, 1)
+        thread.sending = nil
+        XCTAssertEqual(try waiting(), [])
+        // Another one in its place.
+        thread.preview(try draft())
+        thread.preview(try draft())
+        XCTAssertEqual(try waiting().count, 1)
+        // Sent: it is there until it has gone, and arrives.
+        thread.confirm(try XCTUnwrap(thread.sending).outgoing)
+        try await eventually("on the iPhone") {
+            guard case .media(let media)? = try await mac.phone.messages(with: mac.me).last?.body else { return false }
+            return media.attachment.name == "notes.txt" && media.standing == .here
+        }
+        try await eventually("and gone from here") { try waiting().isEmpty }
+        // Privacy Mute goes on while the file is made, before anybody has been told.
+        let late = try draft(), sent = try draft()
+        mac.mute.set(true)
+        XCTAssertFalse(mac.desk.isLocked, "not told yet")
+        thread.preview(late)
+        XCTAssertNil(thread.sending)
+        thread.confirm(sent.outgoing)
+        XCTAssertEqual(try waiting(), [])
+        // And with one in front of the person.
+        mac.mute.set(false)
+        thread.preview(try draft())
+        mac.mute.set(true)
+        mac.desk.privacyChanged()
+        XCTAssertNil(thread.sending)
+        XCTAssertEqual(try waiting(), [])
+    }
+
     func testAChosenFileIsOnlyReadWhenItIsAPictureOfASensibleSize() throws {
         let folder = folder()
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -503,6 +563,199 @@ final class MeshChatsTests: XCTestCase {
         XCTAssertNil(ChatMedia.photo(at: huge))
         XCTAssertNil(ChatMedia.photo(at: folder))
         XCTAssertNil(ChatMedia.photo(at: folder.appendingPathComponent("missing.png")))
+    }
+
+    // MARK: - Groups, files and meetings
+
+    private func meeting() -> YapMeshMeeting {
+        let start = Date(timeIntervalSince1970: 1_790_000_000)
+        return YapMeshMeeting(
+            title: "Trip Planning", startedAt: start, duration: 1_480, notes: "Lake road, not the highway. Leave at six.",
+            lines: [
+                .init(speaker: "You", text: "Shall we take the lake road?", time: start + 2, isMe: true),
+                .init(speaker: "Dev", text: "Only if we stop for the view.", time: start + 9, isMe: false)
+            ], stretches: [.init(start: start, offset: 0, duration: 1_480)])
+    }
+
+    func testAMeetingThatIsSharedIsKeptAsOneOfThisMacWithWhoItIsFrom() async throws {
+        let mac = try await mac(), root = folder(), scratch = folder()
+        mac.desk.setNearby(true)
+        await eventually("linked") { !mac.desk.status.linked.isEmpty }
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let sound = scratch.appendingPathComponent("sound.m4a"), heard = Data((0..<7_000_000).map { UInt8(truncatingIfNeeded: $0 &* 31) })
+        try heard.write(to: sound)
+        let id = try await mac.phone.send(meeting().named("Maya").outgoing(audio: sound, in: scratch), to: mac.me)
+        try await eventually("its words") { (try? await mac.desk.engine.head(of: id)) != nil }
+        func message() async throws -> YapMeshMessage {
+            let all = try await mac.desk.engine.messages(with: mac.maya.card)
+            return try XCTUnwrap(all.first { $0.id == id })
+        }
+        let keeper = MeshKeeper(desk: mac.desk, meetings: root)
+        // Before its sound is asked for: the words are enough.
+        let saved = try await keeper.saveMeeting(message(), from: "Maya Rao"), kept = root.appendingPathComponent(saved)
+        let doc = try XCTUnwrap(MeetingStore.loadTranscript(in: kept))
+        XCTAssertEqual(doc.sharedBy, "Maya Rao")
+        XCTAssertEqual(doc.title, "Trip Planning")
+        XCTAssertEqual(doc.segments.map(\.speakerLabel), ["Maya", "Dev"])
+        XCTAssertFalse(doc.speakers.contains(where: \.isYou), "this Mac's person was not there")
+        XCTAssertEqual(MeetingStore.loadNotes(in: kept), "Lake road, not the highway. Leave at six.")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: kept.appendingPathComponent("audio.m4a").path))
+        XCTAssertEqual(MeetingStore.listSessions(root: root).map(\.id), [saved])
+        try await mac.desk.engine.fetch(id)
+        try await eventually("its sound") {
+            if case .media(let media) = try await message().body { return media.standing == .here } else { return false }
+        }
+        let again = try await keeper.saveMeeting(message(), from: "Maya Rao")
+        XCTAssertEqual(again, saved)
+        XCTAssertEqual(try Data(contentsOf: kept.appendingPathComponent("audio.m4a")), heard)
+        // Not under the lock, and not what the sender does not let go of.
+        let last = try await message()
+        mac.gate.setScreenLocked(true)
+        do {
+            try await keeper.saveMeeting(last, from: "Maya Rao")
+            XCTFail("kept under the lock")
+        } catch { XCTAssertEqual(error as? YapMesh.Failure, .locked) }
+        mac.gate.setScreenLocked(false)
+        var lent = try meeting().outgoing(audio: nil, in: scratch)
+        lent.maySave = false
+        let other = try await mac.phone.send(lent, to: mac.me)
+        try await eventually("the other one") { try await mac.desk.engine.messages(with: mac.maya.card).contains { $0.id == other } }
+        let all = try await mac.desk.engine.messages(with: mac.maya.card), borrowed = try XCTUnwrap(all.first { $0.id == other })
+        XCTAssertNil(MeshKeeper.mayKeep(borrowed))
+        do {
+            try await keeper.saveMeeting(borrowed, from: "Maya Rao")
+            XCTFail("kept what was only lent")
+        } catch { XCTAssertTrue(error is MeshKeeper.Problem) }
+    }
+
+    func testAPhotoGoesIntoAmbientWithWhoItIsFrom() async throws {
+        let mac = try await mac()
+        mac.desk.setNearby(true)
+        await eventually("linked") { !mac.desk.status.linked.isEmpty }
+        var photo = try XCTUnwrap(ChatMedia.photo(picture())).outgoing
+        (photo.caption, photo.maySave) = ("Our spot", true)
+        let id = try await mac.phone.send(photo, to: mac.me)
+        try await eventually("here") {
+            if case .media(let media)? = try await mac.desk.engine.messages(with: mac.maya.card).first?.body { return media.standing == .here } else { return false }
+        }
+        let all = try await mac.desk.engine.messages(with: mac.maya.card), message = try XCTUnwrap(all.first { $0.id == id })
+        // As a photo of a paired iPhone comes in, into a folder of the test's own.
+        let store = PhoneSyncMediaStore(), root = folder()
+        store.environment = {
+            var environment = PhoneSyncMediaEnvironment()
+            environment.root = root
+            environment.ambientVaultLocked = false
+            return environment
+        }
+        let device = PhoneSyncDevice(deviceId: "chats", deviceName: "Chats", tokenHash: "", pairedAt: 0)
+        let keeper = MeshKeeper(desk: mac.desk, meetings: folder(), takePhoto: { body in
+            let answer = await store.respond(to: PhoneSyncHTTPRequest(method: "POST", path: "/v1/media", body: body), device: device, now: Date())
+            return (try? JSONDecoder().decode(PhoneSyncMediaResponse.self, from: answer.body))?.saved == true
+        })
+        try await keeper.addToAmbient(message, from: "Maya Rao")
+        try await keeper.addToAmbient(message, from: "Maya Rao")
+        let records = PhoneSyncMediaFiles.dayFolders(in: root).flatMap { day -> [PhoneSyncMediaRecord] in
+            let directory = root.appendingPathComponent(day)
+            return ((try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []).filter { $0.hasSuffix(".json") }
+                .compactMap { PhoneSyncMediaFiles.record(inSidecar: $0, of: directory) }
+        }
+        XCTAssertEqual(records.map(\.caption), ["From Maya Rao · Our spot"], "twice is once")
+    }
+
+    func testTheWindowOfAChatIsLeftOutOfScreenshotsUntilTheyAreAllowed() async throws {
+        let mac = try await mac()
+        mac.desk.setNearby(true)
+        await eventually("linked") { !mac.desk.status.linked.isEmpty }
+        try await mac.phone.send("one", to: mac.me)
+        await eventually("listed") { mac.desk.conversations.count == 1 }
+        let store = AppStore(config: Config(), state: DaemonState())
+        store.mesh = mac.desk
+        store.chats = mac.chats
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 600), styleMask: [.borderless], backing: .buffered, defer: false)
+        XCTAssertNotEqual(window.sharingType, .none)
+        // Next to invisible, and there: what the window server makes of it is what counts.
+        window.alphaValue = 0.01
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil) }
+        func isLeftOut() -> Bool? {
+            let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(window.windowNumber)) as? [[String: Any]]
+            return (list?.first?[kCGWindowSharingState as String] as? Int).map { $0 == 0 }
+        }
+        let host = NSHostingView(rootView: ChatsView(store: store))
+        host.sizingOptions = []
+        window.contentView = host
+        func settles(_ isOut: Bool, _ what: String) async {
+            await eventually(what) {
+                host.layoutSubtreeIfNeeded()
+                return ChatShield.Windows.shared.isProtected(window) == isOut
+                    && isLeftOut() ?? isOut == (isOut || !ChatShield.Windows.canProtectAgain)
+            }
+        }
+        await settles(true, "the list")
+        mac.chats.open(mac.maya.card.yapperID)
+        mac.chats.showsInfo = true
+        await settles(true, "the chat")
+        let thread = try XCTUnwrap(mac.chats.thread)
+        thread.allowScreenshots(true)
+        await eventually("said") { thread.iAllowScreenshots }
+        XCTAssertFalse(thread.allowsScreenshots)
+        XCTAssertTrue(ChatShield.Windows.shared.isProtected(window), "one of the two is not enough")
+        try await mac.phone.allowScreenshots(true, in: .person(mac.me))
+        await settles(false, "allowed by both")
+        thread.allowScreenshots(false)
+        await settles(true, "off again")
+        window.contentView = NSView()
+        await settles(false, "another tab")
+    }
+
+    /// With `YAP_MESH_PNGS`: a group with a meeting, a file on its way and somebody's screenshot.
+    func testAGroupRenders() async throws {
+        let directory = ProcessInfo.processInfo.environment["YAP_MESH_PNGS"].map { URL(fileURLWithPath: $0) } ?? folder(), scratch = folder()
+        for one in [directory, scratch] { try FileManager.default.createDirectory(at: one, withIntermediateDirectories: true) }
+        let dev = try Person("Dev Patel", 1), mac = try await mac(others: [dev]), engine = mac.desk.engine
+        mac.desk.setNearby(true)
+        mac.chats.setShown(true)
+        await eventually("linked") { !mac.desk.status.linked.isEmpty }
+        let id = try await engine.makeGroup("Lake Trip", with: [mac.maya.card, dev.card]), group = YapMeshAddress.group(id)
+        try await eventually("in it") { try await mac.phone.conversations().contains { $0.id == id } }
+        try await mac.phone.joinGroup(id)
+        let question = try await engine.send("Who can bring the big tent?", to: group)
+        try await eventually("asked") { try await mac.phone.messages(in: group).contains { $0.id == question } }
+        try await mac.phone.send("Me. Here is how we split it all.", to: group, replyTo: question)
+        try await mac.phone.send(meeting().named("Maya").outgoing(audio: nil, in: scratch), to: group)
+        let map = scratch.appendingPathComponent("map.pdf")
+        try Data(repeating: 7, count: 48_000_000).write(to: map)
+        var file = YapMeshOutgoing(kind: .file, file: Data(), mime: "application/pdf", source: .library, time: Date())
+        (file.url, file.name, file.maySave) = (map, "Lake District Map.pdf", true)
+        let large = try await mac.phone.send(file, to: group)
+        try await eventually("the file") { try await engine.messages(in: group).contains { $0.id == large } }
+        try await engine.fetch(large)
+        try await eventually("stopped half way") {
+            guard case .media(let media)? = try await engine.messages(in: group).first(where: { $0.id == large })?.body else { return false }
+            if case .coming(let part) = media.standing, part > 0.2 { try await engine.pause(large) }
+            if case .paused = media.standing { return true } else { return media.standing == .here }
+        }
+        try await mac.phone.tellOfScreenshot(in: group)
+        await eventually("listed") { mac.desk.conversations.first?.group != nil }
+        mac.chats.open(YapMeshGroup.key(id))
+        let thread = try XCTUnwrap(mac.chats.thread)
+        await eventually("told") { thread.messages.last?.body == .event(.screenshotTaken) }
+        XCTAssertEqual(thread.messages.filter { $0.id == large }.map(\.authorName), ["Maya Rao"])
+        var state = DaemonState()
+        (state.accessibility, state.microphone, state.modelReady) = (true, "granted", true)
+        let store = AppStore(config: Config(), state: state)
+        store.showOnboarding = false
+        store.mesh = mac.desk
+        store.chats = mac.chats
+        store.selectedTab = .chats
+        for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
+            for showsInfo in [false, true] {
+                mac.chats.showsInfo = showsInfo
+                try await save(MainWindowView(store: store), CGSize(width: 1_000, height: 760), appearance,
+                    directory.appendingPathComponent("mac-group-\(showsInfo ? "info" : "thread")-\(name).png"))
+            }
+        }
     }
 
     // MARK: - No way out

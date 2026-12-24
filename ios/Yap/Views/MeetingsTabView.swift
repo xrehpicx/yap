@@ -509,7 +509,7 @@ struct MeetingLibraryRow: View {
             if entry.durationSeconds > 0 { parts.append(VibeFormat.duration(entry.durationSeconds)) }
             if let speakers = entry.speakerLine { parts.append(speakers) }
             if let badge = entry.briefBadge { parts.append(badge) }
-            parts.append(entry.source == .mac ? "From your Mac" : "Recorded on this iPhone")
+            parts.append(entry.session?.sharedBy.map { "Shared by \($0)" } ?? (entry.source == .mac ? "From your Mac" : "Recorded on this iPhone"))
             if isPrivacyLocked { parts.append("What was said is hidden by Privacy Lock") }
         }
         return parts.joined(separator: ", ")

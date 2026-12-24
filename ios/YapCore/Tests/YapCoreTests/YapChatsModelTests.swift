@@ -147,6 +147,66 @@ final class YapChatsModelTests: XCTestCase {
         XCTAssertEqual(thread.draft, "next")
     }
 
+    /// A photo, a file or Chat Info lies over the chat: nothing in it is read then, and a screenshot of it is told.
+    func testAScreenshotIsToldFromWhateverShowsTheChatAndOnce() async throws {
+        let two = try await two(), address = YapMeshAddress.person(two.ben.card)
+        func told() async throws -> Int { try await two.a.engine.messages(in: address).filter { $0.body == .event(.screenshotTaken) }.count }
+        func quiet(_ why: String, _ count: Int) async throws {
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            let now = try await told()
+            XCTAssertEqual(now, count, why)
+        }
+        try await two.b.engine.send("look", to: two.ada.card)
+        let thread = YapMeshThread(contact: two.ben.card, chats: two.chats)
+        thread.reload()
+        await eventually("shown") { thread.messages.count == 1 }
+        XCTAssertFalse(thread.isSeen)
+        // The chat, a sheet and the photo in it all hear of the one screenshot.
+        for _ in 0..<3 { thread.screenshotTaken(whileShowingProtectedView: true) }
+        try await eventually("told") { try await told() == 1 }
+        try await quiet("once", 1)
+        XCTAssertFalse(thread.isSeen)
+        XCTAssertEqual(two.chats.unreadChats, 1, "and nothing was read by it")
+        try await eventually("Ben knows") { try await two.b.messages(two.ada).contains { $0.body == .event(.screenshotTaken) } }
+        thread.screenshotTaken(whileShowingProtectedView: true)
+        try await eventually("the next one too") { try await told() == 2 }
+        // In another tab, or under another page.
+        thread.setSeen(true)
+        thread.screenshotTaken(whileShowingProtectedView: false)
+        try await quiet("nothing of it was on the screen", 2)
+        two.chats.setLocked(true)
+        thread.screenshotTaken(whileShowingProtectedView: true)
+        two.chats.setLocked(false)
+        try await quiet("locked", 2)
+        try await two.a.engine.allowScreenshots(true, in: address)
+        try await two.b.engine.allowScreenshots(true, in: .person(two.ada.card))
+        thread.reload()
+        await eventually("allowed by both") { thread.allowsScreenshots }
+        thread.screenshotTaken(whileShowingProtectedView: true)
+        try await quiet("allowed", 2)
+    }
+
+    func testWhatIsOnlyLentCanBeWaitedFor() throws {
+        func message(_ standing: YapMeshMedia.Standing, isMine: Bool = false, maySave: Bool = false) -> YapMeshMessage {
+            var attachment = YapMeshAttachment(
+                id: Data(count: 16), kind: .file, mime: "application/pdf", bytes: 9, digest: Data(count: 32), key: Data(count: 32), thumbnail: Data(),
+                transcript: nil, attribution: .init(owner: Data(count: 32), source: .library, time: YapMeshBench.start, device: .iPhone), expires: nil)
+            attachment.maySave = maySave
+            var one = self.message(1, 0, isMine: isMine)
+            one.body = .media(.init(attachment: attachment, caption: "", standing: standing, transcript: nil, isPlayed: true))
+            return one
+        }
+        for maySave in [false, true] {
+            for standing in [YapMeshMedia.Standing.asks, .waiting, .paused(0.5)] {
+                XCTAssertTrue(message(standing, maySave: maySave).canWaitForSender(isNear: false), "\(standing) \(maySave)")
+                XCTAssertFalse(message(standing, maySave: maySave).canWaitForSender(isNear: true), "the ring gets it")
+            }
+            XCTAssertFalse(message(.here, maySave: maySave).canWaitForSender(isNear: false))
+            XCTAssertFalse(message(.asks, isMine: true, maySave: maySave).canWaitForSender(isNear: false))
+        }
+        XCTAssertFalse(self.message(1, 0).canWaitForSender(isNear: false))
+    }
+
     func testTypingIsSeenAndGoesByItself() async throws {
         let two = try await two()
         two.b.engine.tell(.typing, to: two.ada.card)
@@ -197,6 +257,7 @@ final class YapChatsModelTests: XCTestCase {
             switch row.content {
             case .day(let day): return day
             case .new: return "new"
+            case .event: return "event"
             case .message(let message, let isFirst, let isLast): return "\(message.id[0])\(isFirst ? "(" : "")\(isLast ? ")" : "")"
             }
         }

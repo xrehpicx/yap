@@ -95,9 +95,9 @@ struct YapChatComposerView: View {
             HStack(spacing: 10) {
                 RoundedRectangle(cornerRadius: 1).fill(message.isMine ? YapEditorialPalette.ink : thread.contact.tint).frame(width: 2)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(thread.editing != nil ? "Edit" : "Reply to \(message.isMine ? "Yourself" : name)")
+                    Text(thread.editing != nil ? "Edit" : "Reply to \(message.isMine ? "Yourself" : thread.name(of: message, name))")
                         .font(.yap(13, .semibold, relativeTo: .footnote, limit: 2))
-                    Text(YapMeshWords.line(message.body, isMine: message.isMine, name: name).text)
+                    Text(YapMeshWords.line(message.body, isMine: message.isMine, name: thread.name(of: message, name)).text)
                         .font(.yap(13, relativeTo: .footnote, limit: 2)).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer(minLength: 0)

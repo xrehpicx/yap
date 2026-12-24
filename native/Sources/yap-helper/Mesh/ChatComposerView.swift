@@ -41,7 +41,8 @@ struct ChatComposerView: View {
         HStack(alignment: .bottom, spacing: 4) {
             if thread.lyla == nil { Menu {
                 Button("Photo…") { thread.choosePhoto() }
-                Button("Moment or Meeting Clip…") { if !thread.isLockedNow { isPicking = true } }
+                Button("Video or File…") { thread.chooseFile() }
+                Button("Meeting, or a Moment…") { if !thread.isLockedNow { isPicking = true } }
             } label: { Image(systemName: "plus").font(.system(size: 13, weight: .medium)) }
             .menuStyle(.borderlessButton).menuIndicator(.hidden).tint(Palette.ink(scheme)).frame(width: 26, height: 30).accessibilityLabel("Attach") }
             TextField(thread.lyla == nil ? "Message" : "Ask Lyla", text: $thread.draft, axis: .vertical).lineLimit(1...6).textFieldStyle(.plain).font(.system(size: 13))
@@ -147,8 +148,8 @@ struct ChatComposerView: View {
         HStack(spacing: 8) {
             Rectangle().fill(message.isMine ? Palette.ink(scheme) : YapperCard.tint(thread.contact.color)).frame(width: 2)
             VStack(alignment: .leading, spacing: 1) {
-                Text(thread.editing != nil ? "Edit" : "Reply to \(message.isMine ? "Yourself" : name)").font(.system(size: 11, weight: .semibold))
-                Text(YapMeshWords.line(message.body, isMine: message.isMine, name: name).text).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                Text(thread.editing != nil ? "Edit" : "Reply to \(message.isMine ? "Yourself" : thread.name(of: message, name))").font(.system(size: 11, weight: .semibold))
+                Text(YapMeshWords.line(message.body, isMine: message.isMine, name: thread.name(of: message, name)).text).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer(minLength: 0)
             Button {
@@ -167,18 +168,23 @@ struct ChatSendPreview: View {
     let draft: ChatDraft
     let name: String
     let myName: String
-    let cancel: () -> Void
+    let cancel: (ChatDraft) -> Void
     let send: (YapMeshOutgoing) -> Void
     @State private var caption = ""
     @State private var days = 0
     @State private var givesNames = false
+    @State private var maySave = false
+    @State private var withSound = false
+    @State private var isWorking = false
+    @State private var isGone = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             if let image = draft.image {
                 Image(nsImage: image).resizable().scaledToFit().frame(maxWidth: .infinity, maxHeight: 260).clipShape(RoundedRectangle(cornerRadius: 10))
             } else {
-                Text(draft.outgoing.title.isEmpty ? YapMeshWords.moment(draft.outgoing.time) : draft.outgoing.title).font(.system(size: 13, weight: .semibold))
+                Text(!draft.outgoing.name.isEmpty ? draft.outgoing.name : draft.outgoing.title.isEmpty ? YapMeshWords.moment(draft.outgoing.time) : draft.outgoing.title)
+                    .font(.system(size: 13, weight: .semibold))
                 ScrollView {
                     VStack(alignment: .leading, spacing: 4) {
                         ForEach(Array(draft.lines.enumerated()), id: \.offset) { _, line in
@@ -187,9 +193,15 @@ struct ChatSendPreview: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(maxHeight: 180)
+                .frame(maxHeight: draft.lines.isEmpty ? 1 : 180)
             }
-            TextField("Add a caption", text: $caption).textFieldStyle(.roundedBorder)
+            if draft.meeting == nil { TextField("Add a caption", text: $caption).textFieldStyle(.roundedBorder) } else if draft.sound != nil {
+                Picker("Send", selection: $withSound) {
+                    Text("Notes and Transcript").tag(false)
+                    Text("With Audio").tag(true)
+                }
+                .pickerStyle(.segmented).labelsHidden()
+            }
             if let notice = draft.notice { YapperHint(notice) }
             if draft.namesOthers { Toggle("Tell \(name) who they are", isOn: $givesNames).font(.system(size: 12)) }
             Picker("Keep", selection: $days) {
@@ -198,18 +210,42 @@ struct ChatSendPreview: View {
                 Text("1 week").tag(7)
             }
             .font(.system(size: 12))
-            YapperHint("It stays yours. \(name) can’t save it or pass it on, and you can take it back.")
+            if ![.voice, .moment, .clip].contains(draft.outgoing.kind) {
+                Toggle(draft.meeting == nil ? "\(name) can keep a copy" : "\(name) can save it to Meetings", isOn: $maySave).font(.system(size: 12))
+            }
+            YapperHint(maySave ? "A copy they keep stays with them when you take yours back."
+                : "It stays yours. \(name) can’t save it or pass it on, and you can take it back.")
             HStack {
                 Spacer()
-                Button("Cancel", action: cancel).buttonStyle(MatteButtonStyle()).keyboardShortcut(.cancelAction)
-                Button("Send to \(name)") {
-                    send(draft.finished(
-                        caption: caption, expires: days == 0 ? nil : Date().addingTimeInterval(Double(days) * 86_400), myName: myName, givesNames: givesNames))
-                }
+                Button("Cancel") { cancel(draft) }.buttonStyle(MatteButtonStyle()).keyboardShortcut(.cancelAction)
+                Button("Send to \(name)", action: finish).disabled(isWorking)
                 .buttonStyle(MatteButtonStyle(prominent: true)).keyboardShortcut(.defaultAction)
             }
         }
         .padding(18).frame(width: 380)
+        .onAppear { maySave = draft.meeting != nil }
+        .onDisappear { isGone = true }
+    }
+
+    private func finish() {
+        let expires = days == 0 ? nil : Date().addingTimeInterval(Double(days) * 86_400)
+        guard draft.meeting != nil else {
+            return send(draft.finished(caption: caption, expires: expires, myName: myName, givesNames: givesNames, maySave: maySave))
+        }
+        isWorking = true
+        let draft = draft, withSound = withSound, myName = myName, givesNames = givesNames, maySave = maySave
+        Task { @MainActor in
+            let made = await Task.detached(priority: .userInitiated) { ChatMedia.finished(draft, withSound: withSound, myName: myName, givesNames: givesNames) }.value
+            isWorking = false
+            guard var made else { return }
+            // Closed, or locked, while its sound was being put to it.
+            guard !isGone else {
+                if let url = made.url { ChatMedia.discard(url) }
+                return
+            }
+            (made.expires, made.maySave) = (expires, maySave)
+            send(made)
+        }
     }
 }
 
@@ -229,12 +265,13 @@ private struct ChatConversationPicker: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(doc == nil ? "Send a Moment or a Meeting Clip" : "Choose the first and the last line").font(.system(size: 13, weight: .semibold))
+            Text(doc == nil ? "Send a Moment or a Meeting" : "Choose the first and the last line, or send all of it").font(.system(size: 13, weight: .semibold))
             if let doc { lines(doc.lines) } else { list }
             HStack {
                 if doc != nil { Button("Back") { (doc, first, last) = (nil, nil, nil) }.buttonStyle(MatteButtonStyle()) }
                 Spacer()
                 Button("Cancel", action: close).buttonStyle(MatteButtonStyle()).keyboardShortcut(.cancelAction)
+                if let doc, !doc.document.isAmbient { Button("Send All of It") { all(doc.document, doc.folder) }.buttonStyle(MatteButtonStyle()).disabled(isWorking) }
                 Button("Next", action: next).buttonStyle(MatteButtonStyle(prominent: true)).disabled(first == nil || isWorking)
             }
         }
@@ -278,6 +315,13 @@ private struct ChatConversationPicker: View {
     private func leave() {
         (doc, first, last) = (nil, nil, nil)
         close()
+    }
+
+    private func all(_ document: MeetingTranscriptDocument, _ folder: URL) {
+        let draft = thread.isLockedNow ? nil : ChatMedia.meeting(document, in: folder)
+        leave()
+        guard let draft else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { if !thread.isLockedNow { thread.sending = draft } }
     }
 
     private func next() {

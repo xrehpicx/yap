@@ -32,12 +32,15 @@ public final class YapMeshNotices: @unchecked Sendable {
 
     public func take(_ arrivals: [YapMeshArrival]) {
         for arrival in arrivals.suffix(Self.most) where !arrival.isMuted && arrival.peer != open {
-            let line = YapMeshWords.line(arrival.message.body, isMine: false, name: arrival.title)
+            let line = YapMeshWords.line(arrival.message.body, isMine: false, name: arrival.author ?? arrival.title)
+            var text = line.text
+            // What happened says by itself who it was.
+            if case .event = arrival.message.body {} else if let author = arrival.author { text = "\(author): \(text)" }
             // Asked last, before each one.
             guard !isLocked() else { return lock() }
             poster.post(
                 id: Self.prefix + arrival.message.id.hex, chat: Self.thread(arrival.message.conversation), title: arrival.title,
-                body: String(line.text.prefix(240)))
+                body: String(text.prefix(240)))
         }
     }
 

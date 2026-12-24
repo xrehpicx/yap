@@ -115,6 +115,8 @@ public struct YapVisualMoment: Identifiable, Codable, Equatable, Sendable {
     public var context: YapSnapContext?
     /// Taken with the iPhone locked, in the locked camera. Off in a record from before it.
     public var capturedWhileLocked: Bool
+    /// Who sent it, by name, when it came in a chat and they let it be kept. `nil` for one's own.
+    public var sharedBy: String?
 
     public init(
         id: UUID = UUID(),
@@ -139,6 +141,7 @@ public struct YapVisualMoment: Identifiable, Codable, Equatable, Sendable {
         glimpse: YapGlimpse? = nil,
         context: YapSnapContext? = nil,
         capturedWhileLocked: Bool = false,
+        sharedBy: String? = nil,
         calendar: Calendar = .current
     ) {
         self.id = id
@@ -166,13 +169,14 @@ public struct YapVisualMoment: Identifiable, Codable, Equatable, Sendable {
         self.glimpse = glimpse
         self.context = context
         self.capturedWhileLocked = capturedWhileLocked
+        self.sharedBy = sharedBy
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, capturedAt, kind, imageFilename, dateKey, meetingId, caption, ocrText, useAsDayCover
         case dominantPalette, uploadId, syncedToMacAt, macReceipt, video
         case page, redaction, protection
-        case look, subject, glimpse, context, capturedWhileLocked
+        case look, subject, glimpse, context, capturedWhileLocked, sharedBy
     }
 
     /// A record with a field missing or unreadable keeps the rest.
@@ -217,6 +221,7 @@ public struct YapVisualMoment: Identifiable, Codable, Equatable, Sendable {
         glimpse = motion.flatMap { YapGlimpse.isValidFilename($0.filename) ? $0 : nil }
         context = try? c.decodeIfPresent(YapSnapContext.self, forKey: .context)
         capturedWhileLocked = c.yapBool(.capturedWhileLocked) ?? false
+        sharedBy = c.yapString(.sharedBy)
     }
 
     /// The two times are written as `YapMediaTimestamp` writes them, with their milliseconds,
@@ -248,6 +253,7 @@ public struct YapVisualMoment: Identifiable, Codable, Equatable, Sendable {
         try c.encodeIfPresent(context, forKey: .context)
         // Only of one that was: every other record stays as it is.
         if capturedWhileLocked { try c.encode(true, forKey: .capturedWhileLocked) }
+        try c.encodeIfPresent(sharedBy, forKey: .sharedBy)
     }
 
     /// A video clip, not a photo.

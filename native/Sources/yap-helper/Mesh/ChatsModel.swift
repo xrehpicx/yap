@@ -15,6 +15,13 @@ final class ChatsModel: ObservableObject {
     @Published var showsInfo = false
     @Published var search = ""
     @Published var isStarting = false
+    @Published var isMakingGroup = false
+    /// Goes up when something of a chat was kept.
+    @Published private(set) var keptRevision = 0
+    /// Takes a photo into Ambient, and tells that there is another meeting. Set by the window.
+    var takePhoto: ((Data) async -> Bool)?
+    var meetingsChanged: () -> Void = {}
+    @MainActor var keeper: MeshKeeper { MeshKeeper(desk: desk, takePhoto: takePhoto) }
     /// Photos of chats, decoded.
     private let pictures = NSCache<NSData, NSImage>()
     private let notifier = ChatNotifier()
@@ -47,6 +54,10 @@ final class ChatsModel: ObservableObject {
         showsInfo = false
         search = ""
         isStarting = false
+        isMakingGroup = false
+        // What was opened to be looked at.
+        MeshKeeper.removeAll()
+        ChatMedia.removeWaiting()
     }
 
     // MARK: Chats
@@ -70,12 +81,54 @@ final class ChatsModel: ObservableObject {
         thread?.recorder.cancel()
         thread?.stopChoosing()
         selected = id
-        thread = id.flatMap(desk.card).map { ChatThreadModel(
-            contact: $0, chats: desk, voice: voice, player: player, lyla: $0.yapperID == YapLyla.id ? desk.lyla : nil) }
+        thread = id.flatMap { id in
+            if let group = desk.group(id) {
+                return group.member(group.admin).map { ChatThreadModel(contact: $0.card, group: group, chats: desk, voice: voice, player: player) }
+            }
+            return desk.card(id).map { ChatThreadModel(
+                contact: $0, group: nil, chats: desk, voice: voice, player: player, lyla: $0.yapperID == YapLyla.id ? desk.lyla : nil) }
+        }
         if id == YapLyla.id { showsInfo = false }
         inFront = nil
         thread?.reload()
     }
+
+    /// One that was just made, as soon as it is in the list.
+    func openWhenListed(_ id: String) {
+        desk.reload()
+        desk.$conversations.first { $0.contains { $0.peer == id } }.receive(on: DispatchQueue.main).sink { [weak self] _ in self?.open(id) }
+            .store(in: &observations)
+    }
+
+    // MARK: Keeping what somebody sent
+
+    private func keep(_ body: @escaping @MainActor (MeshKeeper) async throws -> Void) {
+        let turn = turn
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                try await body(self.keeper)
+                self.keptRevision += 1
+            } catch { if self.turn == turn, !self.desk.isLockedNow { self.thread?.show(YapMeshWords.problem(error)) } }
+        }
+    }
+
+    func saveMeeting(_ message: YapMeshMessage, from name: String) {
+        keep { [weak self] keeper in
+            try await keeper.saveMeeting(message, from: name)
+            self?.meetingsChanged()
+            self?.thread?.show("Saved to Meetings")
+        }
+    }
+
+    func addToAmbient(_ message: YapMeshMessage, from name: String) {
+        keep { [weak self] keeper in
+            try await keeper.addToAmbient(message, from: name)
+            self?.thread?.show("Added to Ambient")
+        }
+    }
+
+    func download(_ message: YapMeshMessage) { keep { try await $0.download(message, in: NSApp.keyWindow) } }
 
     /// Said by the page of a chat: whether it is there, and nothing hides it. A window that gets narrower draws the
     /// same chat on another page, and the one before may say that it is gone after the new one has come.
@@ -129,7 +182,11 @@ final class ChatsModel: ObservableObject {
 
 /// One chat on the Mac: what `YapMeshThread` has of it, and what is about to go into it.
 final class ChatThreadModel: YapMeshThread, @unchecked Sendable {
-    @Published var sending: ChatDraft?
+    /// When it does not go, whether by Cancel or by the lock, its file goes from the disk.
+    @Published var sending: ChatDraft? {
+        didSet { if let oldValue, oldValue.id != sending?.id, !isConfirming { oldValue.discard() } }
+    }
+    private var isConfirming = false
     @Published private(set) var toast: String?
     private(set) var recorder: YapMeshVoiceRecorder!
     private let voice: ChatVoice
@@ -145,10 +202,10 @@ final class ChatThreadModel: YapMeshThread, @unchecked Sendable {
     /// The lock as it is now, and not as it was last told.
     var isLockedNow: Bool { (chats as? MeshDesk)?.isLockedNow ?? true }
 
-    init(contact: YapperCard, chats: MeshDesk, voice: ChatVoice, player: ChatPlayer, lyla: YapLylaChat? = nil) {
+    init(contact: YapperCard, group: YapMeshGroup? = nil, chats: MeshDesk, voice: ChatVoice, player: ChatPlayer, lyla: YapLylaChat? = nil) {
         self.voice = voice
         self.player = player
-        super.init(contact: contact, chats: chats, lyla: lyla)
+        super.init(contact: contact, group: group, chats: chats, lyla: lyla)
         recorder = YapMeshVoiceRecorder(
             microphone: voice, isLocked: { [weak chats] in chats?.isLockedNow ?? true }, send: { [weak self] in self?.send(note: $0) },
             sendWords: { [weak self] in self?.send(words: $0) })
@@ -184,17 +241,24 @@ final class ChatThreadModel: YapMeshThread, @unchecked Sendable {
 
     /// Nothing waits for the panel, so the lock can close it.
     @MainActor
-    func choosePhoto() {
+    func choosePhoto() { choose([.image]) { ChatMedia.photo(at: $0) } }
+
+    /// Any file, of any size.
+    @MainActor
+    func chooseFile() { choose([.item]) { ChatMedia.file(at: $0) } }
+
+    @MainActor
+    private func choose(_ types: [UTType], _ make: @escaping @Sendable (URL) -> ChatDraft?) {
         guard lyla == nil, !isLockedNow, panel == nil else { return }
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.image]
+        panel.allowedContentTypes = types
         self.panel = panel
         panel.begin { [weak self, weak panel] answer in
             guard let self, let panel, self.panel === panel else { return }
             self.panel = nil
             guard answer == .OK, let url = panel.url, !self.isLockedNow else { return }
             Task { @MainActor in
-                let draft = await Task.detached(priority: .userInitiated) { ChatMedia.photo(at: url) }.value
+                let draft = await Task.detached(priority: .userInitiated) { make(url) }.value
                 self.preview(draft)
             }
         }
@@ -208,8 +272,11 @@ final class ChatThreadModel: YapMeshThread, @unchecked Sendable {
 
     /// The one look at it before it goes. Nil when it was no picture.
     func preview(_ draft: ChatDraft?) {
-        guard lyla == nil, !isLockedNow else { return }
-        if let draft { sending = draft } else { show("Only pictures can be sent.") }
+        guard lyla == nil, !isLockedNow, chats?.isLocked == false else {
+            draft?.discard()
+            return
+        }
+        if let draft { sending = draft } else { show("That can’t be read.") }
     }
 
     func sendText() {
@@ -218,8 +285,20 @@ final class ChatThreadModel: YapMeshThread, @unchecked Sendable {
     }
 
     func confirm(_ outgoing: YapMeshOutgoing) {
+        isConfirming = true
         sending = nil
-        send(outgoing)
+        isConfirming = false
+        guard !isLockedNow, chats?.isLocked == false else {
+            if let url = outgoing.url { ChatMedia.discard(url) }
+            return
+        }
+        let address = address, answered = answering
+        answering = nil
+        if outgoing.url != nil { show("Getting it ready…") }
+        attempt {
+            defer { if let url = outgoing.url { ChatMedia.discard(url) } }
+            try await $0.send(outgoing, to: address, replyTo: answered?.id)
+        }
         ChatNotifier.ask()
     }
 
@@ -234,10 +313,10 @@ final class ChatThreadModel: YapMeshThread, @unchecked Sendable {
         var outgoing = YapMeshOutgoing(
             kind: .voice, file: note.audio, mime: YapMeshVoiceCodec.mime, source: .microphone, time: Date().addingTimeInterval(-note.duration))
         (outgoing.duration, outgoing.waveform, outgoing.transcript, outgoing.voices) = (note.duration, note.waveform, note.transcript, 1)
-        let engine = chats.engine, contact = contact, answered = answering
+        let engine = chats.engine, address = address, answered = answering
         answering = nil
         lastVoice = Task { @MainActor [weak self] in
-            do { return try await engine.send(outgoing, to: contact, replyTo: answered?.id) } catch {
+            do { return try await engine.send(outgoing, to: address, replyTo: answered?.id) } catch {
                 if self?.chats?.isLocked == false { self?.problem = YapMeshWords.problem(error) }
                 return nil
             }
@@ -247,9 +326,9 @@ final class ChatThreadModel: YapMeshThread, @unchecked Sendable {
     private func send(words: YapMeshAttachment.Transcript) {
         if let lyla { return asked.map { lyla.heard(words.text, in: $0) } ?? () }
         guard let sent = lastVoice, let engine = chats?.engine else { return }
-        let contact = contact
+        let address = address
         Task {
-            guard let id = await sent.value, let message = try? await engine.messages(with: contact, limit: 200).last(where: { $0.id == id })
+            guard let id = await sent.value, let message = try? await engine.messages(in: address, limit: 200).last(where: { $0.id == id })
             else { return }
             try? await engine.add(words, to: message)
         }
@@ -277,7 +356,7 @@ final class ChatThreadModel: YapMeshThread, @unchecked Sendable {
                 return try await engine.file(of: id)
             }, failed: { [weak self] in self?.show($0) })
             if !media.isPlayed { attempt { try await $0.markPlayed(id) } }
-        case .asks: attempt { try await $0.fetch(id) }
+        case .asks, .paused, .noRoom: attempt { try await $0.fetch(id) }
         case .coming, .waiting: show("It comes when you’re near each other.")
         }
     }

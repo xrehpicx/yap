@@ -24,6 +24,8 @@ struct ChatsView: View {
     var body: some View {
         Group { if desk.isLocked { ChatsLockedView(desk: desk) } else { GeometryReader { panes($0.size.width) } } }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            // A row of the list has a line of its chat.
+            .chatShield(!desk.isLocked && desk.conversations.contains { !$0.allowsScreenshots })
             .modifier(ChatsTabWatch(visibility: tab ?? alone, onLeave: { model.left() }) { model.setShown($0) })
     }
 
@@ -60,6 +62,7 @@ struct ChatsView: View {
 
     private var line: some View { Rectangle().fill(Surface.hairline(scheme)).frame(width: 0.5) }
 
+    // Everything of a chat in this window is under the same shield as the chat.
     private func chat(_ thread: ChatThreadModel, isCovered: Bool, _ goBack: (() -> Void)?) -> some View {
         ChatThreadView(thread: thread, model: model, desk: desk, store: store, isUnderInfo: isCovered, goBack: goBack).id(ObjectIdentifier(thread))
     }

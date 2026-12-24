@@ -8,6 +8,7 @@ import YapMesh
 /// Lyla in the list, above everybody. A row like the others.
 struct YapChatLylaRow: View {
     @ObservedObject var lyla: YapLylaChat
+    @ObservedObject var chats: YapChatsModel
     let isSelected: Bool
     let open: () -> Void
     @State private var isClearing = false
@@ -15,7 +16,8 @@ struct YapChatLylaRow: View {
     var body: some View {
         Button(action: open) {
             YapChatRowView(
-                chat: lyla.conversation, contact: nil, isNearby: false, isSelected: isSelected, invitation: "Ask about anything you heard")
+                chat: lyla.conversation, contact: nil, isNearby: false, isSelected: isSelected, invitation: "Ask about anything you heard",
+                chats: chats)
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("chat_lyla_row")

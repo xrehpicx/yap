@@ -536,6 +536,7 @@ struct MeetingDetailView: View {
         var parts = [entry.title.contains(time) ? day : "\(day), \(time)"]
         if entry.speakerCount > 0 { parts.append(YapEditorialFormat.count(entry.speakerCount, "speaker")) }
         if entry.source == .mac { parts.append("From Mac") }
+        if let sharedBy = entry.session?.sharedBy { parts.append("Shared by \(sharedBy)") }
         return parts.joined(separator: " · ")
     }
 
@@ -692,6 +693,11 @@ struct MeetingDetailView: View {
                 if entry.vibeMood != nil { Text("·").accessibilityHidden(true) }
                 Text("\(chill) Chill")
                     .accessibilityLabel("Chill score \(chill)")
+            }
+            if let sharedBy = entry.session?.sharedBy, !isPrivacyLocked {
+                Label("Shared by \(sharedBy)", systemImage: "person.crop.circle.badge.checkmark")
+                    .labelStyle(.titleAndIcon)
+                    .accessibilityIdentifier("meeting_detail_shared_by")
             }
             if entry.source == .mac {
                 if entry.vibeMood != nil || entry.vibes?.chillScore != nil { Text("·").accessibilityHidden(true) }
@@ -892,6 +898,7 @@ struct MeetingDetailView: View {
                 if let text = shareText(entry) {
                     ShareLink(item: text)
                 }
+                YapSendMeetingInChatButton(entry: entry)
             }
             Button {
                 titleFocused = true

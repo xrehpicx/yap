@@ -458,7 +458,7 @@ public extension YapLylaChat {
     /// Her row in the list, first of all.
     var conversation: YapMeshConversation {
         YapMeshConversation(
-            id: Data("lyla".utf8), peer: YapLyla.id, title: YapLyla.card.name, card: YapLyla.card, lastMessage: turns.last?.message(among: []),
+            id: Data("lyla".utf8), peer: YapLyla.id, title: YapLyla.card.name, address: .person(YapLyla.card), lastMessage: turns.last?.message(among: []),
             unreadCount: unread, sortTime: turns.last.map { YapMeshClock.hlc($0.at) } ?? 0, isPinned: true, draft: draft)
     }
 

@@ -30,6 +30,7 @@ struct YapChatRowView: View {
     var isSelected = false
     /// Where nothing has been said yet.
     var invitation = ""
+    @ObservedObject var chats: YapChatsModel
     @Environment(\.dynamicTypeSize) private var typeSize
 
     private var name: String { contact?.name ?? chat.title }
@@ -37,7 +38,9 @@ struct YapChatRowView: View {
 
     var body: some View {
         HStack(alignment: typeSize.isAccessibilitySize ? .top : .center, spacing: 12) {
-            YapChatAvatar(card: contact?.card ?? chat.card, isNearby: isNearby)
+            if let group = chat.group { YapChatGroupAvatar(group: group, chats: chats) } else if let card = contact?.card ?? chat.card {
+                YapChatAvatar(card: card, isNearby: isNearby)
+            }
             if typeSize.isAccessibilitySize {
                 VStack(alignment: .leading, spacing: 4) {
                     title.lineLimit(2)
@@ -93,10 +96,10 @@ struct YapChatRowView: View {
             if !chat.draft.isEmpty {
                 Text("Draft: \(chat.draft)").foregroundStyle(YapEditorialPalette.ochre)
             } else if let last = chat.lastMessage {
-                let line = YapMeshWords.line(last.body, isMine: last.isMine, name: name)
+                let line = YapMeshWords.line(last.body, isMine: last.isMine, name: author(last))
                 HStack(spacing: 4) {
                     if let symbol = line.symbol { Image(systemName: symbol).imageScale(.small) }
-                    Text(isNamed(last) ? "You: \(line.text)" : line.text)
+                    Text(prefix(last) + line.text)
                 }
                 .foregroundStyle(.secondary)
             } else if !invitation.isEmpty { Text(invitation).foregroundStyle(.secondary) }
@@ -106,8 +109,14 @@ struct YapChatRowView: View {
 
     /// "You took this back." says it already.
     private func isNamed(_ message: YapMeshMessage) -> Bool {
-        if case .removed = message.body { return false } else { return message.isMine }
+        switch message.body {
+        case .removed, .event: return false
+        default: return message.isMine || chat.group != nil
+        }
     }
+
+    private func author(_ message: YapMeshMessage) -> String { chat.group == nil ? name : chats.contact(message.author)?.name ?? message.authorName }
+    private func prefix(_ message: YapMeshMessage) -> String { !isNamed(message) ? "" : message.isMine ? "You: " : "\(author(message)): " }
 
     @ViewBuilder private var standing: some View {
         if chat.unreadCount > 0 {
@@ -133,12 +142,31 @@ struct YapChatRowView: View {
         if !chat.draft.isEmpty {
             parts.append("Draft: \(chat.draft)")
         } else if let last = chat.lastMessage {
-            let line = YapMeshWords.line(last.body, isMine: last.isMine, name: name).text
-            parts.append(isNamed(last) ? "You: \(line)" : line)
+            parts.append(prefix(last) + YapMeshWords.line(last.body, isMine: last.isMine, name: author(last)).text)
             if let state = last.state { parts.append(YapMeshWords.state(state).word) }
         } else if !invitation.isEmpty { parts.append(invitation) }
         if chat.sortTime > 0 { parts.append(YapMeshWords.row(YapMeshClock.date(chat.sortTime))) }
         return parts.joined(separator: ". ")
+    }
+}
+
+struct YapChatGroupRow: View {
+    let group: YapMeshGroup
+    @ObservedObject var chats: YapChatsModel
+
+    var body: some View {
+        HStack(spacing: 12) {
+            YapChatGroupAvatar(group: group, chats: chats, size: 44)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(group.name).font(.yap(16, .medium, relativeTo: .body, limit: 3)).foregroundStyle(YapEditorialPalette.ink)
+                Text("\(group.members.count) people").font(.yap(13, relativeTo: .footnote, limit: 3)).foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+        }
+        .frame(minHeight: 56)
+        .contentShape(Rectangle())
+        .listRowBackground(Color.clear)
+        .accessibilityElement(children: .combine)
     }
 }
 
