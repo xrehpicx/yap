@@ -170,6 +170,24 @@ final class YapGlobalSearchTests: XCTestCase {
         XCTAssertFalse(YapFTSQueryBuilder.isMet(by: ["anything"], for: " “ "))
     }
 
+    /// A page pasted into the field. Without a limit SQLite refuses it, and the search says that it is
+    /// not ready.
+    func testAPastedPageIsStillAQuery() async throws {
+        let words = (0..<1_500).map { "word\($0)" }
+        index([turn(words.joined(separator: " ")), turn("word0 and word1 alone")])
+        for page in [words.joined(separator: " "), "\"" + words.joined(separator: " "), words.map { "\"\($0)\"" }.joined(separator: " ")] {
+            let query = try XCTUnwrap(YapFTSQueryBuilder.match(for: page))
+            XCTAssertEqual(query.components(separatedBy: " AND ").count, YapFTSQueryBuilder.wordLimit)
+            let hits = await timeline(page)
+            XCTAssertEqual(hits.count, 1, "it has all of the first words, and the other line only two")
+        }
+        // One long quotation, and a text without a space in it, are one word each.
+        for page in ["\"" + words.joined(separator: " ") + "\"", String(repeating: "今天的会议", count: 400)] {
+            guard case .found = await respond(.timeline(page)) else { return XCTFail("refused") }
+        }
+        XCTAssertTrue(YapFTSQueryBuilder.isMet(by: [words.joined(separator: " ")], for: words.joined(separator: " ")))
+    }
+
     func testOneLetterFindsPeopleAndTitlesOnly() async {
         index([turn("Maybe later", by: "You"), turn("Sure", daysAgo: 1, by: "Maya")])
         let bodies = await timeline("m")
@@ -478,6 +496,73 @@ final class YapGlobalSearchTests: XCTestCase {
         XCTAssertEqual(back.count, 1)
     }
 
+    /// Only the saved settings say so, and in the middle of the writing: the app has told nobody yet.
+    func testALockFoundWhileWritingClosesBothFiles() async throws {
+        index([turn("the secret plan")])
+        let open = await timeline("secret")
+        XCTAssertEqual(open.count, 1)
+        XCTAssertTrue(engine.isReaderOpen)
+
+        // More than is written in one go, so that it comes on between two of them.
+        let days = YapAmbientTimeline.days(turns: (0..<1_200).map { turn("line \($0)", daysAgo: $0 % 300) })
+        engine.observe(changed: { [privacy] in privacy!.isOn = true }, rebuilt: {})
+        engine.update(.ambient) { YapSearchIndexer.ambient(days: days) }
+        engine.settle()
+        engine.releaseReader()
+        XCTAssertFalse(engine.isOpen, "nobody called `setLocked`, and neither file is open")
+        XCTAssertLessThan(try rowsOnDisk(), 1_200, "and the rest was not written")
+        XCTAssertTrue(engine.takeMissed(), "so it is asked for again")
+
+        // On before the first of it.
+        engine.observe(changed: {}, rebuilt: {})
+        privacy.isOn = false
+        index([turn("another plan")])
+        XCTAssertTrue(engine.isOpen)
+        engine.update(.ambient) { [privacy] in
+            privacy!.isOn = true
+            return []
+        }
+        engine.settle()
+        XCTAssertFalse(engine.isOpen)
+        privacy.isOn = false
+        index([turn("another plan")])
+        let back = await timeline("another")
+        XCTAssertEqual(back.count, 1)
+    }
+
+    /// Yap goes to the background, the iPhone is being locked, or memory is short.
+    func testTheReaderIsLetGoAndComesBack() async {
+        index([turn("spare key")])
+        let before = await timeline("spare")
+        XCTAssertEqual(before.count, 1)
+        XCTAssertTrue(engine.isReaderOpen)
+        engine.releaseReader()
+        XCTAssertFalse(engine.isReaderOpen, "closed when it returns")
+        XCTAssertTrue(engine.isOpen, "Ambient Listening goes on writing behind a locked screen")
+        index([turn("spare key"), turn("spare wheel", daysAgo: 1)])
+        XCTAssertFalse(engine.isReaderOpen, "and writing does not open it")
+        let after = await timeline("spare")
+        XCTAssertEqual(after.count, 2)
+        XCTAssertTrue(engine.isReaderOpen)
+    }
+
+    /// What is only about the same goes by the saved settings as well, before and after it is worked out.
+    @MainActor
+    func testNothingRelatedIsWorkedOutOrShownUnderTheLock() {
+        var saved = false
+        let gate = YapSearchGate(isPrivacyLocked: { saved })
+        XCTAssertNil(gate.whileOpen { XCTFail("not opened yet") })
+        gate.isShut = false
+        XCTAssertEqual(gate.whileOpen { ["the key"] }, ["the key"])
+        XCTAssertNil(gate.whileOpen { () -> [String] in
+            saved = true
+            return ["the key"]
+        }, "it came on meanwhile")
+        XCTAssertFalse(gate.isShut, "the app has not heard of it")
+        XCTAssertTrue(gate.isLocked)
+        XCTAssertNil(gate.whileOpen { XCTFail("not even begun") })
+    }
+
     func testSettingsThatCannotBeReadAreALock() async throws {
         let suite = "yap-search-\(UUID().uuidString)"
         let container = folder.appendingPathComponent("group", isDirectory: true)
@@ -576,6 +661,45 @@ final class YapGlobalSearchTests: XCTestCase {
         board.clear()
         XCTAssertNil(board.results)
         XCTAssertEqual(board.scope, .all)
+    }
+
+    // MARK: The App
+
+    private func source(_ path: String) throws -> String {
+        try String(
+            contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+                .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent(path), encoding: .utf8)
+    }
+
+    func testTheModelAsksTheSavedSettingsEachTime() throws {
+        let model = try source("Yap/Services/YapGlobalSearchModel.swift")
+        func body(_ name: String) throws -> Substring {
+            let start = try XCTUnwrap(model.range(of: "func \(name)("), name)
+            return model[start.upperBound...].prefix(while: { $0 != "}" })
+        }
+        XCTAssertTrue(model.contains("YapSearchGate(isPrivacyLocked: { store.loadPrivacyLockEnabled() })"))
+        for name in ["searchTimeline", "searchEverything", "everythingAppeared", "everythingDisappeared", "prepare"] {
+            XCTAssertTrue(try body(name).contains("guard !gate.isLocked"), name)
+        }
+        XCTAssertTrue(model.contains("guard let next = gate.whileOpen({ inOtherWords("))
+        for name in ["didEnterBackground", "protectedDataWillBecomeUnavailable", "didReceiveMemoryWarning"] {
+            XCTAssertTrue(model.contains("UIApplication.\(name)Notification"), name)
+        }
+        XCTAssertFalse(model.contains("$contents.dropFirst()"), "people read before it listens are people too")
+    }
+
+    func testATabHasOneMagnifyingGlass() throws {
+        let ambient = try source("Yap/Views/AmbientTabView.swift")
+        XCTAssertEqual(ambient.components(separatedBy: "\"magnifyingglass\"").count - 1, 1)
+        XCTAssertFalse(ambient.contains("YapGlobalSearchButton("))
+        // Its field is pinned, and inside the bars.
+        let pinned = try XCTUnwrap(ambient.range(of: "if isSearchShown { searchBar(scroller: scroller) }"))
+        let bars = try XCTUnwrap(ambient.range(of: ".yapDeckScrollBars(deck, holdsTop: isSearchShown,"))
+        XCTAssertLessThan(pinned.lowerBound, bars.lowerBound)
+        let meetings = try source("Yap/Views/MeetingsTabView.swift")
+        XCTAssertFalse(meetings.contains("\"magnifyingglass\""))
+        XCTAssertEqual(meetings.components(separatedBy: "YapGlobalSearchButton(").count - 1, 1)
+        XCTAssertFalse(meetings.contains("YapEditorialSearchField("))
     }
 
     // MARK: Speed

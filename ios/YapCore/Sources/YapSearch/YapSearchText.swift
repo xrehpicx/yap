@@ -74,6 +74,10 @@ enum YapSearchText {
 /// quotes are searched for exactly as they are. Nothing typed is ever read as FTS5's own syntax:
 /// all of it goes in quotes.
 public enum YapFTSQueryBuilder {
+    /// So many words say what is looked for. A page pasted into the field would be a query deeper than
+    /// SQLite takes.
+    static let wordLimit = 32
+
     /// `nil` when there is nothing to look for.
     public static func match(for text: String) -> String? {
         var clauses: [(text: String, isExact: Bool)] = []
@@ -85,6 +89,7 @@ public enum YapFTSQueryBuilder {
             word = ""
         }
         for character in text {
+            guard clauses.count < wordLimit else { break }
             // The iPhone's keyboard types the curly ones.
             if "\"“”„«»".contains(character) {
                 flush()
@@ -100,7 +105,7 @@ public enum YapFTSQueryBuilder {
             isQuoted = false
             let open = word
             word = ""
-            for part in open.split(whereSeparator: \.isWhitespace) {
+            for part in open.split(whereSeparator: \.isWhitespace).prefix(wordLimit) {
                 word = String(part)
                 flush()
             }
@@ -108,6 +113,7 @@ public enum YapFTSQueryBuilder {
             flush()
         }
         guard !clauses.isEmpty else { return nil }
+        clauses = Array(clauses.prefix(wordLimit))
         // One letter begins too many words to go through all that was said.
         if clauses.count == 1, !clauses[0].isExact, clauses[0].text.utf8.count == 1 {
             return "{title speaker} : \(quoted(clauses[0].text))*"
@@ -118,7 +124,7 @@ public enum YapFTSQueryBuilder {
     /// Whether one of a few lines has every word of `text`, without the index: for telling what is
     /// only about the same from what says so.
     public static func isMet(by lines: [String], for text: String) -> Bool {
-        let words = text.components(separatedBy: CharacterSet.alphanumerics.union(.nonBaseCharacters).inverted).filter { !$0.isEmpty }
+        let words = text.components(separatedBy: CharacterSet.alphanumerics.union(.nonBaseCharacters).inverted).filter { !$0.isEmpty }.prefix(wordLimit)
         guard !words.isEmpty else { return false }
         return lines.contains { line in
             words.allSatisfy { line.range(of: $0, options: [.caseInsensitive, .diacriticInsensitive]) != nil }

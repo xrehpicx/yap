@@ -114,8 +114,19 @@ public final class YapGlobalSearchEngine: @unchecked Sendable {
         }
     }
 
+    /// Closes the file that is read, and with it the part of it that is mapped into memory: Yap goes to
+    /// the background, the iPhone is being locked, or memory is short. A search that is running is
+    /// finished first. The next one opens it again.
+    ///
+    /// The one that is written stays: Ambient Listening goes on behind a locked screen, and a file of
+    /// this protection class cannot be opened there.
+    public func releaseReader() {
+        reads.sync { closeReader() }
+    }
+
     /// For tests: a connection is open.
     var isOpen: Bool { lock.withLock { state.reader != nil || state.writer != nil } }
+    var isReaderOpen: Bool { lock.withLock { state.reader != nil } }
 
     // MARK: - Searching
 
@@ -196,7 +207,7 @@ public final class YapGlobalSearchEngine: @unchecked Sendable {
         }
         guard let number else { return }
         writes.async { [self] in
-            guard mayWrite(family, number) else { return finish(number) }
+            guard mayWrite(family, number) else { return stop(number) }
             do {
                 let sources = sources()
                 let known = try revisions(of: family)
@@ -212,7 +223,7 @@ public final class YapGlobalSearchEngine: @unchecked Sendable {
                 carryOut(steps[...], family, number)
             } catch {
                 failed(error)
-                finish(number)
+                stop(number)
             }
         }
     }
@@ -228,7 +239,7 @@ public final class YapGlobalSearchEngine: @unchecked Sendable {
 
     /// Some of the work, and the rest after whatever else is waiting for the queue.
     private func carryOut(_ steps: ArraySlice<Step>, _ family: YapSearchFamily, _ number: UInt64) {
-        guard !steps.isEmpty, mayWrite(family, number) else { return finish(number) }
+        guard !steps.isEmpty, mayWrite(family, number) else { return stop(number) }
         var rows = 0
         var next = steps.startIndex
         do {
@@ -260,7 +271,7 @@ public final class YapGlobalSearchEngine: @unchecked Sendable {
             }
         } catch {
             failed(error)
-            return finish(number)
+            return stop(number)
         }
         lock.withLock { changed }?()
         let rest = steps[next...]
@@ -312,6 +323,17 @@ public final class YapGlobalSearchEngine: @unchecked Sendable {
             "SELECT source_key, revision FROM source_revisions WHERE source_key >= ?1 AND source_key < ?2",
             [.text("\(family.rawValue)/"), .text("\(family.rawValue)0")]) { known[$0.text(0)] = $0.text(1) }
         return known
+    }
+
+    /// On `writes`. The work is done or given up. When that is because of Privacy Lock, which only the
+    /// saved settings may know of yet, neither file stays open, and it is to be handed over again.
+    private func stop(_ number: UInt64) {
+        if isShut {
+            lock.withLock { state.hasMissed = true }
+            closeWriter()
+            reads.async { [self] in closeReader() }
+        }
+        finish(number)
     }
 
     private func finish(_ number: UInt64) {
@@ -393,7 +415,11 @@ public final class YapGlobalSearchEngine: @unchecked Sendable {
     private func openedReader() throws -> YapSearchDatabase {
         if let open = lock.withLock({ state.reader }) { return open }
         guard lock.withLock({ state.isReady }) else { throw YapSearchDatabaseError(code: SQLITE_CANTOPEN) }
-        let database = try YapSearchDatabase(url: url, flags: SQLITE_OPEN_READONLY)
+        var flags = SQLITE_OPEN_READONLY
+        #if os(iOS)
+        flags |= SQLITE_OPEN_FILEPROTECTION_COMPLETEUNLESSOPEN
+        #endif
+        let database = try YapSearchDatabase(url: url, flags: flags)
         try database.execute(
             """
             PRAGMA query_only = ON; PRAGMA busy_timeout = 250; PRAGMA temp_store = MEMORY;

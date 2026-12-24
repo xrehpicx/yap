@@ -1,6 +1,5 @@
 import SwiftUI
 import YapCore
-import YapSemantics
 
 /// The Meetings tab. One navigation stack, and at its top a switch between its two halves:
 ///
@@ -85,15 +84,11 @@ private struct MeetingsLibraryView: View {
 
     @EnvironmentObject private var model: YapAppModel
     @EnvironmentObject private var library: YapEditorialLibraryModel
-    @ObservedObject private var semantics = YapSemanticSearchModel.shared
 
-    @State private var query = ""
-    @State private var isSearching = false
     @State private var filter: YapMeetingLibraryFilter = .all
     @State private var renaming: YapMeetingLibraryEntry?
     @State private var titleDraft = ""
     @State private var deleting: YapMeetingLibraryEntry?
-    @FocusState private var searchFocused: Bool
     /// Some of the recorder deck is still below the navigation bar.
     @State private var isDeckUnderBar = true
 
@@ -106,8 +101,7 @@ private struct MeetingsLibraryView: View {
 
     var body: some View {
         let all = meetings
-        let shown = YapMeetingLibrary.filtered(all, filter: filter, query: query)
-        let related = related(in: all, besides: shown)
+        let shown = YapMeetingLibrary.filtered(all, filter: filter)
         let deck = model.deck
         ScrollView {
             VStack(spacing: 0) {
@@ -144,7 +138,7 @@ private struct MeetingsLibraryView: View {
 
                     if all.isEmpty {
                         emptyLibrary
-                    } else if shown.isEmpty, related.isEmpty {
+                    } else if shown.isEmpty {
                         noMatches
                     } else {
                         ForEach(YapMeetingLibrary.days(shown)) { day in
@@ -158,16 +152,6 @@ private struct MeetingsLibraryView: View {
                                 row(entry)
                             }
                         }
-                        if !related.isEmpty {
-                            YapRelatedHeader()
-                            ForEach(Array(related.enumerated()), id: \.element.entry.id) { index, match in
-                                if index > 0 {
-                                    YapHairline(faint: true)
-                                        .padding(.leading, 68)
-                                }
-                                row(match.entry, relatedLine: match.line)
-                            }
-                        }
                     }
                 }
                 .padding(.horizontal, YapEditorialPalette.margin)
@@ -179,11 +163,6 @@ private struct MeetingsLibraryView: View {
         }
         .coordinateSpace(.named(Self.page))
         .task { await model.nameRecentMeetings() }
-        .onChange(of: query) { _, words in semantics.search(.meetings, for: words) }
-        .onChange(of: isSearching) { _, isOpen in
-            if isOpen { semantics.warmUp(.meetings) }
-        }
-        .scrollDismissesKeyboard(.interactively)
         .yapEditorialCanvas()
         .yapDeckHeadBar(deck, isDeckUnderBar: isDeckUnderBar)
         .toolbar {
@@ -194,9 +173,9 @@ private struct MeetingsLibraryView: View {
                 ToolbarItem(placement: .topBarLeading) { peopleButton }
             }
             if isDeckUnderBar {
-                ToolbarItem(placement: .topBarTrailing) { YapGlobalSearchButton() }
+                ToolbarItem(placement: .topBarTrailing) { searchButton }
             } else {
-                ToolbarItem(placement: .topBarTrailing) { YapGlobalSearchButton() }
+                ToolbarItem(placement: .topBarTrailing) { searchButton }
             }
             #if DEBUG
             // Two items, for the bar to make a new button when it goes from the housing's to
@@ -235,29 +214,19 @@ private struct MeetingsLibraryView: View {
         }
     }
 
-    /// The meetings about what is searched for that do not have the words, the closest first,
-    /// each with the line that is. Only ones that are in the list as it is now.
-    private func related(
-        in all: [YapMeetingLibraryEntry], besides shown: [YapMeetingLibraryEntry]
-    ) -> [(entry: YapMeetingLibraryEntry, line: String)] {
-        let hits = semantics.hits(.meetings, for: query)
-        guard !hits.isEmpty else { return [] }
-        let open = Dictionary(
-            YapMeetingLibrary.filtered(all, filter: filter).filter { !$0.isLocked }.map { ($0.id, $0) },
-            uniquingKeysWith: { first, _ in first }
-        )
-        return YapHybridSearch.related(to: shown.map(\.id), semantic: hits).compactMap { hit in
-            open[hit.documentID].map { ($0, hit.text) }
-        }
-    }
-
     private var peopleButton: some View {
         Button { path.append(.people) } label: { Image(systemName: "person.crop.circle") }
             .accessibilityLabel("People & Voices")
             .accessibilityIdentifier("meetings_people_button")
     }
 
-    // MARK: Header, Search & Filters
+    /// Looks in the meetings first. The sheet has everything else a chip away.
+    private var searchButton: some View {
+        YapGlobalSearchButton(scope: .meetings)
+            .accessibilityIdentifier("meetings_search_button")
+    }
+
+    // MARK: Header & Filters
 
     private func header(count: Int) -> some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -270,36 +239,6 @@ private struct MeetingsLibraryView: View {
                     YapCountBadge(count: count)
                 }
                 Spacer(minLength: 8)
-                if count > 0, !isSearching {
-                    Button {
-                        withAnimation(.snappy(duration: 0.2)) { isSearching = true }
-                        searchFocused = true
-                    } label: {
-                        Image(systemName: "magnifyingglass")
-                            .font(.yap(16, .medium, relativeTo: .body, limit: 1.2))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 44, height: 36, alignment: .trailing)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Search Meetings")
-                    .accessibilityIdentifier("meetings_search_button")
-                }
-            }
-
-            if isSearching {
-                YapEditorialSearchField(
-                    prompt: "Titles, people, what was said",
-                    text: $query,
-                    isFocused: $searchFocused,
-                    onCancel: {
-                        query = ""
-                        searchFocused = false
-                        withAnimation(.snappy(duration: 0.2)) { isSearching = false }
-                    }
-                )
-                .transition(.opacity.combined(with: .move(edge: .top)))
-                .accessibilityIdentifier("meetings_search_field")
             }
 
             if count > 0 {
@@ -340,18 +279,13 @@ private struct MeetingsLibraryView: View {
     // MARK: Rows
 
     @ViewBuilder
-    private func row(_ entry: YapMeetingLibraryEntry, relatedLine: String? = nil) -> some View {
+    private func row(_ entry: YapMeetingLibraryEntry) -> some View {
         if entry.isLocked {
-            MeetingLibraryRow(entry: entry, snippet: nil, isPrivacyLocked: true)
+            MeetingLibraryRow(entry: entry, isPrivacyLocked: true)
                 .accessibilityIdentifier("meetings_row_locked")
         } else {
             NavigationLink(value: YapMeetingsRoute.meeting(entry.id)) {
-                MeetingLibraryRow(
-                    entry: entry,
-                    snippet: relatedLine ?? YapMeetingLibrary.snippet(entry, for: query),
-                    isPrivacyLocked: model.settings.privacyLockEnabled,
-                    isRelated: relatedLine != nil
-                )
+                MeetingLibraryRow(entry: entry, isPrivacyLocked: model.settings.privacyLockEnabled)
             }
             .buttonStyle(MeetingRowButtonStyle())
             .accessibilityIdentifier("meetings_row_\(entry.id)")
@@ -418,7 +352,7 @@ private struct MeetingsLibraryView: View {
         VStack(spacing: 6) {
             Text("No Matches")
                 .font(.yap(16, .semibold, relativeTo: .headline))
-            Text(query.isEmpty ? "No meeting fits this filter." : "Nothing in a title, a summary or a transcript matches “\(query)”.")
+            Text("No meeting fits this filter.")
                 .font(.yap(14, relativeTo: .subheadline))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -476,12 +410,8 @@ private struct MeetingRowButtonStyle: ButtonStyle {
 /// line of facts, and one line of what came out of it.
 struct MeetingLibraryRow: View {
     let entry: YapMeetingLibraryEntry
-    /// The line a search found, shown in place of the summary.
-    var snippet: String?
     /// Privacy Lock is on: the row says so where it says where the meeting came from.
     var isPrivacyLocked = false
-    /// Found by what it means: `snippet` is the line that is close, not one with the words.
-    var isRelated = false
 
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -541,11 +471,6 @@ struct MeetingLibraryRow: View {
             Text("Kept private")
                 .font(.yap(12, relativeTo: .caption1))
                 .foregroundStyle(.tertiary)
-        } else if let snippet {
-            Text(snippet)
-                .font(.yap(12, relativeTo: .caption1))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
         } else if entry.source == .mac, let summary = entry.brief.summary {
             Text(summary)
                 .font(.yap(12, relativeTo: .caption1))
@@ -582,7 +507,6 @@ struct MeetingLibraryRow: View {
             if let badge = entry.briefBadge { parts.append(badge) }
             parts.append(entry.source == .mac ? "From your Mac" : "Recorded on this iPhone")
             if isPrivacyLocked { parts.append("What was said is hidden by Privacy Lock") }
-            if isRelated, let snippet { parts.append("Related: \(snippet)") }
         }
         return parts.joined(separator: ", ")
     }

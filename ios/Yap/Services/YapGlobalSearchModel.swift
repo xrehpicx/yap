@@ -27,7 +27,8 @@ final class YapGlobalSearchModel: ObservableObject {
     var onLockChanged: (Bool) -> Void = { _ in }
 
     private let engine: YapGlobalSearchEngine
-    private let gate: Gate
+    private let gate: YapSearchGate
+    private let days = Days()
     private let semantics = YapSemanticSearchModel.shared
     private weak var app: YapAppModel?
     private var lockObservation: AnyCancellable?
@@ -39,28 +40,19 @@ final class YapGlobalSearchModel: ObservableObject {
     private var handOver: [YapSearchFamily: () -> Void] = [:]
     private var opening: Task<Void, Never>?
     private var hasBeenLocked = false
-    /// What the Meetings tab was looking for when the sheet came over it.
-    private var meetingsQuery = ""
+    /// Yap is in the background: nobody sees what is found, and the file that is read stays closed.
+    private var isResting = false
 
     /// Launching Yap comes first.
     private static let launchDelay: Duration = .milliseconds(500)
     private static let writeDelay = DispatchQueue.SchedulerTimeType.Stride.milliseconds(150)
 
-    /// Whether anything may be searched. The app says so, and so do the saved settings, which are read
-    /// again each time and count as locked when they cannot be.
+    /// The library, which comes after the boards that ask it for the day.
     @MainActor
-    private final class Gate {
-        let store: YapSharedStore
-        var isShut = true
+    private final class Days {
         weak var library: YapEditorialLibraryModel?
 
-        init(store: YapSharedStore) { self.store = store }
-
-        var isLocked: Bool { isShut || store.loadPrivacyLockEnabled() }
-
-        var day: String {
-            library?.ambient.selectedDay ?? YapVibesDates.dayKey(for: Date(), calendar: .current)
-        }
+        var shown: String { library?.ambient.selectedDay ?? YapVibesDates.dayKey(for: Date(), calendar: .current) }
     }
 
     /// - Parameter folder: the app's own container. No extension can read it.
@@ -68,11 +60,12 @@ final class YapGlobalSearchModel: ObservableObject {
         let folder = folder ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("YapSearch", isDirectory: true)
         let engine = YapGlobalSearchEngine(folder: folder, isPrivacyLocked: { store.loadPrivacyLockEnabled() })
-        let gate = Gate(store: store)
+        let gate = YapSearchGate(isPrivacyLocked: { store.loadPrivacyLockEnabled() })
+        let days = days
         self.engine = engine
         self.gate = gate
         timeline = YapSearchBoard(channel: .timeline, engine: engine, isLocked: { gate.isLocked }) { words, scope in
-            .timeline(words, scope: scope, day: gate.day, trace: YapTraceService.shared.events)
+            .timeline(words, scope: scope, day: days.shown, trace: YapTraceService.shared.events)
         }
         everything = YapSearchBoard(channel: .everything, engine: engine, isLocked: { gate.isLocked }) { words, scope in
             .everything(words, scope: scope)
@@ -82,7 +75,7 @@ final class YapGlobalSearchModel: ObservableObject {
     /// Before the library: this hears of Privacy Lock first.
     func attach(to app: YapAppModel) {
         self.app = app
-        gate.library = app.library
+        days.library = app.library
         // Either says that it is on: the app's settings, or the saved ones, which are a lock too when
         // they do not agree.
         // Read again here, it is a lock for the photos and for this alike, and the search goes away.
@@ -93,6 +86,7 @@ final class YapGlobalSearchModel: ObservableObject {
             .combineLatest(YapVisualCaptureService.shared.$isPrivacyLocked) { $0 || $1 }
             .removeDuplicates()
             .sink { [weak self] in self?.setLocked($0) }
+        followTheApp()
         Task { [weak self] in
             try? await Task.sleep(for: Self.launchDelay)
             self?.startFeeding()
@@ -112,6 +106,35 @@ final class YapGlobalSearchModel: ObservableObject {
     }
 
     var mayShow: Bool { !gate.isLocked }
+
+    /// The file that is read is closed, and no page of it is in memory, while nobody can be searching.
+    private func followTheApp() {
+        let center = NotificationCenter.default
+        for name in [UIApplication.didEnterBackgroundNotification, UIApplication.protectedDataWillBecomeUnavailableNotification] {
+            center.publisher(for: name).sink { [weak self] _ in
+                self?.isResting = true
+                self?.engine.releaseReader()
+            }
+            .store(in: &subscriptions)
+        }
+        center.publisher(for: UIApplication.didReceiveMemoryWarningNotification)
+            .sink { [weak self] _ in self?.engine.releaseReader() }
+            .store(in: &subscriptions)
+        center.publisher(for: UIApplication.willEnterForegroundNotification)
+            .sink { [weak self] _ in self?.wake() }
+            .store(in: &subscriptions)
+        // Unlocked with Yap still on screen. In the background it is no reason to open anything.
+        center.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)
+            .filter { _ in UIApplication.shared.applicationState != .background }
+            .sink { [weak self] _ in self?.wake() }
+            .store(in: &subscriptions)
+    }
+
+    private func wake() {
+        guard isResting, UIApplication.shared.isProtectedDataAvailable else { return }
+        isResting = false
+        indexChanged()
+    }
 
     // MARK: - Privacy Lock
 
@@ -136,9 +159,7 @@ final class YapGlobalSearchModel: ObservableObject {
         engine.setLocked(true)
         timeline.wipe()
         everything.wipe()
-        relatedMoments = []
-        related = []
-        meetingsQuery = ""
+        forgetRelated()
         isLocked = true
         onLockChanged(true)
     }
@@ -156,28 +177,36 @@ final class YapGlobalSearchModel: ObservableObject {
 
     func searchTimeline(for text: String) {
         timeline.search(for: text)
-        semantics.search(.ambient, for: gate.isShut ? "" : timeline.words)
+        guard !gate.isLocked else { return forgetRelated() }
+        semantics.search(.ambient, for: timeline.words)
     }
 
     func searchEverything(for text: String) {
         everything.search(for: text)
-        guard !gate.isShut else { return }
+        guard !gate.isLocked else { return forgetRelated() }
         semantics.search(.ambient, for: everything.words)
         semantics.search(.meetings, for: everything.words)
     }
 
     func everythingAppeared() {
-        meetingsQuery = semantics.query(.meetings)
+        guard !gate.isLocked else { return }
         prepare()
         semantics.warmUp(.meetings)
     }
 
-    /// The sheet is gone. The tabs under it are still looking for what they were.
+    /// The sheet is gone. The Ambient tab under it is still looking for what it was.
     func everythingDisappeared() {
         everything.clear()
-        guard !gate.isShut else { return }
+        guard !gate.isLocked else { return forgetRelated() }
         semantics.search(.ambient, for: timeline.words)
-        semantics.search(.meetings, for: meetingsQuery)
+        semantics.search(.meetings, for: "")
+    }
+
+    /// Nothing is looked for by its meaning any more, and nothing that was found so is left.
+    private func forgetRelated() {
+        for scope in YapSemanticSearchModel.Scope.allCases { semantics.search(scope, for: "") }
+        if !relatedMoments.isEmpty { relatedMoments = [] }
+        if !related.isEmpty { related = [] }
     }
 
     // MARK: - Forgetting
@@ -238,14 +267,14 @@ final class YapGlobalSearchModel: ObservableObject {
             Set(cards.lazy.filter { !$0.isRedacted }.map(\.id.uuidString))
         }, sources: { YapSearchIndexer.saved($0) })
 
-        // Not read yet is not the same as none.
+        // Not read yet is not the same as none, here and for the people.
         feed(.notes, app.notes.$notes.combineLatest(app.notes.$isSealed).filter { !$0.1 }.map(\.0), items: { Set($0.map(\.id.uuidString)) }, sources: {
             YapSearchIndexer.notes($0)
         })
 
         feed(.dictations, app.$history, items: { Set($0.map(\.id.uuidString)) }, sources: { YapSearchIndexer.dictations($0) })
 
-        feed(.people, app.people.$contents.dropFirst().map { [$0.you].compactMap { $0 } + $0.people }.removeDuplicates(), items: { Set($0.map(\.id)) }, sources: {
+        feed(.people, app.people.$contents.combineLatest(app.people.$isRead).filter { $0.1 }.map(\.0).map { [$0.you].compactMap { $0 } + $0.people }.removeDuplicates(), items: { Set($0.map(\.id)) }, sources: {
             YapSearchIndexer.people($0)
         })
 
@@ -303,6 +332,7 @@ final class YapGlobalSearchModel: ObservableObject {
     }
 
     private func indexChanged() {
+        guard !isResting else { return }
         timeline.refresh()
         everything.refresh()
     }
@@ -313,7 +343,22 @@ final class YapGlobalSearchModel: ObservableObject {
         _ found: [YapSemanticSearchModel.Scope: YapSemanticSearchModel.Found], timeline: YapSearchResults?,
         everything: YapSearchResults?, ambient: YapAmbientTimelineSnapshot
     ) {
-        guard !gate.isShut else { return }
+        // Read again here too: the settings may say so before the app does.
+        guard let next = gate.whileOpen({ inOtherWords(found, timeline: timeline, everything: everything, ambient: ambient) }) else {
+            if !relatedMoments.isEmpty { relatedMoments = [] }
+            if !related.isEmpty { related = [] }
+            // Not in here: what is told of this is just being set, and would be set again after a wipe.
+            if !gate.isShut { Task { YapVisualCaptureService.shared.refreshPrivacyLock() } }
+            return
+        }
+        if next.moments != relatedMoments { relatedMoments = next.moments }
+        if next.hits != related { related = next.hits }
+    }
+
+    private func inOtherWords(
+        _ found: [YapSemanticSearchModel.Scope: YapSemanticSearchModel.Found], timeline: YapSearchResults?,
+        everything: YapSearchResults?, ambient: YapAmbientTimelineSnapshot
+    ) -> (moments: [YapRelatedMoment], hits: [YapSearchHit]) {
         func moments(besides results: YapSearchResults?) -> [YapRelatedMoment] {
             guard let results, let found = found[.ambient], found.query == results.request.text else { return [] }
             // Not by the hits: of a word that is said often only the first few are among them.
@@ -322,8 +367,7 @@ final class YapGlobalSearchModel: ObservableObject {
                 .filter { near.contains($0.id) && YapFTSQueryBuilder.isMet(by: $0.turns.map(\.text), for: found.query) }.map(\.id)
             return YapRelatedMoment.moments(for: found.hits, in: ambient, besides: Array(exact))
         }
-        let nextMoments = moments(besides: timeline).filter { timeline?.request.day == nil || $0.day == timeline?.request.day }
-        if nextMoments != relatedMoments { relatedMoments = nextMoments }
+        let inTimeline = moments(besides: timeline).filter { timeline?.request.day == nil || $0.day == timeline?.request.day }
 
         var next = moments(besides: everything).map { YapSearchHit(related: $0) }
         if let everything, let found = found[.meetings], found.query == everything.request.text {
@@ -334,7 +378,7 @@ final class YapGlobalSearchModel: ObservableObject {
                 open[hit.documentID].map { YapSearchHit(related: hit, in: $0) }
             }
         }
-        if next != related { related = next }
+        return (inTimeline, next)
     }
 }
 
@@ -380,9 +424,11 @@ struct YapAmbientReveal: Equatable {
 }
 
 extension YapAppModel {
-    /// The magnifying glass at the top of a tab, and Command-K.
-    func showGlobalSearch() {
-        guard search.mayShow else { return }
+    /// The magnifying glass at the top of a tab, and Command-K. From Meetings it looks there first,
+    /// with everything else a chip away.
+    func showGlobalSearch(in scope: YapSearchScope = .all) {
+        guard search.mayShow else { return YapVisualCaptureService.shared.refreshPrivacyLock() }
+        if !isShowingGlobalSearch { search.everything.show(scope) }
         // Quick Catch-Up's sheet would be left covering it.
         isShowingCatchUpSheet = false
         isShowingGlobalSearch = true

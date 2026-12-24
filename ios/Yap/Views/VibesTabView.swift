@@ -98,7 +98,9 @@ private struct VibesScreen: View {
             .navigationTitle("Vibes")
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) { YapGlobalSearchButton() }
+                ToolbarItem(placement: .topBarTrailing) {
+                    YapGlobalSearchButton().accessibilityIdentifier("global_search_button")
+                }
             }
             .navigationDestination(for: VibeRoute.self) { route in
                 destination(route)

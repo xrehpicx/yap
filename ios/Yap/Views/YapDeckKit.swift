@@ -177,10 +177,13 @@ extension View {
     ///
     /// - Parameter holdsTabBar: the page has keys of the housing pinned at its foot, so the
     ///   tab bar under them is the housing's however far the page is scrolled.
+    /// - Parameter holdsTop: something is pinned under the navigation bar in the deck's place, and
+    ///   the bar stays the housing's over it.
     func yapDeckScrollBars(
-        _ deck: YapDeck, viewport: CGFloat, deckHeight: CGFloat, holdsTabBar: Bool = false
+        _ deck: YapDeck, holdsTop: Bool = false, viewport: CGFloat, deckHeight: CGFloat, holdsTabBar: Bool = false
     ) -> some View {
-        modifier(YapDeckScrollBars(deck: deck, viewport: viewport, deckHeight: deckHeight, holdsTabBar: holdsTabBar))
+        modifier(YapDeckScrollBars(
+            deck: deck, holdsTop: holdsTop, viewport: viewport, deckHeight: deckHeight, holdsTabBar: holdsTabBar))
     }
 
     /// More of the housing above a deck at the top of a page, seen where the page is pulled
@@ -204,6 +207,9 @@ extension View {
 extension EnvironmentValues {
     /// Whether the tab a view is in is the one on screen. Set by `YapRootView`.
     @Entry var yapIsTabShown = true
+    /// Whether the navigation bar is still the housing's over the deck of this page. Set by
+    /// `yapDeckScrollBars`.
+    @Entry var yapIsDeckShown = true
 }
 
 private struct YapDeckTabBar: ViewModifier {
@@ -229,6 +235,7 @@ private struct YapDeckTabBar: ViewModifier {
 /// drawn again when a bar changes hands, and never for a scroll in between.
 private struct YapDeckScrollBars: ViewModifier {
     let deck: YapDeck
+    let holdsTop: Bool
     let viewport: CGFloat
     let deckHeight: CGFloat
     let holdsTabBar: Bool
@@ -236,11 +243,13 @@ private struct YapDeckScrollBars: ViewModifier {
     @Environment(\.yapIsTabShown) private var isShown
     @State private var edges = YapDeckEdges()
 
+    private var coversTop: Bool { holdsTop || edges.coversTop }
     private var coversBottom: Bool { holdsTabBar || edges.coversBottom }
 
     func body(content: Content) -> some View {
         tracked(content)
-            .modifier(YapDeckScrollEdgeEffects(coversTop: edges.coversTop, coversBottom: coversBottom))
+            .environment(\.yapIsDeckShown, coversTop)
+            .modifier(YapDeckScrollEdgeEffects(coversTop: coversTop, coversBottom: coversBottom))
             // Both plates are the page's own and fade: a bar's background cannot be
             // animated, and one that is set never goes back to being the system's glass.
             .overlay(alignment: .top) {
@@ -248,7 +257,7 @@ private struct YapDeckScrollBars: ViewModifier {
                     .frame(height: 1)
                     .frame(maxWidth: .infinity)
                     .background(deck.chassisTop, ignoresSafeAreaEdges: .top)
-                    .opacity(edges.coversTop ? 1 : 0)
+                    .opacity(coversTop ? 1 : 0)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
             }
@@ -259,9 +268,9 @@ private struct YapDeckScrollBars: ViewModifier {
                     .opacity(coversBottom ? 1 : 0)
                     .allowsHitTesting(false)
             }
-            .animation(.easeInOut(duration: 0.2), value: edges)
-            .toolbarBackground(edges.coversTop ? .hidden : .automatic, for: .navigationBar)
-            .toolbarColorScheme(edges.coversTop ? deck.scheme : nil, for: .navigationBar)
+            .animation(.easeInOut(duration: 0.2), value: YapDeckEdges(coversTop: coversTop, coversBottom: coversBottom))
+            .toolbarBackground(coversTop ? .hidden : .automatic, for: .navigationBar)
+            .toolbarColorScheme(coversTop ? deck.scheme : nil, for: .navigationBar)
             // Only from the tab on screen: the one bar is shared (`YapDeckTabBar`).
             .toolbarColorScheme(isShown && coversBottom ? deck.scheme : nil, for: .tabBar)
     }

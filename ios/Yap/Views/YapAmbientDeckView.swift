@@ -438,6 +438,8 @@ struct YapAmbientDeckView: View {
     /// How tall the console came out, without its lip.
     let onHeight: (CGFloat) -> Void
 
+    @Environment(\.yapIsDeckShown) private var isShown
+
     @EnvironmentObject private var model: YapAppModel
     @ObservedObject private var visual = YapVisualCaptureService.shared
 
@@ -469,6 +471,9 @@ struct YapAmbientDeckView: View {
         }
         .onAppear { YapDeckMeter.shared.watch() }
         .onDisappear { YapDeckMeter.shared.unwatch() }
+        // The bar it has gone under is the page's by now, and glass: a dark deck would stand behind it.
+        .opacity(isShown ? 1 : 0)
+        .animation(.easeInOut(duration: 0.2), value: isShown)
         .animation(.snappy(duration: 0.22), value: data.phase)
         .animation(.snappy(duration: 0.22), value: data.isLocked)
         .animation(.snappy(duration: 0.22), value: data.mac?.state)

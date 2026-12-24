@@ -28,7 +28,7 @@ struct YapGlobalSearchSheet: View {
         VStack(spacing: 0) {
             if !search.isLocked, !model.settings.privacyLockEnabled {
                 YapEditorialSearchField(
-                    prompt: "Search everything", text: query, isFocused: $isFocused,
+                    prompt: board.scope == .all ? "Search everything" : "Search \(board.scope.rawValue.lowercased())", text: query, isFocused: $isFocused,
                     onCancel: { model.isShowingGlobalSearch = false }
                 )
                 .accessibilityIdentifier("global_search_field")
@@ -195,18 +195,19 @@ struct YapGlobalSearchHost: ViewModifier {
 
 /// The magnifying glass at the top of a tab. Not there under Privacy Lock.
 struct YapGlobalSearchButton: View {
+    /// What the sheet looks in first.
+    var scope = YapSearchScope.all
     @EnvironmentObject private var model: YapAppModel
 
     var body: some View {
         if !model.isSearchLocked, !model.settings.privacyLockEnabled {
             Button {
                 YapHaptics.light()
-                model.showGlobalSearch()
+                model.showGlobalSearch(in: scope)
             } label: {
                 Image(systemName: "magnifyingglass")
             }
-            .accessibilityLabel("Search Everything")
-            .accessibilityIdentifier("global_search_button")
+            .accessibilityLabel(scope == .all ? "Search Everything" : "Search \(scope.rawValue)")
         }
     }
 }
@@ -330,7 +331,7 @@ struct YapSearchHitRow: View {
 
     @ViewBuilder
     private var mark: some View {
-        if hit.kind == .visual, let moment = visual.moment(hit.itemUUID), !visual.isPrivacyLocked {
+        if hit.kind == .visual, let moment = visual.moment(hit.itemUUID), !visual.isPrivacyLocked, !moment.isLocked {
             YapDeckVisualThumb(moment: moment, width: 36, height: 36, radius: 6, showsDuration: false)
                 .padding(.top, 2)
         } else {
