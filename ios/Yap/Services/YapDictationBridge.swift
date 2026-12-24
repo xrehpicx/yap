@@ -5552,6 +5552,8 @@ final class YapAppModel: ObservableObject {
             let sentences = store.makeUnloadedSentencePredictionEngine(isLearningEnabled: false)
             let isComplete = sentences.resetAllLearnedData()
             yapLog(.app, "keyboard.sentences_reset", ["complete": isComplete])
+            let isFollowUpComplete = store.makeFollowUpStore().resetAllLearnedData()
+            yapLog(.app, "keyboard.followups_reset", ["complete": isFollowUpComplete])
             let isEmojiComplete = (try? YapEmojiFavouritesStore(store: store).clear()) != nil
             yapLog(.app, "keyboard.emoji_favourites_reset", ["complete": isEmojiComplete])
             let isRecentComplete = (try? YapEmojiRecentsStore(store: store).clear()) != nil

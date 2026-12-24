@@ -309,6 +309,7 @@ final class KeyboardSandboxModel: ObservableObject {
     /// A dictation, a snippet, Catch-Up, or the voice deck's own Space and Return.
     func insert(_ text: String) {
         pushUndoSnapshot()
+        session.followUps.inserted(text, isUsersOwn: false)
         document.storage.insertText(text)
         externalEditHappened()
     }

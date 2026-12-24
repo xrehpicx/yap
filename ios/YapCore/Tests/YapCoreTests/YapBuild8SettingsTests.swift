@@ -37,7 +37,7 @@ final class YapBuild8SettingsTests: XCTestCase {
             prefs.hapticTrackpad, prefs.keyPressCallouts, prefs.spacebarTrackpad, prefs.longPressAlternates,
             prefs.slideChords, prefs.glideTyping, prefs.gboardGestures, prefs.showToolbarExtras,
             prefs.autoReturnToLetters, prefs.blendWithBottomDock, prefs.useAmbientContextForPredictions,
-            prefs.holdSpaceLens
+            prefs.suggestsFollowUps, prefs.holdSpaceLens
         ] {
             XCTAssertTrue(isOn)
         }
@@ -63,7 +63,7 @@ final class YapBuild8SettingsTests: XCTestCase {
         let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         let settings: Set<String> = [
             "autoCapitalization", "autoCorrection", "checkSpelling", "predictiveTextBar", "enableCapsLock",
-            "smartPunctuation", "periodShortcut", "adaptiveHitboxes", "useAmbientContextForPredictions",
+            "smartPunctuation", "periodShortcut", "adaptiveHitboxes", "useAmbientContextForPredictions", "suggestsFollowUps",
             "keyboardClicks", "hapticFeedbackEnabled", "hapticKeyPress", "hapticModifiers", "hapticTrackpad",
             "keyPressCallouts", "spacebarTrackpad", "longPressAlternates", "slideChords",
             "glideTyping", "gboardGestures", "backspaceSwipeSensitivity", "holdSpaceLens", "dragAnimationStyle",
@@ -81,7 +81,7 @@ final class YapBuild8SettingsTests: XCTestCase {
         let changed = YapKeyboardPreferences(
             autoCapitalization: false, autoCorrection: false, checkSpelling: false, predictiveTextBar: false,
             enableCapsLock: false, smartPunctuation: false, periodShortcut: false, adaptiveHitboxes: false,
-            useAmbientContextForPredictions: false,
+            useAmbientContextForPredictions: false, suggestsFollowUps: false,
             keyboardClicks: false, hapticFeedbackEnabled: false, hapticKeyPress: false, hapticModifiers: false,
             hapticTrackpad: false, keyPressCallouts: false, spacebarTrackpad: false, longPressAlternates: false,
             slideChords: false, glideTyping: false, gboardGestures: false,

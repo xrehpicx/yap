@@ -168,7 +168,10 @@ public enum YapSettingsCatalog {
         ).erased(),
         toggle("keyboard.ambientPredictions", "Use Ambient Context for Predictions",
                ["sentence", "suggestions", "dictations", "open loops", "memory", "personal"],
-               .keyboard, .primary, \.keyboard.useAmbientContextForPredictions)
+               .keyboard, .primary, \.keyboard.useAmbientContextForPredictions),
+        toggle("keyboard.followUps", "Follow-Up Suggestions",
+               ["next message", "send", "sent", "reply", "chips", "predict", "suggestions"],
+               .keyboard, .primary, \.keyboard.suggestsFollowUps)
     ]
 
     private static let keyboardFineTune: [AnyYapSetting<State>] = [

@@ -395,6 +395,12 @@ struct KeyboardSettingsView: View {
             )
             .disabled(!prefs.predictiveTextBar)
             toggle(
+                "Follow-Up Suggestions",
+                "Right after you send a message, offers what you might say next. Learned on this iPhone from what you type and dictate.",
+                \.suggestsFollowUps, id: "follow_ups"
+            )
+            .disabled(!prefs.predictiveTextBar)
+            toggle(
                 "Slide to Type", "Swipe typing: glide one finger from letter to letter, then lift to type the word",
                 \.glideTyping, id: "glide_typing"
             )
@@ -562,7 +568,7 @@ struct KeyboardSettingsView: View {
                     YapHaptics.success()
                 }
             } message: {
-                Text("Yap Keyboard forgets the words and sentences it has learned, the corrections you turned down, and which emoji you pinned, picked lately and use most, with their skin tones. Your settings, vocabulary and snippets stay.")
+                Text("Yap Keyboard forgets the words, sentences and follow-ups it has learned, the corrections you turned down, and which emoji you pinned, picked lately and use most, with their skin tones. Your settings, vocabulary and snippets stay.")
             }
 
             Button("Reset Keyboard Settings", role: .destructive) {

@@ -250,6 +250,7 @@ public extension YapSettingsCatalog {
             "keyboard.gestures": key("gboard_gestures", touch),
             "keyboard.backspaceSensitivity": key("backspace_sensitivity", touch),
             "keyboard.ambientPredictions": key("ambient_predictions", typing),
+            "keyboard.followUps": key("follow_ups", typing),
             "keyboard.alternates": key("alternates", touch),
             "keyboard.slideChords": key("slide_chords", touch),
             "keyboard.voiceBridge": .init(.keyboard, "voice_bridge_toggle", section: layout),

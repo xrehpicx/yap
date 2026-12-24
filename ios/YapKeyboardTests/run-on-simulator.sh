@@ -74,6 +74,7 @@ sources=(
   Shared/Keyboard/YapEyesFreeLane.swift
   Shared/Keyboard/YapPocketChipViews.swift
   Shared/Keyboard/YapReplyPadView.swift
+  Shared/Keyboard/YapFollowUpBar.swift
   Shared/Keyboard/YapBurstOverlayView.swift
   Shared/Keyboard/YapSensorLane.swift
   Shared/Keyboard/YapBackbeatSensor.swift
