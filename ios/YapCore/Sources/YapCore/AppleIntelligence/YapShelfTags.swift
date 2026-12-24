@@ -233,6 +233,17 @@ public struct YapTagShelf: Equatable, Sendable {
         records = records.filter { $0.value.kind != kind || ids.contains($0.key) }
     }
 
+    /// Forgets these, whatever they are.
+    public mutating func forget(_ ids: Set<String>) {
+        records = records.filter { !ids.contains($0.key) }
+    }
+
+    /// Forgets every meeting that is not among these. One with a lock of its own has no tags either, whatever it
+    /// was tagged with before it was locked.
+    public mutating func retainMeetings(among entries: [YapMeetingLibraryEntry]) {
+        retain(Set(entries.filter { !$0.isLocked }.map(\.id)), of: .meeting)
+    }
+
     /// The documents to read, newest first: new ones, changed ones, and once there is a model the
     /// ones that were tagged without it.
     public func unread(among documents: [YapShelfDocument], hasModel: Bool, limit: Int) -> [YapShelfDocument] {

@@ -19,6 +19,8 @@ struct YapLiftedStickerSheet: View {
     @ObservedObject private var visual = YapVisualCaptureService.shared
     @Environment(\.dismiss) private var dismiss
     @State private var stickers: [Shown] = []
+    /// The one that is shown large. The others are only here as small pictures.
+    @State private var large: (id: UUID, image: UIImage)?
     @State private var chosen: UUID?
     @State private var isRead = false
     @State private var didCopy = false
@@ -27,11 +29,15 @@ struct YapLiftedStickerSheet: View {
     private struct Shown: Identifiable {
         let id: UUID
         let caption: String?
-        let png: Data
-        let image: UIImage
+        let thumbnail: UIImage
     }
 
+    /// For the row, at three pixels a point.
+    nonisolated private static let thumbnailPixels = 180
+
     private var isLocked: Bool { model.settings.privacyLockEnabled || visual.isPrivacyLocked }
+    /// The same, with the saved settings read again now. Ones that cannot be read count as locked.
+    private var isLockedNow: Bool { isLocked || !visual.store.isPrivacyLockConfirmedOff() }
     private var sticker: Shown? { stickers.first { $0.id == chosen } ?? stickers.first }
 
     var body: some View {
@@ -63,17 +69,18 @@ struct YapLiftedStickerSheet: View {
         // Paper, and not glass over the photo it was opened from.
         .presentationBackground(YapEditorialPalette.canvas)
         .task { await read() }
+        .task(id: sticker?.id) { await enlarge(sticker?.id) }
         .onChange(of: isLocked) { _, locked in
-            guard locked else { return }
-            stickers = []
-            dismiss()
+            if locked { hide() }
         }
         .accessibilityIdentifier("lifted_sticker_sheet")
     }
 
     private func page(_ sticker: Shown) -> some View {
-        VStack(spacing: 16) {
-            Image(uiImage: sticker.image)
+        let full = large?.id == sticker.id ? large?.image : nil
+        let image = Image(uiImage: full ?? sticker.thumbnail)
+        return VStack(spacing: 16) {
+            image
                 .resizable()
                 .scaledToFit()
                 .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
@@ -87,19 +94,13 @@ struct YapLiftedStickerSheet: View {
                     .multilineTextAlignment(.center)
             }
             HStack(spacing: 10) {
-                ShareLink(
-                    item: Image(uiImage: sticker.image),
-                    preview: SharePreview(sticker.caption ?? "Sticker", image: Image(uiImage: sticker.image))
-                ) {
+                ShareLink(item: image, preview: SharePreview(sticker.caption ?? "Sticker", image: image)) {
                     Label("Share", systemImage: "square.and.arrow.up").frame(maxWidth: .infinity)
                 }
+                // Not the small one.
+                .disabled(full == nil)
                 .accessibilityIdentifier("lifted_sticker_share")
-                Button {
-                    // As the file itself, so that what is clear stays clear.
-                    UIPasteboard.general.setData(sticker.png, forPasteboardType: "public.png")
-                    didCopy = true
-                    YapHaptics.light()
-                } label: {
+                Button { copy(sticker) } label: {
                     Label(didCopy ? "Copied" : "Copy", systemImage: didCopy ? "checkmark" : "doc.on.doc").frame(maxWidth: .infinity)
                 }
                 .accessibilityIdentifier("lifted_sticker_copy")
@@ -127,7 +128,7 @@ struct YapLiftedStickerSheet: View {
                         chosen = item.id
                         didCopy = false
                     } label: {
-                        Image(uiImage: item.image)
+                        Image(uiImage: item.thumbnail)
                             .resizable()
                             .scaledToFit()
                             .padding(6)
@@ -147,18 +148,60 @@ struct YapLiftedStickerSheet: View {
         .frame(height: 60)
     }
 
+    /// Privacy Lock is on: nothing of them stays, and the sheet goes.
+    private func hide() {
+        stickers = []
+        large = nil
+        dismiss()
+    }
+
+    /// The file itself, so that what is clear stays clear. Read when it is asked for, and not kept.
+    private func copy(_ sticker: Shown) {
+        guard !isLocked && visual.store.isPrivacyLockConfirmedOff() else {
+            hide()
+            return
+        }
+        guard let png = Self.png(sticker.id, in: visual.store) else {
+            YapHaptics.warning()
+            return
+        }
+        UIPasteboard.general.setData(png, forPasteboardType: "public.png")
+        didCopy = true
+        YapHaptics.light()
+    }
+
+    /// `nil` under Privacy Lock, and when there is no telling.
+    nonisolated private static func png(_ id: UUID, in store: YapSharedStore) -> Data? {
+        YapStickerCutoutVault(containerURL: store.containerURL)
+            .pngData(for: id, privacyLockEnabled: !store.isPrivacyLockConfirmedOff())
+    }
+
+    private func enlarge(_ id: UUID?) async {
+        guard let id, large?.id != id, !isLockedNow else { return }
+        let store = visual.store
+        let image = await Task.detached(priority: .userInitiated) { Self.png(id, in: store).flatMap(UIImage.init(data:)) }.value
+        guard !Task.isCancelled, !isLockedNow, let image else { return }
+        large = (id, image)
+    }
+
     private func read() async {
-        guard !isLocked else { return }
+        guard !isLockedNow else {
+            hide()
+            return
+        }
         let store = visual.store
         let found = await Task.detached(priority: .userInitiated) { () -> [Shown] in
             let vault = YapStickerCutoutVault(containerURL: store.containerURL)
-            return vault.stickers(privacyLockEnabled: store.loadPrivacyLockEnabled()).prefix(40).compactMap { sticker in
-                guard let png = vault.pngData(for: sticker.id, privacyLockEnabled: store.loadPrivacyLockEnabled()),
-                      let image = UIImage(data: png) else { return nil }
-                return Shown(id: sticker.id, caption: sticker.caption, png: png, image: image)
+            return vault.stickers(privacyLockEnabled: !store.isPrivacyLockConfirmedOff()).prefix(40).compactMap { sticker in
+                guard let png = Self.png(sticker.id, in: store),
+                      let small = YapVisualImageProcessor.decode(png, maxPixel: Self.thumbnailPixels) else { return nil }
+                return Shown(id: sticker.id, caption: sticker.caption, thumbnail: UIImage(cgImage: small))
             }
         }.value
-        guard !isLocked else { return }
+        guard !isLockedNow else {
+            hide()
+            return
+        }
         stickers = found
         chosen = lifted.newest
         isRead = true
@@ -170,6 +213,7 @@ struct YapLiftedStickerSheet: View {
             return
         }
         stickers.removeAll { $0.id == sticker.id }
+        large = nil
         chosen = nil
         didCopy = false
     }

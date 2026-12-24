@@ -106,7 +106,9 @@ struct AmbientTabView: View {
                             openedPhoto = nil
                             openedSaved = nil
                             guard !isPrivacyLocked else { return }
-                            let day = YapVibesDates.dayKey(for: citation.at, calendar: .current)
+                            // The day it is a row of, which for words said after midnight is the one before.
+                            let day = library.ambient.dayKey(ofItem: citation.documentID)
+                                ?? YapVibesDates.dayKey(for: citation.at, calendar: .current)
                             reveal(citation.documentID, on: day, scroller: scroller)
                             return
                         }

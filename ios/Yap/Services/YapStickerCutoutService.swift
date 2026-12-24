@@ -9,15 +9,7 @@ import YapCore
 /// "Lift Sticker": Apple Vision finds what stands out in a photo, and it is cut out and drawn on a
 /// sticker with a clear edge. All of it on this iPhone, with no Mac and no network.
 enum YapStickerCutoutService {
-    /// A lifted subject.
-    struct Lifted {
-        let id: UUID
-        /// Yap Keyboard has it in its stickers. Its drawer may be full.
-        let isOnKeyboard: Bool
-    }
-
-    /// Cuts the subject out of `picture`, keeps it in the vault, and gives Yap Keyboard a copy: its
-    /// drawer has a list of its own.
+    /// Cuts the subject out of `picture`, keeps it in the vault, and gives Yap Keyboard a copy.
     ///
     /// - Parameter picture: the photo as it is shown. Blocks are in its pixels, and stay black.
     /// Cancelled, it keeps nothing: the page was closed or turned, or the photo got a lock of its own.
@@ -25,25 +17,21 @@ enum YapStickerCutoutService {
     /// - Parameter isPrivacyLocked: asked before, in between and after.
     static func lift(
         _ picture: CGImage, caption: String?, store: YapSharedStore, isPrivacyLocked: @escaping @Sendable () -> Bool
-    ) async throws -> Lifted {
-        let work = Task.detached(priority: .userInitiated) { () throws -> Lifted in
+    ) async throws -> YapStickerLift.Kept {
+        let work = Task.detached(priority: .userInitiated) { () throws -> YapStickerLift.Kept in
             let mustStop: @Sendable () -> Bool = { Task.isCancelled || isPrivacyLocked() }
             guard !mustStop() else { throw YapStickerLiftError.privacyLocked }
             let subject = try subject(of: picture)
             guard !mustStop() else { throw YapStickerLiftError.privacyLocked }
             guard let png = sticker(of: subject, side: YapStickerCanvasSpec.maxSide) else { throw YapStickerLiftError.notSaved }
-            let vault = YapStickerCutoutVault(containerURL: store.containerURL)
-            let kept = try YapStickerLift.keep(png, caption: caption, in: vault, isPrivacyLocked: mustStop)
-            guard !mustStop() else {
-                vault.delete(kept.id)
-                throw YapStickerLiftError.privacyLocked
+            return try YapStickerLift.keep(
+                png, caption: caption, in: YapStickerCutoutVault(containerURL: store.containerURL),
+                keyboard: YapCustomStickerStore(containerURL: store.containerURL, isPrivacyLocked: mustStop),
+                isPrivacyLocked: mustStop
+            ) {
+                [384, 256].lazy.compactMap { sticker(of: subject, side: $0) }
+                    .first { $0.count <= YapCustomStickerStore.maximumImageBytes }
             }
-            // The keyboard takes smaller files than the vault does. It asks the lock itself.
-            let small = [YapStickerCanvasSpec.maxSide, 384, 256].lazy
-                .compactMap { sticker(of: subject, side: $0) }
-                .first { $0.count <= YapCustomStickerStore.maximumImageBytes }
-            let isOnKeyboard = small.map { (try? YapCustomStickerStore(store: store).addImage($0, label: caption ?? "")) != nil } ?? false
-            return Lifted(id: kept.id, isOnKeyboard: isOnKeyboard)
         }
         return try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
     }

@@ -1746,7 +1746,8 @@ struct YapCameraCaptureView: View {
             camera.codes.setActive(isReading)
         }
         .onChange(of: isWatchingLens, initial: true) { _, isWatching in
-            lens.watch(isWatching && !isLockedNow() ? camera.frames : nil)
+            // Asked again for every frame, and not on the main thread.
+            lens.watch(isWatching && !isLockedNow() ? camera.frames : nil) { [store = visual.store] in !store.isPrivacyLockConfirmedOff() }
         }
         .onChange(of: isViewfinderClear) { _, isClear in
             if !isClear { shutter(.cancelled) }
@@ -2722,7 +2723,9 @@ struct YapCameraCaptureView: View {
     /// "Keep photo" on the Scan surface: the one way anything there is kept.
     private func keepPhoto(_ photoData: Data) {
         save(photoData, flattensPage: false, look: visual.lookAtShutter())
-        if !isLockedNow() { lens.see(photo: photoData) }
+        if !isLockedNow() {
+            lens.see(photo: photoData) { [store = visual.store] in !store.isPrivacyLockConfirmedOff() }
+        }
     }
 
     /// The pages of the system's scanner, laid flat by it already, each a photo of its own.

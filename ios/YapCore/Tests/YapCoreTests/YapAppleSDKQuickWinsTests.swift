@@ -37,6 +37,21 @@ final class YapAppleSDKQuickWinsTests: XCTestCase {
         func isOn() -> Bool { lock.withLock { answers.count > 1 ? answers.removeFirst() : answers[0] } }
     }
 
+    /// A lock that comes on after it was asked `openFor` times, and stays on.
+    private final class LateLock: @unchecked Sendable {
+        private let lock = NSLock()
+        private let openFor: Int
+        private var count = 0
+        init(openFor: Int) { self.openFor = openFor }
+        var asked: Int { lock.withLock { count } }
+        func isOn() -> Bool {
+            lock.withLock {
+                count += 1
+                return count > openFor
+            }
+        }
+    }
+
     private var ios: URL {
         URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
@@ -150,6 +165,33 @@ final class YapAppleSDKQuickWinsTests: XCTestCase {
         XCTAssertTrue(policy.isShowing)
     }
 
+    func testAnotherSmudgedPhotoHasItsOwnFewSeconds() {
+        var policy = YapLensSmudgePolicy()
+        XCTAssertNil(policy.hidesAt)
+        policy.seePhoto(confidence: 0.95, at: 1)
+        XCTAssertEqual(policy.hidesAt, 1 + YapLensSmudgePolicy.shownFor)
+        policy.seePhoto(confidence: 0.95, at: 5)
+        policy.tick(at: 1 + YapLensSmudgePolicy.shownFor)
+        XCTAssertTrue(policy.isShowing, "the first one's time is up, and not the second one's")
+        XCTAssertEqual(policy.hidesAt, 5 + YapLensSmudgePolicy.shownFor, "so whoever hides it has to look again")
+        policy.tick(at: 5 + YapLensSmudgePolicy.shownFor)
+        XCTAssertFalse(policy.isShowing)
+        XCTAssertNil(policy.hidesAt)
+    }
+
+    func testVisionAsksTheSavedLock() throws {
+        let service = try source("Yap/Services/YapPhotoKeeperService.swift")
+        let see = try XCTUnwrap(service.components(separatedBy: "func see(photo:").last)
+        let guarded = try XCTUnwrap(see.range(of: "guard #available(iOS 26.0, *), !isPrivacyLocked() else { return }"))
+        XCTAssertLessThan(guarded.lowerBound, try XCTUnwrap(see.range(of: "YapVisualImageProcessor.decode")).lowerBound)
+        XCTAssertTrue(service.contains("guard !isPrivacyLocked(), let confidence = await YapPhotoKeeperService.smudge(in: picture)"))
+        let camera = try source("Yap/Views/YapCameraCaptureView.swift")
+        XCTAssertEqual(camera.components(separatedBy: "{ [store = visual.store] in !store.isPrivacyLockConfirmedOff() }").count, 3, "frames, and photos")
+        XCTAssertTrue(try source("Yap/Views/YapVisualMomentViews.swift").contains(
+            "model.settings.privacyLockEnabled || visual.isPrivacyLocked || !visual.store.isPrivacyLockConfirmedOff()"
+        ))
+    }
+
     // MARK: - Lift Sticker
 
     private func png(side: Int = 40) throws -> Data {
@@ -193,6 +235,86 @@ final class YapAppleSDKQuickWinsTests: XCTestCase {
         XCTAssertTrue(vault.stickers(privacyLockEnabled: false).isEmpty)
         let left = try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent(YapStickerCutoutVault.directoryName).path)
         XCTAssertEqual(left, [], "not half of one either")
+    }
+
+    private func keyboard(_ isPrivacyLocked: @escaping @Sendable () -> Bool = { false }) -> YapCustomStickerStore {
+        YapCustomStickerStore(containerURL: root, protector: YapDrawerProtector { _ in true }, isPrivacyLocked: isPrivacyLocked)
+    }
+
+    /// The names of the pictures, records and lists there are, in the vault and at the keyboard.
+    private func stickerFiles() -> [String] {
+        [root.appendingPathComponent(YapStickerCutoutVault.directoryName), keyboard().directory].flatMap {
+            ((try? FileManager.default.contentsOfDirectory(atPath: $0.path)) ?? []).filter { $0.hasSuffix(".png") || UUID(uuidString: String($0.prefix(36))) != nil }
+        }
+    }
+
+    func testTheKeyboardGetsTheSameFileWhenItIsSmallEnough() throws {
+        let vault = YapStickerCutoutVault(containerURL: root)
+        let data = try png()
+        let kept = try YapStickerLift.keep(data, caption: "The dog", in: vault, keyboard: keyboard(), isPrivacyLocked: { false }) {
+            XCTFail("nothing is drawn again")
+            return nil
+        }
+        XCTAssertTrue(kept.isOnKeyboard)
+        XCTAssertEqual(vault.stickers(privacyLockEnabled: false).map(\.id), [kept.id])
+        let copy = try XCTUnwrap(keyboard().stickers().first)
+        XCTAssertEqual(copy.label, "The dog")
+        XCTAssertEqual(keyboard().imageData(for: copy), data)
+    }
+
+    func testAStickerTooLargeForTheKeyboardIsDrawnSmallerForIt() throws {
+        let side = 480
+        var noise = SystemRandomNumberGenerator()
+        var pixels = (0..<side * side).map { _ in noise.next(upperBound: UInt32.max) | 0xFF00_0000 }
+        let context = try XCTUnwrap(CGContext(
+            data: &pixels, width: side, height: side, bitsPerComponent: 8, bytesPerRow: side * 4,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        let file = NSMutableData()
+        let writer = try XCTUnwrap(CGImageDestinationCreateWithData(file, "public.png" as CFString, 1, nil))
+        CGImageDestinationAddImage(writer, try XCTUnwrap(context.makeImage()), nil)
+        XCTAssertTrue(CGImageDestinationFinalize(writer))
+        let large = file as Data
+        XCTAssertGreaterThan(large.count, YapCustomStickerStore.maximumImageBytes)
+        let small = try png()
+        let kept = try YapStickerLift.keep(large, in: YapStickerCutoutVault(containerURL: root), keyboard: keyboard(), isPrivacyLocked: { false }) { small }
+        XCTAssertTrue(kept.isOnKeyboard)
+        XCTAssertEqual(keyboard().stickers().first.flatMap(keyboard().imageData), small)
+    }
+
+    /// The lock comes on, or the page is closed, at every point where it is asked: before the vault,
+    /// between the two, while the keyboard's copy is written, and right after.
+    func testALockAtAnyPointOfALiftLeavesNothingAnywhere() throws {
+        let data = try png()
+        let vault = YapStickerCutoutVault(containerURL: root)
+        let earlier = try keyboard().addImage(data, label: "Earlier")
+        let before = stickerFiles().sorted()
+        let open = LateLock(openFor: .max)
+        let whole = try YapStickerLift.keep(data, in: vault, keyboard: keyboard(open.isOn), isPrivacyLocked: open.isOn) { nil }
+        XCTAssertTrue(whole.isOnKeyboard)
+        XCTAssertGreaterThanOrEqual(open.asked, 6)
+        vault.delete(whole.id)
+        try keyboard().delete(id: XCTUnwrap(keyboard().stickers().first).id)
+        XCTAssertEqual(stickerFiles().sorted(), before)
+
+        for point in 0..<open.asked {
+            let lock = LateLock(openFor: point)
+            XCTAssertThrowsError(try YapStickerLift.keep(data, in: vault, keyboard: keyboard(lock.isOn), isPrivacyLocked: lock.isOn) { nil }, "\(point)") {
+                XCTAssertEqual($0 as? YapStickerLiftError, .privacyLocked)
+            }
+            XCTAssertEqual(vault.stickers(privacyLockEnabled: false), [], "in the vault, locked at \(point)")
+            XCTAssertEqual(keyboard().stickers().map(\.id), [earlier.id], "at the keyboard, locked at \(point)")
+            XCTAssertEqual(stickerFiles().sorted(), before, "on disk, locked at \(point)")
+        }
+    }
+
+    func testTheStickerSheetAsksTheSavedLock() throws {
+        let sheet = try source("Yap/Views/YapLiftedStickerSheet.swift")
+        XCTAssertTrue(sheet.contains("guard !isLocked && visual.store.isPrivacyLockConfirmedOff() else {\n            hide()"))
+        XCTAssertFalse(sheet.contains("loadPrivacyLockEnabled"), "which has the lock off when nothing was ever saved")
+        XCTAssertFalse(sheet.contains("let png: Data\n"), "forty files are not held on to")
+        let read = try XCTUnwrap(sheet.components(separatedBy: "private func read() async {").last)
+        XCTAssertTrue(read.contains("}.value\n        guard !isLockedNow else {\n            hide()\n            return\n        }\n        stickers = found"))
     }
 
     func testAPictureThatIsNoStickerIsNotSaved() {
@@ -282,6 +404,40 @@ final class YapAppleSDKQuickWinsTests: XCTestCase {
         XCTAssertNotNil(shelf.tags(for: document.id))
         shelf.retain([], of: .moment)
         XCTAssertNil(shelf.tags(for: document.id), "a deleted moment takes its tags with it")
+    }
+
+    func testAMeetingWithALockOfItsOwnLosesItsTags() throws {
+        let ids = [UUID(), UUID()]
+        let line = "The budget is tight this quarter, so the budget decides what we can hire for."
+        var entries = try ids.map { try meetingEntry("Review", turns: [turn(line, meeting: $0)], id: $0) }
+        let moment = try budgetMoment()
+        var shelf = YapTagShelf()
+        for document in try entries.map({ try XCTUnwrap(YapShelfDocument(meeting: $0)) }) + [moment] {
+            shelf.file(YapShelfTags(topics: ["budget"], mood: nil, actions: [], source: .model), on: document)
+        }
+        entries[0].isLocked = true
+        shelf.retainMeetings(among: entries)
+        XCTAssertNil(shelf.tags(for: entries[0].id), "it is there, and locked")
+        XCTAssertNotNil(shelf.tags(for: entries[1].id))
+        XCTAssertNotNil(shelf.tags(for: moment.id), "and nothing else is touched")
+        XCTAssertNil(YapShelfDocument(meeting: entries[0]), "nor is it read again")
+        XCTAssertEqual(YapMeetingLibrary.filtered(entries, query: "budget", tags: { _ in ["budget"] }).map(\.id), [entries[1].id])
+        shelf.forget([entries[1].id])
+        XCTAssertEqual(Array(shelf.records.keys), [moment.id])
+    }
+
+    func testTheTaggerAsksTheSavedLockRightBeforeTheModel() throws {
+        let service = try source("Yap/Services/YapShelfTaggerService.swift")
+        let wait = try XCTUnwrap(service.components(separatedBy: "private var mustWait: Bool {").last?.components(separatedBy: "\n    }").first)
+        XCTAssertTrue(wait.contains("|| !app.store.isPrivacyLockConfirmedOff()"))
+        let loop = try XCTUnwrap(service.components(separatedBy: "for document in waiting {").last?.components(separatedBy: "\n            }\n").first)
+        let asked = try XCTUnwrap(loop.range(of: "!self.mustWait")), model = try XCTUnwrap(loop.range(of: "YapShelfModel.tags("))
+        XCTAssertLessThan(asked.lowerBound, model.lowerBound)
+        // One that got a lock of its own while it was waiting for its turn is not read either.
+        XCTAssertLessThan(try XCTUnwrap(loop.range(of: "guard self.isCurrent(document)")).lowerBound, model.lowerBound)
+        XCTAssertEqual(loop.components(separatedBy: "guard self.isCurrent(document)").count, 3)
+        XCTAssertFalse(loop.contains("save("), "one write for all of them")
+        XCTAssertTrue(service.contains("next.retainMeetings(among: entries)"))
     }
 
     func testALongDocumentFitsBesideTheInstructions() throws {
@@ -459,11 +615,116 @@ final class YapAppleSDKQuickWinsTests: XCTestCase {
         XCTAssertEqual(ledger.handOver([]), "Nothing found.")
         XCTAssertEqual(ledger.searches, 1, "one that found nothing counts too")
         let service = try source("Yap/Services/YapAskTheTapeService.swift")
-        XCTAssertTrue(service.contains("ledger.searches < YapTapeLedger.searchLimit else { return nil }"))
-        // It answers with the search taken away, and does not go on until its time is up.
-        XCTAssertTrue(service.contains("throw limit"))
+        XCTAssertTrue(service.contains("ledger.searches < YapTapeLedger.searchLimit else { return .spent }"))
         XCTAssertTrue(YapTapeSearch.namesASubject("What about the budget?"))
         XCTAssertFalse(YapTapeSearch.namesASubject("What happened yesterday?"))
+    }
+
+    /// Stands in for the model: which of the two ways it was asked, and with what.
+    private final class Model: @unchecked Sendable {
+        private(set) var searching: [String] = []
+        private(set) var plain: [String] = []
+        let end = YapTapeSearchEnd()
+        let draft = YapTapeDraft(sentences: [.init(text: "Priya sends it.", refs: ["T1"])])
+
+        /// - Parameter found: what each of its searches comes back with.
+        func answer(lines: [String?], found: [YapTapeLookup]?, minds: Bool = true) async -> YapTapeDraft? {
+            var lines = lines
+            let search = found.map { found in
+                { (some: String) async throws -> YapTapeDraft in
+                    self.searching.append(some)
+                    for next in found {
+                        do { _ = try self.end.lines(next) } catch { if minds { throw error } }
+                    }
+                    return self.draft
+                }
+            }
+            return await YapTapeWriting.draft(lines: { lines.removeFirst() }, end: end, searching: search) {
+                self.plain.append($0)
+                return self.draft
+            }
+        }
+    }
+
+    func testAModelThatLookedOftenEnoughAnswersFromWhatItHas() async {
+        let model = Model()
+        let draft = await model.answer(lines: ["T1", "T1 T2"], found: [.lines("T2"), .spent])
+        XCTAssertEqual(draft, model.draft)
+        XCTAssertEqual(model.searching, ["T1"])
+        XCTAssertEqual(model.plain, ["T1 T2"], "with every line it found")
+    }
+
+    func testAModelThatNeedsNoMoreIsAskedOnce() async {
+        let model = Model()
+        let draft = await model.answer(lines: ["T1"], found: [.lines("T2")])
+        XCTAssertEqual(draft, model.draft)
+        XCTAssertEqual(model.plain, [])
+        let plain = Model()
+        _ = await plain.answer(lines: ["T1"], found: nil)
+        XCTAssertEqual(plain.plain, ["T1"])
+    }
+
+    func testALockInTheMiddleOfASearchEndsItWithNoSecondModel() async {
+        let model = Model()
+        let draft = await model.answer(lines: ["T1", "T1"], found: [.lines("T2"), .stopped])
+        XCTAssertNil(draft)
+        XCTAssertEqual(model.plain, [], "that it was stopped is not that it looked often enough")
+
+        // Also when it had, and when the framework went on after the search threw.
+        let both = Model()
+        let late = await both.answer(lines: ["T1", "T1"], found: [.spent, .stopped], minds: false)
+        XCTAssertNil(late)
+        XCTAssertFalse(both.end.allowsAnother)
+        XCTAssertEqual(both.plain, [])
+    }
+
+    func testALockBeforeEitherModelIsAskedKeepsTheLinesFromIt() async {
+        let between = Model()
+        let draft = await between.answer(lines: ["T1", nil], found: [.spent])
+        XCTAssertNil(draft)
+        XCTAssertEqual(between.plain, [])
+        let before = Model()
+        let none = await before.answer(lines: [nil], found: [.spent])
+        XCTAssertNil(none)
+        XCTAssertEqual(before.searching + before.plain, [])
+    }
+
+    func testTheTapeDropsTheQuestionAsSoonAsItSeesTheLock() throws {
+        let service = try source("Yap/Services/YapAskTheTapeService.swift")
+        let look = try XCTUnwrap(service.components(separatedBy: "private func look(for query:").last?.components(separatedBy: "\n    }\n").first)
+        XCTAssertEqual(look.components(separatedBy: "guard isWanted(ticket)").count, 4, "at the start and after each wait")
+        XCTAssertEqual(look.components(separatedBy: "return .stopped").count, 4)
+        XCTAssertTrue(service.contains("String? { isWanted(ticket) ? ledger.lines : nil }"))
+        XCTAssertTrue(service.contains("guard mayRead else {\n            close()\n            return false"), "which cancels the model")
+        XCTAssertTrue(service.contains("private func close() {\n        clear()\n        draft = \"\"\n        isPresented = false"))
+    }
+
+    func testAMomentAcrossMidnightIsFoundOnTheDayItBegan() throws {
+        let midnight = utc.startOfDay(for: noon)
+        let turns = [-120.0, -30, 60].enumerated().map { index, offset in
+            YapTranscriptTurn(speaker: "Maya", text: "Something about the harbour, part \(index).", timestamp: midnight.addingTimeInterval(offset), source: .ambient)
+        }
+        var snapshot = YapAmbientTimelineSnapshot()
+        snapshot.update(days: YapAmbientTimeline.days(turns: turns, calendar: utc))
+        let episode = try XCTUnwrap(snapshot.days.flatMap(\.episodes).first)
+        XCTAssertEqual(episode.turns.count, 3, "one moment")
+        let began = YapVibesDates.dayKey(for: turns[0].timestamp, calendar: utc)
+        XCTAssertNotEqual(began, YapVibesDates.dayKey(for: turns[2].timestamp, calendar: utc))
+        let hit = try XCTUnwrap(YapTapeSearch.hits(for: "harbour", in: [YapTapeDocument(episode: episode)], limit: 1).first)
+        XCTAssertEqual(hit.passage.turnID, turns[2].id, "said after midnight")
+        XCTAssertEqual(snapshot.dayKey(ofItem: hit.documentID), began)
+        XCTAssertNil(snapshot.dayKey(ofItem: "gone"))
+        XCTAssertTrue(try source("Yap/Views/AmbientTabView.swift").contains("library.ambient.dayKey(ofItem: citation.documentID)\n"))
+    }
+
+    func testAMeetingIsNotPlayedOnceItIsLockedOrLeft() throws {
+        let page = try source("Yap/Views/MeetingDetailView.swift")
+        let play = try XCTUnwrap(page.components(separatedBy: "private func play(from citation:").last?.components(separatedBy: "\n    }\n").first)
+        XCTAssertTrue(play.contains("!Task.isCancelled && !isPrivacyLocked && model.store.isPrivacyLockConfirmedOff()"))
+        XCTAssertEqual(play.components(separatedBy: "guard mayPlay()").count, 4, "at the start and after each wait")
+        XCTAssertTrue(play.contains("scroller.scrollTo(id, anchor: .center)"))
+        XCTAssertTrue(page.contains(".onDisappear {\n            tapeJump?.cancel()"))
+        XCTAssertTrue(page.contains("tapeJump?.cancel()\n                playback.unload()"))
     }
 
     /// The strip and the rail had the same ids, and a page told to scroll to a moment found its mark on
@@ -590,7 +851,18 @@ final class YapAppleSDKQuickWinsTests: XCTestCase {
 
     func testTheSensorIsReadOnlyWhileAQuestionIsOpen() throws {
         let service = try source("Yap/Services/YapHeadphoneMotionService.swift")
-        XCTAssertTrue(service.contains("guard isReading, !isLocked, offer != nil else { return }"))
+        XCTAssertTrue(service.contains("guard isReading, offer != nil else { return }"))
+        XCTAssertTrue(service.contains("isLocked || app?.store.isPrivacyLockConfirmedOff() != true"), "the saved lock too")
+        func body(_ name: String) throws -> String {
+            try XCTUnwrap(service.components(separatedBy: name).last?.components(separatedBy: "\n    }\n").first)
+        }
+        for name in ["private var isAllowed: Bool {", "func startReading() {", "func take(_ sample:", "func askForPermission() {"] {
+            XCTAssertTrue(try body(name).contains("!isLockedNow"), name)
+        }
+        // The sensor is on while iOS asks for it, and goes off with everything else.
+        XCTAssertTrue(try body("private func close() {").contains("endPermissionProbe()"))
+        XCTAssertTrue(try body("func endPermissionProbe() {").contains("motion.stopDeviceMotionUpdates()"))
+        XCTAssertTrue(service.contains("app.$isAmbientFlipPaused, app.speechService.$isAmbientCapturing, app.speechService.$isEngineHot"))
         XCTAssertTrue(service.contains("private var isLocked = true"), "locked until the settings say otherwise")
         XCTAssertTrue(service.contains("if locked { self?.close() }"))
         XCTAssertTrue(service.contains("func headphoneMotionManagerDidDisconnect"))

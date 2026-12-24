@@ -106,6 +106,9 @@ public struct YapLensSmudgePolicy: Equatable, Sendable {
         say(at: now)
     }
 
+    /// When it stops being said, on the same clock. Later once another photo came out smudged.
+    public var hidesAt: TimeInterval? { isShowing ? shownSince.map { $0 + Self.shownFor } : nil }
+
     /// Time went by.
     public mutating func tick(at now: TimeInterval) {
         if let shownSince, now - shownSince >= Self.shownFor { isShowing = false }

@@ -70,6 +70,8 @@ struct MeetingDetailView: View {
     /// The five seconds of a picked turn, at the ear.
     @StateObject private var earTape = YapEarTape()
     @State private var openedAt = Date()
+    /// On its way to the turn an answer of Ask the Tape led to.
+    @State private var tapeJump: Task<Void, Never>?
     /// What a paired Mac does for this meeting.
     @StateObject private var studio = YapMacStudio()
     /// Offers this meeting, at the playhead, to the user's Mac (Handoff).
@@ -193,6 +195,9 @@ struct MeetingDetailView: View {
             .coordinateSpace(name: Self.scrollSpace)
             .scrollDismissesKeyboard(.interactively)
             }
+            .onChange(of: model.tapeDestination, initial: true) { _, citation in
+                if citation?.documentID == entry.id { play(from: citation, of: entry, scroller: scroller) }
+            }
         }
         .background(alignment: .top) {
             ZStack(alignment: .top) {
@@ -204,9 +209,6 @@ struct MeetingDetailView: View {
             .ignoresSafeArea()
         }
         .modifier(MeetingDeckBars(deck: showsDeck ? hardware : nil))
-        .onChange(of: model.tapeDestination, initial: true) { _, citation in
-            if citation?.documentID == entry.id { play(from: citation, of: entry) }
-        }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 // While something is being typed, the way to finish; otherwise the menu.
@@ -330,6 +332,7 @@ struct MeetingDetailView: View {
             // The lock takes the notes off the screen; unlocked, they are read again.
             if locked {
                 // Nothing that was said is played while the lock is on, nor handed over.
+                tapeJump?.cancel()
                 playback.unload()
                 handoff.withdraw()
                 earTape.letGo()
@@ -360,6 +363,7 @@ struct MeetingDetailView: View {
             }
         }
         .onDisappear {
+            tapeJump?.cancel()
             saveNotesTask?.cancel()
             saveNotes(entry.id)
             earTape.letGo()
@@ -1340,21 +1344,29 @@ struct MeetingDetailView: View {
         }
     }
 
-    /// Opens the transcript on one turn: from a mark, or from a line of the brief.
     /// A line of an answer from Ask the Tape led here: the playhead goes to its turn, and plays from its
     /// first word when the meeting's audio is on this iPhone.
-    private func play(from citation: YapTapeCitation?, of entry: YapMeetingLibraryEntry) {
+    private func play(from citation: YapTapeCitation?, of entry: YapMeetingLibraryEntry, scroller: ScrollViewProxy) {
         model.tapeDestination = nil
-        guard !isPrivacyLocked, !entry.isLocked, let citation, let id = citation.turnID,
+        tapeJump?.cancel()
+        // Asked again after each wait, of the saved settings too: they may have been locked elsewhere.
+        func mayPlay() -> Bool {
+            !Task.isCancelled && !isPrivacyLocked && model.store.isPrivacyLockConfirmedOff() && library.entry(entry.id)?.isLocked == false
+        }
+        guard mayPlay(), let citation, let id = citation.turnID,
               let turn = entry.turns.first(where: { $0.id == id }) else { return }
         speakerFilter = nil
         query = ""
         tab = .transcript
         focusedTurn = id
-        Task { @MainActor in
+        tapeJump = Task { @MainActor in
+            // The transcript has to be laid out before it can be scrolled.
+            try? await Task.sleep(for: .milliseconds(120))
+            guard mayPlay() else { return }
+            withAnimation(.snappy(duration: 0.3)) { scroller.scrollTo(id, anchor: .center) }
             // The deck gets the audio ready as it appears.
-            try? await Task.sleep(for: .milliseconds(350))
-            guard !isPrivacyLocked else { return }
+            try? await Task.sleep(for: .milliseconds(230))
+            guard mayPlay() else { return }
             let start = entry.session?.startedAt ?? entry.turns.first?.timestamp ?? entry.startedAt
             playback.pause()
             playback.seek(to: turn.timestamp.timeIntervalSince(start))
@@ -1363,6 +1375,7 @@ struct MeetingDetailView: View {
         }
     }
 
+    /// Opens the transcript on one turn: from a mark, or from a line of the brief.
     private func jump(to turn: UUID, scroller: ScrollViewProxy) {
         YapHaptics.light()
         query = ""

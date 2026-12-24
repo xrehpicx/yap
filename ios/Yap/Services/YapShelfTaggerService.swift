@@ -48,6 +48,10 @@ final class YapShelfTaggerService: ObservableObject {
             .debounce(for: .seconds(2), scheduler: DispatchQueue.main)
             .sink { [weak self] entries, days, notes in self?.take(entries, days, notes) }
             .store(in: &subscriptions)
+        // One that gets a lock of its own loses its tags now, and not two seconds from now.
+        app.library.$entries.map { $0.filter(\.isLocked).map(\.id) }.removeDuplicates()
+            .sink { [weak self] in self?.withdraw(meetings: Set($0)) }
+            .store(in: &subscriptions)
         // Whatever was waited for is over.
         Publishers.Merge3(
             NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification).map { _ in () },
@@ -86,11 +90,18 @@ final class YapShelfTaggerService: ObservableObject {
         // What was deleted takes its tags with it.
         var next = shelf
         next.retain(Set(episodes.map(\.id)), of: .moment)
-        next.retain(Set(entries.map(\.id)), of: .meeting)
+        next.retainMeetings(among: entries)
         // Notes are not read before somebody has opened them, which is not the same as there being none.
         if !app.notes.isSealed { next.retain(Set(notes.map { YapShelfDocument.noteID($0.id) }), of: .note) }
         file(next)
         read()
+    }
+
+    private func withdraw(meetings locked: Set<String>) {
+        documents.removeAll { $0.kind == .meeting && locked.contains($0.id) }
+        var next = shelf
+        next.forget(locked)
+        file(next)
     }
 
     private func file(_ next: YapTagShelf) {
@@ -99,13 +110,20 @@ final class YapShelfTaggerService: ObservableObject {
         store?.save(next)
     }
 
-    /// Something else needs the model or the processor more.
+    /// Privacy Lock is on, or something else needs the model or the processor more. Asked right before
+    /// the model is given anything.
     private var mustWait: Bool {
         guard let app, !isLocked else { return true }
         return UIApplication.shared.applicationState != .active || app.isDictating || app.activeMeeting != nil
             || YapAskTheTapeService.shared.conversation.phase == .asking
             || ProcessInfo.processInfo.isLowPowerModeEnabled
             || ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue
+            // The saved lock, read again now: it may have been turned on outside the app.
+            || !app.store.isPrivacyLockConfirmedOff()
+    }
+
+    private func isCurrent(_ document: YapShelfDocument) -> Bool {
+        documents.contains { $0.id == document.id && $0.version == document.version }
     }
 
     private func read() {
@@ -117,20 +135,35 @@ final class YapShelfTaggerService: ObservableObject {
         let round = round
         work = Task(priority: .utility) { [weak self] in
             var failures = 0
+            var isUnsaved = false
+            var isStale = false
             for document in waiting {
                 guard let self, self.round == round, !self.mustWait, failures < 3 else { break }
+                // Changed, locked or deleted while the ones before it were read: not shown to the model.
+                guard self.isCurrent(document) else {
+                    isStale = true
+                    continue
+                }
                 let language = NLLanguageRecognizer.dominantLanguage(for: document.text)?.rawValue
                 let answer = hasModel ? await YapShelfModel.tags(for: document, language: language) : nil
-                // The lock may have come on, or the document gone, while the model was reading.
-                guard !Task.isCancelled, self.round == round, !self.isLocked, self.app?.store.isPrivacyLockConfirmedOff() == true,
-                      self.documents.contains(where: { $0.id == document.id && $0.version == document.version }) else { break }
+                // The lock may have come on while the model was reading.
+                guard !Task.isCancelled, self.round == round, !self.isLocked,
+                      self.app?.store.isPrivacyLockConfirmedOff() == true else { break }
+                // Or this one have been changed, locked or deleted. The others are still as they were.
+                guard self.isCurrent(document) else {
+                    isStale = true
+                    continue
+                }
                 if hasModel, answer == nil { failures += 1 }
-                var next = self.shelf
-                next.file(answer ?? document.fallbackTags(language: language), on: document)
-                self.file(next)
+                self.shelf.file(answer ?? document.fallbackTags(language: language), on: document)
+                isUnsaved = true
             }
             guard let self, self.round == round else { return }
+            // Once for all of them. Locked by now, there is no file afterwards.
+            if isUnsaved { self.store?.save(self.shelf) }
             self.work = nil
+            // The one that changed has been waiting for this to be over.
+            if isStale { self.read() }
         }
     }
 }

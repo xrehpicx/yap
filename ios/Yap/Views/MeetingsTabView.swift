@@ -339,7 +339,7 @@ private struct MeetingsLibraryView: View {
                 MeetingLibraryRow(
                     entry: entry,
                     snippet: relatedLine ?? YapMeetingLibrary.snippet(entry, for: query)
-                        ?? YapMeetingLibrary.tagged(tagger.shelf.words(for: entry.id), query).map { "Tagged “\($0)”" },
+                        ?? (entry.isLocked ? nil : YapMeetingLibrary.tagged(tagger.shelf.words(for: entry.id), query).map { "Tagged “\($0)”" }),
                     isPrivacyLocked: model.settings.privacyLockEnabled,
                     isRelated: relatedLine != nil
                 )

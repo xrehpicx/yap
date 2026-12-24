@@ -41,12 +41,15 @@ final class YapAskTheTapeService: ObservableObject {
     }
 
     private func setLocked(_ locked: Bool) {
-        if locked {
-            clear()
-            draft = ""
-            isPresented = false
-        }
+        if locked { close() }
         conversation.setLocked(locked)
+    }
+
+    /// Privacy Lock is on: the sheet goes, and what was typed with it.
+    private func close() {
+        clear()
+        draft = ""
+        isPresented = false
     }
 
     /// Opens the sheet, with what was being searched for as the question to begin with.
@@ -73,7 +76,7 @@ final class YapAskTheTapeService: ObservableObject {
 
     func ask(_ text: String) {
         guard mayRead else {
-            clear()
+            close()
             return
         }
         clear()
@@ -93,12 +96,12 @@ final class YapAskTheTapeService: ObservableObject {
         }
         // What the model looks for is held to the time that was asked about. A question that names
         // nothing but a time has all there is of it already.
-        var search: (@Sendable (String) async -> String?)?
+        var search: (@Sendable (String) async -> YapTapeLookup)?
         if YapTapeSearch.namesASubject(question) {
-            search = { [weak self] query in await self?.look(for: query, during: time, ticket) }
+            search = { [weak self] query in await self?.look(for: query, during: time, ticket) ?? .stopped }
         }
-        let draft = await YapTapeModel.answer(question, lines: ledger.lines, within: Self.timeout, search: search) { [weak self] in
-            await self?.ledger.lines ?? ""
+        let draft = await YapTapeModel.answer(question, within: Self.timeout, search: search) { [weak self] in
+            await self?.lines(for: ticket)
         }
         guard isWanted(ticket) else { return }
         guard let draft else {
@@ -113,19 +116,23 @@ final class YapAskTheTapeService: ObservableObject {
     private func isWanted(_ ticket: YapTapeConversation.Ticket) -> Bool {
         guard !Task.isCancelled, conversation.isCurrent(ticket) else { return false }
         guard mayRead else {
-            clear()
+            close()
             return false
         }
         return true
     }
 
-    /// The lines that fit `query`, as the model reads them. `nil` once it has looked often enough, and
-    /// when nobody is waiting for the answer any more.
-    private func look(for query: String, during time: Range<Date>?, _ ticket: YapTapeConversation.Ticket) async -> String? {
-        guard conversation.isCurrent(ticket), mayRead, ledger.searches < YapTapeLedger.searchLimit else { return nil }
+    /// Every line that was found by now. `nil` when the model is not to be asked any more.
+    private func lines(for ticket: YapTapeConversation.Ticket) -> String? { isWanted(ticket) ? ledger.lines : nil }
+
+    /// The lines that fit `query`, as the model reads them. Locked in the middle of it, the question is
+    /// dropped here and now, and the model with it: that is not the same as having looked often enough.
+    private func look(for query: String, during time: Range<Date>?, _ ticket: YapTapeConversation.Ticket) async -> YapTapeLookup {
+        guard isWanted(ticket) else { return .stopped }
+        guard ledger.searches < YapTapeLedger.searchLimit else { return .spent }
         // "What happened yesterday?" means nothing close to anything in particular.
         let semantic = YapTapeSearch.namesASubject(query) ? await YapSemanticSearchModel.shared.lookUp(query) : []
-        guard conversation.isCurrent(ticket), mayRead, let library = app?.library else { return nil }
+        guard isWanted(ticket), let library = app?.library else { return .stopped }
         let documents = library.ambient.days.flatMap(\.items).compactMap { item -> YapTapeDocument? in
             if case .episode(let episode) = item { return YapTapeDocument(episode: episode) }
             return nil
@@ -133,8 +140,8 @@ final class YapAskTheTapeService: ObservableObject {
         let hits = await Task.detached(priority: .userInitiated) {
             YapTapeSearch.hits(for: query, in: documents, semantic: semantic, during: time, limit: YapTapeLedger.snippetsPerSearch)
         }.value
-        guard conversation.isCurrent(ticket), mayRead else { return nil }
-        return ledger.handOver(hits)
+        guard isWanted(ticket) else { return .stopped }
+        return .lines(ledger.handOver(hits))
     }
 }
 
@@ -143,12 +150,11 @@ final class YapAskTheTapeService: ObservableObject {
 private enum YapTapeModel {
     /// `nil` when it cannot, or took too long. An answer of no sentences is an answer.
     ///
-    /// - Parameter search: finds it other lines, and `nil` once there are to be no more. Without one it
-    ///   answers from the lines it has.
-    /// - Parameter all: every line it has been given by then.
+    /// - Parameter search: finds it other lines. Without one it answers from the lines it has.
+    /// - Parameter all: every line it may be given by then, and `nil` when it is to be given none.
     static func answer(
-        _ question: String, lines: String, within seconds: TimeInterval,
-        search: (@Sendable (String) async -> String?)?, all: @escaping @Sendable () async -> String
+        _ question: String, within seconds: TimeInterval,
+        search: (@Sendable (String) async -> YapTapeLookup)?, all: @escaping @Sendable () async -> String?
     ) async -> YapTapeDraft? {
         #if canImport(FoundationModels)
         if #available(iOS 26.0, *) {
@@ -175,16 +181,12 @@ private enum YapTapeModel {
                 return YapTapeDraft(sentences: written.isAnswered ? written.sentences.map { .init(text: $0.text, refs: $0.lines) } : [])
             }
             return await YapModelRace.first(within: seconds) { () -> YapTapeDraft? in
-                if let search {
-                    let limit = SearchTapeTool.Limit()
-                    do {
-                        return try await ask(lines, tools: [SearchTapeTool(search: search, limit: limit)])
-                    } catch {
-                        // It went on looking: then it answers from what it found, with nothing to look with.
-                        guard limit.isReached, !Task.isCancelled else { return nil }
-                    }
-                }
-                return try? await ask(all(), tools: [])
+                let end = YapTapeSearchEnd()
+                let tool = search.map { SearchTapeTool(search: $0, end: end) }
+                return await YapTapeWriting.draft(
+                    lines: all, end: end,
+                    searching: tool.map { tool in { try await ask($0, tools: [tool]) } }, plain: { try await ask($0, tools: []) }
+                )
             }
         }
         #endif
@@ -206,23 +208,11 @@ private struct SearchTapeTool: Tool {
         var query: String
     }
 
-    /// Whether there were no more lines to be had. Throwing is the one thing that stops the model.
-    final class Limit: Error, @unchecked Sendable {
-        private let lock = NSLock()
-        private var reached = false
-        var isReached: Bool { lock.withLock { reached } }
-        func reach() { lock.withLock { reached = true } }
-    }
-
-    let search: @Sendable (String) async -> String?
-    let limit: Limit
+    let search: @Sendable (String) async -> YapTapeLookup
+    let end: YapTapeSearchEnd
 
     func call(arguments: Arguments) async throws -> String {
-        guard let lines = await search(arguments.query) else {
-            limit.reach()
-            throw limit
-        }
-        return lines
+        try end.lines(await search(arguments.query))
     }
 }
 

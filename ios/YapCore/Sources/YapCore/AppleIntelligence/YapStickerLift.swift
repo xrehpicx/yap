@@ -45,4 +45,39 @@ public enum YapStickerLift {
         }
         return sticker
     }
+
+    /// A sticker that was kept.
+    public struct Kept: Equatable, Sendable {
+        /// In the vault.
+        public let id: UUID
+        /// Yap Keyboard has it in its stickers. Its drawer may be full.
+        public let isOnKeyboard: Bool
+    }
+
+    /// Keeps a cutout in the vault, and a copy among Yap Keyboard's stickers: its drawer has a list of
+    /// its own. The lock is asked around each of the two. One that came on by the end leaves neither.
+    ///
+    /// - Parameters:
+    ///   - keyboard: is to ask the same `isPrivacyLocked`, and not only the saved lock: this may have
+    ///     been cancelled.
+    ///   - smaller: the same sticker for the keyboard, which takes smaller files than the vault does.
+    ///     Only drawn when `png` is too large for it.
+    public static func keep(
+        _ png: Data, caption: String? = nil, in vault: YapStickerCutoutVault, keyboard: YapCustomStickerStore,
+        isPrivacyLocked: () -> Bool, smaller: () -> Data?
+    ) throws -> Kept {
+        let sticker = try keep(png, caption: caption, in: vault, isPrivacyLocked: isPrivacyLocked)
+        let copy = png.count <= YapCustomStickerStore.maximumImageBytes ? png : smaller()
+        guard !isPrivacyLocked() else {
+            vault.delete(sticker.id)
+            throw YapStickerLiftError.privacyLocked
+        }
+        let added = copy.flatMap { try? keyboard.addImage($0, label: caption ?? "") }
+        guard !isPrivacyLocked() else {
+            if let added { try? keyboard.withdraw(added) }
+            vault.delete(sticker.id)
+            throw YapStickerLiftError.privacyLocked
+        }
+        return Kept(id: sticker.id, isOnKeyboard: added != nil)
+    }
 }

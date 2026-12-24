@@ -1525,7 +1525,7 @@ struct YapVisualMomentStrip: View {
                 // One photo is not a choice.
                 guard photos.count > 1, model.settings.useRealPhotoDayCovers else { return }
                 let best = await YapPhotoKeeperService.shared.coverCandidate(among: photos) { [model, visual] in
-                    model.settings.privacyLockEnabled || visual.isPrivacyLocked
+                    model.settings.privacyLockEnabled || visual.isPrivacyLocked || !visual.store.isPrivacyLockConfirmedOff()
                 }
                 if !Task.isCancelled { suggested = best }
             }

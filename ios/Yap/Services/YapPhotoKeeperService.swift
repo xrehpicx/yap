@@ -70,7 +70,8 @@ final class YapPhotoKeeperService {
 /// Looks at a frame of the viewfinder now and then for a smudge, and says so when it is time. The
 /// photo Scan keeps is looked at too: its scanner gives nobody its frames.
 ///
-/// Nothing is looked at under Privacy Lock, during a clip, or before iOS 26.
+/// Nothing is looked at under Privacy Lock, during a clip, or before iOS 26. The saved lock is read
+/// again before a picture is made of a frame, before Vision sees it, and before anything is said of it.
 @MainActor
 final class YapLensSmudgeWatcher: ObservableObject {
     @Published private(set) var isShowing = false
@@ -84,7 +85,9 @@ final class YapLensSmudgeWatcher: ObservableObject {
     private static var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
     /// `nil` stops it. What is on the screen stays its few seconds.
-    func watch(_ frames: YapCameraFrameTap?) {
+    ///
+    /// - Parameter isPrivacyLocked: the saved lock, and on when it cannot be read. Asked on any thread.
+    func watch(_ frames: YapCameraFrameTap?, isPrivacyLocked: @escaping @Sendable () -> Bool) {
         guard #available(iOS 26.0, *), frames !== tap else { return }
         tap?.listen(nil)
         tap = frames
@@ -93,26 +96,31 @@ final class YapLensSmudgeWatcher: ObservableObject {
         let started = generation
         let sampler = Sampler()
         frames.listen { [weak self] frame in
-            guard let picture = sampler.picture(of: frame) else { return }
+            guard let picture = sampler.picture(of: frame, isPrivacyLocked: isPrivacyLocked) else { return }
             Task.detached(priority: .utility) {
-                let confidence = await YapPhotoKeeperService.smudge(in: picture)
-                sampler.isDone()
-                guard let confidence else { return }
-                await self?.saw(confidence, started: started)
+                defer { sampler.isDone() }
+                guard !isPrivacyLocked(), let confidence = await YapPhotoKeeperService.smudge(in: picture) else { return }
+                await self?.saw(confidence, started: started, isPrivacyLocked: isPrivacyLocked)
             }
         }
     }
 
     /// Scan kept this photo.
-    func see(photo: Data) {
+    func see(photo: Data, isPrivacyLocked: @escaping @Sendable () -> Bool) {
+        // Before the photo is read: there is nobody to look at it on an older iOS.
+        guard #available(iOS 26.0, *), !isPrivacyLocked() else { return }
         generation += 1
         let started = generation
         Task { [weak self] in
             let confidence = await Task.detached(priority: .utility) { () -> Double? in
-                guard let picture = YapVisualImageProcessor.decode(photo, maxPixel: 1_600) else { return nil }
+                guard let picture = YapVisualImageProcessor.decode(photo, maxPixel: 1_600), !isPrivacyLocked() else { return nil }
                 return await YapPhotoKeeperService.smudge(in: picture)
             }.value
             guard let self, let confidence, self.generation == started else { return }
+            guard !isPrivacyLocked() else {
+                self.purge()
+                return
+            }
             self.policy.seePhoto(confidence: confidence, at: Self.now)
             self.show()
         }
@@ -120,14 +128,19 @@ final class YapLensSmudgeWatcher: ObservableObject {
 
     /// Privacy Lock came on, or the camera is gone.
     func purge() {
-        watch(nil)
+        tap?.listen(nil)
+        tap = nil
         generation += 1
         policy = YapLensSmudgePolicy()
         show()
     }
 
-    private func saw(_ confidence: Double, started: Int) {
+    private func saw(_ confidence: Double, started: Int, isPrivacyLocked: @Sendable () -> Bool) {
         guard generation == started else { return }
+        guard !isPrivacyLocked() else {
+            purge()
+            return
+        }
         policy.see(confidence: confidence, at: Self.now)
         show()
     }
@@ -138,12 +151,15 @@ final class YapLensSmudgeWatcher: ObservableObject {
         hiding?.cancel()
         guard isShowing else { return }
         AccessibilityNotification.Announcement(YapLensSmudgePolicy.hint).post()
-        // Frames may have stopped coming by then.
+        // Frames may have stopped coming by then. Another smudged photo in the meantime has its own few
+        // seconds: the time left is looked at again, and not only once.
         hiding = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(YapLensSmudgePolicy.shownFor))
-            guard !Task.isCancelled, let self else { return }
-            self.policy.tick(at: Self.now)
-            self.show()
+            while let left = self?.policy.hidesAt.map({ max(0.05, $0 - Self.now) }) {
+                try? await Task.sleep(for: .seconds(left))
+                guard !Task.isCancelled else { return }
+                self?.policy.tick(at: Self.now)
+            }
+            self?.show()
         }
     }
 
@@ -155,7 +171,7 @@ final class YapLensSmudgeWatcher: ObservableObject {
         private var last: TimeInterval = 0
         private let context = CIContext(options: [.cacheIntermediates: false])
 
-        func picture(of frame: CMSampleBuffer) -> CGImage? {
+        func picture(of frame: CMSampleBuffer, isPrivacyLocked: () -> Bool) -> CGImage? {
             let now = ProcessInfo.processInfo.systemUptime
             let isDue = lock.withLock { () -> Bool in
                 guard !isBusy, now - last >= YapLensSmudgePolicy.interval else { return false }
@@ -165,7 +181,7 @@ final class YapLensSmudgeWatcher: ObservableObject {
             }
             guard isDue else { return nil }
             // A warm iPhone has better things to do.
-            guard ProcessInfo.processInfo.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue,
+            guard ProcessInfo.processInfo.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue, !isPrivacyLocked(),
                   let buffer = CMSampleBufferGetImageBuffer(frame) else {
                 isDone()
                 return nil

@@ -35,7 +35,11 @@ final class YapHeadphoneMotionService: NSObject, ObservableObject {
     private var isSceneActive = false
     /// Until the settings have said otherwise.
     private var isLocked = true
+    /// The app's lock, and the saved one read again now. One that cannot be read counts as on.
+    private var isLockedNow: Bool { isLocked || app?.store.isPrivacyLockConfirmedOff() != true }
     private var timeLimit: Task<Void, Never>?
+    /// iOS is asking for head motion, and the sensor is on for that.
+    private var permissionProbe: Task<Void, Never>?
     private var subscriptions = Set<AnyCancellable>()
 
     func attach(to app: YapAppModel) {
@@ -59,6 +63,11 @@ final class YapHeadphoneMotionService: NSObject, ObservableObject {
             .map { _ in () }.receive(on: DispatchQueue.main)
             .sink { [weak self] in self?.closeUnlessAllowed() }
             .store(in: &subscriptions)
+        // What `isAmbientPaused` is made of: the iPhone was turned face down, or iOS took the microphone.
+        Publishers.CombineLatest3(app.$isAmbientFlipPaused, app.speechService.$isAmbientCapturing, app.speechService.$isEngineHot)
+            .map { _ in () }.receive(on: DispatchQueue.main)
+            .sink { [weak self] in self?.closeUnlessAllowed() }
+            .store(in: &subscriptions)
         let center = NotificationCenter.default
         center.publisher(for: AVAudioSession.routeChangeNotification).receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.closeUnlessAllowed() }
@@ -70,8 +79,12 @@ final class YapHeadphoneMotionService: NSObject, ObservableObject {
         center.publisher(for: UIApplication.willResignActiveNotification)
             .sink { [weak self] _ in
                 self?.isSceneActive = false
-                self?.close()
+                // Also when it is iOS asking for head motion that is in front of Yap: that goes on.
+                self?.closeQuestion()
             }
+            .store(in: &subscriptions)
+        center.publisher(for: UIApplication.didEnterBackgroundNotification)
+            .sink { [weak self] _ in self?.close() }
             .store(in: &subscriptions)
     }
 
@@ -82,7 +95,7 @@ final class YapHeadphoneMotionService: NSObject, ObservableObject {
         let isListening = !app.isDictating
             && (app.activeMeeting != nil ? !app.isMeetingPaused : app.isAmbientListening && !app.isAmbientPaused)
         // The route last: asking the audio session for it can take a moment.
-        guard app.settings.nodToKeepEnabled, isListening, isSceneActive else { return false }
+        guard app.settings.nodToKeepEnabled, isListening, isSceneActive, !isLockedNow else { return false }
         return YapNodToKeep.isAllowed(.init(
             isSwitchedOn: true, isPrivacyLocked: false, route: route, isListening: true, isSceneActive: true
         ))
@@ -120,11 +133,17 @@ final class YapHeadphoneMotionService: NSObject, ObservableObject {
     func answer(_ keep: Bool) {
         guard let offer else { return }
         close()
-        guard keep, !isLocked else { return }
+        guard keep, !isLockedNow else { return }
         if app?.keep(offer) != true { YapHaptics.warning() }
     }
 
+    /// The question goes, and the sensor off, whatever it was on for.
     private func close() {
+        closeQuestion()
+        endPermissionProbe()
+    }
+
+    private func closeQuestion() {
         timeLimit?.cancel()
         timeLimit = nil
         if isReading { motion.stopDeviceMotionUpdates() }
@@ -136,10 +155,12 @@ final class YapHeadphoneMotionService: NSObject, ObservableObject {
     // MARK: - The Sensor
 
     private func startReading() {
-        guard !isLocked, !isReading else { return }
+        guard !isReading, !isLockedNow else { return }
         refreshPermission()
         guard !isDenied, motion.isDeviceMotionAvailable else { return }
         isReading = true
+        // The sensor is this question's now.
+        endPermissionProbe()
         let deadline = Date().addingTimeInterval(YapHeadGestureController.promptSeconds)
         // On the main queue: 25 readings a second for eight seconds, and the lock is known there.
         motion.startDeviceMotionUpdates(to: .main) { [weak self] sample, _ in
@@ -150,7 +171,12 @@ final class YapHeadphoneMotionService: NSObject, ObservableObject {
 
     private func take(_ sample: CMDeviceMotion, until deadline: Date) {
         // One that was on its way as the question was closed.
-        guard isReading, !isLocked, offer != nil else { return }
+        guard isReading, offer != nil else { return }
+        // Locked by Yap Keyboard or a shortcut, say, and not heard of here yet.
+        guard !isLockedNow else {
+            close()
+            return
+        }
         if gestures.activePrompt == nil {
             gestures.open(.confirmOpenLoopReminder, at: sample.timestamp, for: deadline.timeIntervalSinceNow)
         }
@@ -173,16 +199,26 @@ final class YapHeadphoneMotionService: NSObject, ObservableObject {
     /// sensor is first started, so it is, and stopped as soon as there is an answer.
     func askForPermission() {
         refreshPermission()
-        guard !isLocked, CMHeadphoneMotionManager.authorizationStatus() == .notDetermined, motion.isDeviceMotionAvailable else { return }
+        guard permissionProbe == nil, !isReading, !isLockedNow,
+              CMHeadphoneMotionManager.authorizationStatus() == .notDetermined, motion.isDeviceMotionAvailable else { return }
         motion.startDeviceMotionUpdates()
-        Task { [weak self] in
-            for _ in 0..<120 where CMHeadphoneMotionManager.authorizationStatus() == .notDetermined {
+        permissionProbe = Task { [weak self] in
+            for _ in 0..<120 {
                 try? await Task.sleep(for: .milliseconds(500))
+                guard !Task.isCancelled, let self else { return }
+                if self.isLockedNow || CMHeadphoneMotionManager.authorizationStatus() != .notDetermined { break }
             }
-            guard let self else { return }
-            if !self.isReading { self.motion.stopDeviceMotionUpdates() }
+            guard !Task.isCancelled, let self else { return }
+            self.endPermissionProbe()
             self.refreshPermission()
         }
+    }
+
+    private func endPermissionProbe() {
+        guard let permissionProbe else { return }
+        permissionProbe.cancel()
+        self.permissionProbe = nil
+        if !isReading { motion.stopDeviceMotionUpdates() }
     }
 }
 

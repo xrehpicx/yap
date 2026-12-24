@@ -263,6 +263,70 @@ public struct YapTapeLedger: Sendable {
     }
 }
 
+// MARK: - Looking for More
+
+/// What a search of the model's own comes back with.
+public enum YapTapeLookup: Equatable, Sendable {
+    case lines(String)
+    /// It has looked often enough. It is to answer from what it has.
+    case spent
+    /// Privacy Lock came on, or nobody waits for the answer any more. There is to be none.
+    case stopped
+}
+
+/// Why the model's searching ended. Thrown at the model, as that is the one thing that stops it, and
+/// kept here as well: what comes back out of a session is an error of the framework's own.
+public final class YapTapeSearchEnd: Error, @unchecked Sendable {
+    private let lock = NSLock()
+    private var isSpent = false
+    private var isStopped = false
+
+    public init() {}
+
+    /// The lines for the model. Throws once there are none to be had.
+    public func lines(_ found: YapTapeLookup) throws -> String {
+        switch found {
+        case .lines(let lines): return lines
+        case .spent: lock.withLock { isSpent = true }
+        case .stopped: lock.withLock { isStopped = true }
+        }
+        throw self
+    }
+
+    /// It may answer once more, with nothing to look with. Never after it was stopped, whatever came
+    /// first.
+    public var allowsAnother: Bool { lock.withLock { isSpent && !isStopped } }
+    public var wasStopped: Bool { lock.withLock { isStopped } }
+}
+
+public enum YapTapeWriting {
+    /// Has the answer written: with a search to use when there is one, and without it when that was
+    /// used up. `nil` when it cannot be, and as soon as `lines` has none: then the model is not asked
+    /// at all, or not a second time.
+    ///
+    /// - Parameters:
+    ///   - lines: every line there is for the question by then. `nil` under Privacy Lock and when
+    ///     nobody waits any more. Asked right before each of the two.
+    ///   - searching: writes it from the lines, with a search.
+    ///   - plain: writes it from the lines alone.
+    public static func draft(
+        lines: () async -> String?, end: YapTapeSearchEnd,
+        searching: ((String) async throws -> YapTapeDraft)?, plain: (String) async throws -> YapTapeDraft
+    ) async -> YapTapeDraft? {
+        if let searching {
+            guard let some = await lines(), !Task.isCancelled else { return nil }
+            do {
+                let draft = try await searching(some)
+                return end.wasStopped ? nil : draft
+            } catch {
+                guard end.allowsAnother else { return nil }
+            }
+        }
+        guard !Task.isCancelled, let all = await lines(), !Task.isCancelled else { return nil }
+        return try? await plain(all)
+    }
+}
+
 // MARK: - Answers
 
 /// What the model wrote, before any of it is believed.

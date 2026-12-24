@@ -174,6 +174,12 @@ public struct YapAmbientTimelineSnapshot: Equatable, Sendable {
 
     // MARK: - Reading It
 
+    /// The day an item is a row of. A moment is on the day it began, also when what is looked for in it
+    /// was said after midnight. `nil` for one that is not here.
+    public func dayKey(ofItem id: String) -> String? {
+        days.first { $0.items.contains { $0.id == id } }?.key
+    }
+
     public var hasGaps: Bool {
         !gaps.isEmpty
     }
