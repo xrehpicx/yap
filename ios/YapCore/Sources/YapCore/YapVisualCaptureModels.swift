@@ -330,9 +330,9 @@ public struct YapVisualMoment: Identifiable, Codable, Equatable, Sendable {
         showsWriting || isFromAmbient
     }
 
-    /// Taken in an Ambient moment, or filed under one by the Mac.
+    /// Taken in an Ambient moment, or filed under one by the Mac, beside a meeting or not.
     var isFromAmbient: Bool {
-        kind == .ambientPhoto || macReceipt?.attachedTo == YapMediaReceipt.ambientAttachment
+        kind == .ambientPhoto || macReceipt?.belongsToAmbient == true
     }
 
     /// The Mac makes this photo its day's cover when it arrives: the Mac goes by the switch
@@ -471,6 +471,11 @@ public struct YapMediaReceipt: Codable, Equatable, Sendable {
     public var attachedTo: String?
     /// The meeting or Ambient session on the Mac the photo was filed with.
     public var sessionId: String?
+    /// True when a photo filed with a meeting is Ambient's as well. `nil` from a Mac that does
+    /// not say, and in a receipt kept by an earlier build.
+    public var alsoAttachedToAmbient: Bool?
+    /// The Ambient session on the Mac such a photo is also filed with, once it has a name.
+    public var ambientSessionId: String?
     /// The day's cover on the Mac, as `GET /v1/vibes` names it, once this photo became it.
     public var artworkId: String?
     public var artworkEtag: String?
@@ -482,10 +487,14 @@ public struct YapMediaReceipt: Codable, Equatable, Sendable {
         sessionId: String? = nil,
         artworkId: String? = nil,
         artworkEtag: String? = nil,
-        dayCoverUpdated: Bool = false
+        dayCoverUpdated: Bool = false,
+        alsoAttachedToAmbient: Bool? = nil,
+        ambientSessionId: String? = nil
     ) {
         self.attachedTo = attachedTo
         self.sessionId = sessionId
+        self.alsoAttachedToAmbient = alsoAttachedToAmbient
+        self.ambientSessionId = ambientSessionId
         self.artworkId = artworkId
         self.artworkEtag = artworkEtag
         self.dayCoverUpdated = dayCoverUpdated
@@ -498,6 +507,14 @@ public struct YapMediaReceipt: Codable, Equatable, Sendable {
         artworkId = c.yapArtworkID(.artworkId)
         artworkEtag = c.yapString(.artworkEtag)
         dayCoverUpdated = c.yapBool(.dayCoverUpdated) ?? false
+        alsoAttachedToAmbient = c.yapBool(.alsoAttachedToAmbient)
+        ambientSessionId = c.yapString(.ambientSessionId)
+    }
+
+    /// The Mac filed the photo with Ambient, alone or beside a meeting. An Ambient session is
+    /// enough to say so, with or without the flag.
+    public var belongsToAmbient: Bool {
+        attachedTo == Self.ambientAttachment || alsoAttachedToAmbient == true || ambientSessionId != nil
     }
 
     /// The artwork of the day this photo is, or was, the Mac's cover of.
@@ -1064,7 +1081,7 @@ public extension YapSharedStore {
             // The Mac made a cover of it. Written down apart from the photo, so it holds
             // when the photo was deleted while the answer was on its way.
             let isPrivate = uploaded.isHiddenByPrivacyLock
-                || receipt.attachedTo == YapMediaReceipt.ambientAttachment
+                || receipt.belongsToAmbient
                 || found.map { moments[$0].isHiddenByPrivacyLock } == true
             if isPrivate {
                 rememberPrivateCoverArtwork([artwork])
@@ -1955,6 +1972,10 @@ public struct YapMediaUploadResponse: Codable, Equatable, Sendable {
     public var artworkId: String?
     public var artworkEtag: String?
     public var dayCoverUpdated: Bool
+    /// A photo kept with a meeting is Ambient's as well. Left out by the Mac otherwise.
+    public var alsoAttachedToAmbient: Bool?
+    /// The Ambient session such a photo is also kept with, once it has a name.
+    public var ambientSessionId: String?
 
     public init(
         saved: Bool?,
@@ -1965,7 +1986,9 @@ public struct YapMediaUploadResponse: Codable, Equatable, Sendable {
         sessionId: String? = nil,
         artworkId: String? = nil,
         artworkEtag: String? = nil,
-        dayCoverUpdated: Bool = false
+        dayCoverUpdated: Bool = false,
+        alsoAttachedToAmbient: Bool? = nil,
+        ambientSessionId: String? = nil
     ) {
         self.id = id
         self.saved = saved
@@ -1976,6 +1999,8 @@ public struct YapMediaUploadResponse: Codable, Equatable, Sendable {
         self.artworkId = artworkId
         self.artworkEtag = artworkEtag
         self.dayCoverUpdated = dayCoverUpdated
+        self.alsoAttachedToAmbient = alsoAttachedToAmbient
+        self.ambientSessionId = ambientSessionId
     }
 
     public init(from decoder: Decoder) throws {
@@ -1989,6 +2014,8 @@ public struct YapMediaUploadResponse: Codable, Equatable, Sendable {
         artworkId = c.yapArtworkID(.artworkId)
         artworkEtag = c.yapString(.artworkEtag).flatMap { YapArtwork.isValidEtag($0) ? $0 : nil }
         dayCoverUpdated = c.yapBool(.dayCoverUpdated) ?? false
+        alsoAttachedToAmbient = c.yapBool(.alsoAttachedToAmbient)
+        ambientSessionId = c.yapString(.ambientSessionId)
     }
 
     /// Whether this answers the upload sent under `sentID`. An answer that names another
@@ -2010,7 +2037,9 @@ public struct YapMediaUploadResponse: Codable, Equatable, Sendable {
             artworkId: artworkId,
             artworkEtag: artworkEtag,
             // A cover that cannot be named cannot be found again in Vibes.
-            dayCoverUpdated: dayCoverUpdated && artworkId != nil
+            dayCoverUpdated: dayCoverUpdated && artworkId != nil,
+            alsoAttachedToAmbient: alsoAttachedToAmbient,
+            ambientSessionId: ambientSessionId
         )
     }
 }

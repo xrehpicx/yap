@@ -183,7 +183,7 @@ struct MacSyncView: View {
                 set: { model.settings.autoSyncEnabled = $0; model.saveSettings() }
             ))
         } footer: {
-            Text("Dictations, vocabulary, snippets and ambient turns sync after each dictation, after edits, and when you open Yap. Data goes straight to your Mac over your own network.")
+            Text("Dictations, vocabulary and snippets sync after each dictation, after edits, and when you open Yap. Ambient and meeting turns sync one way: this iPhone gets the last 30 minutes from your Mac. Data goes straight to your Mac over your own network.")
         }
 
         Section {

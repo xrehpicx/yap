@@ -171,7 +171,8 @@ struct PhoneSyncIsolateVoiceRequest: Decodable, Sendable {
     /// `wav` or `m4a`.
     var format: String
     var audioBase64: String
-    /// What the iPhone made of the recording, for the diff.
+    /// What the iPhone made of the recording, for the diff. Without it the cleaned recording is
+    /// not transcribed: there is nothing to compare, and no recognizer is needed.
     var transcript: String?
 }
 
@@ -198,6 +199,7 @@ struct PhoneSyncIsolateVoiceResponse: Codable, Equatable, Sendable {
     var requestId: String?
     var format: String
     var audioBase64: String
+    /// Empty when the iPhone sent no transcript.
     var cleanedTranscript: String
     /// From the iPhone's transcript to the cleaned one. Empty when it sent none.
     var diff: [PhoneSyncTranscriptChange]
@@ -300,7 +302,7 @@ extension PhoneSyncParityHandler {
         let (voice, words) = try await inComputeSlot(.transcribe) {
             let voice = try await host.isolateVoice(audio)
             try Task.checkCancellation()
-            return (voice, try await host.transcribe(voice.samples))
+            return (voice, request.transcript == nil ? "" : try await host.transcribe(voice.samples))
         }
         guard !voice.audio.isEmpty, voice.audio.count <= PhoneSyncParityAudio.maxBytes,
               PhoneSyncParityContainer.isValid(voice.audio, voice.format)

@@ -418,6 +418,91 @@ final class SyncedPhotoMeetingsAndDeleteTests: XCTestCase {
         XCTAssertEqual(PhoneSyncMediaFiles.pruneMeeting(id: "mtg-1", environment: rig.box.media), .init())
     }
 
+    private func cover(named fileName: String) -> HomeDayCoverVersion? {
+        PhoneSyncMediaDayCover.manifest(dayKey: today, directory: covers)?.versions.first { $0.fileName == fileName }
+    }
+
+    func testTheCoverOfAPictureThatIsBothsIsWithheldWithItsAmbientMoment() async throws {
+        let rig = makeRig()
+        let token = try await pair(rig)
+        rig.box.media.activeMeeting = .init(id: "mtg-1", startedAt: t0.addingTimeInterval(-300))
+        rig.box.media.liveAmbient = .init(id: "amb-1", startedAt: t0.addingTimeInterval(-900))
+        let id = UUID().uuidString
+        let kept = try await post(rig, token: token, try body(id: id, ["useAsDayCover": true]))
+        XCTAssertEqual(kept.attachedTo, "meeting")
+        XCTAssertEqual(kept.ambientSessionId, "amb-1")
+        let version = try XCTUnwrap(cover(named: try XCTUnwrap(sidecar(id)?.dayCoverFileName)))
+        XCTAssertEqual(version.fromAmbient, true)
+        XCTAssertEqual(version.ambientSessionId, "amb-1", "the moment, never the meeting")
+
+        func withholds(locked: Bool) -> Bool {
+            HomeCoverVault(ambientVaultLocked: locked, meetingsRoot: meetings).withholds(version)
+        }
+        XCTAssertFalse(withholds(locked: false))
+        XCTAssertTrue(withholds(locked: true))
+        try seal(try writeSession(id: "amb-1", start: t0.addingTimeInterval(-900), isAmbient: true))
+        XCTAssertTrue(withholds(locked: false), "its moment is sealed")
+
+        // A meeting's alone is not Ambient's, and stays with the vault locked.
+        rig.box.media.liveAmbient = nil
+        let plain = UUID().uuidString
+        _ = try await post(rig, token: token, try body(id: plain, ["useAsDayCover": true]))
+        let own = try XCTUnwrap(cover(named: try XCTUnwrap(sidecar(plain)?.dayCoverFileName)))
+        XCTAssertNil(own.fromAmbient)
+        XCTAssertNil(own.ambientSessionId)
+        XCTAssertFalse(HomeCoverVault(ambientVaultLocked: true, meetingsRoot: meetings).withholds(own))
+    }
+
+    func testTheCoverOfAPictureThatIsBothsLearnsItsMomentAndIsNeverGivenItsMeetings() async throws {
+        let rig = makeRig()
+        let token = try await pair(rig)
+        rig.box.media.activeMeeting = .init(id: "mtg-1", startedAt: t0.addingTimeInterval(-300))
+        rig.box.media.liveAmbientDraftStartedAt = t0.addingTimeInterval(-40)
+        let id = UUID().uuidString
+        let kept = try await post(rig, token: token, try body(id: id, ["useAsDayCover": true]))
+        XCTAssertEqual(kept.alsoAttachedToAmbient, true)
+        XCTAssertNil(kept.ambientSessionId)
+        let coverFile = try XCTUnwrap(sidecar(id)?.dayCoverFileName)
+        XCTAssertEqual(cover(named: coverFile)?.fromAmbient, true)
+        XCTAssertNil(cover(named: coverFile)?.ambientSessionId, "a meeting's name here would keep the moment's out")
+
+        XCTAssertEqual(PhoneSyncMediaFiles.assignSessionId(
+            "amb-new", toUnattachedAmbientIn: t0.addingTimeInterval(-100)...t0, root: media, homeCovers: covers), 1)
+        XCTAssertEqual(cover(named: coverFile)?.ambientSessionId, "amb-new")
+        XCTAssertEqual(sidecar(id)?.sessionId, "mtg-1")
+    }
+
+    func testForgettingAmbientWithdrawsTheCoverOfAPictureItsMeetingKeeps() async throws {
+        let rig = makeRig()
+        let token = try await pair(rig)
+        let start = t0.addingTimeInterval(-900)
+        try writeSession(id: "mtg-1", start: t0.addingTimeInterval(-300), isAmbient: false)
+        try writeSession(id: "amb-1", start: start, isAmbient: true)
+        rig.box.media.activeMeeting = .init(id: "mtg-1", startedAt: t0.addingTimeInterval(-300))
+        rig.box.media.liveAmbient = .init(id: "amb-1", startedAt: start)
+        let id = UUID().uuidString
+        _ = try await post(rig, token: token, try body(id: id, ["useAsDayCover": true]))
+        let coverFile = try XCTUnwrap(sidecar(id)?.dayCoverFileName)
+
+        let result = AmbientTimelineStore.forgetMoment(
+            id: "amb-1", span: start...t0, root: meetings, loopsURL: tmp.appendingPathComponent("loops.json"),
+            cuesURL: tmp.appendingPathComponent("cues.json"), mediaRoot: media, homeCovers: covers)
+        XCTAssertEqual(result.media.removedCount, 0)
+        XCTAssertEqual(result.media.detachedCount, 1)
+        XCTAssertTrue(result.media.withdrewDayCover, "Home is told")
+        XCTAssertNil(cover(named: coverFile))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: covers.appendingPathComponent(coverFile).path))
+
+        // The meeting has its picture still, and nothing of it says Ambient or cover.
+        let record = try XCTUnwrap(sidecar(id))
+        XCTAssertEqual(record.sessionId, "mtg-1")
+        XCTAssertFalse(record.isAlsoAmbient)
+        XCTAssertNil(record.dayCoverFileName)
+        XCTAssertFalse(record.useAsDayCover)
+        XCTAssertEqual(meetingPhotos("mtg-1").map(\.id), [id])
+        XCTAssertEqual(ambientPhotos(), [])
+    }
+
     func testDeletingAMeetingWithdrawsTheCoverOfAPictureItHandsToAmbient() async throws {
         let rig = makeRig()
         let token = try await pair(rig)
@@ -427,9 +512,8 @@ final class SyncedPhotoMeetingsAndDeleteTests: XCTestCase {
         let kept = try await post(rig, token: token, try body(id: id, ["useAsDayCover": true]))
         XCTAssertEqual(kept.alsoAttachedToAmbient, true)
         let coverFile = try XCTUnwrap(sidecar(id)?.dayCoverFileName)
-        // Made as a meeting's cover: nothing says the vault should withhold it.
-        XCTAssertNil(
-            PhoneSyncMediaDayCover.manifest(dayKey: today, directory: covers)?.versions.first { $0.fileName == coverFile }?.fromAmbient)
+        XCTAssertEqual(cover(named: coverFile)?.fromAmbient, true, "kept with the meeting, and Ambient's as well")
+        XCTAssertEqual(cover(named: coverFile)?.ambientSessionId, "amb-1")
 
         rig.box.media.activeMeeting = nil
         let pruned = MeetingSyncedPhotos.forgetMeeting(id: "mtg-1", mediaRoot: media, meetingsRoot: meetings, homeCovers: covers)

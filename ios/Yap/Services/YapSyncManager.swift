@@ -15,8 +15,8 @@ struct YapDiscoveredMac: Identifiable, Hashable {
 }
 
 /// Automatic Mac ↔ iPhone sync: Bonjour discovery, PIN pairing, and merging dictations,
-/// vocabulary, snippets, learned corrections and ambient turns with the paired Mac. After a
-/// sync it also brings over the Mac's Vibes and the cover art that goes with them.
+/// vocabulary, snippets and learned corrections with the paired Mac. A sync also brings over the
+/// Mac's recent ambient turns, and after it the Mac's Vibes and the cover art that goes with them.
 ///
 /// More than one Mac can be paired. One is the Primary Sync Mac, which is the Mac all of
 /// the above goes to, Auto-Paste included; `state`'s own fields describe it. Any paired Mac
@@ -792,7 +792,6 @@ final class YapSyncManager: ObservableObject {
                 "full": full,
                 "via": reached.kind.rawValue,
                 "sent_dictations": payload.dictations.count,
-                "sent_turns": payload.ambientTurns.count,
                 "sent_logs": logs.lines.count,
                 "sent_learned": payload.learnedCorrections?.count ?? 0,
                 "sent_forgotten": payload.learnedCorrections?.filter(\.deleted).count ?? 0,

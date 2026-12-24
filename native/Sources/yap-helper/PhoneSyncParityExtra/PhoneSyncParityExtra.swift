@@ -7,7 +7,8 @@ import Foundation
 // request with the paired iPhone its token belongs to, the way it does for `/v1/media`. Every
 // request goes through the same checks in the same order: no web page, a known path, POST, a
 // paired iPhone, a body within its limit, then the gate. The gate is asked again once the work is
-// done, so a vault switched on meanwhile still keeps the answer here.
+// done, so a vault switched on meanwhile still keeps the answer here. What works only on what the
+// iPhone sent (`worksOnlyOnWhatWasSent`) has nothing of this Mac's for a vault to keep.
 //
 // `yap.log` hears a route, a status and a duration. It is never handed anything else, so nothing
 // that was said, asked, named or sent can be in it.
@@ -45,6 +46,17 @@ enum PhoneSyncParityExtraRoute: String, CaseIterable, Sendable {
         }
     }
 
+    /// Works on what the iPhone sent and on nothing else, as `/v1/compute/transcribe` and
+    /// `PhoneSyncParityPolicy.ownContent` do: no archive, vault, voiceprint or hook of this Mac's
+    /// is read, so the Ambient Vault and Privacy Mute have nothing to keep back. No `default`: a
+    /// new route says which it is.
+    var worksOnlyOnWhatWasSent: Bool {
+        switch self {
+        case .isolateVoice, .moodRibbon, .meetingIntel, .coverArt: return true
+        case .search, .voiceprints, .fireHook, .agentPanels: return false
+        }
+    }
+
     /// What `PhoneSyncEngine` answers. Only what an iPhone asks for today, and only work on what
     /// that iPhone sent: nothing here reads this Mac's archive, voiceprints or hooks. The others
     /// answer 404 until there is something on the iPhone that uses them.
@@ -74,11 +86,13 @@ struct PhoneSyncParityGate: Equatable, Sendable {
         computeEnabled: true, vaultLocked: false, privacyLocked: false, hooksPaused: false)
 
     func refusal(for route: PhoneSyncParityExtraRoute) -> PhoneSyncHTTPResponse? {
-        if vaultLocked {
-            return .computeError(403, "The Ambient Vault is locked on this Mac", code: "vault_locked")
-        }
-        if privacyLocked {
-            return .computeError(403, "Privacy Lock is on", code: "privacy_locked")
+        if !route.worksOnlyOnWhatWasSent {
+            if vaultLocked {
+                return .computeError(403, "The Ambient Vault is locked on this Mac", code: "vault_locked")
+            }
+            if privacyLocked {
+                return .computeError(403, "Privacy Lock is on", code: "privacy_locked")
+            }
         }
         if route.needsCompute, !computeEnabled {
             return .computeError(403, "Compute offload is disabled on this Mac", code: "disabled")
@@ -99,12 +113,14 @@ enum PhoneSyncParityFailure: Error, Equatable {
     case unavailable
     case invalid
     case tooLarge
+    /// The recording runs longer than this Mac decodes, however few bytes it is.
+    case tooLong
 
     init(_ error: Error) {
         switch error {
         case let failure as PhoneSyncParityFailure: self = failure
         case PhoneSyncComputeFailure.busy, is CancellationError: self = .busy
-        case PhoneSyncAudioDecoder.Failure.tooLong: self = .tooLarge
+        case PhoneSyncAudioDecoder.Failure.tooLong: self = .tooLong
         case PhoneSyncAudioDecoder.Failure.invalid, PhoneSyncAudioDecoder.Failure.tooShort: self = .invalid
         case LocalImageGenerationError.busyRecording: self = .busy
         default: self = .unavailable
@@ -118,6 +134,8 @@ enum PhoneSyncParityFailure: Error, Equatable {
         case .unavailable: return .computeError(503, "Not available on this Mac", code: "unavailable")
         case .invalid: return .computeError(400, "Invalid request", code: "invalid")
         case .tooLarge: return .computeError(413, "Request is too large", code: "too_large")
+        // Still a 413: an iPhone that does not know the code reads it as `too_large`.
+        case .tooLong: return .computeError(413, "The recording is too long", code: "too_long")
         }
     }
 }

@@ -1802,6 +1802,79 @@ final class YapVisualCaptureTests: XCTestCase {
         XCTAssertNotNil(kept.artworkId)
     }
 
+    func testAPhotoTheMacFiledWithAMeetingAndAmbientIsHiddenByPrivacyLock() throws {
+        let sent = UUID().uuidString
+        let body = """
+        {"id":"\(sent)","saved":true,"attachedTo":"meeting","sessionId":"m-1","artworkId":"\(dayArtwork)",
+         "artworkEtag":"e-1","dayCoverUpdated":true,"alsoAttachedToAmbient":true,"ambientSessionId":"amb-1"}
+        """
+        let answer = try JSONDecoder().decode(YapMediaUploadResponse.self, from: Data(body.utf8))
+        XCTAssertEqual(answer.alsoAttachedToAmbient, true)
+        XCTAssertEqual(answer.ambientSessionId, "amb-1")
+        let receipt = try XCTUnwrap(answer.receipt)
+        XCTAssertEqual(receipt, YapMediaReceipt(
+            attachedTo: "meeting", sessionId: "m-1", artworkId: dayArtwork, artworkEtag: "e-1", dayCoverUpdated: true,
+            alsoAttachedToAmbient: true, ambientSessionId: "amb-1"
+        ))
+
+        // Nothing written in it, and taken to be a cover: only the Mac knows that Ambient heard it.
+        let (store, cleanup) = makeStore()
+        defer { cleanup() }
+        let photo = moment(.dayCover, minutesAgo: 10, cover: true, palette: teal)
+        XCTAssertFalse(photo.isHiddenByPrivacyLock)
+        store.addVisualMoment(photo, jpegData: bytes(8))
+        store.markVisualMomentSynced(photo, receipt: receipt, at: now)
+        let saved = try XCTUnwrap(store.loadVisualMoments().first)
+        XCTAssertEqual(saved.macReceipt, receipt, "kept on disk with everything it says")
+        XCTAssertTrue(saved.isFromAmbient)
+        XCTAssertTrue(saved.isHiddenByPrivacyLock)
+        XCTAssertEqual(store.privateCoverArtworkIDs(), [dayArtwork])
+
+        let today = YapVibesDates.dayKey(for: now, calendar: utc)
+        func snapshot(_ moments: [YapVisualMoment], locked: Bool) throws -> YapVibesDay {
+            let mac = YapVibesSnapshot(
+                generatedAt: YapVibesDates.iso(now), macName: "Studio", timeZone: "UTC",
+                days: [YapVibesDay(date: today, title: "Today", artworkId: dayArtwork, artworkEtag: "e-1")]
+            )
+            return try XCTUnwrap(YapLocalVibesBuilder.snapshot(
+                mac: mac, turns: [], dictations: [], visualMoments: moments,
+                privateCoverArtworkIDs: store.privateCoverArtworkIDs(),
+                privacyLockEnabled: locked, now: now, calendar: utc
+            ).days.first { $0.date == today })
+        }
+        let hidden = try snapshot([saved], locked: true)
+        XCTAssertNil(hidden.localCoverFilename)
+        XCTAssertNil(hidden.artworkId)
+        XCTAssertNil(hidden.palette, "its colours are Ambient's")
+        XCTAssertEqual(try snapshot([saved], locked: false).localCoverFilename, photo.imageFilename)
+
+        // Deleted here, the Mac's copy stays hidden.
+        store.deleteVisualMoment(id: photo.id)
+        XCTAssertNil(try snapshot([], locked: true).artworkId)
+    }
+
+    func testAReceiptSaysItIsAmbientsByTheFlagOrTheSessionAndAnOldOneStillReads() throws {
+        XCTAssertTrue(YapMediaReceipt(attachedTo: "ambient").belongsToAmbient)
+        XCTAssertTrue(YapMediaReceipt(attachedTo: "meeting", alsoAttachedToAmbient: true).belongsToAmbient, "not named yet")
+        XCTAssertTrue(YapMediaReceipt(attachedTo: "meeting", ambientSessionId: "amb-1").belongsToAmbient)
+        XCTAssertFalse(YapMediaReceipt(attachedTo: "meeting", sessionId: "m-1").belongsToAmbient)
+        XCTAssertFalse(YapMediaReceipt(attachedTo: "meeting", alsoAttachedToAmbient: false).belongsToAmbient)
+
+        // As an earlier build kept it, and as it is written still for a photo that is not both's.
+        let old = Data(#"{"attachedTo":"meeting","sessionId":"m-1","dayCoverUpdated":false}"#.utf8)
+        let receipt = try JSONDecoder().decode(YapMediaReceipt.self, from: old)
+        XCTAssertEqual(receipt, YapMediaReceipt(attachedTo: "meeting", sessionId: "m-1"))
+        let keys = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(receipt)) as? [String: Any]).keys
+        XCTAssertEqual(Set(keys), ["attachedTo", "sessionId", "dayCoverUpdated"])
+        // One that cannot be read costs nothing else, and a session still says whose it is.
+        let odd = try JSONDecoder().decode(
+            YapMediaReceipt.self,
+            from: Data(#"{"attachedTo":"meeting","alsoAttachedToAmbient":"yes","ambientSessionId":"amb-1"}"#.utf8)
+        )
+        XCTAssertNil(odd.alsoAttachedToAmbient)
+        XCTAssertTrue(odd.belongsToAmbient)
+    }
+
     func testAPrivateCoverNotYetAnsweredForIsHiddenOnTheMacsDayAsWell() throws {
         let today = YapVibesDates.dayKey(for: now, calendar: utc)
         // Sent, but the answer never arrived: there is no receipt naming the Mac's artwork.

@@ -40,7 +40,9 @@ public enum YapMacParityEndpoint: String, CaseIterable, Sendable {
     /// How long the Mac gets, finding it included.
     public var timeout: TimeInterval {
         switch self {
-        case .isolateVoice, .moodRibbon: return 180
+        // The Mac takes a meeting of up to an hour.
+        case .isolateVoice: return 600
+        case .moodRibbon: return 180
         case .meetingIntel, .coverArt: return 120
         case .agentPanels: return 60
         case .search, .voiceprints: return 10
@@ -81,6 +83,8 @@ public enum YapMacParityExtraFailure: Error, Equatable, Sendable {
     case unreachable
     case timeout
     case tooLarge
+    /// The recording runs longer than the Mac takes, however few bytes it is.
+    case tooLong
     /// What was to be sent, or what the Mac was sent, is not valid.
     case invalid
     case badResponse
@@ -109,6 +113,7 @@ public enum YapMacParityExtraFailure: Error, Equatable, Sendable {
         case (403, _): self = .notAllowed
         case (404, _), (405, _), (501, _): self = .unsupported
         case (408, _), (504, _): self = .timeout
+        case (413, "too_long"): self = .tooLong
         case (413, _): self = .tooLarge
         case (429, _), (503, _): self = .busy
         default: self = .server(status)
@@ -135,6 +140,23 @@ public enum YapMacParityExtraFailure: Error, Equatable, Sendable {
         // Only a dictation stream ends for this.
         case .badResponse, .tooLong: self = .badResponse
         case .server(let status): self = .server(status)
+        }
+    }
+
+    /// What a meeting's page says when `mac` did not paint its cover or clean up its voices.
+    public func studioMessage(mac: String) -> String {
+        switch self {
+        case .tooLarge: return "This recording is over 25 MB"
+        case .tooLong: return "This recording is too long for \(mac)"
+        case .busy: return "\(mac) is busy"
+        case .unavailable: return "\(mac) doesn't have the model for this"
+        case .timeout: return "\(mac) took too long"
+        case .unsupported, .updateRequired(.mac): return "Update Yap on \(mac)"
+        case .updateRequired(.iPhone): return "Update Yap on this iPhone"
+        case .macLocked, .disabled, .notAllowed, .paused: return "\(mac) doesn't allow this right now"
+        case .privacyLocked: return "Privacy Lock is on"
+        case .invalid: return "Couldn't read this meeting"
+        case .unauthorized, .unreachable, .badResponse, .server: return "Couldn't reach \(mac)"
         }
     }
 }
