@@ -99,6 +99,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             self.catchUpPrivacyClosed()
             self.fileTranscriber.cancel()
             self.hud.privacyClosed()
+            MainActor.assumeIsolated { self.ghost?.refresh() }
         }
         if Thread.isMainThread { end() } else { DispatchQueue.main.async(execute: end) }
     }
@@ -155,6 +156,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private let collab = CollabService()
     /// iPhone Sync (`_yap-sync._tcp`); nothing listens until `phoneSyncEnabled` is on.
     private var phoneSync: PhoneSyncService?
+    /// The one list of paired iPhones: read from the disk once, and told of every pairing.
+    private let pairedPhones = PhoneSyncDeviceStore()
     /// Moments pinned since Always-On Ambient was last switched on, for iPhone Remote's count.
     private var ambientMarkCount = 0
     /// Local event hooks (`~/.config/yap/hooks.json`). Only this daemon emits hook events.
@@ -2528,7 +2531,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             updates: PhoneSyncUpdateHost(
                 report: { [updater] in updater.report(peer: $0) }, checkAndInstall: { [updater] in updater.checkAndInstall(remotely: true) })
         )
-        let service = PhoneSyncService(host: host, model: store.phoneSync)
+        let service = PhoneSyncService(host: host, model: store.phoneSync, devices: pairedPhones)
         // Settings → Models names an iPhone from the paired iPhones there are right now,
         // so a rename or an unpairing shows at once and no name is kept with its samples.
         pairedPhoneNamesCancellable = store.phoneSync.$snapshot
@@ -5749,8 +5752,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     @MainActor
     private func setupGhostMode() {
         let ghost = GhostService(
-            ambient: ambientController, meeting: meetingController, transport: GhostService.makeTransport(),
-            tokenHashes: { PhoneSyncDeviceStore().devices.map(\.tokenHash) })
+            ambient: ambientController, meeting: meetingController,
+            transport: GhostService.makeTransport(isLocked: { [ambientController] in ambientController.isPrivacyMutedOrAboutToBe }),
+            tokenHashes: { [pairedPhones] in pairedPhones.devices.map(\.tokenHash) })
         self.ghost = ghost
         store?.ghost = ghost
     }
@@ -5779,17 +5783,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 menu.addItem(paused)
                 menu.addItem(.separator())
             }
-            guard ghost.isAvailable else { return }
+            guard ghost.isOffered, ghost.canSwitch else { return }
             let root = menuItem(GhostCopy.title, symbol: ghost.isOn ? "eye.slash.fill" : "eye.slash")
-            root.state = ghost.isOn ? .on : .off
-            if #available(macOS 14.4, *), ghost.isOn { root.subtitle = GhostSettingsRow.status(ghost.state) }
+            root.state = !ghost.isOn ? .off : ghost.reach == .ready ? .on : .mixed
+            if #available(macOS 14.4, *) { root.subtitle = ghost.status }
             let sub = NSMenu()
             for duration in GhostDuration.allCases {
                 let item = menuItem(duration.label, symbol: nil, action: #selector(setGhostModeFromMenu(_:)))
                 item.representedObject = duration.rawValue
                 sub.addItem(item)
             }
-            if ghost.isOn {
+            if ghost.isOn || ghost.isTurningOn {
                 sub.addItem(.separator())
                 sub.addItem(menuItem("Turn Off", symbol: nil, action: #selector(setGhostModeFromMenu(_:))))
             }

@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 /// Ghost Mode in the Mac app: the switch, and what stops Ambient and meetings while somebody
@@ -12,18 +13,31 @@ final class GhostService: ObservableObject {
     /// Nothing is being recorded here because of somebody nearby. Only for the screen.
     @Published private(set) var isPausedNearby = false
     @Published private(set) var isMeetingPaused = false
-    /// Somebody could hear it. Without a transport Ghost Mode is not offered anywhere.
-    @Published private(set) var isAvailable = false
+    /// Whether somebody could hear it. Without a radio Ghost Mode is not offered anywhere.
+    @Published private(set) var reach = GhostReach.unsupported
+    /// It was turned on, and macOS or Bluetooth has yet to answer.
+    @Published private(set) var isTurningOn = false
 
+    private let transport: GhostTransport?
     private let session: GhostSession
     private let receiver: GhostReceiver
     private let capture: Capture
     private var timer: Timer?
+    private var isCapturing = false
+    private var isPrivacyMuted: Bool
+    private var frontObserver: NSObjectProtocol?
 
-    /// Bluetooth, once it is built. Until then there is no transport, so the switch is nowhere to
-    /// be seen and nothing is ever stopped: a switch that nobody around is told of would be a
-    /// promise that is not kept.
-    static func makeTransport() -> GhostTransport? { nil }
+    /// Bluetooth. Not in a test, and not where using it would have macOS end Yap: it looks for the
+    /// reason Yap gives in the app that started it, and a terminal may not have one.
+    ///
+    /// - Parameter isLocked: Ambient's Privacy Mute, which is this Mac's Privacy Lock.
+    static func makeTransport(isLocked: @escaping @MainActor () -> Bool) -> GhostTransport? {
+        guard !TestDataGuard.isRunningUnderXCTest,
+              Bundle.main.object(forInfoDictionaryKey: GhostBluetooth.usageKey) != nil else { return nil }
+        let hardware = GhostBluetooth()
+        guard getppid() == 1 || hardware.permission != .unasked else { return nil }
+        return GhostRadio(hardware: hardware, isLocked: isLocked)
+    }
 
     init(
         ambient: AmbientRecordingController, meeting: MeetingController, transport: GhostTransport?,
@@ -31,6 +45,8 @@ final class GhostService: ObservableObject {
     ) {
         let capture = Capture(ambient: ambient, meeting: meeting)
         self.capture = capture
+        isPrivacyMuted = ambient.snapshot.isPrivacyMuted
+        self.transport = transport
         let keyring = { @MainActor in GhostKeyring(tokenHashes: tokenHashes()) }
         session = GhostSession(
             stored: (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode(GhostState.self, from: $0) },
@@ -41,37 +57,68 @@ final class GhostService: ObservableObject {
                 try? data.write(to: file, options: .atomic)
             })
         receiver = GhostReceiver(transport: transport, keyring: keyring, capture: capture)
-        isAvailable = session.isAvailable
+        reach = session.reach
         state = session.state
-        ambient.setGhostWatched(transport != nil)
+        ambient.setGhostWatched(session.reach.mayNotice)
         session.onChange = { [weak self] in
             guard let self else { return }
             self.state = self.session.state
-            if self.isAvailable != self.session.isAvailable { self.isAvailable = self.session.isAvailable }
+            if self.isTurningOn != self.session.isTurningOn { self.isTurningOn = self.session.isTurningOn }
+            if self.reach != self.session.reach {
+                self.reach = self.session.reach
+                self.capture.ambient.setGhostWatched(self.reach.mayNotice)
+            }
             self.schedule()
         }
         receiver.onChange = { [weak self] in self?.publishPause() }
         receiver.onHeard = { [weak self] in self?.schedule() }
+        frontObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refresh() }
+        }
         schedule()
     }
 
-    deinit { timer?.invalidate() }
+    deinit {
+        timer?.invalidate()
+        if let frontObserver { NotificationCenter.default.removeObserver(frontObserver) }
+    }
 
     // MARK: - The Switch
 
     var isOn: Bool { state.isOn(at: Date()) }
+    /// There is a switch at all.
+    var isOffered: Bool { reach != .unsupported }
+    /// It can be switched. Off always can.
+    var canSwitch: Bool { isOn || isTurningOn || reach == .ready || reach == .unknown }
 
     func set(_ isOn: Bool, for duration: GhostDuration = .oneHour) {
         if isOn { session.turnOn(for: duration) } else { session.turnOff() }
         schedule()
     }
 
+    /// Yap came to the front, or something was locked or unlocked: Privacy Mute is read anew, and with
+    /// it on, what is kept of who was near goes before this returns.
+    func refresh() { transport?.refresh() }
+
     // MARK: - The Recording
 
     /// What is being recorded on this Mac changed. Beacons are only looked for while something is.
     func recordingChanged(ambient: AmbientRecordingController.Snapshot, isMeetingRecording: Bool) {
+        // Also when it goes off by itself.
+        if ambient.isPrivacyMuted != isPrivacyMuted {
+            isPrivacyMuted = ambient.isPrivacyMuted
+            refresh()
+        }
         let isAmbientOn = ambient.isEnabled && !ambient.isPrivacyMuted && ambient.phase != .sleeping
-        receiver.setCapturing(isAmbientOn || isMeetingRecording)
+        let isCapturing = isAmbientOn || isMeetingRecording
+        if isCapturing != self.isCapturing {
+            self.isCapturing = isCapturing
+            receiver.setCapturing(isCapturing)
+            // Once, and not before there is a reason: somebody nearby may be asking not to be recorded.
+            if isCapturing, transport?.needsAsking == true { transport?.prepare(isAsking: true) }
+        }
         // A meeting that begins while somebody is near begins paused.
         if receiver.isPaused, isMeetingRecording, !capture.meeting.isGhostPaused {
             capture.meeting.dropWindow(from: Date())

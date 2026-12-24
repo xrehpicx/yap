@@ -198,7 +198,8 @@ final class YapSettingsSearchTests: XCTestCase {
         for id in ids {
             let target = try XCTUnwrap(YapSettingsCatalog.target(for: id), id)
             guard let row = target.row else { continue }
-            let page = try source("Yap/Views/\(try XCTUnwrap(files[target.screen], id)).swift")
+            var page = try source("Yap/Views/\(try XCTUnwrap(files[target.screen], id)).swift")
+            if page.contains("YapGhostSettingsSection(") { page += try source("Yap/Views/YapGhostViews.swift") }
             XCTAssertTrue(page.contains(".yapSettingsPage()"), "\(target.screen)")
             let prefix = "keyboard_pref_"
             let isToggle = row.hasPrefix(prefix) && page.contains("id: \"\(row.dropFirst(prefix.count))\"")

@@ -93,7 +93,7 @@ final class YapWidgetsIntegrationTests: XCTestCase {
         "YapLaunchpadWidget", "YapQuickCatchUpWidget", "YapDictationWidget", "YapVibesWidget",
         "YapVoiceRhythmWidget", "YapVisualNotesWidget", "YapComputeStatusWidget",
     ]
-    private static let controls = ["YapDictateControl", "YapMeetingControl", "YapAmbientControl", "YapCameraControl"]
+    private static let controls = ["YapDictateControl", "YapMeetingControl", "YapAmbientControl", "YapCameraControl", "YapGhostControl"]
 
     // MARK: - Where A Link Leads
 

@@ -228,6 +228,7 @@ enum MacSettingsCatalog {
         // General
         Entry("general-updates", .updates, "Software updates", "check for update install updates automatically release notes automatic version changelog change log what’s new whats new"),
         Entry("general-history", .history, "Keep a history", "history dictations saved privacy recordings"),
+        Entry("general-ghost", .history, "Ghost Mode", "ghost bluetooth nearby announce do not record me stop recording people around privacy"),
         Entry("general-app", .app, "App, login & files", "start login config json log data folder walkthrough onboarding"),
     ]
 

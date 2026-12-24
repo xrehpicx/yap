@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreBluetooth
 import CryptoKit
 import XCTest
 
@@ -43,15 +44,21 @@ final class GhostTests: XCTestCase {
         }
     }
 
-    /// The iPhone and the Mac have the same four files, but for the prefix and `public`.
+    /// The iPhone and the Mac have the same files, but for the prefix and `public`.
     func testBothSidesAreTheSame() throws {
         let root = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        for name in ["Frame", "Keyring", "WindowEngine", "Session"] {
-            let phone = try String(contentsOf: root.appendingPathComponent("ios/YapCore/Sources/YapCore/Ghost/YapGhost\(name).swift"), encoding: .utf8)
-            let mac = try String(contentsOf: root.appendingPathComponent("native/Sources/yap-helper/Ghost/Ghost\(name).swift"), encoding: .utf8)
+        let core = "ios/YapCore/Sources/YapCore/Ghost/YapGhost", helper = "native/Sources/yap-helper/Ghost/Ghost"
+        var files = ["Frame", "Keyring", "WindowEngine", "Session", "Radio"].map { ("\(core)\($0).swift", "\(helper)\($0).swift") }
+        files.append(("ios/Yap/Services/YapGhostBluetooth.swift", "\(helper)Bluetooth.swift"))
+        files.append(("ios/YapCore/Tests/YapCoreTests/YapGhostRadioTests.swift", "native/Tests/yap-helper-tests/GhostRadioTests.swift"))
+        for (name, other) in files {
+            let phone = try String(contentsOf: root.appendingPathComponent(name), encoding: .utf8)
+            let mac = try String(contentsOf: root.appendingPathComponent(other), encoding: .utf8)
             let same = phone.replacingOccurrences(of: "YapGhost", with: "Ghost")
                 .replacingOccurrences(of: #"\bpublic (?=[a-z@])"#, with: "", options: .regularExpression)
+                .replacingOccurrences(of: "@testable import YapCore", with: "@testable import yap_helper")
+                .replacingOccurrences(of: "import YapCore\n", with: "")
             XCTAssertTrue(same == mac, name)
         }
         func vectors(_ url: URL) throws -> Substring {
@@ -436,11 +443,190 @@ final class GhostTests: XCTestCase {
         let service = GhostService(
             ambient: makeController(), meeting: MeetingController(), transport: radio, tokenHashes: { [] },
             file: tmp.appendingPathComponent("ghost.json"))
-        XCTAssertFalse(service.isAvailable)
+        XCTAssertTrue(service.isOffered)
+        XCTAssertFalse(service.canSwitch)
         radio.isAvailable = true
-        XCTAssertTrue(service.isAvailable)
-        radio.isAvailable = false
-        XCTAssertFalse(service.isAvailable)
+        XCTAssertTrue(service.canSwitch)
+        service.set(true)
+        XCTAssertEqual(service.status?.hasPrefix(GhostCopy.announcing), true)
+        radio.reach = .denied
+        XCTAssertTrue(service.isOn)
+        XCTAssertTrue(service.canSwitch, "off always can")
+        XCTAssertEqual(service.status, GhostCopy.unheard)
+        service.set(false)
+        XCTAssertFalse(service.canSwitch)
+        radio.reach = .unsupported
+        XCTAssertFalse(service.isOffered)
+    }
+
+    /// macOS asks once there is a reason: something is being recorded, or it is turned on here.
+    @MainActor
+    func testNobodyIsAskedUntilSomethingIsRecorded() {
+        let controller = makeController(), radio = GhostFakeTransport()
+        wait("Ambient") { controller.snapshot.isEnabled }
+        radio.reach = .unknown
+        radio.needsAsking = true
+        let service = GhostService(
+            ambient: controller, meeting: MeetingController(), transport: radio, tokenHashes: { [] },
+            file: tmp.appendingPathComponent("ghost.json"))
+        XCTAssertEqual(radio.asked, [])
+        for _ in 0..<3 { service.recordingChanged(ambient: controller.snapshot, isMeetingRecording: false) }
+        XCTAssertEqual(radio.asked, [true])
+        service.set(true)
+        XCTAssertTrue(service.isTurningOn)
+        XCTAssertFalse(service.isOn)
+        XCTAssertEqual(service.status, GhostCopy.waiting)
+        radio.reach = .ready
+        XCTAssertTrue(service.isOn)
+        XCTAssertFalse(service.isTurningOn)
+    }
+
+    /// Privacy Mute is read anew at the click, before the microphone has closed, and again however it
+    /// went on or off.
+    @MainActor
+    func testPrivacyMuteIsHeardOfAtOnce() throws {
+        let controller = makeController(), radio = GhostFakeTransport()
+        wait("Ambient") { controller.snapshot.isEnabled }
+        let service = GhostService(
+            ambient: controller, meeting: MeetingController(), transport: radio, tokenHashes: { [] },
+            file: tmp.appendingPathComponent("ghost.json"))
+        // As in the app: `onPrivacyClosing` runs `systemPrivacyClosed`.
+        var wasLocked: [Bool] = []
+        controller.onPrivacyClosing = {
+            MainActor.assumeIsolated {
+                service.refresh()
+                wasLocked.append(controller.isPrivacyMutedOrAboutToBe)
+            }
+        }
+        controller.setPrivacyMuted(true)
+        XCTAssertEqual(radio.refreshes, 1, "before the click is over")
+        XCTAssertEqual(wasLocked, [true])
+        wait("muted") { controller.snapshot.isPrivacyMuted }
+        for _ in 0..<3 { service.recordingChanged(ambient: controller.snapshot, isMeetingRecording: false) }
+        XCTAssertEqual(radio.refreshes, 2)
+        controller.setPrivacyMuted(false)
+        wait("unmuted") { !controller.snapshot.isPrivacyMuted }
+        for _ in 0..<3 { service.recordingChanged(ambient: controller.snapshot, isMeetingRecording: false) }
+        XCTAssertEqual(radio.refreshes, 3)
+
+        let app = try source("App.swift")
+        let start = try XCTUnwrap(app.range(of: "    private func systemPrivacyClosed() {")).lowerBound
+        let end = try XCTUnwrap(app.range(of: "\n    }\n", range: start..<app.endIndex)).lowerBound
+        XCTAssertTrue(app[start..<end].contains("self.ghost?.refresh()"))
+    }
+
+    /// With the radio itself: half a frame that was still to be had is gone at the click.
+    @MainActor
+    func testPrivacyMuteLeavesNothingToRead() {
+        final class Hardware: GhostRadioHardware {
+            let permission = GhostRadioPermission.granted
+            var onEvent: ((GhostRadioEvent) -> Void)?
+            var onRequest: ((UUID, Int) -> Data?)?
+            func powerUp() {}
+            func publish() { onEvent?(.published(true)) }
+            func unpublish() {}
+            func scan() {}
+            func stopScanning() {}
+            func read(_ beacon: UUID) {}
+            func cancel(_ beacon: UUID) {}
+            func keep(only beacons: Set<UUID>) {}
+        }
+        let controller = makeController(), hardware = Hardware(), reader = UUID()
+        wait("Ambient") { controller.snapshot.isEnabled }
+        let service = GhostService(
+            ambient: controller, meeting: MeetingController(),
+            transport: GhostRadio(hardware: hardware, isLocked: { controller.isPrivacyMutedOrAboutToBe }),
+            tokenHashes: { [] }, file: tmp.appendingPathComponent("ghost.json"))
+        controller.onPrivacyClosing = { MainActor.assumeIsolated { service.refresh() } }
+        hardware.onEvent?(.power(.on))
+        service.set(true)
+        XCTAssertNotNil(hardware.onRequest?(reader, 0))
+        XCTAssertNotNil(hardware.onRequest?(reader, 22))
+        controller.setPrivacyMuted(true)
+        XCTAssertNil(hardware.onRequest?(reader, 22))
+        XCTAssertTrue(service.isOn, "it goes on: less is recorded that way")
+    }
+
+    /// Every reading asks whose the paired iPhones are. That is not read from the disk each time.
+    func testThePairedIPhonesAreReadFromTheDiskOnce() throws {
+        let app = try source("App.swift")
+        XCTAssertEqual(app.components(separatedBy: "PhoneSyncDeviceStore()").count, 2, "one list for all of Yap")
+        XCTAssertTrue(app.contains("private let pairedPhones = PhoneSyncDeviceStore()"))
+        XCTAssertTrue(app.contains("PhoneSyncService(host: host, model: store.phoneSync, devices: pairedPhones)"))
+        XCTAssertTrue(app.contains("tokenHashes: { [pairedPhones] in pairedPhones.devices.map(\\.tokenHash) }"))
+        // One that is paired or let go of later is known at once.
+        let store = PhoneSyncDeviceStore(url: tmp.appendingPathComponent("devices.json"))
+        XCTAssertEqual(store.devices.count, 0)
+        _ = try store.pair(deviceId: "one", deviceName: "iPhone")
+        XCTAssertEqual(store.devices.map(\.deviceId), ["one"])
+        store.unpair(deviceId: "one")
+        XCTAssertEqual(store.devices.count, 0)
+    }
+
+    private func source(_ name: String) throws -> String {
+        try String(contentsOf: URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/yap-helper/\(name)"), encoding: .utf8)
+    }
+
+    // MARK: Bluetooth
+
+    /// Only the whole of what Yap puts on the air is taken over when iOS starts it again.
+    @MainActor
+    func testOnlyAWholeBeaconIsTakenOver() {
+        func service(_ id: CBUUID = GhostBluetooth.service, _ frames: [CBUUID] = [GhostBluetooth.frame], value: Data? = nil) -> CBMutableService {
+            let service = CBMutableService(type: id, primary: true)
+            service.characteristics = frames.map {
+                CBMutableCharacteristic(type: $0, properties: .read, value: value, permissions: .readable)
+            }
+            return service
+        }
+        func isWhole(_ services: [CBMutableService]?, _ advertised: [String: Any]?) -> Bool {
+            var state: [String: Any] = [:]
+            state[CBPeripheralManagerRestoredStateServicesKey] = services
+            state[CBPeripheralManagerRestoredStateAdvertisementDataKey] = advertised
+            return GhostBluetooth.isWhole(restored: state)
+        }
+        let other = CBUUID(string: "180F"), ours = GhostBluetooth.advertisement
+        XCTAssertTrue(isWhole([service()], ours))
+        XCTAssertFalse(isWhole(nil, ours))
+        XCTAssertFalse(isWhole([], ours))
+        XCTAssertFalse(isWhole([service()], nil), "nobody could find it")
+        XCTAssertFalse(isWhole([service()], [CBAdvertisementDataServiceUUIDsKey: [other]]))
+        XCTAssertFalse(isWhole([service(other)], ours))
+        XCTAssertFalse(isWhole([service(), service(other)], ours))
+        XCTAssertFalse(isWhole([service(GhostBluetooth.service, [])], ours))
+        XCTAssertFalse(isWhole([service(GhostBluetooth.service, [other])], ours))
+        XCTAssertFalse(isWhole([service(value: Data([1]))], ours), "the same for everybody")
+    }
+
+    func testWhatBluetoothSaysIsUnderstood() {
+        let powers: [(CBManagerState, GhostRadioPower)] = [
+            (.poweredOn, .on), (.poweredOff, .off), (.unauthorized, .unauthorized), (.unsupported, .unsupported),
+            (.resetting, .resetting), (.unknown, .unknown),
+        ]
+        let permissions: [(CBManagerAuthorization, GhostRadioPermission)] = [
+            (.notDetermined, .unasked), (.allowedAlways, .granted), (.denied, .refused), (.restricted, .refused),
+        ]
+        MainActor.assumeIsolated {
+            for (state, power) in powers { XCTAssertEqual(GhostBluetooth.power(state), power) }
+            for (said, permission) in permissions { XCTAssertEqual(GhostBluetooth.permission(said), permission) }
+            XCTAssertEqual(Array(GhostBluetooth.advertisement.keys), [CBAdvertisementDataServiceUUIDsKey])
+            XCTAssertEqual(GhostBluetooth.advertisement[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID], [GhostBluetooth.service])
+            // Without managers, which a test may not have, it does nothing and does not fall over.
+            let radio = GhostBluetooth()
+            var lost: [GhostRadioEvent] = []
+            radio.onEvent = { lost.append($0) }
+            let beacon = UUID()
+            radio.publish()
+            radio.scan()
+            radio.read(beacon)
+            radio.cancel(beacon)
+            radio.keep(only: [])
+            radio.stopScanning()
+            radio.unpublish()
+            XCTAssertEqual(lost, [.lost(beacon)])
+        }
     }
 
     @MainActor
@@ -463,7 +649,7 @@ final class GhostTests: XCTestCase {
             service.recordingChanged(ambient: controller.snapshot, isMeetingRecording: false)
             XCTAssertTrue(radio.isListening)
 
-            XCTAssertTrue(service.isAvailable)
+            XCTAssertEqual(service.reach, .ready)
             service.set(true, for: .twoHours)
             XCTAssertTrue(service.isOn)
             let saved = try XCTUnwrap(JSONSerialization.jsonObject(
@@ -475,14 +661,15 @@ final class GhostTests: XCTestCase {
 
     @MainActor
     func testWithoutARadioThereIsNoSwitchAndNothingStops() {
-        XCTAssertNil(GhostService.makeTransport())
+        XCTAssertNil(GhostService.makeTransport(isLocked: { true }), "a test never uses the radio")
         let controller = makeController()
         let service = GhostService(
             ambient: controller, meeting: MeetingController(), transport: nil, tokenHashes: { [] },
             file: tmp.appendingPathComponent("ghost.json"))
         service.recordingChanged(ambient: controller.snapshot, isMeetingRecording: true)
         service.set(true)
-        XCTAssertFalse(service.isAvailable)
+        XCTAssertFalse(service.isOffered)
+        XCTAssertFalse(service.isTurningOn)
         XCTAssertFalse(service.isOn)
         XCTAssertFalse(service.isPausedNearby)
         XCTAssertFalse(FileManager.default.fileExists(atPath: tmp.appendingPathComponent("ghost.json").path))

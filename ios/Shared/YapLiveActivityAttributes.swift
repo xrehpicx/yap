@@ -109,8 +109,11 @@ final class YapLiveActivityActionCenter {
     var ambientRunner: ((YapSessionToggleAction) async -> YapDictationIntentOutcome)?
     /// Turns Ambient Listening on from the Ambient tab, once Yap has come forward.
     var foregroundAmbient: (() -> Void)?
-    /// Turns Ghost Mode on or off, for its control. Returns whether it is on.
-    var ghostSetter: ((Bool) -> Bool)?
+    /// Turns Ghost Mode on or off, for its control. Returns whether Yap has to come to the front for
+    /// it: the user has to be asked something first.
+    var ghostSetter: ((Bool) async -> Bool)?
+    /// Turns Ghost Mode on, once Yap has come forward.
+    var foregroundGhost: (() -> Void)?
     /// Runs a button of a paired computer's Live Activity: sends it to that computer, or,
     /// for Live and Dismiss, changes what this iPhone shows. Returns once the activity
     /// shows the result. Handed the button, the paired computer's id and the session's.
@@ -176,9 +179,9 @@ final class YapLiveActivityActionCenter {
     }
 
     /// With nobody there to ask, it stays as it was, and the control says so.
-    func setGhost(_ isOn: Bool) async {
-        guard await waitForApp() else { return }
-        _ = ghostSetter?(isOn)
+    func setGhost<Intent: AppIntent>(_ isOn: Bool, for intent: Intent) async {
+        guard await waitForApp(), let ghostSetter else { return }
+        if await ghostSetter(isOn) { await continueInForeground(intent, kind: YapControlKind.ghost) }
     }
 
     /// What an intent does once the app has answered, or has not been there to answer.
@@ -233,6 +236,7 @@ final class YapLiveActivityActionCenter {
                 switch kind {
                 case YapControlKind.meeting: foregroundMeeting?()
                 case YapControlKind.ambient: foregroundAmbient?()
+                case YapControlKind.ghost: foregroundGhost?()
                 default: foregroundDictation?()
                 }
             }
@@ -646,8 +650,8 @@ struct YapSetAmbientIntent: SetValueIntent, LiveActivityIntent, AudioRecordingIn
 }
 
 /// What the Ghost Mode control runs: asks the Yap devices nearby not to record, for an hour, or no
-/// longer. A `LiveActivityIntent` so that iOS runs it in the app, which has what it takes; it
-/// neither opens the app nor starts a recording.
+/// longer. A `LiveActivityIntent` so that iOS runs it in the app, which has what it takes. It never
+/// starts a recording, and opens the app only when the user has yet to be asked about Bluetooth.
 @available(iOS 18.0, *)
 struct YapSetGhostIntent: SetValueIntent, LiveActivityIntent {
     static let title: LocalizedStringResource = "Set Ghost Mode"
@@ -662,7 +666,7 @@ struct YapSetGhostIntent: SetValueIntent, LiveActivityIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult {
-        await YapLiveActivityActionCenter.shared.setGhost(value)
+        await YapLiveActivityActionCenter.shared.setGhost(value, for: self)
         return .result()
     }
 }

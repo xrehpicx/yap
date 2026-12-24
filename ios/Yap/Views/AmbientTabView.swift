@@ -521,12 +521,12 @@ struct AmbientTabView: View {
     /// could not be taken, and that the audio goes to a paired Mac, when it does.
     @ViewBuilder
     private var captureNotes: some View {
-        if model.ambientStatusMessage != nil || streamingLine != nil || model.isGhostPaused || model.ghost.isAvailable {
+        YapGhostPill(ghost: model.ghost)
+        if model.ambientStatusMessage != nil || streamingLine != nil || model.isGhostPaused {
             VStack(alignment: .leading, spacing: 8) {
                 if model.isGhostPaused {
                     YapGhostPausedBanner(isMeeting: model.activeMeeting != nil)
                 }
-                YapGhostPill(ghost: model.ghost)
                 if let message = model.ambientStatusMessage {
                     Label(message, systemImage: "exclamationmark.triangle")
                         .font(.yap(13, relativeTo: .footnote))
@@ -916,6 +916,11 @@ struct AmbientTabView: View {
         model.isAmbientListening || model.activeMeeting != nil
     }
 
+    /// Whoever or whatever paused it: somebody's Ghost Mode, the Pause button, a call.
+    private var isCapturePaused: Bool {
+        isCapturing && (model.isAmbientPaused || (model.activeMeeting != nil && model.isMeetingPaused))
+    }
+
     @ViewBuilder
     private func emptyState(_ day: YapAmbientDay) -> some View {
         VStack(spacing: 8) {
@@ -936,9 +941,9 @@ struct AmbientTabView: View {
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
             } else if dayKey == todayKey {
-                Text(isCapturing ? "Listening" : "Nothing Saved Yet Today")
+                Text(isCapturePaused ? "Paused" : isCapturing ? "Listening" : "Nothing Saved Yet Today")
                     .font(.yap(17, .semibold, relativeTo: .headline))
-                Text(isCapturing
+                Text(isCapturePaused ? "Nothing is recorded while paused." : isCapturing
                     ? "What's said shows up here, a moment at a time."
                     : "Tap Listen and leave the iPhone out. Yap keeps what is said as moments you can come back to.")
                     .font(.yap(14, relativeTo: .subheadline))

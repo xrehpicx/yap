@@ -1,15 +1,23 @@
 import SwiftUI
 
-/// "Ghost Mode" in Privacy & Data. Only there when somebody could hear it.
+/// "Ghost Mode" in Privacy & Data. Only there when this Mac has a radio for it.
 struct GhostSettingsRow: View {
     @ObservedObject var ghost: GhostService
     @AppStorage("ghostModeDuration") private var duration = GhostDuration.oneHour
 
     var body: some View {
-        if ghost.isAvailable {
-            Toggle(isOn: Binding(get: { ghost.isOn }, set: { ghost.set($0, for: duration) })) {
+        if ghost.isOffered {
+            Toggle(isOn: Binding(get: { ghost.isOn || ghost.isTurningOn }, set: { ghost.set($0, for: duration) })) {
                 Text(GhostCopy.title)
-                Text(ghost.isOn ? Self.status(ghost.state) : GhostCopy.explanation)
+                Text(ghost.status ?? GhostCopy.explanation)
+                if let obstacle = GhostCopy.obstacle(ghost.reach) { Text(obstacle) }
+            }
+            .disabled(!ghost.canSwitch)
+            if ghost.reach == .denied {
+                Button("Allow Bluetooth in System Settings") {
+                    let pane = "x-apple.systempreferences:com.apple.preference.security?Privacy_Bluetooth"
+                    if let url = URL(string: pane) { NSWorkspace.shared.open(url) }
+                }
             }
             Picker("Turn off after", selection: Binding(get: { duration }, set: { next in
                 duration = next
@@ -18,11 +26,17 @@ struct GhostSettingsRow: View {
             })) {
                 ForEach(GhostDuration.allCases) { Text($0.label).tag($0) }
             }
+            .disabled(!ghost.canSwitch)
         }
     }
+}
 
-    static func status(_ state: GhostState) -> String {
-        GhostCopy.status(state, at: Date()) { $0.formatted(date: .omitted, time: .shortened) }
+extension GhostService {
+    /// Nil when it is off, and nothing needs to be said.
+    var status: String? {
+        if isTurningOn { return GhostCopy.waiting }
+        guard isOn else { return nil }
+        return GhostCopy.status(state, reach: reach, at: Date()) { $0.formatted(date: .omitted, time: .shortened) }
     }
 }
 

@@ -1131,6 +1131,7 @@ final class YapBuild8IntegrationTests: XCTestCase {
             "YapLiveActivity/YapAmbientControl.swift",
             "YapLiveActivity/YapCameraControl.swift",
             "YapLiveActivity/YapDictateControl.swift",
+            "YapLiveActivity/YapGhostControl.swift",
             "YapLiveActivity/YapMeetingControl.swift"
         ]
         let widgets = try FileManager.default.contentsOfDirectory(atPath: ios.appendingPathComponent("YapLiveActivity/Widgets").path)

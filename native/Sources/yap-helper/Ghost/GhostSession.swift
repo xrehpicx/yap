@@ -53,13 +53,32 @@ enum GhostCopy {
     static let title = "Ghost Mode"
     static let announcing = "Announcing to nearby Yap devices"
     static let lockedReach = "Reach is reduced while this iPhone is locked."
-    static let explanation = "Nearby Yap devices that notice it stop recording Ambient and meetings while you are around, and drop their last 20 seconds. Other recorders and older versions of Yap don’t. Your own paired devices carry on."
+    static let explanation = "Nearby Yap devices that notice it stop recording Ambient and meetings while you are around, and drop their last 20 seconds. They learn that somebody nearby asked, not who. Other recorders and older versions of Yap don’t. Your own paired devices carry on."
     static let ambientPaused = "Ambient paused — Ghost Mode active nearby"
     static let meetingPaused = "Meeting paused — Ghost Mode active nearby"
 
-    static func status(_ state: GhostState, at now: Date, time: (Date) -> String) -> String {
+    static let waiting = "Waiting for Bluetooth"
+    static let unheard = "On, but nobody nearby is told"
+
+    /// Only says that it is announcing while it is.
+    static func status(
+        _ state: GhostState, reach: GhostReach = .ready, at now: Date, time: (Date) -> String
+    ) -> String {
         guard state.isOn(at: now) else { return "Off" }
-        return state.expiresAt.map { "\(announcing) until \(time($0))" } ?? announcing
+        switch reach {
+        case .ready: return state.expiresAt.map { "\(announcing) until \(time($0))" } ?? announcing
+        case .unknown: return waiting
+        case .off, .denied, .unsupported: return unheard
+        }
+    }
+
+    /// What is in the way, for the line under the switch. Nil when nothing is.
+    static func obstacle(_ reach: GhostReach) -> String? {
+        switch reach {
+        case .off: return "Bluetooth is off. Turn it on so that nearby Yap devices and this one notice each other."
+        case .denied: return "Yap can’t use Bluetooth. Allow it so that nearby Yap devices and this one notice each other."
+        case .unknown, .ready, .unsupported: return nil
+        }
     }
 }
 
@@ -71,28 +90,66 @@ enum GhostSignal: Equatable, Sendable {
     case read(UUID, Data?)
 }
 
+/// Whether anybody can be reached.
+enum GhostReach: Equatable, Sendable, CaseIterable {
+    /// Not known yet: the user has not been asked, or Bluetooth has not said.
+    case unknown
+    case ready
+    /// Bluetooth is turned off.
+    case off
+    /// Yap may not use it.
+    case denied
+    /// There is no radio at all, and Ghost Mode is not offered.
+    case unsupported
+
+    /// Somebody could still be noticed while something is being recorded: Bluetooth may be turned on
+    /// at any moment.
+    var mayNotice: Bool { self != .denied && self != .unsupported }
+}
+
 @MainActor
 protocol GhostTransport: AnyObject {
-    /// Whether anybody can be reached at all: there is a radio, it is on, and Yap may use it.
-    /// Ghost Mode is only offered, and only says that it is announcing, while this holds.
-    var isAvailable: Bool { get }
-    /// `isAvailable` may be another now.
+    /// Ghost Mode can only be turned on, and only says that it is announcing, while this is `.ready`.
+    var reach: GhostReach { get }
+    /// `reach` may be another now.
     var onAvailabilityChange: (() -> Void)? { get set }
     var onSignal: ((GhostSignal) -> Void)? { get set }
-    /// `serve` makes one frame, and is called again for every one that is read or written: none
-    /// is ever used twice. Nil stops announcing.
+    /// `serve` makes one frame, and is called again for every one that is read or written: no
+    /// two readers get the same. Nil stops announcing.
     func announce(_ serve: (@MainActor () -> Data)?)
     func listen(_ isListening: Bool)
+    /// The user has yet to be asked whether Yap may use Bluetooth. The system can only do that while
+    /// Yap is in front.
+    var needsAsking: Bool { get }
+    /// Find out what `reach` is. Unless `isAsking`, the user is not asked for anything.
+    func prepare(isAsking: Bool)
+    /// This beacon is the user's own: it need not be read again for a while.
+    func rest(_ source: UUID)
+    /// The app came to the front, or Privacy Lock was switched: look again at what may be done.
+    func refresh()
+}
+
+extension GhostTransport {
+    var isAvailable: Bool { reach == .ready }
 }
 
 /// A transport that reaches as far as the test it is in, or the other fake ones it is told of.
 @MainActor
 final class GhostFakeTransport: GhostTransport {
-    var isAvailable = true { didSet { onAvailabilityChange?() } }
+    var reach = GhostReach.ready { didSet { onAvailabilityChange?() } }
+    var isAvailable: Bool {
+        get { reach == .ready }
+        set { reach = newValue ? .ready : .off }
+    }
     var onAvailabilityChange: (() -> Void)?
     var onSignal: ((GhostSignal) -> Void)?
     private(set) var isListening = false
     private(set) var serve: (@MainActor () -> Data)?
+    var needsAsking = false
+    /// Whether the user was to be asked, each time somebody wanted to know.
+    private(set) var asked: [Bool] = []
+    private(set) var rested: [UUID] = []
+    private(set) var refreshes = 0
     /// What this device is called by the ones it comes near.
     let address = UUID()
 
@@ -102,6 +159,9 @@ final class GhostFakeTransport: GhostTransport {
 
     func announce(_ serve: (@MainActor () -> Data)?) { self.serve = serve }
     func listen(_ isListening: Bool) { self.isListening = isListening }
+    func prepare(isAsking: Bool) { asked.append(isAsking) }
+    func rest(_ source: UUID) { rested.append(source) }
+    func refresh() { refreshes += 1 }
 
     /// `other` comes near, and its frame is read if `reads`.
     func meet(_ other: GhostFakeTransport, rssi: Int = -50, reads: Bool = true) {
@@ -119,10 +179,14 @@ final class GhostSession {
     /// Frames that say "ending" are served this long after it was turned off, so that whoever is
     /// near hears of it and need not wait until it has not been seen for a while.
     static let endingServe: TimeInterval = 12
+    /// How long it may take the user, and Bluetooth, to answer. After that it is not turned on any more.
+    static let askLimit: TimeInterval = 60
 
     private(set) var state: GhostState
     var onChange: (() -> Void)?
     private var endsServingAt: Date?
+    /// It was turned on before it was known whether anybody can be reached.
+    private var wanted: (duration: GhostDuration, until: Date)?
     private let transport: GhostTransport?
     private let keyring: @MainActor () -> GhostKeyring
     private let save: @MainActor (GhostState) -> Void
@@ -140,35 +204,58 @@ final class GhostSession {
         self.save = save
         self.now = now
         state = GhostState()
-        transport?.onAvailabilityChange = { [weak self] in self?.onChange?() }
-        guard let stored, stored.active else { return }
+        transport?.onAvailabilityChange = { [weak self] in self?.reachChanged() }
+        restore(stored)
+    }
+
+    /// Goes on with what was saved, unless it is on already. Also called when that could not be read
+    /// at first.
+    func restore(_ stored: GhostState?) {
+        guard !state.active, let stored, stored.active else { return }
         if stored.isOn(at: now()) {
             state = stored
             announce()
+            onChange?()
         } else {
             save(state)
         }
     }
 
+    var reach: GhostReach { transport?.reach ?? .unsupported }
     /// It can be turned on: somebody could hear it.
-    var isAvailable: Bool { transport?.isAvailable == true }
+    var isAvailable: Bool { reach == .ready }
+    /// It was turned on, and goes on once Bluetooth has said that it can.
+    var isTurningOn: Bool { wanted != nil }
     var isOn: Bool { state.isOn(at: now()) }
     var isAnnouncing: Bool { isOn && isAvailable }
 
     /// Returns whether it is on. It is not without a transport: that would be a promise nobody
-    /// around was told of.
+    /// around was told of. While it is not known yet, that is found out first (`isTurningOn`).
     @discardableResult
     func turnOn(for duration: GhostDuration) -> Bool {
-        guard isAvailable else { return false }
+        wanted = nil
+        // On already, it only ends at another time, whether or not anybody can be reached right now.
+        guard isAvailable || isOn else {
+            guard reach == .unknown else { return false }
+            wanted = (duration, now().addingTimeInterval(Self.askLimit))
+            transport?.prepare(isAsking: true)
+            if isTurningOn { onChange?() }
+            return isOn
+        }
         let start = now()
-        change(to: GhostState(active: true, expiresAt: duration.seconds.map(start.addingTimeInterval)))
         endsServingAt = nil
+        change(to: GhostState(active: true, expiresAt: duration.seconds.map(start.addingTimeInterval)))
         announce()
         return true
     }
 
     func turnOff() {
-        guard state.active else { return }
+        let wasTurningOn = isTurningOn
+        wanted = nil
+        guard state.active else {
+            if wasTurningOn { onChange?() }
+            return
+        }
         endsServingAt = now().addingTimeInterval(Self.endingServe)
         change(to: GhostState())
     }
@@ -176,6 +263,10 @@ final class GhostSession {
     /// Called whenever `nextDeadline` has come.
     func tick() {
         let now = now()
+        if let wanted, wanted.until <= now {
+            self.wanted = nil
+            onChange?()
+        }
         if state.active, !state.isOn(at: now) { turnOff() }
         if let ends = endsServingAt, ends <= now {
             endsServingAt = nil
@@ -184,7 +275,16 @@ final class GhostSession {
     }
 
     var nextDeadline: Date? {
-        [state.active ? state.expiresAt : nil, endsServingAt].compactMap { $0 }.min()
+        [state.active ? state.expiresAt : nil, endsServingAt, wanted?.until].compactMap { $0 }.min()
+    }
+
+    private func reachChanged() {
+        if let wanted, reach != .unknown {
+            self.wanted = nil
+            // Not one that was given up on, or that Bluetooth cannot do.
+            if wanted.until > now(), turnOn(for: wanted.duration) { return }
+        }
+        onChange?()
     }
 
     private func change(to next: GhostState) {
@@ -197,6 +297,8 @@ final class GhostSession {
         transport?.announce { [weak self] in
             // Asked of the clock every time: it is over when it is, tick or no tick.
             guard let self else { return GhostKeyring(roots: []).frame(isActive: false).data }
+            // An iPhone that was asleep had no tick, and is only woken for this.
+            self.tick()
             return self.keyring().frame(isActive: self.isOn).data
         }
     }
@@ -286,7 +388,9 @@ final class GhostReceiver {
         case .sighted(let source, let rssi):
             apply(engine.sighted(source, rssi: rssi, at: now()))
         case .read(let source, let data):
-            apply(engine.read(source, reading(data), at: now()))
+            let reading = reading(data)
+            if reading == .own { transport?.rest(source) }
+            apply(engine.read(source, reading, at: now()))
         }
         onHeard?()
     }

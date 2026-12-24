@@ -8,9 +8,6 @@ import YapCore
 ///
 /// Whether it is on is read from the App Group, where Yap writes that and until when, and nothing
 /// else.
-///
-/// Not in `YapControlsWidgetBundle` until the app can reach anybody (`YapGhostService`): iOS lists
-/// every control that is, and this one would do nothing.
 @available(iOS 18.0, *)
 struct YapGhostControl: ControlWidget {
     static let kind = YapControlKind.ghost
@@ -18,7 +15,7 @@ struct YapGhostControl: ControlWidget {
     var body: some ControlWidgetConfiguration {
         StaticControlConfiguration(kind: Self.kind, provider: Provider()) { isOn in
             ControlWidgetToggle("Ghost Mode", isOn: isOn, action: YapSetGhostIntent()) { isOn in
-                Label(isOn ? "Announcing" : "Ghost Mode", systemImage: isOn ? "eye.slash.fill" : "eye.slash")
+                Label(isOn ? "On" : "Off", systemImage: isOn ? "eye.slash.fill" : "eye.slash")
             }
             .tint(.orange)
         }

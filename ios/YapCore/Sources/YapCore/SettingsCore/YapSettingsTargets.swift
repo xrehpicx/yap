@@ -311,6 +311,7 @@ public extension YapSettingsCatalog {
             "mac.compute.eagerLoad": .init(.compute, "compute_skip_eager_load", section: "Streaming Offload"),
 
             "privacy.lock": .init(.privacy, "settings_privacy_lock"),
+            "privacy.ghost": .init(.privacy, "settings_ghost_mode", section: "Ghost Mode"),
             "privacy.diagnostics": .init(.privacy, "privacy_sync_diagnostics", section: "Diagnostics"),
             "privacy.shareLog": .init(.privacy, "privacy_share_diagnostics", section: "Diagnostics"),
             "privacy.export": .init(.privacy, "privacy_export", section: "Your Data"),

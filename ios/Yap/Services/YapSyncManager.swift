@@ -101,7 +101,7 @@ final class YapSyncManager: ObservableObject {
     /// Browsing stopped only because Yap went to the background.
     private var resumesBrowsing = false
     private var pendingAutoSync: Task<Void, Never>?
-    private var leftOverSync: Task<Void, Never>?
+    private(set) var leftOverSync: Task<Void, Never>?
     /// How old a turn has to be before it is sent: zero unless somebody in Ghost Mode can take it
     /// back until then (`YapGhostQuarantine.settleTime`).
     var settleTime: TimeInterval = 0
@@ -679,6 +679,8 @@ final class YapSyncManager: ObservableObject {
     private func syncLeftOver(_ turns: [YapTranscriptTurn], askedAt: Date) {
         leftOverSync?.cancel()
         leftOverSync = nil
+        // Held while the sync that has just ended was under way.
+        guard peerUpdateRequirement == nil else { return }
         let isAutomatic = isAutoSyncEnabled()
         let owed = isAutomatic ? turns : turns.filter { $0.timestamp <= askedAt }
         guard let wait = YapGhostQuarantine.wait(for: owed, settleTime: settleTime, at: Date()) else { return }
@@ -951,6 +953,10 @@ final class YapSyncManager: ObservableObject {
         versionCheckedAt = Date()
         holdCount += 1
         peerUpdateRequirement = requirement
+        // Nor does what was left over for later. The first sync that goes through again finds what is
+        // owed by itself.
+        leftOverSync?.cancel()
+        leftOverSync = nil
         // What is still to go of the samples does not.
         cancelTelemetryUpload()
         // A sync under way shows it when it ends.

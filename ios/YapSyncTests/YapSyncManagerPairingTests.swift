@@ -1106,6 +1106,35 @@ final class YapSyncManagerPairingTests: XCTestCase {
         }
     }
 
+    /// The Mac turns out to need an update while the rest waits: it is called off there and then. The
+    /// first sync that works again finds what is owed by itself.
+    func testNothingFollowsToAMacThatIsHeld() async throws {
+        let versions = YapMacVersionCheck(gate: .strict, localPeer: phone)
+        let manager = launchStrict(versions)
+        manager.settleTime = 3
+        mac.updates = [report(.idle, "0.1.90")]
+        said("recent", secondsAgo: 0)
+        await manager.syncNow(full: true)
+        XCTAssertEqual(manager.activity, .idle)
+        let waiting = try XCTUnwrap(manager.leftOverSync)
+        let asked = mac.syncs.count
+
+        mac.updates = []
+        versions.forgetAll()
+        let outcome = await upload(versions)
+        XCTAssertEqual(outcome, .updateRequired)
+        await settle { manager.peerUpdateRequirement != nil }
+        XCTAssertNil(manager.leftOverSync)
+        XCTAssertTrue(waiting.isCancelled)
+        try await Task.sleep(for: .seconds(5))
+        XCTAssertEqual(mac.syncs.count, asked)
+
+        mac.updates = [report(.idle, "0.1.90")]
+        await manager.syncNow(full: true)
+        XCTAssertNil(manager.peerUpdateRequirement)
+        XCTAssertEqual(mac.syncs.count, asked + 1)
+    }
+
     private func assertAway(_ host: String, _ port: Int, line: UInt = #line) {
         let settings = store.loadSettings()
         XCTAssertEqual(settings.macCompanionHost, host, line: line)
