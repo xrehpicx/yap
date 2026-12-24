@@ -44,7 +44,7 @@ struct YapperHandoffHost: Sendable {
     var isBusy: @Sendable () async -> Bool = { false }
     /// What was asked for is done, and kept: whatever shows this Mac's ID reads it again. Any thread.
     var onCompleted: @Sendable () -> Void = {}
-    /// The lock as it is saved, besides what the vault asks. For what nobody is asked about.
+    /// The lock as it is saved, besides what the vault asks.
     var isLockedOnDisk: @Sendable () -> Bool = { false }
     /// An iPhone that keeps in step said who it is. Any thread.
     var onPhone: @Sendable (YapperPhone) -> Void = { _ in }
@@ -75,22 +75,32 @@ extension PhoneSyncEngine {
               asked.nonce.count == YapperHandoff.nonceBytes
         else { return Self.refusal(400, "Invalid request", "invalid") }
 
-        // Nobody is asked, so nobody would notice: the saved lock counts too, and nothing is done while this
-        // Mac is recording.
-        let isAutomatic = asked.operation == .automatic || asked.phone != nil
-        func requireOpen() throws { if isAutomatic, handoff.isLockedOnDisk() { throw YapperVault.Failure.locked } }
+        // The saved lock counts for everything, whether somebody is asked or not. Asked again after each wait,
+        // and right before anything is written or said.
+        func requireOpen() throws { if handoff.isLockedOnDisk() { throw YapperVault.Failure.locked } }
+        func heard(_ card: YapperCard?) {
+            handoff.onPhone(YapperPhone(deviceID: device.deviceId, name: device.deviceName, card: card))
+        }
 
         do {
             try requireOpen()
-            if isAutomatic, await handoff.isBusy() { return Self.refusal(503, "This Mac is busy", "busy") }
-            let mine = try handoff.vault.snapshot().card
-            if asked.operation == .status {
-                guard let phone = asked.phone else { return .json(200, YapperHandoff.Answer(card: mine)) }
+            // Somebody who only looks whose ID this is, by hand, is told that also while this Mac records.
+            if asked.operation != .status || asked.phone != nil, await handoff.isBusy() {
+                return Self.refusal(503, "This Mac is busy", "busy")
+            }
+            try requireOpen()
+            if asked.operation == .status, let phone = asked.phone {
                 let standing = try handoff.vault.standing()
-                handoff.onPhone(YapperPhone(deviceID: device.deviceId, name: device.deviceName, card: phone.card))
+                try requireOpen()
+                heard(phone.card)
                 return .json(200, YapperHandoff.Answer(
                     card: standing.card, standing: .init(
                         digest: standing.digest, wasErased: standing.wasErased, forgottenID: standing.forgottenID)))
+            }
+            let mine = try handoff.vault.snapshot().card
+            if asked.operation == .status {
+                try requireOpen()
+                return .json(200, YapperHandoff.Answer(card: mine))
             }
 
             let code = YapperHandoff.matchCode(
@@ -109,9 +119,6 @@ extension PhoneSyncEngine {
                 return isStillPaired()
             }
 
-            if [.send, .fetch].contains(asked.operation), await handoff.isBusy() {
-                return Self.refusal(503, "This Mac is busy", "busy")
-            }
             let declined = Self.refusal(403, "Declined on this Mac", "not_allowed")
             var expected: Data?
             switch asked.operation {
@@ -120,17 +127,23 @@ extension PhoneSyncEngine {
                 let bundle = try given()
                 // The same person already: there is nothing to ask.
                 if mine?.identityKey == bundle.card.identityKey {
+                    try requireOpen()
                     try handoff.vault.merge(bundle)
                 } else {
                     guard await isApproved(.adopt(bundle.card)) else { return declined }
+                    try requireOpen()
                     try handoff.vault.adopt(bundle)
                 }
+                heard(bundle.card)
             case .fetch:
                 guard let mine else { return Self.refusal(503, "No Yapper ID on this Mac", "unavailable") }
                 guard await isApproved(.give(mine)) else { return declined }
                 expected = mine.identityKey
             case .merge:
-                try handoff.vault.merge(given())
+                let bundle = try given()
+                try requireOpen()
+                try handoff.vault.merge(bundle)
+                heard(bundle.card)
             case .automatic:
                 guard isStillPaired() else { return declined }
                 if asked.envelope != nil {
@@ -138,6 +151,7 @@ extension PhoneSyncEngine {
                     try requireOpen()
                     // Throws rather than replace anybody.
                     try handoff.vault.adoptIfNobody(bundle)
+                    heard(bundle.card)
                     expected = bundle.card.identityKey
                 } else {
                     guard let mine else { return Self.refusal(503, "No Yapper ID on this Mac", "unavailable") }
@@ -146,6 +160,7 @@ extension PhoneSyncEngine {
             }
             // Giving it away changed nothing here.
             if asked.operation != .automatic || asked.envelope != nil { handoff.onCompleted() }
+            try requireOpen()
             let bundle = try handoff.vault.bundle()
             // The yes was to that ID. This Mac may have become somebody else while it was asked for.
             guard expected == nil || expected == bundle.card.identityKey else { throw YapperID.Failure.notAuthentic }

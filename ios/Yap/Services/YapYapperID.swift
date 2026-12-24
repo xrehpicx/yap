@@ -53,7 +53,13 @@ extension YapAppModel {
             // The primary is held back while one of the two needs an update.
             return macs.filter { $0.isPrimarySync && sync.peerUpdateRequirement == nil } + macs.filter { !$0.isPrimarySync }
         }
-        sync.onYapperIDDue = { [weak self] in self?.yapperSync.request(always: true) }
+        sync.onYapperIDDue = { [weak self] in
+            guard let self else { return }
+            // Shut because the saved lock could not be read for a moment, which no switch will undo: asked again.
+            if self.yapper.isLocked, !self.settings.privacyLockEnabled { self.setYapperLocked(false) }
+            self.yapperSync.request(always: true)
+        }
+        sync.onYapperMacsUnpaired = { [weak self] in self?.yapperSync.forget($0) }
         remoteMac.onYapperStamps = { [weak self] in self?.yapperSync.note(stamps: $0) }
     }
 
@@ -92,10 +98,12 @@ extension YapAppModel {
     /// The page and the lock change together. A card that waited is shown where it can be answered.
     func setYapperLocked(_ locked: Bool) {
         yapperLock.say(locked)
+        // What is saved counts as well: an unlock that could not be saved yet opens nothing.
+        let isShut = yapperLock.isLocked
         // Before the page lets go: nobody is written to or heard from while it does.
-        mesh?.setLocked(yapperLock.isLocked)
+        mesh?.setLocked(isShut)
         let wasHolding = yapper.isHolding
-        yapper.setLocked(locked)
+        yapper.setLocked(isShut)
         if wasHolding, !yapper.isLocked, !yapper.isHolding { openSettings(.yapperID) }
     }
 }

@@ -62,7 +62,8 @@ struct YapYapperIDView: View {
             case .edit: YapYapperEditView(yapper: yapper)
             case .kit: YapYapperKitView(yapper: yapper)
             case .restore: YapYapperRestoreView(yapper: yapper, isLocked: { model.yapperLock.isLocked })
-            case .mac: YapYapperHandoffView(yapper: yapper, macs: handoffMacs, isLocked: model.yapperLock)
+            case .mac:
+                YapYapperHandoffView(yapper: yapper, macs: handoffMacs, isLocked: model.yapperLock) { autoSync.settled(with: $0) }
             // It syncs the ID as soon as the Mac is paired: nothing else has to be opened.
             case .pair: PairMacSheet().environmentObject(sync)
             case .team: YapYapperTeamView(yapper: yapper, team: nil)
@@ -94,7 +95,8 @@ struct YapYapperIDView: View {
     }
 
     @ViewBuilder private var conflict: some View {
-        if case .differs(let theirs, let mac) = autoSync.status, theirs.identityKey != snapshot.card?.identityKey {
+        if case .differs(let theirs, let macID, let mac) = autoSync.status, let mine = snapshot.card,
+           theirs.identityKey != mine.identityKey, handoffMacs.contains(where: { $0.id == macID }) {
             Section {
                 YapYapperContactLine(card: theirs)
                 Button("Choose Which to Keep…") { sheet = .mac }.accessibilityIdentifier("yapper_conflict_choose")

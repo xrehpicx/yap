@@ -609,7 +609,7 @@ final class YapAppModel: ObservableObject {
         YapOfflineTranslationService.shared.setPrivacyLocked(loadedSettings.privacyLockEnabled)
         sync.setPrivacyLocked(loadedSettings.privacyLockEnabled)
         yapperLock.say(loadedSettings.privacyLockEnabled)
-        yapper.setLocked(loadedSettings.privacyLockEnabled)
+        yapper.setLocked(yapperLock.isLocked)
 
         // A fresh launch is never a warm bridge, whatever an earlier process left behind.
         store.clearBridgeStatus()
@@ -5528,6 +5528,7 @@ final class YapAppModel: ObservableObject {
         if !wasUnlocked, !settings.privacyLockEnabled, store.loadSettings().privacyLockEnabled { adoptStoredSettings() }
         // They go by what is saved, and may have been asked before this was.
         if wasUnlocked, !settings.privacyLockEnabled {
+            setYapperLocked(false)
             people.reload()
             people.reloadSyncs(quietly: true)
         }

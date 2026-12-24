@@ -14,6 +14,8 @@ public struct YapperHandoffClient: Sendable {
         case macTooOld
         case macBusy
         case unreachable
+        /// The Mac is there, and could not do it or gave no sensible answer.
+        case macFailed
         /// It is not from this Mac, or not for this iPhone.
         case notAuthentic
 
@@ -26,6 +28,7 @@ public struct YapperHandoffClient: Sendable {
             case .macTooOld: return "Update Yap on your Mac first."
             case .macBusy: return "Your Mac is busy. Try again in a moment."
             case .unreachable: return "Your Mac didn’t answer. Open Yap on it and try again."
+            case .macFailed: return "Your Mac couldn’t do this. Nothing was changed. Try again in a moment."
             case .notAuthentic: return "The answer wasn’t from your Mac. Nothing was changed."
             }
         }
@@ -59,6 +62,9 @@ public struct YapperHandoffClient: Sendable {
             tokens: YapKeychainTokenStore(), isPrivacyLocked: isPrivacyLocked)
     }
     #endif
+
+    /// Privacy Lock as it is saved, read again every time.
+    var isPrivacyLocked: Bool { client.privacyLocked }
 
     /// Whether this pairing can carry an identity at all.
     public static func canHandOff(to mac: YapPairedMac) -> Bool { mac.e2eeRequired && mac.macE2EEPubKey != nil }
@@ -97,10 +103,15 @@ public struct YapperHandoffClient: Sendable {
             case .busy: throw Failure.macBusy
             case .unavailable: throw Failure.macHasNone
             case .unauthorized, .disabled: throw Failure.needsNewPairing
-            default: throw Failure.unreachable
+            case .unreachable, .timeout: throw Failure.unreachable
+            case .server, .badResponse, .invalid, .tooLarge, .tooLong, .paused: throw Failure.macFailed
             }
         } catch let error as YapPeerSyncError {
-            throw error == .unauthenticatedRefusal ? Failure.needsNewPairing : Failure.unreachable
+            switch error {
+            case .unauthenticatedRefusal: throw Failure.needsNewPairing
+            case .badResponse, .notYap, .server: throw Failure.macFailed
+            default: throw Failure.unreachable
+            }
         }
     }
 

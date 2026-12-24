@@ -882,6 +882,110 @@ final class YapperIDTests: XCTestCase {
         XCTAssertNil(try rig.vault.snapshot().card)
     }
 
+    private final class Phones: @unchecked Sendable {
+        private let lock = NSLock()
+        private var kept: [YapperPhone] = []
+        var cards: [YapperCard?] { lock.withLock { kept.map(\.card) } }
+        func note(_ phone: YapperPhone) { lock.withLock { kept.append(phone) } }
+    }
+
+    /// What is asked by hand, and `merge`, which nobody is asked about, are held to the saved lock as well.
+    func testTheSavedLockCountsForEverything() async throws {
+        let saved = PhoneSyncLiveFlag(false), busy = PhoneSyncLiveFlag(false), phones = Phones()
+        let onAsk = PhoneSyncLiveFlag(false)
+        let rig = try Rig(folder) { vault in
+            YapperHandoffHost(
+                vault: vault, approve: { _ in if onAsk.isOn { saved.set(true) }; return true }, isBusy: { busy.isOn },
+                isLockedOnDisk: { saved.isOn }, onPhone: { phones.note($0) })
+        }
+        let theirs = try bundle("Raj")
+        try rig.vault.adopt(theirs)
+        var more = theirs
+        _ = try more.book.take(
+            YapperShare(card: YapperCard(root: YapperRoot(), name: "Ben", revision: 1)), trust: .scannedInPerson, you: nil, now: clock)
+        let digest = try rig.vault.standing().digest
+        saved.set(true)
+        for (operation, bundle) in [
+            (YapperHandoff.Operation.status, nil), (.merge, more), (.send, more), (.fetch, nil), (.automatic, more),
+        ] as [(YapperHandoff.Operation, YapperBundle?)] {
+            let answer = try await rig.ask(operation, bundle)
+            XCTAssertEqual(answer.status, 403, operation.rawValue)
+            XCTAssertNil(answer.answer?.card)
+            XCTAssertNil(answer.answer?.envelope)
+        }
+        saved.set(false)
+        busy.set(true)
+        let merging = try await rig.ask(.merge, more)
+        XCTAssertEqual(merging.status, 503)
+        busy.set(false)
+        XCTAssertEqual(try rig.vault.standing().digest, digest)
+        XCTAssertEqual(phones.cards, [])
+
+        // It goes on while somebody is asked.
+        onAsk.set(true)
+        for (operation, bundle) in [(.fetch, nil), (.send, try bundle("Other"))] as [(YapperHandoff.Operation, YapperBundle?)] {
+            let late = try await rig.ask(operation, bundle)
+            XCTAssertEqual(late.status, 403, operation.rawValue)
+            XCTAssertNil(late.answer?.envelope)
+            saved.set(false)
+        }
+        XCTAssertEqual(try rig.vault.standing().digest, digest)
+        XCTAssertEqual(phones.cards, [])
+    }
+
+    func testALockThatComesOnWhileAStatusIsAnsweredWins() async throws {
+        let saved = PhoneSyncLiveFlag(false), phones = Phones()
+        let rig = try Rig(folder) { vault in
+            YapperHandoffHost(
+                vault: vault, approve: { _ in true }, isBusy: { saved.set(true); return false }, isLockedOnDisk: { saved.isOn },
+                onPhone: { phones.note($0) })
+        }
+        try rig.vault.create(name: "Raj")
+        let answer = try await rig.ask(.status, phone: .init(card: bundle("X").card))
+        XCTAssertEqual(answer.status, 403)
+        XCTAssertNil(answer.answer?.card)
+        XCTAssertNil(answer.answer?.standing)
+        XCTAssertEqual(phones.cards, [])
+    }
+
+    /// Whichever way the two became one, what this Mac knows of the iPhone follows.
+    @MainActor
+    func testTheConflictGoesOnceItIsSettled() async throws {
+        let gate = PeoplePrivacyGate(isScreenLocked: false, observing: false)
+        var made: YapperDesk?
+        let rig = try Rig(folder) { vault in
+            let desk = YapperDesk(gate: gate) { _ in vault }
+            made = desk
+            return desk.host
+        }
+        let desk = try XCTUnwrap(made), devices = rig.engine.devices.devices
+        desk.onQuestion = { desk.answer(true) }
+        XCTAssertNotNil(desk.model.attempt { try $0.create(name: "Raj on Mac") })
+        func eventually(_ what: String, _ isSo: () -> Bool) async throws {
+            for _ in 0..<500 where !isSo() { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertTrue(isSo(), what)
+        }
+        // The Mac becomes who the iPhone is.
+        let theirs = try bundle("Raj")
+        _ = try await rig.ask(.status, phone: .init(card: theirs.card))
+        try await eventually("a conflict") { desk.other(among: devices) != nil }
+        let sent = try await rig.ask(.send, theirs)
+        XCTAssertEqual(sent.status, 200)
+        try await eventually("sent") { desk.model.snapshot.card == theirs.card && desk.other(among: devices) == nil }
+
+        // The iPhone was somebody else, took the Mac's, and brings its contacts.
+        for operation in [YapperHandoff.Operation.merge, .automatic] {
+            _ = try await rig.ask(.status, phone: .init(card: bundle("Somebody else").card))
+            try await eventually("another conflict") { desk.other(among: devices) != nil }
+            let refused = try await rig.ask(operation, bundle("A third"))
+            XCTAssertNotEqual(refused.status, 200)
+            XCTAssertNotNil(desk.other(among: devices), "that settled nothing")
+            let done = try await rig.ask(operation, theirs)
+            XCTAssertEqual(done.status, 200)
+            try await eventually(operation.rawValue) { desk.other(among: devices) == nil }
+        }
+    }
+
     func testAnOldOrOpenPairingGetsNothingByItself() async throws {
         let rig = try Rig(folder, lasting: false)
         try rig.vault.create(name: "Raj")
@@ -933,7 +1037,7 @@ final class YapperIDTests: XCTestCase {
         // Deleted here: it says so, and only the button has it come back.
         let stamp = try XCTUnwrap(desk.host.stamp())
         XCTAssertNotNil(desk.model.attempt { try $0.erase() })
-        XCTAssertEqual(note(), .deleted("Raj’s iPhone"))
+        XCTAssertEqual(note(), .deleted("Raj’s iPhone", phoneHasOne: true))
         desk.useThePhones()
         XCTAssertGreaterThan(try XCTUnwrap(desk.host.stamp()), stamp)
         XCTAssertEqual(note(), .coming("Raj’s iPhone"))
@@ -961,7 +1065,10 @@ final class YapperIDTests: XCTestCase {
         XCTAssertEqual(note([old, new]), .waiting("New"))
         XCTAssertEqual(note([new], has), .coming("New"))
         XCTAssertEqual(note([new], ["New": YapperPhone(deviceID: "New", name: "New")]), .nobodyEither("New"))
-        XCTAssertEqual(note([new], has) { $0.wasErased = true }, .deleted("New"))
+        XCTAssertEqual(note([new], has) { $0.wasErased = true }, .deleted("New", phoneHasOne: true))
+        XCTAssertEqual(note([new]) { $0.wasErased = true }, .deleted("New", phoneHasOne: nil))
+        XCTAssertEqual(
+            note([new], ["New": YapperPhone(deviceID: "New", name: "New")]) { $0.wasErased = true }, .deleted("New", phoneHasOne: false))
         XCTAssertEqual(note([new], has) { $0.forgottenID = "x" }, .another("New"))
         XCTAssertEqual(note([new], has) { $0.forgottenID = card.yapperID }, .coming("New"))
     }
@@ -971,11 +1078,19 @@ final class YapperIDTests: XCTestCase {
         XCTAssertEqual(YapperDesk.isVaultOn(savedIn: file), false, "never saved, so never switched on")
         for (text, expected) in [
             (#"{"history":true}"#, false), (#"{"ambientEncryptWithSecureEnclave":true}"#, true),
-            (#"{"ambientEncryptWithSecureEnclave":"yes"}"#, nil), ("{", nil),
+            (#"{"ambientEncryptWithSecureEnclave":"yes"}"#, nil), ("{", nil), ("", nil), ("[]", nil),
+            (#"{"ambientEncryptWithSecureEnclave":null}"#, nil),
+            (#"{"ambientEncryptWithSecureEnclave":false,"ambientEncryptWithSecureEnclave":true}"#, nil),
         ] as [(String, Bool?)] {
             try Data(text.utf8).write(to: file)
             XCTAssertEqual(YapperDesk.isVaultOn(savedIn: file), expected, text)
         }
+        // There, and not to be read.
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: file.path)
+        XCTAssertNil(YapperDesk.isVaultOn(savedIn: file))
+        try FileManager.default.removeItem(at: file)
+        try FileManager.default.createSymbolicLink(at: file, withDestinationURL: folder.appendingPathComponent("gone"))
+        XCTAssertNil(YapperDesk.isVaultOn(savedIn: file), "a link that leads nowhere")
         let gate = PeoplePrivacyGate(isScreenLocked: false, observing: false)
         gate.authenticate = { $0(true) }
         func isLocked(_ saved: Bool?) -> Bool { YapperDesk(gate: gate, savedVault: { saved }).host.isLockedOnDisk() }

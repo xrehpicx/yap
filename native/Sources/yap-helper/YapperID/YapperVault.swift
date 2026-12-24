@@ -305,8 +305,10 @@ public final class YapperVault: @unchecked Sendable {
                 guard try !wasErased() else { throw Failure.erased }
                 guard try roots().allSatisfy({ $0 == current }) else { throw Failure.alreadyThere }
             }
-            // First: until the file says who this device is now, both seeds are needed.
-            try keep(root)
+            // First: until the file says who this device is now, both seeds are needed. With nobody asked, which
+            // is with every sync, the one that is there is not written again. By hand it is: a recovery kit has
+            // to mend one that is damaged.
+            if try !onlyIfNobody || old == nil || !roots().contains(current) { try keep(root) }
             if let old, old.identityKey == share.card.identityKey {
                 state.card = YapperCard.later(old, share.card)
             } else {

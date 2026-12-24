@@ -103,7 +103,8 @@ struct YapperPage: View {
             switch note {
             case nil: Button("Pair iPhone…", action: openPairing).buttonStyle(MatteButtonStyle())
             case .pairAgain: Button("Pair Again…", action: openPairing).buttonStyle(MatteButtonStyle())
-            case .deleted: Button("Sync from iPhone") { desk.useThePhones() }.buttonStyle(MatteButtonStyle())
+            // Only when there is one to get.
+            case .deleted(_, true): Button("Sync from iPhone") { desk.useThePhones() }.buttonStyle(MatteButtonStyle())
             default: EmptyView()
             }
         }

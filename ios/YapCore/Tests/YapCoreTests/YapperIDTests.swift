@@ -1358,7 +1358,7 @@ final class YapperIDTests: XCTestCase {
         sync.isBusy = { false }
         model.setLocked(false)
         await sync.run()
-        XCTAssertEqual(sync.status, .differs(theirs, mac: "Studio"))
+        XCTAssertEqual(sync.status, .differs(theirs, id: pair.paired.id, mac: "Studio"))
         XCTAssertEqual(try pair.phone.vault.snapshot().card?.name, "Raj")
         model.setLocked(true)
         XCTAssertEqual(sync.status, .idle, "in the same turn")
@@ -1425,6 +1425,271 @@ final class YapperIDTests: XCTestCase {
         away.isOn = false
         sync.note(stamps: [second.paired.id: 1])
         try await eventually("back in reach") { try second.mac.vault.snapshot().card?.name == "Raj S" }
+    }
+
+    /// Macs by name, each of which can be made to answer as it likes.
+    private final class Room: YapSyncTransport, @unchecked Sendable {
+        private let lock = NSLock()
+        private var answers: [String: @Sendable (YapHTTPRequest) async throws -> YapHTTPResponse] = [:]
+        private var counts: [String: Int] = [:]
+        func answer(_ host: String, _ body: @escaping @Sendable (YapHTTPRequest) async throws -> YapHTTPResponse) {
+            lock.withLock { answers[host] = body }
+        }
+        func asked(_ host: String) -> Int { lock.withLock { counts[host] ?? 0 } }
+        func send(_ request: YapHTTPRequest, to endpoint: YapSyncEndpoint, timeout: TimeInterval) async throws -> YapHTTPResponse {
+            let answer = lock.withLock {
+                counts[endpoint.name, default: 0] += 1
+                return answers[endpoint.name]
+            }
+            guard let answer else { throw YapPeerSyncError.unreachable("") }
+            return try await answer(request)
+        }
+    }
+
+    private func says(_ card: YapperCard?) -> @Sendable (YapHTTPRequest) async throws -> YapHTTPResponse {
+        { _ in
+            YapHTTPResponse(status: 200, body: try JSONEncoder().encode(YapperHandoff.Answer(
+                card: card, standing: .init(digest: nil, wasErased: false))))
+        }
+    }
+
+    private func mac(_ name: String, _ host: String) -> YapPairedMac {
+        var mac = YapPairedMac(macName: name, token: name, lastHost: host)
+        mac.noteSealedPairing(key: YapperHandoff.PrivateKey().publicKey.rawRepresentation)
+        return mac
+    }
+
+    @MainActor
+    private func autoSync(_ rig: Rig, _ room: Room, _ macs: [YapPairedMac], delay: TimeInterval = 0.01) -> (YapperAutoSync, YapperModel) {
+        let model = YapperModel(vault: rig.vault), locked = rig.locked
+        let sync = YapperAutoSync(model: model, client: YapperHandoffClient(
+            transport: room, versions: YapMacVersionCheck(gate: .lenient), vault: rig.vault, tokens: YapInMemoryTokenStore(),
+            isPrivacyLocked: { locked.isOn }), delay: delay)
+        sync.macs = { macs }
+        sync.isBusy = { false }
+        return (sync, model)
+    }
+
+    /// The lock is on in what is saved, and nobody has told the page.
+    @MainActor
+    func testTheSavedLockStopsItAndShutsThePage() async throws {
+        let rig = Rig(), room = Room(), studio = mac("Studio", "10.0.0.2"), theirs = try person("Raj on Mac").card
+        try rig.vault.create(name: "Raj")
+        room.answer("10.0.0.2", says(theirs))
+        let (sync, model) = autoSync(rig, room, [studio], delay: 60)
+        model.setLocked(false)
+        model.reload()
+        await sync.run()
+        XCTAssertEqual(sync.status, .differs(theirs, id: studio.id, mac: "Studio"))
+
+        rig.vault.releaseMemory()
+        rig.locked.isOn = true
+        rig.file.reads = 0
+        sync.request(always: true)
+        XCTAssertTrue(model.isLocked)
+        XCTAssertNil(model.snapshot.card)
+        XCTAssertEqual(sync.status, .idle, "in the same turn, and nothing of the Mac's card is left")
+        await sync.run()
+        XCTAssertEqual(room.asked("10.0.0.2"), 1)
+        XCTAssertEqual(rig.file.reads, 0)
+
+        // It goes on while the Mac answers.
+        rig.locked.isOn = false
+        model.setLocked(false)
+        model.reload()
+        let locked = rig.locked, answer = says(theirs)
+        room.answer("10.0.0.2") { request in
+            locked.isOn = true
+            return try await answer(request)
+        }
+        await sync.run()
+        XCTAssertEqual(sync.status, .idle)
+        XCTAssertTrue(model.isLocked)
+    }
+
+    /// The vault found itself locked for a moment, and the lock says that it is off by now.
+    @MainActor
+    func testALockTheVaultMetShutsThePageToo() async throws {
+        let rig = Rig(), room = Room(), seen = Flag(), studio = mac("Studio", "10.0.0.2")
+        try rig.vault.create(name: "Raj")
+        let vault = YapperVault(secrets: rig.secrets, file: rig.file, kind: .iPhone, isLocked: { seen.isOn })
+        let model = YapperModel(vault: vault)
+        let sync = YapperAutoSync(model: model, client: YapperHandoffClient(
+            transport: room, versions: YapMacVersionCheck(gate: .lenient), vault: vault, tokens: YapInMemoryTokenStore(),
+            isPrivacyLocked: { false }), delay: 60)
+        sync.macs = { [studio] }
+        sync.isBusy = { false }
+        let theirs = try person("Raj on Mac").card
+        room.answer("10.0.0.2", says(theirs))
+        model.setLocked(false)
+        model.reload()
+        await sync.run()
+        XCTAssertNotEqual(sync.status, .idle)
+        seen.isOn = true
+        await sync.run()
+        XCTAssertTrue(model.isLocked)
+        XCTAssertEqual(sync.status, .idle)
+        XCTAssertEqual(room.asked("10.0.0.2"), 1)
+    }
+
+    /// A Mac that is there and fails says the same with every remote status, some seconds apart.
+    @MainActor
+    func testAMacThatFailsIsNotAskedWithEveryStatus() async throws {
+        for answer in [YapHTTPResponse(status: 500, body: Data()), YapHTTPResponse(status: 200, body: Data("?".utf8))] {
+            let rig = Rig(), room = Room(), studio = mac("Studio", "10.0.0.2")
+            room.answer("10.0.0.2") { _ in answer }
+            let (sync, model) = autoSync(rig, room, [studio], delay: 0)
+            model.setLocked(false)
+            await sync.run()
+            try await Task.sleep(for: .milliseconds(100))
+            let asked = room.asked("10.0.0.2")
+            for _ in 0..<5 {
+                sync.note(stamps: [studio.id: 7])
+                try await Task.sleep(for: .milliseconds(30))
+            }
+            XCTAssertEqual(room.asked("10.0.0.2"), asked)
+            // Something is new there: that is worth another try.
+            sync.note(stamps: [studio.id: 8])
+            await eventually("asked again") { room.asked("10.0.0.2") > asked }
+        }
+    }
+
+    /// The remote status gets through and this does not: heard once is a reason to try, and not every time.
+    @MainActor
+    func testBeingHeardEndsAPauseOnlyOnce() async throws {
+        let rig = Rig(), room = Room(), studio = mac("Studio", "10.0.0.2")
+        let (sync, model) = autoSync(rig, room, [studio], delay: 0)
+        model.setLocked(false)
+        await sync.run()
+        try await Task.sleep(for: .milliseconds(100))
+        let asked = room.asked("10.0.0.2")
+        sync.note(stamps: [studio.id: 7])
+        await eventually("in reach again") { room.asked("10.0.0.2") > asked }
+        await sync.run()
+        let again = room.asked("10.0.0.2")
+        for _ in 0..<5 {
+            sync.note(stamps: [studio.id: 7])
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        XCTAssertEqual(room.asked("10.0.0.2"), again)
+    }
+
+    @MainActor
+    func testAMacThatIsAwayDoesNotHoldUpAnother() async throws {
+        let rig = Rig(), room = Room(), busy = Flag(), away = mac("Away", "10.0.0.2"), here = mac("Here", "10.0.0.3")
+        room.answer("10.0.0.3", says(nil))
+        let (sync, model) = autoSync(rig, room, [away, here], delay: 0)
+        sync.isBusy = { busy.isOn }
+        model.setLocked(false)
+        await sync.run()
+        sync.note(stamps: [here.id: 1])
+        try await Task.sleep(for: .milliseconds(100))
+        busy.isOn = true
+        await sync.run()
+        let asked = room.asked("10.0.0.3"), tried = room.asked("10.0.0.2")
+        sync.note(stamps: [here.id: 1])
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(room.asked("10.0.0.3"), asked, "still dictating")
+        busy.isOn = false
+        sync.note(stamps: [here.id: 1])
+        await eventually("what was due") { room.asked("10.0.0.3") > asked }
+        await sync.run()
+        XCTAssertEqual(room.asked("10.0.0.2"), tried, "and the other is left alone meanwhile")
+        let after = room.asked("10.0.0.3")
+        sync.note(stamps: [here.id: 1])
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(room.asked("10.0.0.3"), after, "nothing is due any more")
+    }
+
+    /// What is said of a Mac that is somebody else goes when it is not so any more, and not before.
+    @MainActor
+    func testTheConflictIsSaidForAsLongAsThereIsOne() async throws {
+        let studio = mac("Studio", "10.0.0.2"), theirs = try person("Raj on Mac")
+        func conflict() async throws -> (YapperAutoSync, YapperModel, Room) {
+            let rig = Rig(), room = Room()
+            try rig.vault.create(name: "Raj")
+            room.answer("10.0.0.2", says(theirs.card))
+            let (sync, model) = autoSync(rig, room, [studio], delay: 60)
+            model.setLocked(false)
+            model.reload()
+            await sync.run()
+            XCTAssertEqual(sync.status, .differs(theirs.card, id: studio.id, mac: "Studio"))
+            return (sync, model, room)
+        }
+        let shown = YapperAutoSync.Status.differs(theirs.card, id: studio.id, mac: "Studio")
+        // Out of reach, and then not asked for a while.
+        let (away, _, room) = try await conflict()
+        room.answer("10.0.0.2") { _ in throw YapPeerSyncError.unreachable("") }
+        await away.run()
+        XCTAssertEqual(away.status, shown)
+        let asked = room.asked("10.0.0.2")
+        await away.run()
+        XCTAssertEqual(room.asked("10.0.0.2"), asked)
+        XCTAssertEqual(away.status, shown)
+
+        let (deleted, model, _) = try await conflict()
+        XCTAssertNotNil(model.attempt { try $0.erase() })
+        XCTAssertEqual(deleted.status, .idle)
+
+        let (taken, other, _) = try await conflict()
+        let bundle = YapperBundle(seed: theirs.root.seedBytes, card: theirs.card, moves: [], book: YapperBook())
+        XCTAssertNotNil(other.attempt { try $0.adopt(bundle) })
+        XCTAssertEqual(taken.status, .idle)
+
+        // The Mac took this one, which changes nothing here. Also with automatic sync off.
+        let (given, _, _) = try await conflict()
+        given.isEnabled = { false }
+        given.settled(with: studio)
+        XCTAssertEqual(given.status, .idle)
+
+        let (unpaired, _, _) = try await conflict()
+        unpaired.forget([UUID()])
+        XCTAssertEqual(unpaired.status, shown, "another Mac")
+        unpaired.forget([studio.id])
+        XCTAssertEqual(unpaired.status, .idle)
+
+        // Unpaired while it is being asked.
+        let (going, _, last) = try await conflict()
+        let gone = Flag()
+        last.answer("10.0.0.2") { _ in
+            gone.isOn = true
+            throw YapPeerSyncError.unreachable("")
+        }
+        going.macs = { gone.isOn ? [] : [studio] }
+        await going.run()
+        XCTAssertEqual(going.status, .idle)
+    }
+
+    private final class CountedSecrets: YapperSecretStoring, @unchecked Sendable {
+        let kept = YapperMemorySecrets()
+        var saved: [String] = []
+        func secret(_ account: String) throws -> Data? { try kept.secret(account) }
+        func save(_ secret: Data, _ account: String) throws {
+            saved.append(account)
+            try kept.save(secret, account)
+        }
+        func remove(_ account: String) throws { try kept.remove(account) }
+        func accounts() throws -> [String] { try kept.accounts() }
+    }
+
+    func testTheSeedIsNotWrittenWithEverySyncAndOneThatIsGoneComesBack() throws {
+        let secrets = CountedSecrets(), source = Rig()
+        try source.vault.create(name: "Raj")
+        let bundle = try source.vault.bundle(), seed = "root.\(bundle.card.yapperID)"
+        let vault = YapperVault(secrets: secrets, file: MemoryFile(), kind: .iPhone, isLocked: { false }, now: { Date(timeIntervalSince1970: 1_800_000_000) })
+        try vault.adoptIfNobody(bundle)
+        XCTAssertEqual(secrets.saved.filter { $0 == seed }.count, 1)
+        try vault.adoptIfNobody(bundle)
+        XCTAssertEqual(secrets.saved.filter { $0 == seed }.count, 1)
+        try secrets.remove(seed)
+        XCTAssertThrowsError(try vault.bundle())
+        try vault.adoptIfNobody(bundle)
+        XCTAssertNoThrow(try vault.bundle())
+        // A kit mends one that is damaged.
+        let kit = try source.vault.recoveryKit(passphrase: "a long passphrase")
+        try secrets.kept.save(Data(count: 3), seed)
+        try vault.restore(kit: kit, passphrase: "a long passphrase")
+        XCTAssertNoThrow(try vault.bundle())
     }
 
     // MARK: - On disk, and people
