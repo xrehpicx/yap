@@ -1236,7 +1236,7 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
         XCTAssertTrue(sources.contains("isa = PBXSourcesBuildPhase;"))
         XCTAssertTrue(sources.contains("YapLockedCameraCaptureExtension.swift in Sources */,"))
         XCTAssertTrue(sources.contains("YapCameraCaptureIntent.swift in Sources */,"))
-        XCTAssertEqual(count(of: " in Sources */,", in: sources), 14)
+        XCTAssertEqual(count(of: " in Sources */,", in: sources), 16)
         let frameworks = try object("D9A100000000000000000022", in: project)
         XCTAssertTrue(frameworks.contains("YapCore in Frameworks */,"))
         XCTAssertEqual(count(of: " in Frameworks */,", in: frameworks), 1)
@@ -1366,6 +1366,7 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
             "Shared/YapCameraCaptureIntent.swift", "Shared/YapTheme.swift", "Yap/Views/YapDeckKit.swift", "Yap/Views/YapCameraDecks.swift",
             "Yap/Views/YapCameraThemeKit.swift", "Yap/Views/YapCameraPlateDeck.swift", "Yap/Views/YapCameraLightMeterDeck.swift",
             "Yap/Views/YapCameraGridDeck.swift", "Yap/Views/YapCameraGlassDeck.swift", "Yap/Views/YapCameraDataBackDeck.swift",
+            "Yap/Views/YapCameraHeritageDeck.swift", "Yap/Views/YapCameraReelDeck.swift",
             "Yap/Views/YapFramelineMatte.swift", "Yap/Views/YapCameraCraftStrip.swift"
         ])
         // The intent it shares with the widget extension brings none of them along.

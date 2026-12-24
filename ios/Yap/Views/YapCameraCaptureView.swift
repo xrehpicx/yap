@@ -2375,7 +2375,7 @@ struct YapCameraCaptureView: View {
     /// one at a time: the next begins once the last has let go.
     private func show(surface wanted: YapCameraSurface) {
         guard wanted != surface, !camera.isRecording else { return }
-        YapHaptics.light()
+        YapHaptics.camera(feel.key)
         shutter(.cancelled)
         surface = wanted
         visual.requestedSurface = wanted
@@ -2420,7 +2420,7 @@ struct YapCameraCaptureView: View {
             look: lookState,
             canImport: !isSaving,
             isPrivacyLocked: isPrivacyLocked,
-            craft: craft.state(showsName: false),
+            craft: isPrivacyLocked ? nil : craft.state(showsName: false),
             width: width,
             bottomInset: bottomInset
         )
@@ -2435,7 +2435,7 @@ struct YapCameraCaptureView: View {
             selectLens: { camera.selectLens($0) },
             zoom: { camera.setPinchZoom(rawFactor: CGFloat($0)) },
             flip: {
-                YapHaptics.light()
+                YapHaptics.camera(feel.key)
                 flip()
             },
             openLast: {
@@ -2460,10 +2460,13 @@ struct YapCameraCaptureView: View {
 
     /// What the theme's housing has on it, and what is left to the row at the top.
     private var themeSpec: YapCameraThemeSpec { .spec(for: theme, deck: model.deck.style) }
+    private var feel: YapCameraThemeFeel { .feel(for: theme) }
 
     /// The deck of Scan is the same in every theme, and has neither the look nor Import on it.
     private var isLookInHousing: Bool { surface == .capture && themeSpec.look == .housing }
     private var isImportInHousing: Bool { surface == .capture && themeSpec.importKey == .housing }
+    /// Natural, the shape and the film. The focus and the long exposure are at the top in every theme.
+    private var isOpticsInHousing: Bool { surface == .capture && themeSpec.optics == .housing }
 
     private func stageLayout(screen: CGSize, insets: EdgeInsets) -> YapCameraStageLayout {
         YapCameraStageLayout(
@@ -2767,10 +2770,11 @@ struct YapCameraCaptureView: View {
         YapFramelineViewport(width: Double(size.width), height: Double(size.height), isLandscape: size.width > size.height)
     }
 
-    /// The way to Natural, the shapes and the recipes, with a mark while one of them is on. Under Privacy
-    /// Lock it does not say so.
+    /// The way to Natural, the shapes and the recipes, and to the focus and the long exposure, with a mark
+    /// while one of them is on. On a housing that has the first three it is the way to the others alone.
+    /// Under Privacy Lock it does not say so.
     private var craftButton: some View {
-        let isOn = !isPrivacyLocked && craft.state(showsName: false).isAnythingOn || !isPrivacyLocked && assist.isAnythingOn
+        let isOn = !isPrivacyLocked && craft.state(showsName: false).isAnythingOn && !isOpticsInHousing || !isPrivacyLocked && assist.isAnythingOn
         return Button {
             guard !isLockedNow() else { return }
             YapHaptics.light()
@@ -2786,17 +2790,19 @@ struct YapCameraCaptureView: View {
                 .yapCameraGlass(in: Circle())
         }
         .disabled(isPrivacyLocked)
-        .accessibilityLabel("Optics")
+        .accessibilityLabel(isOpticsInHousing ? "Focus and Exposure" : "Optics")
         .accessibilityValue(isOn ? "On" : "Off")
-        .accessibilityHint("Natural, frame shape, film recipes, focus and long exposure")
+        .accessibilityHint(isOpticsInHousing ? "Focus, peaking, zebras and long exposure" : "Natural, frame shape, film recipes, focus and long exposure")
         .accessibilityIdentifier("camera_craft_button")
         .transition(.opacity)
     }
 
     private var craftStrip: some View {
         VStack(spacing: 6) {
-            YapCameraCraftStrip(state: craft.state(showsName: !isPrivacyLocked), actions: craftActions)
-                .yapCameraGlass(in: Capsule())
+            if !isOpticsInHousing {
+                YapCameraCraftStrip(state: craft.state(showsName: !isPrivacyLocked), actions: craftActions)
+                    .yapCameraGlass(in: Capsule())
+            }
             YapCameraAssistStrip(assist: assist, canFocus: camera.canFocusByHand, isLockedNow: isLockedNow, toggleFocus: toggleFocus)
                 .yapCameraGlass(in: Capsule())
         }
@@ -2804,14 +2810,22 @@ struct YapCameraCaptureView: View {
         .transition(.opacity)
     }
 
+    /// Nothing changes about a photo that is being taken, or in the middle of a clip. A housing is not
+    /// hidden under Privacy Lock as the row at the top is, and the saved lock is read again for each.
+    private func canCraftNow() -> Bool {
+        !camera.isRecording && camera.exposure == nil && !isLockedNow()
+    }
+
     private var craftActions: YapCameraCraftActions {
         YapCameraCraftActions(
             toggleNatural: {
-                YapHaptics.light()
+                guard canCraftNow() else { return }
+                YapHaptics.camera(feel.key)
                 craft.isNatural.toggle()
             },
             setRatio: { ratio in
-                YapHaptics.light()
+                guard canCraftNow() else { return }
+                YapHaptics.camera(feel.key)
                 craft.ratio = ratio
             },
             openRecipes: openRecipes
@@ -2819,8 +2833,8 @@ struct YapCameraCaptureView: View {
     }
 
     private func openRecipes() {
-        guard !camera.isRecording, !isLockedNow() else { return }
-        YapHaptics.light()
+        guard !camera.isRecording, camera.exposure == nil, !isLockedNow() else { return }
+        YapHaptics.camera(feel.key)
         hint = nil
         craft.isShowingRecipes = true
     }
@@ -3300,17 +3314,17 @@ struct YapCameraCaptureView: View {
         case .startClip:
             startClip()
         case .lockClip:
-            YapHaptics.medium()
+            YapHaptics.camera(feel.transport)
             AccessibilityNotification.Announcement("Recording hands-free").post()
         case .stopClip:
-            YapHaptics.medium()
+            YapHaptics.camera(feel.transport)
             camera.stopRecording()
         case nil:
             break
         }
     }
 
-    /// Data Back's red key, and VoiceOver's "Record Clip", which has no finger to hold with.
+    /// A housing's Record key, and VoiceOver's "Record Clip", which has no finger to hold with.
     private func recordHandsFree() {
         guard camera.isOperable, isViewfinderClear, camera.exposure == nil, !isLockedNow() else { return }
         perform(press.startLocked())
@@ -3320,7 +3334,7 @@ struct YapCameraCaptureView: View {
     /// say, and the ring says why.
     private func toggleSound() {
         guard !camera.isRecording, camera.exposure == nil else { return }
-        YapHaptics.light()
+        YapHaptics.camera(feel.key)
         if let label = clipSound.label, !clipSound.canToggle {
             show(hint: label)
             return
@@ -3348,7 +3362,7 @@ struct YapCameraCaptureView: View {
         let isCrafted = camera.craft != nil || assist.exposure != .off
         camera.capturePhoto {
             // The camera has taken it on. Not before: a blink is a photo.
-            YapHaptics.light()
+            YapHaptics.camera(feel.shutter)
             withAnimation(.easeOut(duration: 0.06)) {
                 shutterFlash = true
             }
@@ -3483,7 +3497,7 @@ struct YapCameraCaptureView: View {
         // Where it is kept is what is being recorded as the clip begins.
         let destination = visual.clipDestinationLabel(for: kind) ?? Self.ordinaryPlace
         let meetingId = model.activeMeeting?.id
-        YapHaptics.medium()
+        YapHaptics.camera(feel.transport)
         let look = visual.lookAtShutter()
         AccessibilityNotification.Announcement(clipSound.hasSound ? "Recording" : "Recording without sound").post()
         camera.startRecording { clip in

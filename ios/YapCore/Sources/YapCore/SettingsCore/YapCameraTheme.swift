@@ -4,9 +4,11 @@ import Foundation
 //
 //   Theme    `YapCameraThemeID`, kept in `YapSettings.cameraTheme`
 //   Spec     what a theme's housing carries itself, and what stays in the row at the top
+//   Feel     how its keys and its shutter feel
 //   Stage    where the framed camera, the caption and the rail are in the theme picker
 //   Curves   how a page of the picker comes and goes as it is swiped
 //   Look     the detents of the look dial
+//   Tape     how much of a clip is on Reel's tape, and how much is to come
 //
 // A theme only changes how the camera is drawn. What it takes, keeps and sends is the same in all
 // of them. Nothing here draws, so all of it can be unit tested.
@@ -29,6 +31,10 @@ public enum YapCameraThemeID: String, Codable, CaseIterable, Identifiable, Senda
     case glass
     /// A white compact with a black data screen.
     case dataBack
+    /// A matte black slab with Natural, the shape and the film on it.
+    case heritage
+    /// A tape deck: a clip runs past a needle under a wide white bar.
+    case reel
 
     /// What a new install has, and one from before there were themes: nothing changes for it.
     public static let `default`: YapCameraThemeID = .classic
@@ -44,6 +50,8 @@ public enum YapCameraThemeID: String, Codable, CaseIterable, Identifiable, Senda
         case .limeGrid: return "Lime Grid"
         case .glass: return "Glass"
         case .dataBack: return "Data Back"
+        case .heritage: return "Heritage"
+        case .reel: return "Reel"
         }
     }
 
@@ -57,6 +65,8 @@ public enum YapCameraThemeID: String, Codable, CaseIterable, Identifiable, Senda
         case .limeGrid: return "Hairline cells, one lime shutter"
         case .glass: return "No housing, only the picture"
         case .dataBack: return "White compact, black data screen"
+        case .heritage: return "Matte black, Optics on the deck"
+        case .reel: return "Black tape deck, clips on a timeline"
         }
     }
 
@@ -107,6 +117,17 @@ public struct YapCameraThemeSpec: Equatable, Sendable {
     public let clipClock: ClipClock
     /// The housing has a dial with every look on it, and needs no strip to choose from.
     public let hasLookDial: Bool
+    /// Natural, the shape and the film. In the row at the top they are behind the Optics button, which
+    /// also leads to the focus and the long exposure: no housing has those, and the button stays for them.
+    public let optics: Slot
+
+    public init(look: Slot, importKey: Slot, clipClock: ClipClock, hasLookDial: Bool, optics: Slot = .chrome) {
+        self.look = look
+        self.importKey = importKey
+        self.clipClock = clipClock
+        self.hasLookDial = hasLookDial
+        self.optics = optics
+    }
 
     /// - Parameter deck: the hardware deck, which is what `.classic` is drawn as.
     public static func spec(for theme: YapCameraThemeID, deck: YapHardwareDeckStyle) -> YapCameraThemeSpec {
@@ -122,6 +143,53 @@ public struct YapCameraThemeSpec: Equatable, Sendable {
             return .init(look: .housing, importKey: .chrome, clipClock: .housing, hasLookDial: false)
         case .glass:
             return .init(look: .chrome, importKey: .chrome, clipClock: .island, hasLookDial: false)
+        case .heritage:
+            return .init(look: .chrome, importKey: .chrome, clipClock: .housing, hasLookDial: false, optics: .housing)
+        case .reel:
+            return .init(look: .chrome, importKey: .chrome, clipClock: .housing, hasLookDial: false)
+        }
+    }
+}
+
+// MARK: - Feel
+
+/// How a theme feels under the finger. There is nothing to set: it comes with the housing.
+public struct YapCameraThemeFeel: Equatable, Sendable {
+    public enum Weight: String, CaseIterable, Sendable {
+        case light, medium, rigid, soft, heavy
+    }
+
+    public struct Tap: Equatable, Sendable {
+        public let weight: Weight
+        /// 0 to 1.
+        public let intensity: Double
+
+        public init(_ weight: Weight, _ intensity: Double = 1) {
+            self.weight = weight
+            self.intensity = intensity
+        }
+    }
+
+    /// A lens, Flip, a surface, a clip's sound, or one of the Optics.
+    public let key: Tap
+    /// The camera has taken the photo.
+    public let shutter: Tap
+    /// A clip begins, runs on without the finger, or ends.
+    public let transport: Tap
+    public let texture: String
+
+    public static func feel(for theme: YapCameraThemeID) -> YapCameraThemeFeel {
+        switch theme {
+        case .classic, .plate, .slipstream, .lightMeter, .limeGrid, .glass, .dataBack:
+            return .init(key: Tap(.light), shutter: Tap(.light), transport: Tap(.medium), texture: "Standard")
+        case .heritage:
+            return .init(
+                key: Tap(.rigid, 0.75), shutter: Tap(.rigid), transport: Tap(.medium),
+                texture: "Matte switch snap · Dry shutter click")
+        case .reel:
+            return .init(
+                key: Tap(.soft, 0.85), shutter: Tap(.medium, 0.9), transport: Tap(.heavy, 0.9),
+                texture: "Soft transport key · Heavy record clunk")
         }
     }
 }
@@ -283,6 +351,34 @@ public enum YapCameraLensFan {
     public static func offset(_ index: Int, of count: Int) -> (x: Double, y: Double) {
         let y = (Double(index) - Double(count - 1) / 2) * target
         return (max(0, radius * radius - y * y).squareRoot(), y)
+    }
+}
+
+// MARK: - Tape
+
+/// Reel's tape. A needle stands still in the middle of the deck: on its left is the clip so far, and
+/// on its right what is left of the longest one there is.
+public enum YapCameraReelTape {
+    /// The tape's leader: there before anything is recorded, so that a loaded deck is seen to be loaded.
+    public static let leader = 10.0
+
+    /// How long the recorded tape is, out of `length`, with the clip `progress` of the way to its longest.
+    public static func recorded(progress: Double, length: Double) -> Double {
+        let length = usable(length)
+        return min(length, leader + part(progress) * (length - leader))
+    }
+
+    /// How much tape is still to come, out of `length`.
+    public static func remaining(progress: Double, length: Double) -> Double {
+        (1 - part(progress)) * usable(length)
+    }
+
+    private static func part(_ progress: Double) -> Double {
+        progress.isFinite ? min(max(progress, 0), 1) : 0
+    }
+
+    private static func usable(_ length: Double) -> Double {
+        length.isFinite ? max(length, 0) : 0
     }
 }
 

@@ -17,7 +17,7 @@ struct YapCameraCraftStrip: View {
                 mark
                 ForEach(YapCameraAspectRatio.allCases, id: \.self) { ratio in
                     key(ratio.label, isOn: state.ratio == ratio) { actions.setRatio(ratio) }
-                        .accessibilityLabel(ratio == .panorama ? "Panorama, 65 to 24" : ratio.label.replacingOccurrences(of: ":", with: " to "))
+                        .accessibilityLabel(ratio.spoken)
                         .accessibilityIdentifier("camera_ratio_\(ratio.label)")
                 }
                 if hasRecipes {

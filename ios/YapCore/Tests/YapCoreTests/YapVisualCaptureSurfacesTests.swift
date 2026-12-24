@@ -2444,7 +2444,7 @@ final class YapVisualCaptureSurfacesWiringTests: XCTestCase {
             XCTAssertTrue(try code(path).contains("willBeginCaptureFor resolvedSettings"), path)
         }
         let shoot = try block(try code("Yap/Views/YapCameraCaptureView.swift"), "private func shoot() {")
-        assertInOrder(["camera.capturePhoto {", "YapHaptics.light()", "shutterFlash = true", "} _: { data in"], in: shoot)
+        assertInOrder(["camera.capturePhoto {", "YapHaptics.camera(feel.shutter)", "shutterFlash = true", "} _: { data in"], in: shoot)
     }
 
     func testAHoldSetsNothingUpAndAMeetingsMicrophoneIsNeverTouched() throws {

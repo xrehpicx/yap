@@ -108,6 +108,9 @@ struct YapFocusWheel: View {
         case .plate: return YapCameraInk.plateOrange
         case .lightMeter: return YapCameraInk.amber
         case .limeGrid: return YapCameraInk.lime
+        case .heritage: return YapCameraInk.vermilion
+        // As the one on its tape: its red is for clips, and its blue for what is on them.
+        case .reel: return .white.opacity(0.92)
         case .classic, .slipstream, .glass, .dataBack: return Color(hex: 0xFF5A1F)
         }
     }

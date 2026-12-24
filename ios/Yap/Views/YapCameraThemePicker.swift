@@ -417,6 +417,8 @@ private extension YapCameraThemeID {
         case .limeGrid: return Color(hex: 0x6C8F22)
         case .glass: return Color(hex: 0x2F6E92)
         case .dataBack: return Color(hex: 0xA5A29A)
+        case .heritage: return Color(hex: 0xB83A22)
+        case .reel: return Color(hex: 0x2438C8)
         }
     }
 }
@@ -898,6 +900,15 @@ struct YapCameraThemeGlyph: View {
                     Path(roundedRect: CGRect(x: 4, y: 1.8, width: 16, height: 20.4), cornerRadius: 4, style: .continuous), with: ink, style: line)
                 ctx.fill(Path(roundedRect: CGRect(x: 6.6, y: 4.4, width: 10.8, height: 6), cornerRadius: 1.3, style: .continuous), with: ink)
                 ctx.fill(disc(12, 16, 2.9), with: ink)
+            case .heritage:
+                for x in [2, 12.8] {
+                    ctx.stroke(Path(roundedRect: CGRect(x: x, y: 4, width: 9.2, height: 5), cornerRadius: 2.5), with: ink, style: line)
+                }
+                ctx.fill(disc(12, 15.5, 4.6), with: ink)
+            case .reel:
+                ctx.fill(Path(roundedRect: CGRect(x: 4, y: 5, width: 16, height: 7.5), cornerRadius: 3.75), with: ink)
+                ctx.stroke(segment(12, 12.5, 12, 21), with: ink, style: line)
+                ctx.stroke(segment(3, 18, 21, 18), with: ink, style: StrokeStyle(lineWidth: 1.2, lineCap: .round))
             }
         }
         .accessibilityHidden(true)
@@ -1031,7 +1042,10 @@ enum YapCameraShowcase {
             isRecording: false, isHandsFree: false, recordingStartedAt: nil, isBusy: false, isOperable: true, isBackCamera: true,
             lenses: zoom.options, zoomSetup: zoom, zoom: level,
             last: nil, sampleLast: sample, isOnStage: true, canScanPages: true, isListening: false,
-            videoQuality: .hd1080, look: .showcase, width: width, bottomInset: bottomInset
+            videoQuality: .hd1080, look: .showcase,
+            // With its one colour lit.
+            craft: theme == .heritage ? YapCameraCraftState(isNatural: true, ratio: .native, hasRecipe: false) : nil,
+            width: width, bottomInset: bottomInset
         )
     }
 
