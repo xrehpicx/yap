@@ -151,6 +151,17 @@ struct YapMomentInspector: View {
                         .padding(.vertical, 4)
                         .background(Color.white.opacity(0.1), in: Capsule())
                 }
+                if moment.capturedWhileLocked {
+                    HStack(spacing: 4) {
+                        Image(systemName: YapLockedCaptureCopy.symbolName).imageScale(.small)
+                        Text(YapLockedCaptureCopy.badge)
+                    }
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.8))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Color.white.opacity(0.1), in: Capsule())
+                }
             }
             .accessibilityElement(children: .combine)
             .accessibilityIdentifier("visual_detail_footer")

@@ -6,24 +6,6 @@ import YapCore
 // The camera has one of these and asks it at a few places: as the shutter is pressed, for what the
 // viewfinder shows, and for what a deck shows.
 
-/// What a deck may show of it.
-struct YapCameraCraftState: Equatable {
-    var isNatural: Bool
-    var ratio: YapCameraAspectRatio
-    var hasRecipe: Bool
-    /// `nil` without a recipe, and under Privacy Lock.
-    var recipeName: String?
-
-    /// A photo taken now is not the camera's own.
-    var isAnythingOn: Bool { isNatural || hasRecipe || ratio != .native }
-}
-
-struct YapCameraCraftActions {
-    var toggleNatural: () -> Void
-    var setRatio: (YapCameraAspectRatio) -> Void
-    var openRecipes: () -> Void
-}
-
 /// The film recipe over the viewfinder's picture. Its grain is only in the photo.
 ///
 /// Natural by itself is not drawn: what it leaves out is done to photos and never to the viewfinder.
@@ -35,8 +17,11 @@ struct YapFilmStage: YapViewfinderStage, Equatable {
 
 @MainActor
 final class YapCameraCraft: ObservableObject {
-    @AppStorage("yap.camera.natural") var isNatural = false
-    @AppStorage("yap.camera.ratio") var ratio = YapCameraAspectRatio.native
+    nonisolated static let naturalKey = "yap.camera.natural"
+    nonisolated static let ratioKey = "yap.camera.ratio"
+
+    @AppStorage(naturalKey) var isNatural = false
+    @AppStorage(ratioKey) var ratio = YapCameraAspectRatio.native
     /// The recipe that is chosen, by its number. What it is called is only asked for to be shown.
     @AppStorage("yap.camera.recipe") private(set) var recipeID = ""
 

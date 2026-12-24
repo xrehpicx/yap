@@ -16,14 +16,19 @@ struct YapSearchQuery {
     }
 
     func run() throws -> YapSearchResults {
-        let found = try request.order == .best ? best() : newest()
+        let isListing = request.onlyWhileLocked && request.text.allSatisfy(\.isWhitespace)
+        let found = try isListing ? listing() : request.order == .best ? best() : newest()
         guard !found.ids.isEmpty else { return YapSearchResults(request: request) }
         let hits = try rows(found)
         return YapSearchResults(
             request: request, hits: found.ids.compactMap { hits[$0] }, totals: found.totals, isCut: found.isCut)
     }
 
-    private var kinds: String { request.kinds.map { String($0.rawValue) }.joined(separator: ",") }
+    /// What a row has to be, whatever it says.
+    private var wanted: String {
+        "i.kind IN (" + request.kinds.map { String($0.rawValue) }.joined(separator: ",") + ")"
+            + (request.onlyWhileLocked ? " AND i.captured_while_locked = 1" : "")
+    }
 
     // MARK: Which Rows
 
@@ -49,7 +54,7 @@ struct YapSearchQuery {
             WITH found AS MATERIALIZED (
                 SELECT i.rowid AS id, CASE i.kind \(names) END AS section, i.timestamp_epoch AS at
                 FROM search_fts JOIN search_items i ON i.rowid = search_fts.rowid
-                WHERE search_fts MATCH ?1 AND i.kind IN (\(kinds)) AND (?2 IS NULL OR i.day_key = ?2)
+                WHERE search_fts MATCH ?1 AND \(wanted) AND (?2 IS NULL OR i.day_key = ?2)
             )
             \(newest)
             """, [.text(match), day]
@@ -93,7 +98,7 @@ struct YapSearchQuery {
             try database.run(
                 """
                 SELECT i.rowid, i.timestamp_epoch FROM search_fts JOIN search_items i ON i.rowid = search_fts.rowid
-                WHERE search_fts MATCH ?1 AND i.kind IN (\(kinds)) AND (?2 IS NULL OR i.day_key = ?2)
+                WHERE search_fts MATCH ?1 AND \(wanted) AND (?2 IS NULL OR i.day_key = ?2)
                 ORDER BY i.timestamp_epoch DESC, i.rowid DESC LIMIT ?3
                 """, [.text(match), day, limit]
             ) { rows[$0.int(0)] = $0.real(1) }
@@ -103,7 +108,7 @@ struct YapSearchQuery {
         {
             let spans = "[" + Self.merged(during.spans).map { "[\($0.lowerBound),\($0.upperBound)]" }.joined(separator: ",") + "]"
             let within = """
-                i.kind IN (\(kinds)) AND (?2 IS NULL OR i.day_key = ?2) AND EXISTS (
+                \(wanted) AND (?2 IS NULL OR i.day_key = ?2) AND EXISTS (
                     SELECT 1 FROM json_each(?4) s
                     WHERE i.timestamp_epoch BETWEEN json_extract(s.value, '$[0]') AND json_extract(s.value, '$[1]'))
                 ORDER BY i.timestamp_epoch DESC, i.rowid DESC LIMIT ?3
@@ -127,6 +132,21 @@ struct YapSearchQuery {
         let sorted = rows.sorted { $0.value != $1.value ? $0.value > $1.value : $0.key > $1.key }.map(\.key)
         found.isCut = sorted.count > request.limit
         found.ids = Array(sorted.prefix(request.limit))
+        return found
+    }
+
+    /// All there are, newest first, with nothing to look for.
+    private func listing() throws -> Found {
+        var found = Found()
+        try database.run(
+            """
+            SELECT i.rowid, i.kind FROM search_items i WHERE \(wanted) AND (?1 IS NULL OR i.day_key = ?1)
+            ORDER BY i.timestamp_epoch DESC, i.rowid DESC
+            """, [day]
+        ) { row in
+            if found.ids.count < request.limit { found.ids.append(row.int(0)) } else { found.isCut = true }
+            if let kind = YapSearchKind(rawValue: Int(row.int(1))) { found.totals[kind.section, default: 0] += 1 }
+        }
         return found
     }
 
@@ -165,7 +185,7 @@ struct YapSearchQuery {
         try database.run(
             """
             SELECT rowid, uid, kind, session_id, item_id, day_key, timestamp_epoch, offset_seconds, is_from_mac,
-                speaker, title, subtitle, substr(body, 1, 160), context
+                speaker, title, subtitle, substr(body, 1, 160), context, captured_while_locked
             FROM search_items WHERE rowid IN (SELECT value FROM json_each(?1))
             """, [ids]
         ) { row in
@@ -176,7 +196,7 @@ struct YapSearchQuery {
                 date: Date(timeIntervalSince1970: row.real(6)), offsetSeconds: row.real(7), isFromMac: row.int(8) != 0,
                 speaker: YapSearchText.shown(row.text(9)), subtitle: YapSearchText.shown(row.text(11)), context: row.text(13),
                 title: YapSnippetParser.parse(marks?.title ?? row.text(10)),
-                body: YapSnippetParser.parse(marks?.body ?? row.text(12)))
+                body: YapSnippetParser.parse(marks?.body ?? row.text(12)), capturedWhileLocked: row.int(14) != 0)
         }
         return hits
     }

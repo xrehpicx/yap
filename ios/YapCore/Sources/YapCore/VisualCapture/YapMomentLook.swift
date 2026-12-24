@@ -97,8 +97,8 @@ public struct YapCaptureLook: Equatable, Sendable {
 }
 
 public extension YapLockedCaptureFile {
-    /// None, for a photo and for a clip. The locked camera cannot tell whether Privacy Lock is on, so
-    /// that it is off as Yap takes the file in says nothing of when it was taken.
+    /// None, for a photo and for a clip. The locked camera only knows of Privacy Lock what Yap last told
+    /// it, so that it is off as Yap takes the file in says nothing of when it was taken.
     var shutterLook: YapCaptureLook { .unattested }
 }
 

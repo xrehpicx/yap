@@ -680,7 +680,7 @@ final class YapMediaViewerTests: XCTestCase {
         XCTAssertTrue(thumbnail.contains("maxPixel = YapThumbnailBucket.pixels("))
         XCTAssertFalse(thumbnail.contains("maxLongEdge"))
         // A panorama does not take the taps of the photo beside it.
-        for part in [thumbnail, try block(try code("Yap/Views/YapDeckKit.swift"), "struct YapDeckVisualThumb: View {")] {
+        for part in [thumbnail, try block(try code("Yap/Views/YapDeckMedia.swift"), "struct YapDeckVisualThumb: View {")] {
             assertInOrder([".scaledToFill()", ".clipShape(shape)", ".contentShape(shape)"], in: part)
         }
         let cell = try block(try code("Yap/Views/YapMomentGrid.swift"), "private struct YapMomentGridCell: View {")

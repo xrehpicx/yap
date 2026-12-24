@@ -204,7 +204,7 @@ struct YapCameraLightMeterDeck: View {
                         named("FLIP") { cap("arrow.triangle.2.circlepath", isLit: !state.isBackCamera) }
                     }
                     if state.canScanPages {
-                        YapCameraPagesKey(state: state, actions: actions) { named("PAGES") { cap("doc.viewfinder", isLit: false) } }
+                        YapCameraPagesKey(state: state, actions: actions) { named("PAGES") { cap("doc.viewfinder", isLit: state.isOnPages) } }
                     }
                 }
             }

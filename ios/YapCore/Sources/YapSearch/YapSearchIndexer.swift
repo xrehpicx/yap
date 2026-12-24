@@ -79,14 +79,19 @@ public enum YapSearchIndexer {
 
     // MARK: Photos, Marks & What Was Shared
 
+    /// What a photo from the locked camera is found by besides its own words.
+    static let whileLockedWords = "Captured while locked · Taken on the lock screen · Lockscreen photo"
+
     public static func visuals(_ moments: [YapVisualMoment], calendar: Calendar = .current) -> [YapSearchSource] {
         one(moments.filter { !$0.isLocked }.map { moment in
             YapSearchRecord(
                 uid: uid(visual: moment.id), kind: .visual, itemID: moment.id.uuidString,
                 day: day(of: moment.capturedAt, calendar), date: moment.capturedAt,
                 title: moment.trimmedCaption ?? "", body: moment.trimmedOCRText ?? "",
-                subtitle: joined([moment.kind.displayLabel, moment.context?.topic] + (moment.context?.people ?? [])),
-                context: moment.kind.displayLabel)
+                subtitle: joined(
+                    [moment.kind.displayLabel, moment.context?.topic] + (moment.context?.people ?? [])
+                        + [moment.capturedWhileLocked ? whileLockedWords : nil]),
+                context: moment.kind.displayLabel, capturedWhileLocked: moment.capturedWhileLocked)
         })
     }
 

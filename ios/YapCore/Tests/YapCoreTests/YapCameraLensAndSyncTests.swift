@@ -1162,7 +1162,9 @@ final class YapCameraLensAndSyncTests: XCTestCase {
         XCTAssertTrue(configure.contains("let zoom = CGFloat(setup.defaultRawFactor)"))
         XCTAssertTrue(locked.contains("device.ramp(toVideoZoomFactor: clamped, withRate: 12)"))
         XCTAssertTrue(locked.contains("UIPinchGestureRecognizer(target: self, action: #selector(pinched(_:)))"))
-        XCTAssertTrue(locked.contains(".accessibilityIdentifier(\"locked_camera_lens_picker\")"))
+        // The housings have the lenses, as in Yap's own camera.
+        XCTAssertTrue(locked.contains("selectLens: { camera.selectLens($0) }"))
+        XCTAssertTrue(locked.contains("lenses: camera.isBackCamera ? camera.zoomSetup.options : []"))
 
         // Photos only here too.
         XCTAssertTrue(locked.contains("session.automaticallyConfiguresApplicationAudioSession = false"))

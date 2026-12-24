@@ -461,6 +461,12 @@ struct YapMomentGalleryView: View {
     @State private var viewing: YapVisualMoment?
     @State private var withWords: Set<UUID> = []
     @State private var days: [YapMomentDay] = []
+    @State private var onlyWhileLocked = false
+
+    /// There is something for the chip to show. One behind a lock of its own does not say where it is from.
+    private var hasWhileLocked: Bool { visual.moments.contains(where: Self.isShownAsWhileLocked) }
+
+    private static func isShownAsWhileLocked(_ moment: YapVisualMoment) -> Bool { moment.capturedWhileLocked && !moment.isLocked }
 
     private var isPrivacyLocked: Bool {
         model.settings.privacyLockEnabled || visual.isPrivacyLocked
@@ -505,19 +511,47 @@ struct YapMomentGalleryView: View {
             .animation(.snappy(duration: 0.2), value: selection.isActive)
             .animation(.snappy(duration: 0.2), value: selection.toast)
         }
-        .onChange(of: visual.moments, initial: true) { _, moments in
-            days = YapMomentDay.days(moments, calendar: .current)
+        // Only there when there is something to show with it, and out of the way while selecting.
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if hasWhileLocked, !isPrivacyLocked, !selection.isActive {
+                HStack {
+                    Button { onlyWhileLocked.toggle() } label: {
+                        Label(YapLockedCaptureCopy.filter, systemImage: YapLockedCaptureCopy.symbolName)
+                    }
+                    .buttonStyle(YapChipButtonStyle(selected: onlyWhileLocked))
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                    .accessibilityAddTraits(onlyWhileLocked ? .isSelected : [])
+                    .accessibilityIdentifier("visual_gallery_while_locked")
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 10)
+                .background(YapEditorialPalette.canvas)
+                // Or the page's name would take the place of the chip's.
+                .accessibilityElement(children: .contain)
+            }
         }
+        .onChange(of: visual.moments, initial: true) { _, moments in
+            // The last of them was deleted.
+            if !hasWhileLocked { onlyWhileLocked = false }
+            sort(moments)
+        }
+        .onChange(of: onlyWhileLocked) { sort(visual.moments) }
         .onChange(of: isPrivacyLocked, initial: true) { _, locked in
             guard locked else { return }
             viewing = nil
+            onlyWhileLocked = false
             withWords = []
             selection.end()
         }
         .modifier(YapMomentWordMarks(moments: visual.moments, isPrivacyLocked: isPrivacyLocked, found: $withWords))
         .onAppear { visual.refreshPrivacyLock() }
-        .yapMediaViewer($viewing.viewerRequest("gallery") { _ in .all }, model: model)
+        .yapMediaViewer($viewing.viewerRequest("gallery") { _ in onlyWhileLocked ? .whileLocked : .all }, model: model)
         .accessibilityIdentifier("visual_gallery")
+    }
+
+    private func sort(_ moments: [YapVisualMoment]) {
+        days = YapMomentDay.days(onlyWhileLocked ? moments.filter(Self.isShownAsWhileLocked) : moments, calendar: .current)
     }
 
     private func wall(width: CGFloat) -> some View {

@@ -155,6 +155,20 @@ struct YapCameraShutterCap: View {
     }
 }
 
+// MARK: - Frosted Glass
+
+extension View {
+    /// Liquid Glass where there is any, the thin material before that. Always monochrome.
+    @ViewBuilder
+    func yapCameraGlass<S: Shape>(in shape: S) -> some View {
+        if #available(iOS 26.0, *) {
+            glassEffect(.regular, in: shape)
+        } else {
+            background(.ultraThinMaterial, in: shape)
+        }
+    }
+}
+
 // MARK: - Look
 
 /// What a housing knows about the looks. There is none without a look to choose, and none under
@@ -321,7 +335,7 @@ struct YapCameraLookDialControl<Face: View>: View {
 
     private func pick(_ index: Int, of look: YapCameraLookState) {
         guard look.options.indices.contains(index), index != look.selected else { return }
-        click.impactOccurred()
+        if state.hapticsEnabled { click.impactOccurred() }
         click.prepare()
         actions.pickLook(look.options[index].day)
     }
@@ -352,6 +366,10 @@ struct YapCameraImportKey<Face: View>: View {
         Button(action: actions.importPhotos) { face }
             .buttonStyle(YapDeckPressStyle())
             .disabled(!state.canImport || state.isRecording)
+            // Its place stays: the housing is made for it.
+            .opacity(state.hasLibrary ? 1 : 0)
+            .allowsHitTesting(state.hasLibrary)
+            .accessibilityHidden(!state.hasLibrary)
             .accessibilityLabel("Import Photos")
             .accessibilityHint("Adds photos from your library to Ambient")
             .accessibilityIdentifier("camera_import_photos")
@@ -437,7 +455,7 @@ struct YapCameraZoomControl<Face: View>: View {
                 let next = dial.clamped(atStart + turned)
                 guard next != previous else { return }
                 if dial.detent(from: previous, to: next) != nil {
-                    click.impactOccurred()
+                    if state.hapticsEnabled { click.impactOccurred() }
                     click.prepare()
                 }
                 turnedTo = next
@@ -481,7 +499,7 @@ struct YapCameraZoomControl<Face: View>: View {
 
     private func select(_ option: YapCameraLensOption) {
         guard state.isOperable else { return }
-        click.impactOccurred()
+        if state.hapticsEnabled { click.impactOccurred() }
         actions.selectLens(option)
     }
 
@@ -503,7 +521,7 @@ struct YapCameraLensKey<Face: View>: View {
     var body: some View {
         let isActive = option.id == state.activeLensID
         Button {
-            YapHaptics.light()
+            if state.hapticsEnabled { YapHaptics.light() }
             actions.selectLens(option)
         } label: {
             face(isActive, isActive ? state.zoomLabel : option.label)

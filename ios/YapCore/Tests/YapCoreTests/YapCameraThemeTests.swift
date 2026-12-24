@@ -419,15 +419,21 @@ final class YapCameraThemeTests: XCTestCase {
         }
     }
 
-    /// The themes are the app's. The extensions have the catalogue from YapCore and draw none of it.
-    func testTheThemesAreDrawnByTheAppAlone() throws {
+    /// The housings are drawn by the app and by the locked camera, from the same files. The picker is the
+    /// app's, and the other extensions have the catalogue from YapCore and draw none of it.
+    func testTheThemesAreDrawnByTheAppAndItsLockedCameraAlone() throws {
         let project = try source("Yap.xcodeproj/project.pbxproj")
-        for file in Self.housings + ["YapCameraThemeKit", "YapCameraThemePicker"] {
-            XCTAssertEqual(project.components(separatedBy: "/* \(file).swift in Sources */").count - 1, 2, file)
+        for file in Self.housings + ["YapCameraThemeKit"] {
+            XCTAssertEqual(project.components(separatedBy: "/* \(file).swift in Sources */").count - 1, 4, file)
         }
-        for file in ["YapLockedCameraCapture/YapLockedCameraCaptureExtension.swift", "YapLiveActivity/YapCameraControl.swift"] {
-            XCTAssertFalse(try source(file).contains("YapCameraTheme"), file)
+        XCTAssertEqual(project.components(separatedBy: "/* YapCameraThemePicker.swift in Sources */").count - 1, 2)
+        let phase = try XCTUnwrap(project.range(of: "D9A100000000000000000021 /* Sources */ = {"))
+        let end = try XCTUnwrap(project.range(of: "\n\t\t};", range: phase.upperBound..<project.endIndex))
+        for file in Self.housings + ["YapCameraThemeKit"] {
+            XCTAssertTrue(project[phase.upperBound..<end.lowerBound].contains("/* \(file).swift in Sources */"), file)
         }
+        XCTAssertTrue(try source("YapLockedCameraCapture/YapLockedCameraCaptureExtension.swift").contains("YapCameraDeck(state: deckState("))
+        XCTAssertFalse(try source("YapLiveActivity/YapCameraControl.swift").contains("YapCameraTheme"))
     }
 
     // MARK: - Privacy Lock
@@ -635,7 +641,7 @@ final class YapCameraThemeTests: XCTestCase {
         // LAST is a button inside its name: 32 and 12 both ways.
         XCTAssertTrue(meter.contains("touchOutset: EdgeInsets(top: 11, leading: 6, bottom: 1, trailing: 6)"))
         XCTAssertTrue(meter.contains(".padding(.vertical, 11)"), "all of it is inside the name")
-        let last = try block("struct YapCameraLastCapture<Shape: InsettableShape>: View {", in: code("Yap/Views/YapCameraDecks.swift"))
+        let last = try block("struct YapCameraLastCapture<Shape: InsettableShape>: View {", in: code("Yap/Views/YapCameraLastCapture.swift"))
         assertInOrder([".yapMediaZoomSource(", ".padding(touchOutset)", ".contentShape(touchOutset", ".padding(EdgeInsets("], in: last)
     }
 

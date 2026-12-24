@@ -627,7 +627,7 @@ struct YapCameraSlipstreamDeck: View {
                 sideKey(symbol: "arrow.triangle.2.circlepath", isLit: !state.isBackCamera)
             }
             if state.canScanPages {
-                YapCameraPagesKey(state: state, actions: actions) { sideKey(symbol: "doc.viewfinder", isLit: false) }
+                YapCameraPagesKey(state: state, actions: actions) { sideKey(symbol: "doc.viewfinder", isLit: state.isOnPages) }
             }
         }
     }

@@ -69,15 +69,17 @@ public enum YapSearchScope: String, CaseIterable, Identifiable, Sendable {
     case saved = "Saved"
     case dictations = "Dictations"
     case people = "People"
+    /// Photos and clips from the locked camera. All of them, before anything is typed.
+    case whileLocked = "Taken while locked"
     case thisDay = "This Day"
 
     public var id: String { rawValue }
 
     /// Over the Ambient timeline.
-    public static let timeline: [YapSearchScope] = [.all, .ambient, .meetings, .visuals, .thisDay]
+    public static let timeline: [YapSearchScope] = [.all, .ambient, .meetings, .visuals, .whileLocked, .thisDay]
     /// In the search of everything.
     public static let everything: [YapSearchScope] = [
-        .all, .ambient, .meetings, .visuals, .bookmarks, .saved, .people, .dictations,
+        .all, .ambient, .meetings, .visuals, .whileLocked, .bookmarks, .saved, .people, .dictations,
     ]
 
     /// The one section it is about, or `nil` for more than one.
@@ -86,13 +88,16 @@ public enum YapSearchScope: String, CaseIterable, Identifiable, Sendable {
         case .all, .thisDay: return nil
         case .ambient: return .ambient
         case .meetings: return .meetings
-        case .visuals: return .visuals
+        case .visuals, .whileLocked: return .visuals
         case .bookmarks: return .bookmarks
         case .saved: return .saved
         case .dictations: return .dictations
         case .people: return .people
         }
     }
+
+    /// It has something to show with nothing in the field.
+    public var listsWithoutWords: Bool { self == .whileLocked }
 
     public init(_ section: YapSearchSection) {
         self = YapSearchScope.allCases.first { $0.section == section } ?? .all
@@ -122,11 +127,13 @@ public struct YapSearchRecord: Equatable, Sendable, YapPrivateContent {
     /// What it is part of, to show and not to search: every line of a meeting would otherwise be
     /// found by the meeting's title.
     public var context: String
+    /// A photo or a clip taken with the iPhone locked.
+    public var capturedWhileLocked: Bool
 
     public init(
         uid: String, kind: YapSearchKind, sessionID: String? = nil, itemID: String, day: String, date: Date,
         offsetSeconds: Double = 0, isFromMac: Bool = false, speaker: String = "", title: String = "",
-        body: String = "", subtitle: String = "", context: String = ""
+        body: String = "", subtitle: String = "", context: String = "", capturedWhileLocked: Bool = false
     ) {
         self.uid = uid
         self.kind = kind
@@ -141,6 +148,7 @@ public struct YapSearchRecord: Equatable, Sendable, YapPrivateContent {
         self.body = body
         self.subtitle = subtitle
         self.context = context
+        self.capturedWhileLocked = capturedWhileLocked
     }
 
     /// The same for the same row, in every launch.
@@ -150,7 +158,7 @@ public struct YapSearchRecord: Equatable, Sendable, YapPrivateContent {
         hash.add(UInt64(kind.rawValue))
         hash.add(date.timeIntervalSince1970.bitPattern)
         hash.add(offsetSeconds.bitPattern)
-        hash.add(isFromMac ? 1 : 0)
+        hash.add((isFromMac ? 1 : 0) + (capturedWhileLocked ? 2 : 0))
         return hash.value
     }
 }
@@ -256,10 +264,12 @@ public struct YapSearchRequest: Equatable, Sendable, YapPrivateContent {
     public var limit: Int
     /// For `redaction at the office`: what Ambient Trace has. Only read to find out when that was.
     public var trace: [YapTraceEvent]
+    /// Only what was taken with the iPhone locked, and all of that when there are no words.
+    public var onlyWhileLocked: Bool
 
     public init(
         text: String, kinds: [YapSearchKind] = YapSearchKind.allCases, day: String? = nil,
-        order: Order = .best, limit: Int = 60, trace: [YapTraceEvent] = []
+        order: Order = .best, limit: Int = 60, trace: [YapTraceEvent] = [], onlyWhileLocked: Bool = false
     ) {
         self.text = text
         self.kinds = kinds
@@ -267,6 +277,7 @@ public struct YapSearchRequest: Equatable, Sendable, YapPrivateContent {
         self.order = order
         self.limit = limit
         self.trace = trace
+        self.onlyWhileLocked = onlyWhileLocked
     }
 
     /// A search over the timeline: every day, newest first. A mark is not listed by itself, as the
@@ -277,14 +288,15 @@ public struct YapSearchRequest: Equatable, Sendable, YapPrivateContent {
         let kinds = scope.section?.kinds
             ?? [.ambientTurn, .macMoment, .meetingTurn, .meeting, .visual, .saved]
         return YapSearchRequest(
-            text: text, kinds: kinds, day: scope == .thisDay ? day : nil, order: .newest, limit: 150, trace: trace)
+            text: text, kinds: kinds, day: scope == .thisDay ? day : nil, order: .newest, limit: 150, trace: trace,
+            onlyWhileLocked: scope == .whileLocked)
     }
 
     /// A search of everything: a few of each, or many of one.
     public static func everything(_ text: String, scope: YapSearchScope = .all) -> YapSearchRequest {
         YapSearchRequest(
             text: text, kinds: scope.section?.kinds ?? YapSearchKind.allCases, order: .best,
-            limit: scope.section == nil ? 5 : 60)
+            limit: scope.section == nil ? 5 : 60, onlyWhileLocked: scope == .whileLocked)
     }
 }
 
@@ -318,6 +330,7 @@ public struct YapSearchHit: Identifiable, Equatable, Sendable, YapPrivateContent
     public let context: String
     public let title: YapSearchSnippet
     public let body: YapSearchSnippet
+    public let capturedWhileLocked: Bool
 
     /// Found by what it means, and not by the words: nothing in it is marked.
     public init(
@@ -332,7 +345,8 @@ public struct YapSearchHit: Identifiable, Equatable, Sendable, YapPrivateContent
 
     init(
         uid: String, kind: YapSearchKind, sessionID: String?, itemID: String, day: String, date: Date, offsetSeconds: Double,
-        isFromMac: Bool, speaker: String, subtitle: String, context: String, title: YapSearchSnippet, body: YapSearchSnippet
+        isFromMac: Bool, speaker: String, subtitle: String, context: String, title: YapSearchSnippet, body: YapSearchSnippet,
+        capturedWhileLocked: Bool = false
     ) {
         self.uid = uid
         self.kind = kind
@@ -347,6 +361,7 @@ public struct YapSearchHit: Identifiable, Equatable, Sendable, YapPrivateContent
         self.context = context
         self.title = title
         self.body = body
+        self.capturedWhileLocked = capturedWhileLocked
     }
 
     public var id: String { uid }

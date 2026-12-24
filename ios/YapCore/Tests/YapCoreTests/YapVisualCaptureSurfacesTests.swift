@@ -1014,6 +1014,7 @@ final class YapVisualCaptureSurfacesTests: XCTestCase {
         var onDisk = [photo.fileName, clip.fileName]
         var photos: [UUID] = [], clips: [UUID] = [], handedBack = 0
         let intake = YapLockedCaptureIntake(
+            mayImport: { true },
             listing: { _ in onDisk },
             take: { _, file in photos.append(file.id); return true },
             remove: { url in onDisk.removeAll { $0 == url.lastPathComponent } },
@@ -2649,11 +2650,11 @@ final class YapVisualCaptureSurfacesWiringTests: XCTestCase {
             XCTAssertFalse(part.contains("UIView.animate"))
         }
         // The one the Ambient deck and the live meeting use.
-        let deck = try block(try code("Yap/Views/YapDeckKit.swift"), "struct YapDeckVisualThumb: View {")
+        let deck = try block(try code("Yap/Views/YapDeckMedia.swift"), "struct YapDeckVisualThumb: View {")
         assertInOrder(["if moment.isLocked {", "YapLockedMomentFace(", "} else {", "picture.shows(moment)", "Image(uiImage: picture.image)", "YapDecodedPicture.load(for: moment"], in: deck)
         XCTAssertEqual(deck.components(separatedBy: "uiImage").count - 1, 1)
         for fades in [".opacity)", "withAnimation", "memoryImage("] { XCTAssertFalse(deck.contains(fades), fades) }
-        let last = try block(try code("Yap/Views/YapCameraDecks.swift"), "struct YapCameraLastCapture<Shape: InsettableShape>: View {")
+        let last = try block(try code("Yap/Views/YapCameraLastCapture.swift"), "struct YapCameraLastCapture<Shape: InsettableShape>: View {")
         assertInOrder(["if last.isLocked {", "YapLockedMomentFace(", "} else {", "YapDeckVisualThumb(", ".id(last.imageFilename)"], in: last)
     }
 

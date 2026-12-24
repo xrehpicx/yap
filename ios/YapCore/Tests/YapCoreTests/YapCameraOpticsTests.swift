@@ -625,7 +625,9 @@ final class YapCameraOpticsTests: XCTestCase {
         let project = try String(contentsOf: ios.appendingPathComponent("Yap.xcodeproj/project.pbxproj"), encoding: .utf8)
         for file in Self.appFiles {
             let name = (file as NSString).lastPathComponent
-            XCTAssertEqual(project.components(separatedBy: "/* \(name) in Sources */").count - 1, 2, name)
+            // The lines are the locked camera's as well.
+            let targets = name == "YapFramelineMatte.swift" ? 2 : 1
+            XCTAssertEqual(project.components(separatedBy: "/* \(name) in Sources */").count - 1, targets * 2, name)
         }
         for target in ["YapKeyboard", "YapLiveActivity", "YapShareExtension", "YapLockedCameraCapture", "Shared"] {
             let sources = try XCTUnwrap(FileManager.default.enumerator(at: ios.appendingPathComponent(target), includingPropertiesForKeys: nil))

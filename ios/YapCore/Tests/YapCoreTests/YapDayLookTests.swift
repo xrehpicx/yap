@@ -526,7 +526,7 @@ final class YapDayLookTests: XCTestCase {
         YapLockedCaptureIntake.takeClip = take
         var names = files.map(\.fileName)
         let intake = YapLockedCaptureIntake(
-            listing: { _ in names }, take: take,
+            mayImport: { true }, listing: { _ in names }, take: take,
             remove: { url in names.removeAll { $0 == url.lastPathComponent } }, handBack: { _ in })
         await intake.importSession(at: folder)
 

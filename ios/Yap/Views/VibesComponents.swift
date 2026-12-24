@@ -7,12 +7,6 @@ import YapCore
 
 // MARK: - Colors
 
-extension YapVibesRGBColor {
-    var color: Color {
-        Color(.sRGB, red: r, green: g, blue: b, opacity: 1)
-    }
-}
-
 extension YapVibeMood {
     /// Five hues that are told apart at a glance, muted to sit on paper and on charcoal: the
     /// same ones the Ambient timeline and Yap for Mac use. A mood is never shown by color
