@@ -609,6 +609,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         setupLearned()
 
         setupStoreAndWindow()
+        setupGhostMode()
         setupTrace()
         setupHooksAndPanels()
         setupUpdater()
@@ -4649,7 +4650,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             : (meetingController.isFinalizing ? "finalizing" : "idle")
         let ambSnap = ambientController.snapshot
         state.ambientEnabled = ambSnap.isEnabled
-        state.ambientPhase = ambSnap.isEnabled ? ambSnap.phase.label : nil
+        state.ambientPhase = ambSnap.isEnabled ? ambSnap.phase.savedLabel : nil
         state.ambientRoute = ambSnap.isEnabled && !ambSnap.routeReason.isEmpty ? ambSnap.routeReason : nil
         state.write()
         let icon: MenuBarIcon.State
@@ -4763,6 +4764,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         updateStatusItems()
         menu.addItem(.separator())
+        addGhostMenuItems(to: menu)
 
         // Nearby Ambient self-mute block (directly under the status row, visually separate from
         // this Mac's own "Privacy Mute Ambient" control further down).
@@ -5472,6 +5474,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         meetingController.onStemMark = { [weak self] in self?.addMeetingMoment(openComposer: false) }
         meetingController.onStateChange = { [weak self] in
             guard let self else { return }
+            // Not in the middle of what the meeting is doing.
+            DispatchQueue.main.async { MainActor.assumeIsolated { self.ghostRecordingChanged() } }
             self.refreshMeetingSearch()
             self.refresh()
             self.updateStatusItems()
@@ -5725,6 +5729,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         })
     }
 
+    private var ghost: GhostService?
+
+    /// Before Ambient is switched on, so that nothing is recorded that Ghost Mode has no say in.
+    @MainActor
+    private func setupGhostMode() {
+        let ghost = GhostService(
+            ambient: ambientController, meeting: meetingController, transport: GhostService.makeTransport(),
+            tokenHashes: { PhoneSyncDeviceStore().devices.map(\.tokenHash) })
+        self.ghost = ghost
+        store?.ghost = ghost
+    }
+
+    @MainActor
+    private func ghostRecordingChanged() {
+        ghost?.recordingChanged(ambient: ambientController.snapshot, isMeetingRecording: meetingController.isRecording)
+    }
+
+    @objc private func setGhostModeFromMenu(_ sender: NSMenuItem) {
+        MainActor.assumeIsolated {
+            let duration = (sender.representedObject as? String).flatMap(GhostDuration.init)
+            ghost?.set(duration != nil, for: duration ?? .oneHour)
+        }
+    }
+
+    /// Under the status line: that nothing is recorded because of somebody nearby, and this Mac's
+    /// own switch once there is somebody to tell.
+    private func addGhostMenuItems(to menu: NSMenu) {
+        MainActor.assumeIsolated {
+            guard let ghost else { return }
+            if ghost.isPausedNearby {
+                let paused = menuItem(
+                    ghost.isMeetingPaused ? GhostCopy.meetingPaused : GhostCopy.ambientPaused, symbol: "eye.slash")
+                paused.isEnabled = false
+                menu.addItem(paused)
+                menu.addItem(.separator())
+            }
+            guard ghost.isAvailable else { return }
+            let root = menuItem(GhostCopy.title, symbol: ghost.isOn ? "eye.slash.fill" : "eye.slash")
+            root.state = ghost.isOn ? .on : .off
+            if #available(macOS 14.4, *), ghost.isOn { root.subtitle = GhostSettingsRow.status(ghost.state) }
+            let sub = NSMenu()
+            for duration in GhostDuration.allCases {
+                let item = menuItem(duration.label, symbol: nil, action: #selector(setGhostModeFromMenu(_:)))
+                item.representedObject = duration.rawValue
+                sub.addItem(item)
+            }
+            if ghost.isOn {
+                sub.addItem(.separator())
+                sub.addItem(menuItem("Turn Off", symbol: nil, action: #selector(setGhostModeFromMenu(_:))))
+            }
+            root.submenu = sub
+            menu.addItem(root)
+            menu.addItem(.separator())
+        }
+    }
+
     private func setupAmbientController() {
         ambientController.onPrivacyClosing = { [weak self] in self?.systemPrivacyClosed() }
         syncAmbientDictationFlag()
@@ -5752,6 +5812,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     self.store?.activeAmbientMutedPeerSummaries = snapshot.activeMutedPeers
                 }
                 self.collab.setAmbientListening(snapshot.isActivelyListening)
+                MainActor.assumeIsolated { self.ghostRecordingChanged() }
                 self.refresh()
                 if snapshot.phase.isEffectivelyIdleForUpdate && snapshot.pendingSlicesCount == 0 {
                     self.onUpdater { $0.notifyIdle() }
@@ -6070,7 +6131,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     reply(MeetingIPCResponse(
                         ok: true,
                         sessionId: snap.activeEpisodeId,
-                        message: "\(snap.isEnabled ? "on" : "off") (\(snap.phase.label)\(routePart)\(deferredPart))",
+                        message: "\(snap.isEnabled ? "on" : "off") (\(snap.phase.savedLabel)\(routePart)\(deferredPart))",
                         error: nil))
                 default:
                     reply(MeetingIPCResponse(
@@ -6438,6 +6499,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         meetingHUDMinimized = false
         meetingHUDExplicitlyShown = false
         meetingHUD.hide()
+        MainActor.assumeIsolated { ghost?.settleHold() }
         let queued = meetingController.stop(
             config: config,
             pendingExcludedSpanStart: dictationSpanStartUptime ?? ttsSpanStartUptime ?? readBackSpanStartUptime,

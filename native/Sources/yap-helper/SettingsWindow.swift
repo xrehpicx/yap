@@ -649,6 +649,8 @@ final class AppStore: ObservableObject {
             unlockedSessionId: ambientMediaUnlockedSessionId, sessions: meetingSessions)
         if next != attachments.privacy { attachments.reload(privacy: next) }
     }
+    /// Ghost Mode, from this Mac and nearby. Nil in a store no app stands behind.
+    var ghost: GhostService?
     @Published var ambientSnapshot = AmbientRecordingController.Snapshot() {
         didSet { ambientDeckSession.update(ambientSnapshot) }
     }
@@ -3227,6 +3229,7 @@ struct MainWindowView: View {
                         UpdateBanner(store: store)
                             .transition(.opacity.combined(with: .offset(y: -6)))
                     }
+                    if let ghost = store.ghost { GhostPausedBanner(ghost: ghost) }
                     SortReminderBar(model: store.peopleVoices, tabSelection: store.tabSelection) { store.openQuickSort() }
                     // Each tab runs in its own isolated NSHostingView with AppKit `isHidden = !isActive`:
                     // instant tab switching while hidden tabs skip layout and SwiftUI graph diffing.
@@ -3564,7 +3567,7 @@ private struct TopBar: View {
         switch store.ambientSnapshot.phase {
         case .capturingEpisode: return Palette.accent
         case .idleListening: return .green
-        case .privacyMuted, .pausedClamshell, .pausedForManualMeeting, .sleeping: return .orange
+        case .privacyMuted, .pausedGhostNearby, .pausedClamshell, .pausedForManualMeeting, .sleeping: return .orange
         case .finalizing: return Palette.accent.opacity(0.55)
         case .off: return Color.secondary.opacity(0.35)
         }
@@ -7532,6 +7535,7 @@ private struct SettingsView: View {
                 Text("Keep a history")
                 Text("Saved on this Mac only. The recording of each dictation is kept for a day, except while Ambient is on Privacy Mute or encrypted with Touch ID.")
             }
+            if let ghost = store.ghost { GhostSettingsRow(ghost: ghost) }
         }
     }
 

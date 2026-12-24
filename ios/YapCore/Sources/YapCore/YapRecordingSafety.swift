@@ -217,12 +217,17 @@ public struct YapAmbientCaptureCore: Sendable {
 
     /// Pauses for `reason`, or lifts that pause. Returns what was being said when the
     /// capture stopped taking audio in.
-    public mutating func setPaused(_ paused: Bool, reason: YapRecordingPauseReason) -> Captured? {
+    ///
+    /// - Parameter discarding: what was being said is not to be kept, and is not returned.
+    public mutating func setPaused(
+        _ paused: Bool, reason: YapRecordingPauseReason, discarding: Bool = false
+    ) -> Captured? {
         let wasAdmitting = gate.admitsAudio
         guard gate.setPaused(paused, reason: reason) else { return nil }
         guard wasAdmitting, !gate.admitsAudio else { return nil }
         peakLevel = 0
-        return finishCurrent()
+        let last = finishCurrent()
+        return discarding ? nil : last
     }
 
     /// A meeting recording started (`id`) or stopped (`nil`). What was being said is cut

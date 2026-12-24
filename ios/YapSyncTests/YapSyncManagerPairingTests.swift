@@ -940,6 +940,77 @@ final class YapSyncManagerPairingTests: XCTestCase {
         XCTAssertTrue(condition(), line: line)
     }
 
+    // MARK: What Is Left Over
+
+    private func said(_ text: String, secondsAgo: TimeInterval) {
+        store.appendTurn(YapTranscriptTurn(speaker: "You", text: text, timestamp: Date().addingTimeInterval(-secondsAgo)))
+    }
+
+    private var sent: [String] { mac.syncs.flatMap { $0.ambientTurns.map(\.text) } }
+
+    func testEverythingGoesAtOnceWhileNobodyIsListenedFor() async throws {
+        let manager = try await launchPinned()
+        said("now", secondsAgo: 0)
+        await manager.syncNow(full: false)
+        XCTAssertEqual(sent, ["now"])
+        try await Task.sleep(for: .seconds(1.5))
+        XCTAssertEqual(mac.syncs.count, 2, "and nothing follows")
+    }
+
+    /// Syncs in between do not put it off, and with Auto Sync off nothing said since is sent.
+    func testTheRestFollowsWhenItIsOldEnough() async throws {
+        for isAutomatic in [true, false] {
+            store.saveTurns([])
+            let manager = try await launchPinned()
+            manager.isAutoSyncEnabled = { isAutomatic }
+            manager.settleTime = 8
+            let before = mac.syncs.count
+            said("old", secondsAgo: 20)
+            said("recent", secondsAgo: 2)
+            let asked = Date()
+            await manager.syncNow(full: true)
+            XCTAssertEqual(mac.syncs.count, before + 1)
+            XCTAssertEqual(mac.syncs.last?.ambientTurns.map(\.text), ["old"])
+            for _ in 0..<3 {
+                try await Task.sleep(for: .seconds(1))
+                await manager.syncNow(full: true)
+            }
+            // A turn is saved with its second and no more: not the one of the last sync.
+            try await Task.sleep(for: .seconds(1.1))
+            said("since", secondsAgo: 0)
+            await settle { self.mac.syncs.last?.ambientTurns.contains { $0.text == "recent" } == true }
+            XCTAssertLessThan(Date().timeIntervalSince(asked), 25)
+            await settle { manager.activity == .idle }
+            let count = mac.syncs.count
+            try await Task.sleep(for: .seconds(9))
+            XCTAssertEqual(mac.syncs.dropFirst(before).contains { $0.ambientTurns.contains { $0.text == "since" } }, isAutomatic)
+            if !isAutomatic { XCTAssertEqual(mac.syncs.count, count) }
+        }
+    }
+
+    /// What is left over is the old primary's: another Mac gets everything anyway, and one that is
+    /// gone gets nothing.
+    func testNothingFollowsToAMacThatIsNoLongerThePrimary() async throws {
+        for isUnpaired in [true, false] {
+            let second = pairASecondMac()
+            mac.updates = [report(.idle, "0.1.90")]
+            store.saveTurns([])
+            let manager = launchStrict(over: second.network)
+            manager.settleTime = 3
+            said("recent", secondsAgo: 0)
+            await manager.syncNow(full: true)
+            let asked = mac.syncs.count
+            XCTAssertFalse(sent.contains("recent"))
+            manager.isAutoSyncEnabled = { false }
+            if isUnpaired { manager.unpair(macID: macID) } else { manager.setPrimarySyncMac(second.id) }
+            await settle { !second.mac.syncs.isEmpty && manager.activity == .idle }
+            try await Task.sleep(for: .seconds(5))
+            XCTAssertEqual(mac.syncs.count, asked)
+            // Its token went with the pairing.
+            tokens.saveToken(token, for: macID)
+        }
+    }
+
     private func assertAway(_ host: String, _ port: Int, line: UInt = #line) {
         let settings = store.loadSettings()
         XCTAssertEqual(settings.macCompanionHost, host, line: line)

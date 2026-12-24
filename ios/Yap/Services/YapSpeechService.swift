@@ -1188,6 +1188,13 @@ final class YapSpeechService: NSObject, ObservableObject {
     private let box = YapCaptureBox()
     private let ambientBox = YapAmbientCaptureBox()
     private var ambientTask: Task<Void, Never>?
+    /// Shut while it is being found out whether somebody in Ghost Mode is near.
+    let ambientWindow = YapGhostGate()
+    /// Whether anybody is listened for: only then is what was read a moment ago held on to.
+    var keepsAmbientAudioForGhost = false
+    /// What has just been written down, and as which turn: one that goes on past a cutoff is read
+    /// again up to there. In memory only, and never more than a minute of it.
+    private var recentlyRead: [(captured: YapCapturedUtterance, turn: UUID)] = []
     /// Brings Ambient and meeting capture up step by step, each step a wait on the
     /// system. Its generation goes up with every start and every stop: a start that
     /// was stopped while it was waiting finds that out after the wait, lets go of the
@@ -1887,6 +1894,32 @@ final class YapSpeechService: NSObject, ObservableObject {
         yapLog(.audio, paused ? "ambient.flip_paused" : "ambient.flip_resumed")
     }
 
+    /// Somebody nearby is in Ghost Mode, or no longer. Only what Ambient Listening and a meeting
+    /// take in: a dictation is what the user says to their own iPhone. Not in the log, which a
+    /// paired Mac gets.
+    ///
+    /// Returns the turns that go on past `cutoff`, which are to be deleted. What was said before it
+    /// in one that began earlier is read again, and handed over as a turn of its own.
+    func dropAmbientWindow(from cutoff: Date) -> [UUID] {
+        ambientBox.dropWindow(from: cutoff)
+        ambientWindow.set(false)
+        let gone = recentlyRead.filter {
+            $0.captured.startedAt.addingTimeInterval($0.captured.utterance.duration) > cutoff
+        }
+        recentlyRead = []
+        for one in gone where one.captured.startedAt < cutoff { ambientBox.readAgain(one.captured) }
+        return gone.map(\.turn)
+    }
+
+    func endAmbientWindow() {
+        ambientBox.endWindow()
+    }
+
+    /// Whether what began being said to Ambient Listening or a meeting at `date` is not to be kept.
+    func isQuarantined(_ date: Date) -> Bool {
+        ambientBox.isQuarantined(date)
+    }
+
     /// Somebody has spoken in the dictation that is running.
     var hasDictationHeardSpeech: Bool {
         active != nil && box.snapshot().heardSpeech
@@ -1959,7 +1992,7 @@ final class YapSpeechService: NSObject, ObservableObject {
             _ saidAt: Date,
             _ acoustics: YapTurnAcoustics,
             _ meetingId: UUID?
-        ) -> Void,
+        ) -> UUID?,
         onSound: @escaping @MainActor (_ sounds: [YapDetectedSound], _ heardAt: Date) -> Void
     ) async -> YapAmbientCaptureFailure? {
         typealias Step = YapStartCoordinator<YapAmbientCaptureFailure>.Step
@@ -2018,7 +2051,7 @@ final class YapSpeechService: NSObject, ObservableObject {
     /// nothing can call the start off in between.
     private func beginAmbientCapture(
         preferredEngine: @escaping @MainActor () -> YapSpeechEngine,
-        onTurn: @escaping @MainActor (String, Date, YapTurnAcoustics, UUID?) -> Void,
+        onTurn: @escaping @MainActor (String, Date, YapTurnAcoustics, UUID?) -> UUID?,
         onSound: @escaping @MainActor ([YapDetectedSound], Date) -> Void
     ) {
         isAmbientCapturing = true
@@ -2048,38 +2081,74 @@ final class YapSpeechService: NSObject, ObservableObject {
                     drains.end(captured.meetingId)
                     return
                 }
-                // The sound tagger listens to the same audio while the words are recognized.
-                // A task, not an `async let`: what it heard can also settle whether the words
-                // are looked for a second time.
-                let listening = Task { await Self.detectSounds(in: captured.utterance) }
-                // So does whatever tells the speakers of a meeting apart. Only what the
-                // voice sounded like leaves this loop; the audio goes no further.
-                async let voice = captured.meetingId == nil ? Self.measureAmbientVoice(of: captured) : Self.measureVoice(of: captured)
-                let text = await self.transcribe(
-                    captured.utterance,
-                    preferred: preferredEngine(),
-                    isMeeting: captured.meetingId != nil,
-                    listening: listening
-                )
-                let sounds = await listening.value.sounds
-                let voiceprint = await voice
-                if let text, !text.isEmpty {
-                    let prosody = await Self.measureProsody(of: captured.utterance, text: text)
-                    onTurn(
-                        text,
-                        captured.startedAt,
-                        YapTurnAcoustics(sounds: sounds, prosody: prosody, voiceprint: voiceprint),
-                        captured.meetingId
-                    )
-                } else if !sounds.isEmpty {
-                    // A doorbell with nobody talking is still worth knowing about.
-                    onSound(sounds, captured.startedAt)
-                }
-                // Only now is this utterance done with: whoever is saving its meeting
-                // has been waiting for exactly this.
-                drains.end(captured.meetingId)
+                await self.read(captured, preferredEngine: preferredEngine, onTurn: onTurn, onSound: onSound)
             }
         }
+    }
+
+    /// Reads one utterance and hands over what was in it.
+    ///
+    /// Not while it is being found out whose Ghost Mode beacon is near: until then it goes to no
+    /// Mac and no voice is measured. What turns out not to be kept is never read, and what turns out
+    /// so while it was being read is read again without it.
+    private func read(
+        _ first: YapCapturedUtterance,
+        preferredEngine: @MainActor () -> YapSpeechEngine,
+        onTurn: @MainActor (String, Date, YapTurnAcoustics, UUID?) -> UUID?,
+        onSound: @MainActor ([YapDetectedSound], Date) -> Void
+    ) async {
+        // Only when it is done with: whoever is saving its meeting has been waiting for exactly this.
+        defer { ambientBox.drains.end(first.meetingId) }
+        var captured = first
+        while true {
+            await ambientWindow.settled()
+            guard let kept = ambientBox.kept(of: captured) else { return }
+            captured = kept
+            // The sound tagger listens to the same audio while the words are recognized.
+            // A task, not an `async let`: what it heard can also settle whether the words
+            // are looked for a second time.
+            let listening = Task { [captured] in await Self.detectSounds(in: captured.utterance) }
+            // So does whatever tells the speakers of a meeting apart. Only what the
+            // voice sounded like leaves this loop; the audio goes no further.
+            async let voice = kept.meetingId == nil ? Self.measureAmbientVoice(of: kept) : Self.measureVoice(of: kept)
+            let text = await transcribe(
+                captured.utterance,
+                preferred: preferredEngine(),
+                isMeeting: captured.meetingId != nil,
+                listening: listening
+            )
+            let sounds = await listening.value.sounds
+            let voiceprint = await voice
+            var prosody: YapProsody?
+            if let text, !text.isEmpty { prosody = await Self.measureProsody(of: captured.utterance, text: text) }
+
+            await ambientWindow.settled()
+            guard let still = ambientBox.kept(of: captured) else { return }
+            guard still.utterance.samples.count == captured.utterance.samples.count else {
+                captured = still
+                continue
+            }
+            if let text, !text.isEmpty {
+                let turn = onTurn(
+                    text,
+                    captured.startedAt,
+                    YapTurnAcoustics(sounds: sounds, prosody: prosody, voiceprint: voiceprint),
+                    captured.meetingId
+                )
+                if let turn, keepsAmbientAudioForGhost { remember(captured, as: turn) }
+            } else if !sounds.isEmpty {
+                // A doorbell with nobody talking is still worth knowing about.
+                onSound(sounds, captured.startedAt)
+            }
+            return
+        }
+    }
+
+    /// Keeps the audio of a turn, in memory, for as long as a window can still cut into it.
+    private func remember(_ captured: YapCapturedUtterance, as turn: UUID) {
+        let oldest = Date().addingTimeInterval(-YapGhostQuarantine.settleTime)
+        recentlyRead.removeAll { $0.captured.startedAt < oldest }
+        if isAmbientCapturing { recentlyRead.append((captured, turn)) }
     }
 
     /// Runs the sound tagger on one utterance, off the main thread. No sounds, and speech not
@@ -2141,6 +2210,7 @@ final class YapSpeechService: NSObject, ObservableObject {
         guard wasRunning || isAmbientCapturing else { return }
         isAmbientCapturing = false
         ambientInterruptions.captureEnded()
+        recentlyRead = []
         yapLog(.audio, "ambient.capture_stopped")
         // Hands over whatever was being said and ends the stream `ambientTask` is
         // reading. The task is not cancelled: it reads the stream to its end, and

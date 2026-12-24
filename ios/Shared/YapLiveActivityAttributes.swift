@@ -109,6 +109,8 @@ final class YapLiveActivityActionCenter {
     var ambientRunner: ((YapSessionToggleAction) async -> YapDictationIntentOutcome)?
     /// Turns Ambient Listening on from the Ambient tab, once Yap has come forward.
     var foregroundAmbient: (() -> Void)?
+    /// Turns Ghost Mode on or off, for its control. Returns whether it is on.
+    var ghostSetter: ((Bool) -> Bool)?
     /// Runs a button of a paired computer's Live Activity: sends it to that computer, or,
     /// for Live and Dismiss, changes what this iPhone shows. Returns once the activity
     /// shows the result. Handed the button, the paired computer's id and the session's.
@@ -171,6 +173,12 @@ final class YapLiveActivityActionCenter {
         let outcome = await ambientRunner(action)
         yapLog(.island, "intent.ambient_done", ["outcome": String(describing: outcome)])
         return outcome
+    }
+
+    /// With nobody there to ask, it stays as it was, and the control says so.
+    func setGhost(_ isOn: Bool) async {
+        guard await waitForApp() else { return }
+        _ = ghostSetter?(isOn)
     }
 
     /// What an intent does once the app has answered, or has not been there to answer.
@@ -633,6 +641,28 @@ struct YapSetAmbientIntent: SetValueIntent, LiveActivityIntent, AudioRecordingIn
         let requestedOn = value
         let outcome = await center.runAmbient(requestedOn ? .start : .stop)
         await center.followUp(self, after: outcome, requestedOn: requestedOn, kind: YapControlKind.ambient)
+        return .result()
+    }
+}
+
+/// What the Ghost Mode control runs: asks the Yap devices nearby not to record, for an hour, or no
+/// longer. A `LiveActivityIntent` so that iOS runs it in the app, which has what it takes; it
+/// neither opens the app nor starts a recording.
+@available(iOS 18.0, *)
+struct YapSetGhostIntent: SetValueIntent, LiveActivityIntent {
+    static let title: LocalizedStringResource = "Set Ghost Mode"
+    static let description = IntentDescription("Asks nearby devices with Yap not to record, or no longer.")
+    static let isDiscoverable: Bool = false
+    static let openAppWhenRun: Bool = false
+
+    @Parameter(title: "On")
+    var value: Bool
+
+    init() {}
+
+    @MainActor
+    func perform() async throws -> some IntentResult {
+        await YapLiveActivityActionCenter.shared.setGhost(value)
         return .result()
     }
 }

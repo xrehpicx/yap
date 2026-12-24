@@ -288,6 +288,24 @@ struct SealedAudioSlice: Sendable {
         )
     }
 
+    /// This slice without anything after `seconds` of it. Nil when that leaves nothing the slice
+    /// before it does not already have.
+    func cut(atSeconds seconds: Double) -> SealedAudioSlice? {
+        let count = min(primarySamples.count, max(0, Int((seconds * Self.sampleRate).rounded(.down))))
+        guard count > 0, Int64(count) > resolvedOverlapPrefixSamples else { return nil }
+        guard count < primarySamples.count else { return self }
+        let length = Double(count) / Self.sampleRate
+        return SealedAudioSlice(
+            index: index, episodeIndex: episodeIndex, startSeconds: startSeconds, endSeconds: startSeconds + length,
+            overlapPrefixSeconds: overlapPrefixSeconds, trigger: trigger,
+            confirmedSpeechSeconds: min(confirmedSpeechSeconds, length),
+            primarySamples: Array(primarySamples.prefix(count)),
+            secondaryMicSamples: secondaryMicSamples.map { Array($0.prefix(count)) },
+            episodeStartSeconds: episodeStartSeconds, startSample: startSample,
+            endSample: hasSampleClock ? startSample + Int64(count) : 0,
+            overlapPrefixSamples: overlapPrefixSamples, wallClockStart: wallClockStart)
+    }
+
     private var hasSampleClock: Bool { startSample != 0 || endSample != 0 }
 
     /// Slice start on the zero-anchored episode clock.
@@ -357,6 +375,8 @@ final class AmbientSliceStateMachine {
     private var preMic: [[Float]] = []
     private var bufPrimary: [[Float]] = []
     private var bufMic: [[Float]] = []
+    /// Which chunks of `bufPrimary` somebody spoke in.
+    private var bufSpeech: [Bool] = []
 
     private var cursorSeconds: Double = 0
     private var sliceStartSeconds: Double = 0
@@ -411,12 +431,35 @@ final class AmbientSliceStateMachine {
         preMic.removeAll()
         bufPrimary.removeAll()
         bufMic.removeAll()
+        bufSpeech.removeAll()
         sliceConfirmedSpeech = 0
         sliceOverlapPrefix = 0
         silenceRunSeconds = 0
         onsetStreak = 0
         sliceOverlapPrefixSamples = 0
         state = .idle
+    }
+
+    /// Takes back the newest `seconds` of audio, whoever is in it: somebody nearby is in Ghost Mode.
+    /// What was heard before can still be sealed. The clocks go on, as the time has passed.
+    func trimTail(seconds: Double) {
+        guard seconds > 0 else { return }
+        let dropped = Int((seconds / chunkDuration).rounded(.up))
+        prePrimary.removeLast(min(dropped, prePrimary.count))
+        preMic.removeLast(min(dropped, preMic.count))
+        onsetStreak = 0
+        guard state == .active else { return }
+        let kept = max(0, bufPrimary.count - dropped)
+        // The overlap of a rolling cut is in the slice before this one already.
+        guard Int64(bufPrimary.prefix(kept).reduce(0) { $0 + $1.count }) > sliceOverlapPrefixSamples else {
+            scrubInMemoryBuffers()
+            return
+        }
+        bufPrimary = Array(bufPrimary.prefix(kept))
+        bufMic = Array(bufMic.prefix(kept))
+        bufSpeech = Array(bufSpeech.prefix(kept))
+        sliceConfirmedSpeech = min(sliceConfirmedSpeech, Double(bufSpeech.filter { $0 }.count) * chunkDuration)
+        silenceRunSeconds = 0
     }
 
     /// Forces the next sealed audio into a fresh episode (Mute, Sleep, a manual meeting, or the
@@ -512,6 +555,7 @@ final class AmbientSliceStateMachine {
                     sliceOverlapPrefix = 0
                     sliceOverlapPrefixSamples = 0
                     bufPrimary = prePrimary
+                    bufSpeech = prePrimary.indices.map { $0 >= prePrimary.count - onsetStreak }
                     bufMic = isDualChannel ? preMic : []
                     prePrimary.removeAll(keepingCapacity: true)
                     preMic.removeAll(keepingCapacity: true)
@@ -530,6 +574,7 @@ final class AmbientSliceStateMachine {
 
         // ACTIVE state
         bufPrimary.append(primary)
+        bufSpeech.append(isSpeech)
         if isDualChannel, let secondaryMic {
             bufMic.append(secondaryMic)
         }
@@ -624,6 +669,7 @@ final class AmbientSliceStateMachine {
             metrics.discardedShortBursts += 1
             bufPrimary.removeAll()
             bufMic.removeAll()
+            bufSpeech.removeAll()
             sliceConfirmedSpeech = 0
             sliceOverlapPrefix = 0
             sliceOverlapPrefixSamples = 0
@@ -681,6 +727,7 @@ final class AmbientSliceStateMachine {
             let tailSamples = Int64(tailP.reduce(0) { $0 + $1.count })
             let tailDur = Double(tailSamples) / TwoStageSpeechGate.sampleRate
             bufPrimary = tailP
+            bufSpeech = Array(bufSpeech.suffix(ovChunks))
             bufMic = tailM
             sliceStartSeconds = max(0, cursorSeconds - tailDur)
             sliceStartSample = max(0, cursorSamples - tailSamples)
@@ -692,6 +739,7 @@ final class AmbientSliceStateMachine {
         } else {
             bufPrimary.removeAll()
             bufMic.removeAll()
+            bufSpeech.removeAll()
             sliceConfirmedSpeech = 0
             sliceOverlapPrefix = 0
             sliceOverlapPrefixSamples = 0
@@ -707,6 +755,37 @@ final class AmbientSliceStateMachine {
         out.reserveCapacity(total)
         for c in chunks { out.append(contentsOf: c) }
         return out
+    }
+}
+
+// MARK: - What Was Heard Before A Moment
+
+/// Everything up to `cutoff` and nothing after it, by time alone.
+enum HeardWindow {
+    static func segments(_ segments: [MeetingSegment], before cutoff: Double) -> [MeetingSegment] {
+        segments.compactMap { segment in
+            guard segment.end > cutoff else { return segment }
+            let words = segment.words.filter { $0.end <= cutoff }
+            guard segment.start < cutoff, let first = words.first, let last = words.last else { return nil }
+            var kept = segment
+            (kept.start, kept.end) = (first.start, last.end)
+            kept.text = words.map(\.text).joined(separator: " ")
+            kept.words = words
+            return kept
+        }
+    }
+}
+
+extension MeetingTranscriptDocument {
+    /// A slice that was being read while the end of its audio was taken back. What was measured of
+    /// the voices in it was measured with that end, so none of it is used.
+    mutating func dropWindow(from cutoff: Double) {
+        segments = HeardWindow.segments(segments, before: cutoff)
+        soundEvents.removeAll { $0.end > cutoff }
+        let present = Set(segments.map(\.speakerId))
+        speakers.removeAll { !present.contains($0.id) }
+        for index in speakers.indices { speakers[index].embedding = nil }
+        ambientDiagnostics?.dropTextHashes()
     }
 }
 
@@ -1544,6 +1623,23 @@ final class CrossSliceSpeakerStitcher {
             removedSpeakerIds: droppedSpeakers,
             isNowEmpty: !stillHasUnmuted
         )
+    }
+
+    /// Takes back everything that was heard from `cutoff` on, on the episode clock, whoever said it.
+    /// Speakers are not looked at: this is the same with all of them unknown, or taken for each
+    /// other. What was heard before stays as it is. Returns whether anything went.
+    @discardableResult
+    func scrubWindow(from cutoff: Double) -> Bool {
+        let before = Set(committedSegments.map(\.speakerId))
+        let kept = HeardWindow.segments(committedSegments, before: cutoff)
+        let changed = kept != committedSegments || committedSoundEvents.contains { $0.end > cutoff }
+        committedSegments = kept
+        committedWords.removeAll { $0.end > cutoff }
+        committedSoundEvents.removeAll { $0.end > cutoff }
+        prevSliceSegments = prevSliceSegments.filter { $0.start < cutoff }.map { ($0.speakerId, $0.start, min($0.end, cutoff)) }
+        // A voice that was only heard since then leaves nothing behind here either.
+        for gone in before.subtracting(kept.map(\.speakerId)) { canonical.removeValue(forKey: gone) }
+        return changed
     }
 
     private func segmentOverlapSeconds(_ idA: String, _ idB: String) -> Double {

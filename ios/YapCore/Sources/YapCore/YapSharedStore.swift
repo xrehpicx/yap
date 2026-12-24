@@ -123,6 +123,7 @@ public final class YapSharedStore: @unchecked Sendable {
         case dictationActivity = "yap.shared.dictationActivity.v1"
         case meetingActivity = "yap.shared.meetingActivity.v1"
         case ambientActivity = "yap.shared.ambientActivity.v1"
+        case ghostMode = "yap.shared.ghostMode.v1"
         case computePreference = "yap.shared.computePreference.v1"
         case onboarding = "yap.shared.onboarding.v1"
         case visualMoments = "yap.shared.visualMoments.v1"
@@ -927,12 +928,25 @@ public final class YapSharedStore: @unchecked Sendable {
         return wasActive != isListening
     }
 
+    // MARK: - Ghost Mode
+
+    /// Whether this iPhone is asking not to be recorded, and until when. Nothing else is saved of
+    /// Ghost Mode: not that somebody near was in it, either.
+    public func loadGhostState() -> YapGhostState? {
+        load(YapGhostState.self, for: .ghostMode)
+    }
+
+    public func saveGhostState(_ state: YapGhostState) {
+        save(state, for: .ghostMode, mirrorToDefaults: false)
+    }
+
     /// Whether the control of `kind` shows as on. An unknown kind is off.
     public func isControlActive(_ kind: String, now: Date = Date()) -> Bool {
         switch kind {
         case YapControlKind.dictate: return isDictationActive(now: now)
         case YapControlKind.meeting: return isMeetingActive(now: now)
         case YapControlKind.ambient: return isAmbientActive(now: now)
+        case YapControlKind.ghost: return loadGhostState()?.isOn(at: now) ?? false
         default: return false
         }
     }

@@ -830,18 +830,22 @@ public enum YapSyncMerger {
     /// sent (first sync and "Sync Now"); otherwise only dictations created after that moment.
     /// Vocabulary and snippets are small and always sent in full, tombstones included. The
     /// snapshot's turns are left out: a Mac has nowhere to keep them.
+    ///
+    /// - Parameter settledBefore: reserved for unsettled-turn gating (`unsettled`).
     public static func makePayload(
         deviceId: String,
         deviceName: String,
         since: Double,
         snapshot: YapSyncSnapshot,
         changedAfter: Date? = nil,
+        settledBefore: Date = .distantFuture,
         diagnosticLogs: [String] = []
     ) -> YapSyncPayload {
         let dictations = snapshot.history.filter { item in
             guard let changedAfter else { return true }
             return item.createdAt > changedAfter
         }
+        _ = settledBefore
         return YapSyncPayload(
             deviceId: deviceId,
             deviceName: deviceName,
@@ -852,6 +856,13 @@ public enum YapSyncMerger {
             diagnosticLogs: diagnosticLogs,
             learnedCorrections: YapLearnedCorrections.outbound(snapshot.learned)
         )
+    }
+
+    /// What was heard on this iPhone so lately that it may yet have to go: somebody in Ghost Mode
+    /// who turns up now takes the last moments with them (`YapGhostQuarantine.settleTime`). What a Mac
+    /// sent is not among it.
+    public static func unsettled(_ turns: [YapTranscriptTurn], settledBefore: Date) -> [YapTranscriptTurn] {
+        turns.filter { $0.origin == nil && $0.timestamp > settledBefore }
     }
 
     /// Folds a Mac response into local data. Applying the same response twice gives the same result.

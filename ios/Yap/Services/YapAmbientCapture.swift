@@ -327,8 +327,11 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
     private var trail = YapUtteranceTrail()
     /// When the audio in the core was said. Under `lock` as well.
     private var timeline = YapCaptureTimeline()
-    /// Whether the Pause button or Flip to Pause holds the capture. Under `lock` too.
+    /// Whether the Pause button, Flip to Pause or somebody's Ghost Mode holds the capture. Under
+    /// `lock` too.
     private var holds = YapAmbientHolds()
+    /// What was heard and is not to be kept because of the last. Under `lock` as well.
+    private var quarantine = YapGhostQuarantine()
 
     /// The box that is capturing. Mark asks it what was just being said.
     private final class Live: @unchecked Sendable {
@@ -463,6 +466,52 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// Somebody nearby is in Ghost Mode: nothing more is taken in, what is being said right now is
+    /// thrown away and not handed over, and what was said since `cutoff` is not to be used by
+    /// anybody who has it already (`isQuarantined`).
+    func dropWindow(from cutoff: Date) {
+        lock.lock()
+        quarantine.open(from: cutoff, at: Date())
+        // What came in up to now goes the way of the rest: to whoever drops it.
+        drain()
+        _ = core.setPaused(holds.setGhost(true), reason: .user, discarding: true)
+        trail.reset()
+        updateFeed()
+        lock.unlock()
+    }
+
+    /// Nobody near is in it any more. The Pause button, a flip, a dictation and a call hold on.
+    func endWindow() {
+        lock.lock()
+        _ = core.setPaused(holds.setGhost(false), reason: .user)
+        updateFeed()
+        lock.unlock()
+    }
+
+    /// Whether what began being said at `date` is not to be kept.
+    func isQuarantined(_ date: Date) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return quarantine.contains(date)
+    }
+
+    /// `captured` without what is not to be kept, or nil when that is all of it.
+    func kept(of captured: YapCapturedUtterance) -> YapCapturedUtterance? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let utterance = quarantine.kept(of: captured.utterance, startedAt: captured.startedAt) else { return nil }
+        var kept = captured
+        kept.utterance = utterance
+        return kept
+    }
+
+    /// Hands `captured` over once more, behind whatever is waiting: what may be kept of it is less now.
+    func readAgain(_ captured: YapCapturedUtterance) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let continuation { handOver(captured, to: continuation) }
+    }
+
     /// A meeting recording started (`id`) or stopped (`nil`). What was being said is cut
     /// here and handed over under the meeting it was said in.
     func setMeeting(_ id: UUID?) {
@@ -540,10 +589,14 @@ final class YapAmbientCaptureBox: @unchecked Sendable {
         to continuation: AsyncStream<YapCapturedUtterance>.Continuation?
     ) {
         guard let captured, let continuation else { return }
-        drains.begin(captured.meetingId)
         let stamped = stamp(captured)
         trail.note(stamped.utterance, meetingId: stamped.meetingId, startedAt: stamped.startedAt)
-        switch continuation.yield(stamped) {
+        handOver(stamped, to: continuation)
+    }
+
+    private func handOver(_ captured: YapCapturedUtterance, to continuation: AsyncStream<YapCapturedUtterance>.Continuation) {
+        drains.begin(captured.meetingId)
+        switch continuation.yield(captured) {
         case .enqueued:
             break
         case .dropped(let lost):

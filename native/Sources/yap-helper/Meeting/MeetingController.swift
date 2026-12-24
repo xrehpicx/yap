@@ -685,6 +685,10 @@ final class MeetingController: @unchecked Sendable {
         didSet { mirrorLiveMeeting() }
     }
     private(set) var isPaused = false
+    /// Somebody nearby is in Ghost Mode, and nothing is recorded because of it.
+    private(set) var isGhostPaused = false
+    /// What Pause was left at, for when that is over.
+    private var resumesAfterGhost = false
     private var activeSoloPauseEvent: MeetingPauseEvent?
     var localDisplayName: String = "You"
     private var isResumedSession = false
@@ -1016,6 +1020,14 @@ final class MeetingController: @unchecked Sendable {
             collabManager?.setRoomPaused(paused)
             return
         }
+        guard !isGhostPaused else {
+            resumesAfterGhost = !paused
+            return
+        }
+        applyPaused(paused)
+    }
+
+    private func applyPaused(_ paused: Bool) {
         guard isPaused != paused else { return }
         let atSec = recorder.elapsedSeconds
         sessionClock?.note(seconds: atSec, at: Date())
@@ -1055,6 +1067,46 @@ final class MeetingController: @unchecked Sendable {
         onStateChange?()
     }
 
+    // MARK: - Ghost Mode Nearby
+
+    /// Somebody's beacon is being read.
+    func holdWindow() { recorder.setHeld(isRecording) }
+    func releaseWindow() { recorder.setHeld(false) }
+
+    /// Takes back what was recorded from `cutoff` on, whoever said it, and pauses. The pause is
+    /// saved like any other. In a room only this Mac's part of it is silent: what the others have
+    /// been sent, and what they record themselves, is theirs.
+    func dropWindow(from cutoff: Date) {
+        guard isRecording, !isGhostPaused else { return }
+        resumesAfterGhost = !isPaused
+        if isInCollabRoom { recorder.sourceZeroGate.setRoomPaused(true) } else { applyPaused(true) }
+        isGhostPaused = true
+        if let from = recorder.dropWindow(from: cutoff) { liveSegments.removeAll { $0.end > from } }
+        activePreviewTask?.cancel()
+        activePreviewTask = nil
+        previewLock.lock()
+        previewSysRing.reset()
+        previewMicRing.reset()
+        previewLock.unlock()
+        statusMessage = GhostCopy.meetingPaused
+        onStateChange?()
+    }
+
+    func endWindow() {
+        guard isGhostPaused else { return }
+        isGhostPaused = false
+        guard isRecording else { return }
+        if isInCollabRoom {
+            recorder.sourceZeroGate.setRoomPaused(collabSnapshot.isRoomPaused)
+            statusMessage = collabSnapshot.isRoomPaused ? "Paused" : "Recording room"
+        } else if resumesAfterGhost {
+            applyPaused(false)
+        } else {
+            statusMessage = "Paused"
+        }
+        onStateChange?()
+    }
+
     func togglePause() {
         setPaused(!isPaused)
     }
@@ -1087,7 +1139,7 @@ final class MeetingController: @unchecked Sendable {
         let wasRoomPaused = collabSnapshot.isRoomPaused
         collabSnapshot = snapshot
         recorder.sourceZeroGate.setArmed(isRecording && snapshot.isInLiveRoom)
-        recorder.sourceZeroGate.setRoomPaused(isRecording && snapshot.isInLiveRoom && snapshot.isRoomPaused)
+        recorder.sourceZeroGate.setRoomPaused(isRecording && snapshot.isInLiveRoom && (snapshot.isRoomPaused || isGhostPaused))
         if snapshot.isInLiveRoom {
             if !wasLive && recorder.isPaused {
                 recorder.setPaused(false)
@@ -1110,6 +1162,7 @@ final class MeetingController: @unchecked Sendable {
                 onStateChange?()
             }
         } else if wasLive {
+            if isGhostPaused { recorder.setPaused(true) }
             isPaused = recorder.isPaused
             statusMessage = isRecording
                 ? "Recording (\(activeCaptureMode == .dualChannel ? "Mic + System" : "Mic Only"))"
@@ -1224,6 +1277,7 @@ final class MeetingController: @unchecked Sendable {
         endRoomForAll: Bool = false
     ) -> Bool {
         guard isRecording else { return false }
+        isGhostPaused = false
         stopTimers()
         activePreviewTask?.cancel()
         activePreviewTask = nil
@@ -1859,7 +1913,7 @@ final class MeetingController: @unchecked Sendable {
     }
 
     private func scheduleLivePreviewPass() {
-        guard isRecording, !isPaused, activePreviewTask == nil, !isDictationActive() else { return }
+        guard isRecording, !isPaused, !isGhostPaused, activePreviewTask == nil, !isDictationActive() else { return }
         guard let sessionDir = recorder.activeSessionDirectory,
               let sessionId = activeSessionID
         else { return }

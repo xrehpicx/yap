@@ -1,0 +1,144 @@
+import Foundation
+
+/// Ghost Mode in the Mac app: the switch, and what stops Ambient and meetings while somebody
+/// nearby is in it.
+///
+/// What it does is decided by `GhostSession` and `GhostReceiver`. This gives them a clock, a file
+/// and a transport, and hands what they decide to the two that record. Nothing here is logged.
+@MainActor
+final class GhostService: ObservableObject {
+    /// This Mac is asking not to be recorded.
+    @Published private(set) var state = GhostState()
+    /// Nothing is being recorded here because of somebody nearby. Only for the screen.
+    @Published private(set) var isPausedNearby = false
+    @Published private(set) var isMeetingPaused = false
+    /// Somebody could hear it. Without a transport Ghost Mode is not offered anywhere.
+    @Published private(set) var isAvailable = false
+
+    private let session: GhostSession
+    private let receiver: GhostReceiver
+    private let capture: Capture
+    private var timer: Timer?
+
+    /// Bluetooth, once it is built. Until then there is no transport, so the switch is nowhere to
+    /// be seen and nothing is ever stopped: a switch that nobody around is told of would be a
+    /// promise that is not kept.
+    static func makeTransport() -> GhostTransport? { nil }
+
+    init(
+        ambient: AmbientRecordingController, meeting: MeetingController, transport: GhostTransport?,
+        tokenHashes: @escaping @MainActor () -> [String], file: URL = Paths.support.appendingPathComponent("ghost.json")
+    ) {
+        let capture = Capture(ambient: ambient, meeting: meeting)
+        self.capture = capture
+        let keyring = { @MainActor in GhostKeyring(tokenHashes: tokenHashes()) }
+        session = GhostSession(
+            stored: (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode(GhostState.self, from: $0) },
+            transport: transport, keyring: keyring,
+            save: { state in
+                guard let data = try? JSONEncoder().encode(state) else { return }
+                try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try? data.write(to: file, options: .atomic)
+            })
+        receiver = GhostReceiver(transport: transport, keyring: keyring, capture: capture)
+        isAvailable = session.isAvailable
+        state = session.state
+        ambient.setGhostWatched(transport != nil)
+        session.onChange = { [weak self] in
+            guard let self else { return }
+            self.state = self.session.state
+            if self.isAvailable != self.session.isAvailable { self.isAvailable = self.session.isAvailable }
+            self.schedule()
+        }
+        receiver.onChange = { [weak self] in self?.publishPause() }
+        receiver.onHeard = { [weak self] in self?.schedule() }
+        schedule()
+    }
+
+    deinit { timer?.invalidate() }
+
+    // MARK: - The Switch
+
+    var isOn: Bool { state.isOn(at: Date()) }
+
+    func set(_ isOn: Bool, for duration: GhostDuration = .oneHour) {
+        if isOn { session.turnOn(for: duration) } else { session.turnOff() }
+        schedule()
+    }
+
+    // MARK: - The Recording
+
+    /// What is being recorded on this Mac changed. Beacons are only looked for while something is.
+    func recordingChanged(ambient: AmbientRecordingController.Snapshot, isMeetingRecording: Bool) {
+        let isAmbientOn = ambient.isEnabled && !ambient.isPrivacyMuted && ambient.phase != .sleeping
+        receiver.setCapturing(isAmbientOn || isMeetingRecording)
+        // A meeting that begins while somebody is near begins paused.
+        if receiver.isPaused, isMeetingRecording, !capture.meeting.isGhostPaused {
+            capture.meeting.dropWindow(from: Date())
+        }
+        publishPause()
+        schedule()
+    }
+
+    /// A meeting is about to be stopped and saved.
+    func settleHold() {
+        receiver.settleHold()
+        schedule()
+    }
+
+    private func publishPause() {
+        if isPausedNearby != receiver.isPaused { isPausedNearby = receiver.isPaused }
+        let isMeeting = capture.meeting.isGhostPaused
+        if isMeetingPaused != isMeeting { isMeetingPaused = isMeeting }
+    }
+
+    // MARK: - The Clock
+
+    private func schedule() {
+        timer?.invalidate()
+        timer = nil
+        guard let next = [session.nextDeadline, receiver.nextDeadline].compactMap({ $0 }).min() else { return }
+        let timer = Timer(timeInterval: max(0.05, next.timeIntervalSinceNow), repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.session.tick()
+                self?.receiver.tick()
+                self?.schedule()
+            }
+        }
+        // While a menu is open too.
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+    }
+
+    /// The two that record. Dictation is neither: it is what the user says to their own Mac.
+    @MainActor
+    private final class Capture: GhostCapture {
+        let ambient: AmbientRecordingController
+        let meeting: MeetingController
+
+        init(ambient: AmbientRecordingController, meeting: MeetingController) {
+            self.ambient = ambient
+            self.meeting = meeting
+        }
+
+        func holdWindow() {
+            ambient.holdWindow()
+            meeting.holdWindow()
+        }
+
+        func releaseWindow() {
+            ambient.releaseWindow()
+            meeting.releaseWindow()
+        }
+
+        func dropWindow(from cutoff: Date) {
+            ambient.dropWindow(from: cutoff)
+            meeting.dropWindow(from: cutoff)
+        }
+
+        func endWindow() {
+            ambient.endWindow()
+            meeting.endWindow()
+        }
+    }
+}

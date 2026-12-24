@@ -348,7 +348,7 @@ struct HomeCompactAmbientBar: View {
         if case .finalizing(let n) = snapshot.phase { return "\(n) left" }
         if snapshot.isPrivacyMuted { return "Muted" }
         switch snapshot.phase {
-        case .pausedForManualMeeting, .pausedClamshell: return "Paused"
+        case .pausedForManualMeeting, .pausedClamshell, .pausedGhostNearby: return "Paused"
         case .sleeping: return "Sleeping"
         case .privacyMuted: return "Muted"
         default: break

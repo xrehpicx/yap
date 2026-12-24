@@ -1102,7 +1102,7 @@ final class YapPeopleVoicesTests: XCTestCase {
         let receipt = try XCTUnwrap(sync.range(of: "try journal.record("))
         XCTAssertLessThan(receipt.lowerBound, try XCTUnwrap(sync.range(of: "store.saveHistory(merged.history)")).lowerBound)
         // A revert that was cut short comes before anything is read, to be sent or to be merged.
-        for (start, reads) in [("func syncNow(full: Bool)", "let cursor = store.loadSyncState()"), ("private func apply(_ response", "let local = localSnapshot()")] {
+        for (start, reads) in [("func syncNow(full: Bool, askedAt: Date? = nil)", "let cursor = store.loadSyncState()"), ("private func apply(_ response", "let local = localSnapshot()")] {
             let body = sync[try XCTUnwrap(sync.range(of: start)).upperBound...]
             let finish = try XCTUnwrap(body.range(of: "finishInterruptedRevert()"))
             XCTAssertLessThan(finish.lowerBound, try XCTUnwrap(body.range(of: reads)).lowerBound, start)
@@ -1111,7 +1111,7 @@ final class YapPeopleVoicesTests: XCTestCase {
         let settle = try XCTUnwrap(app.range(of: "private func settleSpeakers(ofMeeting"))
         let ending = app[settle.upperBound...].prefix(4_000)
         let gate = try XCTUnwrap(ending.range(of: "if !settings.privacyLockEnabled {"))
-        XCTAssertLessThan(gate.lowerBound, try XCTUnwrap(ending.range(of: "session.heardVoices(")).lowerBound)
+        XCTAssertLessThan(gate.lowerBound, try XCTUnwrap(ending.range(of: "settledVoices(")).lowerBound)
         XCTAssertTrue(ending.contains("if !settings.privacyLockEnabled, people.remember(voices)"))
         // The app hears of every change of scene, and nobody but a kept voice opts in.
         XCTAssertTrue(try source("Yap/YapApp.swift").contains("model.people.sceneChanged(to:"))

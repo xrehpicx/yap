@@ -1122,6 +1122,11 @@ final class MeetingRecorder: @unchecked Sendable {
         var lastAnchorSessionSec: Double = -10
         var lastHostTime: UInt64 = 0
         var level: Float = 0
+        /// Where this recording begins: before it is what a resumed meeting already had.
+        let firstSample: Int64
+        /// The chunks that were closed last, for `dropWindow`: as many as hold twice what a window can
+        /// reach, however short a sleep or a pause has made them.
+        private var closedChunks: [(url: URL, frames: Int64)] = []
         /// Microphone only: how loudly people talk here, for the meter. Starts from how the user talks
         /// and follows whoever is in the room, so it is never saved.
         var heard = VoiceLevelAnalyzer(voice: PersonalVoiceFloorStore.shared.load())
@@ -1137,6 +1142,7 @@ final class MeetingRecorder: @unchecked Sendable {
             self.directory = directory
             self.chunkIndex = startingChunkIndex
             self.totalSamplesWritten = existingSamples
+            self.firstSample = existingSamples
             self.lastAnchorSessionSec = lastAnchorSessionSec
         }
 
@@ -1278,9 +1284,30 @@ final class MeetingRecorder: @unchecked Sendable {
                 sampleRate: MeetingRecorder.targetSampleRate,
                 anchors: chunkAnchors
             )
+            closedChunks.append((file.url, frames))
+            let reach = Int64(2 * GhostWindowEngine.reach * MeetingRecorder.targetSampleRate)
+            var held = closedChunks.reduce(0) { $0 + $1.frames }
+            while let first = closedChunks.first, held - first.frames >= reach {
+                held -= first.frames
+                closedChunks.removeFirst()
+            }
             try MeetingStore.appendManifestEvent(.chunkClosed(record), in: sessionDir)
             chunkIndex += 1
             chunkAnchors.removeAll(keepingCapacity: true)
+        }
+
+        /// Silences the newest `seconds` of this recording and nothing before it.
+        func silenceTail(seconds: Double, sessionDir: URL) {
+            _ = resampler.flush()
+            try? rotateChunk(sessionDir: sessionDir)
+            let rate = MeetingRecorder.targetSampleRate
+            var left = min(Int64((seconds * rate).rounded(.up)), totalSamplesWritten - firstSample)
+            for chunk in closedChunks.reversed() where left > 0 {
+                let from = Double(max(0, chunk.frames - left)) / rate
+                _ = AmbientEpisodeSpool.ChannelWriter.scrubWAVFile(
+                    chunk.url, spans: [(start: from, end: Double(chunk.frames) / rate)], sampleRate: rate)
+                left -= chunk.frames
+            }
         }
 
         func flushAndClose(sessionDir: URL, sessionSeconds: Double) {
@@ -1315,6 +1342,10 @@ final class MeetingRecorder: @unchecked Sendable {
     private var accumulatedPausedSeconds: Double = 0
     private var pausedAtHostTime: UInt64?
     private var accumulatedPausedHostSeconds: Double = 0
+    /// The pauses of the last minute, by the clock of `systemUptime`, for `dropWindow`.
+    private var recentPauses: [(from: TimeInterval, to: TimeInterval)] = []
+    /// Since when what is heard only waits in the rings, which have room for five seconds.
+    private var heldSinceUptime: TimeInterval?
     private var recordingLock: SessionFolder.Lock?
 
     private let micRing = SPSCFloatRingBuffer()
@@ -1428,6 +1459,8 @@ final class MeetingRecorder: @unchecked Sendable {
         } else {
             if let pUptime = pausedAtUptime {
                 accumulatedPausedSeconds += max(0, nowUptime - pUptime)
+                recentPauses.removeAll { nowUptime - $0.to > 60 }
+                recentPauses.append((pUptime, nowUptime))
             }
             if let pHost = pausedAtHostTime {
                 accumulatedPausedHostSeconds += MeetingClock.seconds(from: pHost, to: nowHost)
@@ -1442,6 +1475,45 @@ final class MeetingRecorder: @unchecked Sendable {
         mover?.setPaused(paused)
         if #available(macOS 14.2, *) { (tapObj as? CoreAudioProcessTapCapture)?.setSilencing(!paused) }
         MeetingCaptureSignal.shared.setPaused(paused)
+    }
+
+    /// What is heard from here on is not written, shown or sent until this is lifted. For the
+    /// moment it takes to read a beacon (`GhostWindowEngine.holdLimit`).
+    func setHeld(_ isHeld: Bool) {
+        lock.withLock { heldSinceUptime = isHeld && _isRecording ? ProcessInfo.processInfo.systemUptime : nil }
+    }
+
+    /// Takes back what was recorded from `cutoff` on, on every channel and whoever is in it: silence
+    /// takes its place, and it is left out of the transcript as a dictation is. Called once nothing
+    /// more is taken in. Returns where in the recording that begins.
+    func dropWindow(from cutoff: Date) -> Double? {
+        let now = ProcessInfo.processInfo.systemUptime
+        let since = now - max(0, Date().timeIntervalSince(cutoff))
+        lock.lock()
+        guard _isRecording, let dir = _sessionDir else { lock.unlock(); return nil }
+        // Only while it was recording, or sound from before the cutoff would go for the time a
+        // pause took.
+        let pauses = recentPauses + (pausedAtUptime.map { [($0, now)] } ?? [])
+        func recorded(until end: TimeInterval) -> Double {
+            max(0, end - since - pauses.reduce(0.0) { $0 + max(0, min($1.to, end) - max($1.from, since)) })
+        }
+        let length = recorded(until: now), written = recorded(until: heldSinceUptime ?? now)
+        heldSinceUptime = nil
+        let end = activeElapsedLocked(atUptime: now)
+        lock.unlock()
+        writerQueue.async { [self] in
+            // Held, or on its way when it was paused.
+            _ = micRing.drain(into: &scratchDrain)
+            for index in scratchDrain.indices { scratchDrain[index] = 0 }
+            if sysWriter != nil { _ = sysRing.drain(into: &scratchDrain) }
+            for index in scratchDrain.indices { scratchDrain[index] = 0 }
+            scratchDrain.removeAll(keepingCapacity: true)
+            for writer in [micWriter, sysWriter].compactMap({ $0 }) { writer.silenceTail(seconds: written, sessionDir: dir) }
+            guard length > 0 else { return }
+            try? MeetingStore.appendManifestEvent(
+                .dictationSpan(MeetingDictationSpan(startSessionSeconds: max(0, end - length), endSessionSeconds: end)), in: dir)
+        }
+        return max(0, end - length)
     }
 
     /// Flushes and seals open WAV chunks before macOS sleeps and pauses solo capture cleanly
@@ -1654,6 +1726,7 @@ final class MeetingRecorder: @unchecked Sendable {
         startHostTime = nowHost
         preRollSeconds = preRollSec
         pausedAtUptime = nil
+        recentPauses = []
         accumulatedPausedSeconds = 0
         pausedAtHostTime = nil
         accumulatedPausedHostSeconds = 0
@@ -1807,6 +1880,7 @@ final class MeetingRecorder: @unchecked Sendable {
         startHostTime = nowHost
         preRollSeconds = info.baseSeconds
         pausedAtUptime = nil
+        recentPauses = []
         accumulatedPausedSeconds = 0
         pausedAtHostTime = nil
         accumulatedPausedHostSeconds = 0
@@ -1891,8 +1965,10 @@ final class MeetingRecorder: @unchecked Sendable {
         let duration = activeElapsedLocked(atUptime: stopUptime)
         _isRecording = false
         _isPaused = false
+        heldSinceUptime = nil
         pausedAtUptime = nil
         pausedAtHostTime = nil
+        recentPauses = []
         accumulatedPausedSeconds = 0
         accumulatedPausedHostSeconds = 0
         let micCap = micCapture
@@ -2047,6 +2123,7 @@ final class MeetingRecorder: @unchecked Sendable {
     private func drainOnce(sessionDir: URL, sessionSeconds: Double) {
         lock.lock()
         let paused = _isPaused
+        let isHeld = heldSinceUptime != nil
         let baseHostTime = startHostTime
         let preRollOffset = preRollSeconds
         let pausedHostOffset = accumulatedPausedHostSeconds
@@ -2060,6 +2137,8 @@ final class MeetingRecorder: @unchecked Sendable {
             }
             return
         }
+
+        guard !isHeld else { return }
 
         // Emergency free-disk brake (< 2 GB free pauses capture cleanly instead of corrupting WAVs).
         let nowCheck = ProcessInfo.processInfo.systemUptime

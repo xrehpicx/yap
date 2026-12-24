@@ -95,7 +95,7 @@ struct AmbientDeckContent: Equatable {
         case .idleListening, .finalizing: return .listening
         case .privacyMuted: return .muted
         case .pausedForManualMeeting: return .meeting
-        case .pausedClamshell, .sleeping: return .paused
+        case .pausedClamshell, .pausedGhostNearby, .sleeping: return .paused
         }
     }
 }

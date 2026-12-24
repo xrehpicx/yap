@@ -284,11 +284,19 @@ final class YapAppModel: ObservableObject {
         )
     })
     private var flipObservation: AnyCancellable?
-    /// Ambient Listening is on and nothing is being heard: iOS took the microphone, or the
-    /// iPhone lies face down. A meeting is never paused by the second.
+    /// Ambient Listening is on and nothing is being heard: iOS took the microphone, the iPhone
+    /// lies face down, or somebody nearby is in Ghost Mode. A meeting is never paused by the second.
     var isAmbientPaused: Bool {
-        speechService.isAmbientCapturePaused || (isAmbientFlipPaused && activeMeeting == nil)
+        speechService.isAmbientCapturePaused || isGhostPaused || (isAmbientFlipPaused && activeMeeting == nil)
     }
+    /// Somebody nearby is in Ghost Mode, and neither Ambient Listening nor a meeting records.
+    /// Only for the screen: what is saved and sent says "paused", as for the Pause button.
+    @Published private(set) var isGhostPaused = false
+    /// Nothing said is taken into the meeting, whoever paused it.
+    var isMeetingHeld: Bool { isMeetingPaused || isGhostPaused }
+    private(set) lazy var ghost = YapGhostService(
+        store: store, keyring: { [weak self] in self?.sync.ghostKeyring() ?? YapGhostKeyring(roots: []) }, capture: self)
+    private var ghostObservation: AnyCancellable?
     private let meetingStem = YapMeetingStem()
     /// `setMeetingPaused` is being called for a squeeze, and not for the Pause button.
     private var isAnsweringStem = false
@@ -693,6 +701,7 @@ final class YapAppModel: ObservableObject {
         setupDarwinObservers()
         setupLiveActivity()
         setupFlipToPause()
+        setupGhostMode()
         setupRemoteMacSessions()
         refreshKeyboardSetup()
         refreshSpeechVocabulary()
@@ -2875,6 +2884,8 @@ final class YapAppModel: ObservableObject {
     /// Turns Ambient Listening off, and nothing else. A meeting that is being recorded
     /// on top of it keeps the microphone (`stopConversationCaptureIfIdle`) and goes on.
     private func endAmbientListening() {
+        // Its last words are about to be kept. A meeting on top of it goes on recording.
+        if activeMeeting == nil { ghost.settleHold() }
         isAmbientListening = false
         settings.ambientListeningEnabled = false
         saveSettings()
@@ -3057,6 +3068,7 @@ final class YapAppModel: ObservableObject {
             // Ambient Listening is on underneath and iOS has its microphone (a call).
             clock.pause(at: now, reason: .interruption)
         }
+        if isGhostPaused { clock.pause(at: now, reason: .user) }
         meetingClock = clock
         noteTimelineGap(at: now)
         meetingWaveform = YapWaveformMeter(
@@ -3105,6 +3117,8 @@ final class YapAppModel: ObservableObject {
     @discardableResult
     private func stopMeetingRecording(announces: Bool = true) -> Task<Void, Never>? {
         guard var meeting = activeMeeting else { return nil }
+        // Its last words and its audio are about to be saved.
+        ghost.settleHold()
         yapLog(.app, "meeting.toggle", ["on": false, "paused": isMeetingPaused])
         let now = Date()
         meeting.isActive = false
@@ -3250,15 +3264,21 @@ final class YapAppModel: ObservableObject {
                 await YapMobileDiarizer.shared.end(meeting: id)
             }
         }
-        guard let session = speakerSessions[id], session.hasVoiceprints else { return }
+        guard speakerSessions[id]?.hasVoiceprints == true else { return }
+        // What is known of the voices, asked for again after every wait: turns may have been taken
+        // out of it meanwhile, for somebody in Ghost Mode. While that is being found out, nothing is
+        // settled. `nil` once the meeting is deleted: its speakers went with it, and nothing is
+        // written for it.
+        let current: @MainActor () async -> YapMeetingSpeakerSession? = { [weak self] in
+            await self?.speechService.ambientWindow.settled()
+            guard let self, self.meetings.contains(where: { $0.id == id }) else { return nil }
+            return self.speakerSessions[id]
+        }
         // Arithmetic on a few hundred short lists of numbers; still not the main thread's.
         // Only which turn sounded like which voice comes back from it. What the speakers
         // are called is not looked at yet: it can change while this is away.
-        let assignments = await Task.detached(priority: .userInitiated) {
-            session.refinedAssignments()
-        }.value
-        // Deleted meanwhile: its speakers went with it, and nothing is written for it.
-        guard speakerSessions[id] != nil, meetings.contains(where: { $0.id == id }) else { return }
+        guard let assignments = await YapMeetingSpeakerSession.settledAssignments(of: current),
+              let engine = speakerSessions[id]?.engine else { return }
         // Named meanwhile: the names are read from the store here, in the step that
         // writes them, so "Raj" given a moment ago is Raj and not "Speaker 2" again.
         let changed = store.settleSpeakers(assignments, inSession: id)
@@ -3267,25 +3287,22 @@ final class YapAppModel: ObservableObject {
             recapEngine.clearCache()
             YapWidgetReloader.shared.note(.turnPersisted)
         }
-        if let index = meetings.firstIndex(where: { $0.id == id }), meetings[index].speakerEngine != session.engine {
-            meetings[index].speakerEngine = session.engine
+        if let index = meetings.firstIndex(where: { $0.id == id }), meetings[index].speakerEngine != engine {
+            meetings[index].speakerEngine = engine
             store.saveMeetings(meetings)
         }
         // What each of them sounded like is kept only for somebody who asked Yap to remember
         // voices, and those it is sure of get their name. Not while Privacy Lock is on: then no
         // voice is worked out, compared or written down.
         if !settings.privacyLockEnabled {
-            let ended = Date()
-            let voices = await Task.detached(priority: .userInitiated) {
-                session.heardVoices(assignments, heardAt: ended)
-            }.value
-            guard meetings.contains(where: { $0.id == id }) else { return }
+            guard let voices = await YapMeetingSpeakerSession.settledVoices(assignments, heardAt: Date(), of: current)
+            else { return }
             // It may have come on meanwhile.
             if !settings.privacyLockEnabled, people.remember(voices) { turns = store.loadTurns() }
         }
         // How many, and how they were told apart. Never who, and never what they said.
         yapLog(.app, "meeting.speakers", [
-            "engine": session.engine?.rawValue,
+            "engine": engine.rawValue,
             "speakers": Set(turns.filter { $0.sessionId == id }.map { YapSpeakerPalette.normalized($0.speaker) }).count,
             "relabeled": changed
         ])
@@ -3357,8 +3374,8 @@ final class YapAppModel: ObservableObject {
             meetingWaveform.hold()
         } else {
             // The clock only runs again if nothing else holds it: a dictation that has
-            // the microphone, or a call.
-            meetingClock?.resume(at: now, reason: .user)
+            // the microphone, a call, or somebody's Ghost Mode.
+            if !isGhostPaused { meetingClock?.resume(at: now, reason: .user) }
         }
         noteTimelineGap(at: now)
         // Before the microphone is up this is remembered, and the capture begins paused.
@@ -3407,6 +3424,36 @@ final class YapAppModel: ObservableObject {
         .sink { [weak self] _ in self?.flipToPause.refresh() }
     }
 
+    // MARK: - Ghost Mode Nearby
+
+    /// Beacons are only looked for while something is being recorded.
+    private func setupGhostMode() {
+        // Nothing waits for somebody who can never be noticed.
+        YapMeetingAudioRecorder.shared.setWriteDelay(ghost.isWatching ? YapMeetingAudioDelay.standard : 0)
+        sync.settleTime = ghost.isWatching ? YapGhostQuarantine.settleTime : 0
+        speechService.keepsAmbientAudioForGhost = ghost.isWatching
+        ghostObservation = Publishers.CombineLatest(
+            $isAmbientListening.removeDuplicates(), $activeMeeting.map { $0 != nil }.removeDuplicates()
+        )
+        .map { $0 || $1 }
+        .removeDuplicates()
+        // A turn later, when whatever changed is done changing.
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] in self?.ghost.setCapturing($0) }
+    }
+
+    /// The meeting's clock stands still for Ghost Mode as for the Pause button. Without a line in
+    /// the log, which `setMeetingClockPaused` writes.
+    private func holdMeetingClockForGhost(_ isHeld: Bool, at now: Date) {
+        guard activeMeeting != nil, meetingClock != nil else { return }
+        if isHeld {
+            meetingClock?.pause(at: now, reason: .user)
+            meetingWaveform.hold()
+        } else if !isMeetingPaused {
+            meetingClock?.resume(at: now, reason: .user)
+        }
+    }
+
     /// Something that decides whether audio is taken in has changed. When that ends a
     /// stretch in which none was, the timeline is told how long it was and why.
     private func noteTimelineGap(at now: Date = Date()) {
@@ -3416,6 +3463,7 @@ final class YapAppModel: ObservableObject {
         if speechService.isAmbientCapturePaused { reasons.insert(.interruption) }
         // "Paused", like the Pause button's: a paired Mac knows no other word for it.
         if isAmbientFlipPaused, activeMeeting == nil { reasons.insert(.user) }
+        if isGhostPaused { reasons.insert(.user) }
         let ended = gapRecorder.update(
             isCapturing: activeMeeting != nil || isAmbientListening,
             sessionId: activeMeeting?.id,
@@ -3930,11 +3978,12 @@ final class YapAppModel: ObservableObject {
                 self?.settings.speechEngine ?? .appleOnDevice
             },
             onTurn: { [weak self] text, saidAt, acoustics, meetingId in
-                self?.appendCapturedTurn(text: text, saidAt: saidAt, acoustics: acoustics, meetingId: meetingId)
+                self?.appendCapturedTurn(text: text, saidAt: saidAt, acoustics: acoustics, meetingId: meetingId) ?? nil
             },
-            onSound: { [weak self] sounds, _ in
+            onSound: { [weak self] sounds, heardAt in
                 // Heard with nobody talking: nothing for the timeline, but maybe an alert.
-                self?.fireAmbientAlerts(text: "", soundTags: sounds.map(\.tag))
+                guard let self, !self.speechService.isQuarantined(heardAt) else { return }
+                self.fireAmbientAlerts(text: "", soundTags: sounds.map(\.tag))
             }
         )
         if failure == nil, !isAmbientListening, activeMeeting == nil {
@@ -3981,13 +4030,18 @@ final class YapAppModel: ObservableObject {
     ///   the time the words have been transcribed, has nothing to do with it: a meeting
     ///   stopped and another started in between used to hand the first one's last
     ///   sentence to the second.
-    private func appendCapturedTurn(text: String, saidAt: Date, acoustics: YapTurnAcoustics, meetingId: UUID?) {
+    ///
+    /// - Returns: the turn it was written down as.
+    private func appendCapturedTurn(text: String, saidAt: Date, acoustics: YapTurnAcoustics, meetingId: UUID?) -> UUID? {
         // The last words of an Ambient session arrive just after it was stopped.
         let isAmbient = isAmbientListening || (ambientEndedAt.map { saidAt <= $0 } ?? false)
-        guard meetingId != nil || isAmbient else { return }
+        guard meetingId != nil || isAmbient else { return nil }
+        // Said while somebody in Ghost Mode was near, however late the words are made out. Nobody
+        // is asked who said them.
+        guard !speechService.isQuarantined(saidAt) else { return nil }
         // Words of a meeting that was deleted while they were being transcribed go with
         // it: they are not written down under a meeting that is no longer there.
-        if let meetingId, !meetings.contains(where: { $0.id == meetingId }) { return }
+        if let meetingId, !meetings.contains(where: { $0.id == meetingId }) { return nil }
 
         // The speakers are told apart by their voices. In Ambient Listening that is done once
         // and for all as they speak: it has no end to go over them at.
@@ -4006,7 +4060,7 @@ final class YapAppModel: ObservableObject {
         ) != nil else {
             // Nothing was left of the words: its voice is not counted either.
             if let meetingId { speakerSessions[meetingId]?.remove(turnID: turnID) } else { ambientSpeakers.remove(turnID: turnID) }
-            return
+            return nil
         }
         if isShowingCatchUpSheet {
             // Somebody is reading it. It is written again now and then, not for every sentence:
@@ -4023,6 +4077,7 @@ final class YapAppModel: ObservableObject {
             )
         }
         sync.requestAutoSync(after: 6)
+        return turnID
     }
 
     private func ambientSpeakerName(for voiceprint: YapVoiceprint?, turnID: UUID, saidAt: Date) -> String? {
@@ -4751,6 +4806,9 @@ final class YapAppModel: ObservableObject {
         YapLiveActivityActionCenter.shared.ambientRunner = { [weak self] action in
             await self?.runAmbientListening(action) ?? .appNotReady
         }
+        YapLiveActivityActionCenter.shared.ghostSetter = { [weak self] isOn in
+            self?.ghost.set(isOn) ?? false
+        }
         YapLiveActivityActionCenter.shared.foregroundAmbient = { [weak self] in
             self?.startAmbientInForeground()
         }
@@ -5008,7 +5066,7 @@ final class YapAppModel: ObservableObject {
                 if Task.isCancelled { return }
                 guard let self, self.isAmbientListening || self.activeMeeting != nil else { return }
                 // A paused meeting takes nothing in, whatever paused it.
-                while self.meetingClock?.isPaused == true, !Task.isCancelled {
+                while self.meetingClock?.isPaused == true || self.isGhostPaused, !Task.isCancelled {
                     try? await Task.sleep(for: .milliseconds(300))
                 }
                 if Task.isCancelled { return }
@@ -5627,5 +5685,59 @@ extension YapAppModel {
     private static func result(of remote: YapRemoteComputeResult) -> YapDictationResult {
         let formatted = remote.formattedText.trimmingCharacters(in: .whitespacesAndNewlines)
         return YapDictationResult(text: formatted.isEmpty ? remote.rawText : formatted)
+    }
+}
+
+// MARK: - Ghost Mode
+
+/// What is recorded here, stopped while somebody nearby is in Ghost Mode. Only Ambient Listening
+/// and meetings: a dictation, a note and the keyboard are the user's own and go on.
+extension YapAppModel: YapGhostCapture {
+    /// Whatever is about to be read, sent or settled waits (`YapGhostGate`).
+    func holdWindow() {
+        speechService.ambientWindow.set(true)
+    }
+
+    func releaseWindow() {
+        speechService.ambientWindow.set(false)
+    }
+
+    /// Takes back what this iPhone recorded from `cutoff` on, whoever said it, and stops. By time
+    /// and nothing else: what was said before stays as it is, and so does everybody the user knows.
+    func dropWindow(from cutoff: Date) {
+        let now = Date()
+        isGhostPaused = true
+        // Nothing more comes in, nor out of what came in since.
+        let heard = Set(speechService.dropAmbientWindow(from: cutoff))
+        YapMeetingAudioRecorder.shared.dropWindow(from: cutoff)
+        holdMeetingClockForGhost(true, at: now)
+        noteTimelineGap(at: now)
+
+        // What was made out already. What a Mac sent is that Mac's recording. A turn that goes on
+        // past the cutoff is written down again without the rest.
+        let saved = store.loadTurns()
+        let gone = YapGhostQuarantine.taken(from: saved, since: cutoff)
+            + saved.filter { heard.contains($0.id) && $0.timestamp < cutoff }
+        for turn in gone {
+            if let meeting = turn.sessionId { speakerSessions[meeting]?.remove(turnID: turn.id) }
+        }
+        // And what is being made of it right now.
+        privacyShutter.reset()
+        summaryTickets.invalidate()
+        liveActivityCatchUp = nil
+        notifier.withdraw(since: cutoff)
+        if !gone.isEmpty { deleteTurns(gone) }
+        refreshLiveActivity()
+        YapWidgetReloader.shared.note(.sessionChanged)
+    }
+
+    func endWindow() {
+        let now = Date()
+        speechService.endAmbientWindow()
+        isGhostPaused = false
+        holdMeetingClockForGhost(false, at: now)
+        noteTimelineGap(at: now)
+        refreshLiveActivity()
+        YapWidgetReloader.shared.note(.sessionChanged)
     }
 }
