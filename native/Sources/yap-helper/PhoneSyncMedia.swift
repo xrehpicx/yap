@@ -1919,9 +1919,9 @@ final class PhoneSyncMediaStore: @unchecked Sendable {
                     capturedAt: upload.capturedAt,
                     // A meeting's photo that is Ambient's as well makes an Ambient cover.
                     fromAmbient: upload.kind == .ambientPhoto || target.attachment == .ambient || target.alsoAmbient,
-                    // The moment the vault asks about. A photo that is both's names the Ambient one or,
-                    // until that has an identifier, none (`setAmbientSession`): never its meeting.
-                    ambientSessionId: target.alsoAmbient ? target.ambientSessionId : target.sessionId,
+                    // The moment the vault asks about, or none until it has an identifier
+                    // (`setAmbientSession`): never the meeting the photo is kept with.
+                    ambientSessionId: target.ambientSession,
                     environment: environment, now: now)
             }
             let fresh = snapshot.current()

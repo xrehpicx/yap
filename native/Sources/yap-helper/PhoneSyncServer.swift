@@ -330,6 +330,9 @@ final class YapPhoneSyncServer: @unchecked Sendable {
     /// for a polish, which may take a long text a piece at a time, and for a catch-up asked for
     /// from an iPhone.
     static let computeResponseTimeout: TimeInterval = 120
+    /// The same for a meeting's voices, which may be an hour of them. As long as the iPhone waits
+    /// (`YapMacParityEndpoint.isolateVoice.timeout`).
+    static let isolateVoiceResponseTimeout: TimeInterval = 600
     /// A paired iPhone sending more than `maxBodyBytes` of audio or of a photo gets this many
     /// times as long to send it, since a tailnet over a mobile network is slow uphill.
     static let largeBodyTimeoutFactor: Double = 4
@@ -640,6 +643,18 @@ final class YapPhoneSyncServer: @unchecked Sendable {
 
     // MARK: Connections
 
+    /// How long answering a request for `path` and sending the reply may take. A sealed request
+    /// names its path in the clear, so it is given as long as any other.
+    static func responseTimeout(for path: String) -> TimeInterval {
+        if path == PhoneSyncParityExtraRoute.isolateVoice.rawValue { return isolateVoiceResponseTimeout }
+        // A catch-up recognizes what Ambient has not transcribed yet and then asks the LLM, so
+        // it is given as long as a transcription is.
+        // So is the end of a pairing: someone has to say yes at this Mac.
+        let isLong = PhoneSyncComputeRoute.isWork(path) || PhoneSyncParityExtraRoute.isServed(path)
+            || PhoneSyncRemoteRoute.isRemote(path) || path == PhoneSyncPairV2.finishPath
+        return isLong ? computeResponseTimeout : responseTimeout
+    }
+
     private func accept(_ connection: NWConnection) {
         guard wanted, sessions.count < Self.maxConnections,
               case .hostPort(let remote, _) = connection.endpoint, PhoneSyncNetwork.isLocalPeer(remote)
@@ -755,14 +770,7 @@ final class YapPhoneSyncServer: @unchecked Sendable {
         let isCompute = PhoneSyncComputeRoute.isWork(request.path) || PhoneSyncParityExtraRoute.isServed(request.path)
         // Watching or steering this Mac's session: someone is looking at an iPhone, waiting.
         let isRemote = PhoneSyncRemoteRoute.isRemote(request.path)
-        // A catch-up recognizes what Ambient has not transcribed yet and then asks the LLM, so
-        // it is given as long as a transcription is.
-        // So is the end of a pairing: someone has to say yes at this Mac.
-        setDeadline(
-            session,
-            after: isCompute || isRemote || finishesPairing ? Self.computeResponseTimeout : Self.responseTimeout
-        ) {
-            [weak self, weak session] in
+        setDeadline(session, after: Self.responseTimeout(for: request.path)) { [weak self, weak session] in
             guard let self, let session else { return }
             self.close(session)
         }
@@ -780,13 +788,18 @@ final class YapPhoneSyncServer: @unchecked Sendable {
         // the recognizer and the LLM too.
         if isCompute || isRemote || finishesPairing {
             session.work = work
-            if finishesPairing { watchForHangUp(session) }
+            // A clean-up nobody waits for any more would keep the compute slot, and the only place
+            // for a large body, for as long as ten minutes.
+            if finishesPairing || request.path == PhoneSyncParityExtraRoute.isolateVoice.rawValue {
+                watchForHangUp(session)
+            }
         }
     }
 
     /// An iPhone that hangs up while someone at this Mac is being asked about it, perhaps because
-    /// the codes differed there, is not paired: the question goes away with it. It has sent its
-    /// whole request, so all there is left to read is the end.
+    /// the codes differed there, is not paired: the question goes away with it. So does the work on
+    /// a meeting's voices when its iPhone stops waiting. It has sent its whole request, so all
+    /// there is left to read is the end.
     private func watchForHangUp(_ session: Session) {
         session.connection.receive(minimumIncompleteLength: 1, maximumLength: 1024) {
             [weak self, weak session] _, _, isComplete, error in

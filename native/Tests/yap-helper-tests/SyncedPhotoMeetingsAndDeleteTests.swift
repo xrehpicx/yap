@@ -472,6 +472,22 @@ final class SyncedPhotoMeetingsAndDeleteTests: XCTestCase {
         XCTAssertEqual(sidecar(id)?.sessionId, "mtg-1")
     }
 
+    func testAnAmbientPictureAMeetingKeepsNeverNamesTheMeetingAsItsMoment() async throws {
+        let rig = makeRig()
+        let token = try await pair(rig)
+        // Ambient is off, so there is no moment: the picture is Ambient's by its kind alone.
+        rig.box.media.activeMeeting = .init(id: "mtg-1", startedAt: t0.addingTimeInterval(-300))
+        let id = UUID().uuidString
+        let kept = try await post(rig, token: token, try body(id: id, ["kind": "ambientPhoto", "useAsDayCover": true]))
+        XCTAssertEqual(kept.attachedTo, "meeting")
+        XCTAssertNil(kept.alsoAttachedToAmbient)
+        XCTAssertEqual(sidecar(id)?.sessionId, "mtg-1")
+        let version = try XCTUnwrap(cover(named: try XCTUnwrap(sidecar(id)?.dayCoverFileName)))
+        XCTAssertEqual(version.fromAmbient, true)
+        XCTAssertNil(version.ambientSessionId, "a meeting is no Ambient moment")
+        XCTAssertTrue(HomeCoverVault(ambientVaultLocked: true, meetingsRoot: meetings).withholds(version))
+    }
+
     func testForgettingAmbientWithdrawsTheCoverOfAPictureItsMeetingKeeps() async throws {
         let rig = makeRig()
         let token = try await pair(rig)

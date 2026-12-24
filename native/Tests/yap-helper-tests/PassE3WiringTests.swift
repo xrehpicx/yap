@@ -1,4 +1,5 @@
 import CryptoKit
+import Network
 import XCTest
 
 @testable import yap_helper
@@ -463,6 +464,69 @@ final class PassE3WiringTests: XCTestCase {
         // One frame more is the route's own "too large", not an envelope that does not open.
         let over = try await ask(rig, .isolateVoice, body(Self.wav(bytes: limit + 2)))
         XCTAssertEqual(over.status, 413)
+    }
+
+    func testAMeetingsVoicesAreGivenAsLongAsTheIPhoneWaits() {
+        func seconds(_ path: String) -> TimeInterval { YapPhoneSyncServer.responseTimeout(for: path) }
+        XCTAssertEqual(seconds("/v1/compute/isolate-voice"), 600, "YapMacParityEndpoint.isolateVoice.timeout")
+        for path in [
+            PhoneSyncParityExtraRoute.coverArt.rawValue, PhoneSyncComputeRoute.transcribe, PhoneSyncComputeRoute.polish,
+            PhoneSyncComputeRoute.meetingTitle, PhoneSyncComputeRoute.streamChunk, PhoneSyncComputeRoute.streamFinish,
+            PhoneSyncRemoteRoute.status, PhoneSyncPairV2.finishPath,
+        ] {
+            XCTAssertEqual(seconds(path), 120, path)
+        }
+        for path in ["/v1/sync", "/v1/pair", "/v1/ping", "/v1/media", "/v1/compute/isolate-voice/", "/v1/compute/mood-ribbon"] {
+            XCTAssertEqual(seconds(path), 30, path)
+        }
+    }
+
+    /// Ten minutes is a long time to hold the slot for an iPhone that went away.
+    func testAnIPhoneThatHangsUpStopsTheWorkOnItsMeetingsVoices() async throws {
+        let began = expectation(description: "the work began")
+        let stopped = expectation(description: "the work was stopped")
+        var parity = PhoneSyncParityHost()
+        parity.gate = { .open }
+        parity.log = { _ in }
+        parity.isolateVoice = { _ in
+            began.fulfill()
+            do { try await Task.sleep(nanoseconds: 60_000_000_000) } catch {
+                stopped.fulfill()
+                throw error
+            }
+            throw PhoneSyncParityFailure.unavailable
+        }
+        let rig = try rig(parity: parity)
+        let server = YapPhoneSyncServer(
+            engine: rig.engine, preferredPort: 0, advertise: false, addresses: { PhoneSyncNetwork.Addresses() })
+        server.start()
+        defer { server.stop() }
+        var bound: UInt16?
+        for _ in 0..<400 where bound == nil {
+            if server.status.isRunning { bound = server.status.port }
+            if bound == nil { try await Task.sleep(nanoseconds: 15_000_000) }
+        }
+        let port = try XCTUnwrap(bound.flatMap(NWEndpoint.Port.init(rawValue:)), "server did not start: \(server.status)")
+
+        let clip = Self.wav(bytes: PhoneSyncProtocol.maxBodyBytes)
+        let body = Data(#"{"format":"wav","audioBase64":""#.utf8) + clip.base64EncodedData() + Data(#""}"#.utf8)
+        let head = "POST \(PhoneSyncParityExtraRoute.isolateVoice.rawValue) HTTP/1.1\r\nHost: x\r\n"
+            + "Authorization: Bearer \(rig.token)\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\n\r\n"
+        // As the iPhone sends it: the whole request, and its side left open.
+        let caller = NWConnection(host: "127.0.0.1", port: port, using: .tcp)
+        caller.start(queue: DispatchQueue(label: "yap.e3.caller"))
+        caller.send(content: Data(head.utf8) + body, completion: .contentProcessed { _ in })
+        await fulfillment(of: [began], timeout: 20)
+        XCTAssertEqual(server.heldLargeBodies, 1)
+        XCTAssertFalse(rig.engine.computeJobs.isIdle)
+
+        caller.cancel()
+        await fulfillment(of: [stopped], timeout: 20)
+        for _ in 0..<400 where server.heldLargeBodies > 0 || !rig.engine.computeJobs.isIdle {
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        XCTAssertEqual(server.heldLargeBodies, 0, "and there is room for the next one")
+        XCTAssertTrue(rig.engine.computeJobs.isIdle)
     }
 
     func testOnlyWhatAnIPhoneUsesIsServedAndOnlyThroughTheGate() async throws {
