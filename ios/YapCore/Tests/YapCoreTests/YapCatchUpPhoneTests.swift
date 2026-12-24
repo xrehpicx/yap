@@ -25,6 +25,12 @@ final class YapCatchUpPhoneTests: XCTestCase {
         private let lock = NSLock()
         private var count = 0
         private var why: YapCatchUpFailure?
+        private var closes = false
+        /// Privacy Lock comes on while it is reading.
+        var closesMeanwhile: Bool {
+            get { lock.withLock { closes } }
+            set { lock.withLock { closes = newValue } }
+        }
         var asked: Int { lock.withLock { count } }
         var blocked: YapCatchUpFailure? {
             get { lock.withLock { why } }
@@ -33,6 +39,7 @@ final class YapCatchUpPhoneTests: XCTestCase {
         func unavailability(for sample: String) async -> YapCatchUpFailure? { blocked }
         func answer(_ prompt: YapCatchUpPrompt) async -> Result<String, YapCatchUpFailure> {
             lock.withLock { count += 1 }
+            if closesMeanwhile { return .failure(.privacyClosed) }
             return .success(#"""
                 {"gist":"Priya wants the launch on Thursday.","decisions":[{"turn":"t5","text":"Priya says the launch is on Thursday."}],
                 "positions":[{"turn":"t3","text":"Unidentified speaker says the agency is waiting for the press list."}]}
@@ -95,6 +102,31 @@ final class YapCatchUpPhoneTests: XCTestCase {
             XCTAssertFalse(summary.spokenText.contains("Priya"))
         }
         XCTAssertEqual(model.asked, 0)
+    }
+
+    func testALockWhileTheModelReadsLeavesNothingOfIt() async {
+        let model = Model(), engine = YapQuickRecapEngine(models: [model])
+        model.closesMeanwhile = true
+        let summary = await engine.summarizeAsync(turns: turns, window: .fiveMinutes, now: now)
+        XCTAssertEqual(model.asked, 1)
+        XCTAssertNil(summary.digest)
+        XCTAssertEqual(summary.bullets, [])
+        XCTAssertEqual(summary.speakers, [])
+        XCTAssertTrue(summary.isPrivacyLocked)
+    }
+
+    func testAVoiceNobodyKnowsIsNotOneMoreSpeaker() {
+        let two = [
+            YapTranscriptTurn(speaker: "Priya", text: "I want to move the launch to Thursday.", timestamp: now.addingTimeInterval(-60)),
+            YapTranscriptTurn(speaker: "Speaker", text: "The agency is waiting for the press list.", timestamp: now.addingTimeInterval(-40)),
+        ]
+        let summary = YapQuickRecapEngine().summarize(turns: two, window: .fiveMinutes, now: now)
+        XCTAssertEqual(summary.speakerCount, 1)
+        XCTAssertEqual(summary.speakerCount, summary.digest?.speakerCount)
+        XCTAssertEqual(summary.speakers, ["Priya", "Unidentified speaker"], "both are still listed")
+        XCTAssertTrue(summary.headline.hasSuffix("across 1 speaker"), summary.headline)
+        let alone = YapQuickRecapEngine().summarize(turns: [two[1]], window: .fiveMinutes, now: now)
+        XCTAssertEqual(alone.speakerCount, 1, "somebody did speak")
     }
 
     // MARK: - From a Mac
@@ -189,6 +221,77 @@ final class YapCatchUpPhoneTests: XCTestCase {
         XCTAssertTrue(speech.contains("guard captured.meetingId == nil, !YapSharedStore.shared.loadPrivacyLockEnabled() else { return nil }"))
         let session = try source("YapCore/Sources/YapCore/YapAmbientSpeakerSession.swift")
         for saved in ["Codable", "write(", "UserDefaults", "FileManager", "yapLog"] { XCTAssertFalse(session.contains(saved), saved) }
+    }
+
+    /// Deleting what somebody said takes their voice, and with the last of it their name.
+    func testADeletedTurnTakesItsVoiceAndItsNameWithIt() {
+        var session = YapAmbientSpeakerSession()
+        var known: [String: [Float]] = ["Maya": voice(2).vector]
+        func say(_ axis: Int, _ id: UUID, at: TimeInterval) -> String? {
+            session.speaker(for: voice(axis), turnID: id, at: now.addingTimeInterval(at)) { heard in
+                known.first { YapMobileSpeakerClusterer.cosine(heard, $0.value) > 0.9 }?.key
+            }
+        }
+        let first = UUID(), second = UUID(), other = UUID()
+        XCTAssertEqual(say(2, first, at: 0), "Maya")
+        XCTAssertEqual(say(0, other, at: 4), "Speaker 2")
+        XCTAssertEqual(say(2, second, at: 8), "Maya")
+        known = [:]
+        session.remove(turnID: first)
+        XCTAssertEqual(say(2, first, at: 12), "Maya", "something else they said is still there")
+        session.remove(turnID: first)
+        session.remove(turnID: second)
+        XCTAssertNil(session.speaker(for: nil, turnID: UUID(), at: now.addingTimeInterval(13)) { _ in nil }, "nor were they just speaking")
+        XCTAssertEqual(say(0, UUID(), at: 14), "Speaker 2", "the others stay who they are")
+        XCTAssertEqual(say(2, UUID(), at: 16), "Speaker 1", "nobody knows that voice any more")
+        session.remove(turnID: UUID())
+        XCTAssertTrue(session.hasVoiceprints)
+    }
+
+    func testAForgottenTurnIsTakenOutOfTheAverage() {
+        var clusterer = YapMobileSpeakerClusterer(engine: .neural)
+        var leaning = voice(1).vector
+        leaning[3] = 0.9
+        let kept = UUID(), gone = UUID(), short = UUID()
+        XCTAssertEqual(clusterer.assign(voice(1), turnID: kept), 0)
+        let alone = clusterer.clusters[0].centroid
+        XCTAssertEqual(clusterer.assign(YapVoiceprint(engine: .neural, vector: leaning, speechSeconds: 8), turnID: gone), 0)
+        XCTAssertLessThan(YapMobileSpeakerClusterer.cosine(clusterer.clusters[0].centroid, alone), 0.95)
+        // Too short to be anybody: counted with whoever it is most like, and not averaged.
+        XCTAssertEqual(clusterer.assign(voice(9, seconds: 0.5), turnID: short), 0)
+        XCTAssertNil(clusterer.forget(turnID: gone))
+        XCTAssertEqual(YapMobileSpeakerClusterer.cosine(clusterer.clusters[0].centroid, alone), 1, accuracy: 0.0001)
+        XCTAssertEqual(clusterer.clusters[0].count, 2)
+        XCTAssertEqual(clusterer.forget(turnID: kept), 0)
+        XCTAssertTrue(clusterer.isEmpty)
+        XCTAssertEqual(clusterer.clusters[0].sum, [])
+    }
+
+    /// Clearing, deleting, forgetting somebody and turning Remember Voices off all reach the voices
+    /// Ambient Listening has in memory.
+    func testEveryWayToForgetReachesTheVoicesOfAmbientListening() throws {
+        let bridge = try source("Yap/Services/YapDictationBridge.swift"), people = try source("Yap/Services/YapPeopleModel.swift")
+        func body(_ start: String, in text: String) throws -> Substring {
+            let rest = text[try XCTUnwrap(text.range(of: start), start).upperBound...]
+            return rest.prefix(upTo: try XCTUnwrap(rest.range(of: "\n    }\n"), start).lowerBound)
+        }
+        XCTAssertTrue(try body("func clearAmbientTurns() {", in: bridge).contains("forgetAmbientVoices()"))
+        for start in ["func deleteTurn(_ turn: YapTranscriptTurn) {", "func deleteTurns(_ removing: [YapTranscriptTurn]) {"] {
+            XCTAssertTrue(try body(start, in: bridge).contains("gone.forEach { ambientSpeakers.remove(turnID: $0) }"), start)
+        }
+        let forgetting = try body("private func forgetAmbientVoices() {", in: bridge)
+        XCTAssertTrue(forgetting.contains("ambientSpeakers = YapAmbientSpeakerSession()"))
+        XCTAssertTrue(forgetting.contains("YapMobileDiarizer.shared.end(meeting: YapMobileDiarizer.ambientSession)"))
+        XCTAssertTrue(bridge.contains("people.onVoicesForgotten = { [weak self] in self?.forgetAmbientVoices() }"))
+        // After the library has let go, or the next sentence would bring the name back.
+        for (start, change, told) in [
+            ("func forget(_ person: YapPersonSummary) {", "library.forget(person)", "\n        onVoicesForgotten()"),
+            ("func setRemembersVoices(_ on: Bool) {", "library.setRemembersVoices(on)", "if !on { onVoicesForgotten() }"),
+        ] {
+            let method = try body(start, in: people)
+            let changed = try XCTUnwrap(method.range(of: change), start), tells = try XCTUnwrap(method.range(of: told), start)
+            XCTAssertLessThan(changed.lowerBound, tells.lowerBound, start)
+        }
     }
 
     // MARK: - The app

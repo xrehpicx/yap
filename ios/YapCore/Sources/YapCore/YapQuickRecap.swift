@@ -175,6 +175,9 @@ public final class YapQuickRecapEngine: @unchecked Sendable {
             "ms": result.milliseconds
         ])
 
+        // Privacy Lock came on while the model was reading: the quotes from before it go too.
+        guard !result.isWithdrawn else { return lockedSummary(window: window, now: now) }
+
         var written = base
         written.digest = result.digest
         if result.digest.engine != .extractive {
@@ -320,10 +323,11 @@ public final class YapQuickRecapEngine: @unchecked Sendable {
         return YapCatchUpSummary(
             window: window,
             generatedAt: now,
-            headline: buildHeadline(turnCount: filtered.count, speakers: speakers, turns: filtered),
+            headline: buildHeadline(turnCount: filtered.count, speakerCount: digest.speakerCount, turns: filtered),
             bullets: digest.card.bullets(limit: max(1, bulletLimit), tagged: true),
             turnCount: filtered.count,
-            speakerCount: speakers.count,
+            // A voice nobody was matched to may be one of the others.
+            speakerCount: digest.speakerCount,
             speakers: speakers,
             timeSpanDescription: formatTimeSpan(turns: filtered, window: window),
             engineDescription: engineDescription,
@@ -332,10 +336,10 @@ public final class YapQuickRecapEngine: @unchecked Sendable {
         )
     }
 
-    private func buildHeadline(turnCount: Int, speakers: [String], turns: [YapTranscriptTurn]) -> String {
+    private func buildHeadline(turnCount: Int, speakerCount: Int, turns: [YapTranscriptTurn]) -> String {
         let hasMeeting = turns.contains { $0.source == .meeting }
         let context = hasMeeting ? "Meeting" : "Ambient"
-        let speakerText = speakers.count == 1 ? "1 speaker" : "\(speakers.count) speakers"
+        let speakerText = speakerCount == 1 ? "1 speaker" : "\(speakerCount) speakers"
         let turnText = turnCount == 1 ? "1 turn" : "\(turnCount) turns"
         return "\(context) · \(turnText) across \(speakerText)"
     }

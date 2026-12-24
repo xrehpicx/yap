@@ -116,7 +116,9 @@ final class YapCatchUpAppleEngine: YapCatchUpEngine, @unchecked Sendable {
                 // Which kind of error is all there is to say: its description can quote the text.
                 answer = .failure(Task.isCancelled ? .cancelled : .classify(String(reflecting: error)))
             }
-            return isStillOpen() && isWanted() ? answer : .failure(.privacyClosed)
+            // Told apart: after a lock or a Forget nobody else is asked, after the switch the next one is.
+            guard isStillOpen() else { return .failure(.privacyClosed) }
+            return isWanted() ? answer : .failure(.optedOut)
         }
         #endif
         _ = isStillOpen

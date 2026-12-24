@@ -230,6 +230,50 @@ final class YapCatchUpCoreTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(before.intersection(after).count, first.chunks.count - 1, "at most the newest chunk is another")
     }
 
+    /// A long talk that ended a while ago: its end is still shown as it was, in the language it was in.
+    func testATalkThatEndedMinutesAgoKeepsItsEndAndItsLanguage() async throws {
+        let names = ["Priya", "Marco"]
+        let turns = (0..<90).map { index in
+            turn("s-\(index)", names[index % 2], Double(240 + (90 - index) * 7),
+                 "Creo que tenemos que hablar con el cliente número \(index) antes de cambiar la fecha del lanzamiento, porque todavía falta mucho trabajo.")
+        }
+        let lines = YapCatchUpPacker.lines(turns)
+        let plan = YapCatchUpPacker.plan(lines, now: now, budget: YapCatchUpPacker.inputTokens(contextSize: 4_096))
+        XCTAssertFalse(plan.isOnePass)
+        XCTAssertGreaterThan(plan.verbatim.count, 1)
+        XCTAssertEqual(plan.verbatim.last, lines.last)
+        let end = try XCTUnwrap(lines.last?.end)
+        XCTAssertTrue(plan.verbatim.allSatisfy { $0.end >= end.addingTimeInterval(-YapCatchUpPacker.verbatimSeconds) })
+        let numbers = (plan.chunks + [plan.verbatim]).flatMap { $0 }.map(\.number)
+        XCTAssertEqual(Set(numbers).count, numbers.count, "no line is in it twice")
+
+        let engine = Engine { _ in .failure(.refusal) }
+        _ = await YapCatchUpRouter(engines: [engine]).run(request(turns, minutes: 15))
+        let prompt = try XCTUnwrap(engine.prompts.last)
+        XCTAssertEqual(prompt.answer, .card)
+        XCTAssertTrue(prompt.sample.contains("lanzamiento"), prompt.sample)
+        XCTAssertFalse(prompt.text.contains("<transcript>\n\n</transcript>"))
+        // With notes and nothing else the language is told by the lines they were taken from.
+        let notes = YapCatchUpPrompt.card(notes: [(lines[0], "x")], verbatim: [], listenerNames: [], itemLimit: 3, now: now)
+        XCTAssertTrue(notes.sample.contains("lanzamiento"))
+    }
+
+    func testAStretchTooDenseForOnePromptIsSaidToBeTrimmed() {
+        let names = ["Priya", "Marco"]
+        let dense = (0..<40).map { index in
+            turn("d-\(index)", names[index % 2], 200 - Double(index) * 0.25, (0..<14).map { "word\(index * 14 + $0)" }.joined(separator: " "))
+        }
+        let lines = YapCatchUpPacker.lines(dense + [turn("last", "Priya", 10, "Let us stop here for today.")])
+        let plan = YapCatchUpPacker.plan(lines, now: now, budget: 600)
+        XCTAssertEqual(plan.verbatim.map(\.turnIDs), [["last"]], "the newest fits, so it is not what was trimmed")
+        XCTAssertLessThanOrEqual(plan.chunks.count, YapCatchUpPacker.maxChunks)
+        XCTAssertLessThan(plan.chunks.flatMap { $0 }.count, lines.count - 1)
+        XCTAssertTrue(plan.isTrimmed)
+        // The same words with room for them.
+        let roomy = YapCatchUpPacker.plan(lines, now: now, budget: 100_000)
+        XCTAssertFalse(roomy.isTrimmed)
+    }
+
     func testTrimmingKeepsMoreOfWhatIsNewer() {
         let lines = YapCatchUpPacker.lines(busy(minutes: 30))
         let kept = YapCatchUpPacker.trimmed(lines, budget: 1_500)
@@ -372,6 +416,32 @@ final class YapCatchUpCoreTests: XCTestCase {
             XCTAssertNotNil(result.digest.engineExplanation, "\(reason)")
             XCTAssertEqual(result.attempts.map(\.failure), [reason, nil])
         }
+    }
+
+    /// Closed before it was asked, the next one is. Closed while it was reading, the words themselves
+    /// were muted or forgotten.
+    func testWhatIsForgottenWhileItIsReadGoesToNobodyElseAndIsNotQuoted() async {
+        let apple = Engine { _ in .failure(.privacyClosed) }
+        let local = Engine(.yapLocal) { _ in .success(Self.goodCard) }
+        var asked = request(talk)
+        asked.missingSeconds = 30
+        let result = await YapCatchUpRouter(engines: [apple, local]).run(asked)
+        XCTAssertEqual(apple.prompts.count, 1)
+        XCTAssertEqual(local.prompts, [], "not a word of it is shown to the other model")
+        XCTAssertTrue(result.isWithdrawn)
+        XCTAssertFalse(result.isWorthKeeping)
+        XCTAssertEqual(result.attempts.map(\.failure), [.privacyClosed])
+        XCTAssertEqual(result.digest.notice, .privacyClosed)
+        XCTAssertTrue(result.digest.card.isEmpty)
+        XCTAssertEqual(result.digest.turns, [])
+        XCTAssertEqual(result.digest.speakers, [])
+        XCTAssertEqual(result.digest.turnCount, 0)
+        // The same while it takes notes on the older minutes.
+        let noting = Engine { $0.answer == .notes ? .failure(.privacyClosed) : .success(Self.goodCard) }
+        let long = await YapCatchUpRouter(engines: [noting, local]).run(request(busy(minutes: 14, wordsEach: 18), minutes: 15))
+        XCTAssertEqual(noting.prompts.map(\.answer), [.notes])
+        XCTAssertEqual(local.prompts, [])
+        XCTAssertTrue(long.isWithdrawn)
     }
 
     func testEveryWayToFailFallsThroughToTheQuotes() async {

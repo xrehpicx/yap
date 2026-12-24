@@ -531,6 +531,137 @@ final class CatchUpMacTests: XCTestCase {
         XCTAssertNil(PhoneSyncRemoteRecapEngine.live(window: .five, now: now, activeMeeting: meeting, liveAmbient: nil, ambientVaultEnabled: true).catchUp)
     }
 
+    // MARK: - Forgotten or muted while an iPhone waits
+
+    private func ambient() -> AmbientRecordingController {
+        let root = folder()
+        return AmbientRecordingController(hardwareEnabled: false, finalizeQueue: .global(qos: .userInitiated), storage: .init(
+            meetingsRoot: root.appendingPathComponent("Meetings"), cuesURL: root.appendingPathComponent("cues.json"),
+            loopsURL: root.appendingPathComponent("loops.json"), mediaRoot: root.appendingPathComponent("media"),
+            homeCoversDir: root.appendingPathComponent("covers"), agentContextURL: root.appendingPathComponent("recent.md"),
+            attachmentsRoot: root.appendingPathComponent("attachments")))
+    }
+
+    private final class Count: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = 0
+        func add() { lock.withLock { value += 1 } }
+        var total: Int { lock.withLock { value } }
+    }
+
+    /// Apple's model, which something happens to while it is reading. Like the real one it takes its
+    /// answer back when its pass is.
+    private struct Interrupted: YapCatchUpEngine {
+        let id = YapCatchUpEngineID.appleIntelligence
+        let modelName: String? = nil
+        let contextSize = 4_096
+        let answerTimeout: TimeInterval = 5
+        let totalTimeout: TimeInterval = 5
+        let pass: MacPrivacyPass?
+        let meanwhile: @Sendable () -> Void
+        func unavailability(for sample: String) async -> YapCatchUpFailure? { nil }
+        func answer(_ prompt: YapCatchUpPrompt) async -> Result<String, YapCatchUpFailure> {
+            meanwhile()
+            return pass?.isValid == true
+                ? .success(#"{"gist":"Priya wants to move the launch to Thursday.","positions":[]}"#) : .failure(.privacyClosed)
+        }
+    }
+
+    /// Forget Recent Audio, Forget This Moment and Privacy Mute, each at the worst time: with Apple's
+    /// model reading, and with Yap's own.
+    func testWhatIsForgottenOrMutedMeanwhileIsNotToldToAnIPhone() async throws {
+        let ways: [(name: String, act: (@Sendable (AmbientRecordingController) -> Void)?)] = [
+            ("nothing", nil), ("forget", { $0.forget(.last15Minutes) }), ("moment", { $0.forgetSession(id: "s") }),
+            ("mute", { $0.setPrivacyMuted(true) }),
+            ("mute, and off again", { $0.setPrivacyMuted(true); $0.setPrivacyMuted(false) }),
+        ]
+        for (name, act) in ways {
+            for asksApple in [true, false] {
+                let controller = ambient(), epoch = MacPrivacyEpoch(), local = Count()
+                defer { controller.stop() }
+                controller.onPrivacyClosing = { epoch.advance() }
+                let pass = PhoneSyncRemoteRecapEngine.pass(ambient: controller, epoch: epoch)
+                XCTAssertNotNil(pass)
+                let meanwhile: @Sendable () -> Void = { act?(controller) }
+                let summarizer = QuickRecapSummarizer(localComplete: { _, _, _ in
+                    local.add()
+                    if !asksApple { meanwhile() }
+                    return .success(#"{"gist":"Priya wants to move the launch to Thursday.","positions":[]}"#)
+                }, apple: asksApple ? Interrupted(pass: pass, meanwhile: meanwhile) : nil)
+                let snapshot = snapshot()
+                let recap = await PhoneSyncRemoteRecapEngine.unlessWithdrawn(pass) { _ in
+                    // The vault stays off: it is not what keeps this back.
+                    await PhoneSyncRemoteRecapEngine.full(snapshot, summarizer: summarizer, vaultLocked: { false })
+                }
+                let what = "\(name), \(asksApple ? "Apple's" : "Yap's own")"
+                XCTAssertEqual(local.total, asksApple ? 0 : 1, what)
+                guard act != nil else {
+                    XCTAssertNotNil(recap.catchUp, what)
+                    XCTAssertNotNil(recap.recentLine, what)
+                    continue
+                }
+                XCTAssertEqual(recap, PhoneSyncRemoteRecap(), what)
+                XCTAssertNil(status(recap).catchUp, what)
+                XCTAssertFalse(status(recap).vaultLocked, "nothing is said of a vault that is off")
+            }
+        }
+    }
+
+    func testWhileAmbientIsMutedOrForgettingNothingIsReadForAnIPhone() async {
+        let controller = ambient(), epoch = MacPrivacyEpoch(), work = Count()
+        defer { controller.stop() }
+        func ask() async -> PhoneSyncRemoteRecap {
+            await PhoneSyncRemoteRecapEngine.unlessWithdrawn(PhoneSyncRemoteRecapEngine.pass(ambient: controller, epoch: epoch)) { _ in
+                work.add()
+                return self.recap()
+            }
+        }
+        controller.setPrivacyMuted(true)
+        var told = await ask()
+        XCTAssertEqual(told, PhoneSyncRemoteRecap())
+        XCTAssertEqual(work.total, 0)
+        controller.setPrivacyMuted(false)
+        _ = controller.liveRecapInput()
+        told = await ask()
+        XCTAssertNotNil(told.catchUp)
+        // Until what is forgotten is off the disk it could still be read there.
+        for forget in [{ (done: @escaping () -> Void) in controller.forget(.lastHour) { _ in done() } },
+                       { (done: @escaping () -> Void) in controller.forgetSession(id: "none") { _ in done() } }] {
+            let gone = expectation(description: "gone")
+            forget { gone.fulfill() }
+            await fulfillment(of: [gone], timeout: 20)
+            XCTAssertFalse(controller.isForgetting)
+            told = await ask()
+            XCTAssertNotNil(told.catchUp)
+        }
+    }
+
+    /// A panel or an iPhone gets neither a card nor the turns it would have been made of.
+    func testASummaryThatIsWithdrawnHasNothingInIt() async {
+        let local = Count()
+        let summarizer = QuickRecapSummarizer(localComplete: { _, _, _ in
+            local.add()
+            return .failure(.failed)
+        }, apple: Interrupted(pass: nil, meanwhile: {}))
+        let snapshot = snapshot()
+        let result = await summarizer.summarize(snapshot, now: now)
+        XCTAssertEqual(result.state, .empty(ambientEnabled: true, meetingRecording: false))
+        XCTAssertEqual(result.snapshot.turns, [])
+        XCTAssertEqual(local.total, 0)
+        XCTAssertNil(summarizer.cachedSummary(for: snapshot.cacheKey, now: now))
+    }
+
+    func testTheAppAsksForThePassAroundTheWholeRecap() throws {
+        let app = try source("App.swift")
+        let start = try XCTUnwrap(app.range(of: "private func phoneSyncRemoteRecap("))
+        let body = app[start.upperBound...].prefix(3_200)
+        for part in [
+            "PhoneSyncRemoteRecapEngine.unlessWithdrawn(", "PhoneSyncRemoteRecapEngine.pass(ambient: ambientCtrl, epoch: systemPrivacyEpoch)",
+            "guard pass.isValid else { return true }", "withheldWhile: isClosed", "vaultLocked: isClosed)",
+            "shutter.acceptResponse(ticket: ticket, value: told) ?? .locked",
+        ] { XCTAssertTrue(body.contains(part), part) }
+    }
+
     private func source(_ name: String) throws -> String {
         let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Sources/yap-helper")

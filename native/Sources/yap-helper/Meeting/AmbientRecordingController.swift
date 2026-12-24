@@ -650,6 +650,12 @@ final class AmbientRecordingController: @unchecked Sendable {
         snapshotLock.withLock { pendingPrivacyMutes > 0 || currentSnapshot.isPrivacyMuted }
     }
 
+    /// Forgets asked for whose files are not all gone yet. Guarded by `snapshotLock`.
+    private var pendingForgets = 0
+
+    /// Something is being forgotten right now, and may still be on the disk.
+    var isForgetting: Bool { snapshotLock.withLock { pendingForgets > 0 } }
+
     /// Runs `mute` on `workQueue`, counted as pending from now until its snapshot is out.
     private func enqueuePrivacyMute(_ mute: @escaping () -> Void) {
         snapshotLock.withLock {
@@ -1217,6 +1223,7 @@ final class AmbientRecordingController: @unchecked Sendable {
 
     /// Permanently forgets one ambient moment: its folder, open loops, and room cues heard during it.
     func forgetSession(id: String, completion: ((Bool) -> Void)? = nil) {
+        snapshotLock.withLock { pendingForgets += 1 }
         onPrivacyClosing?()
         workQueue.async { [self] in
             let storage = self.storage
@@ -1265,6 +1272,7 @@ final class AmbientRecordingController: @unchecked Sendable {
                     sessionIds: [id], loopIds: Array(loopsBefore.subtracting(result.loops.map(\.id))),
                     window: "moment", at: Date())
                 let media = result.media
+                snapshotLock.withLock { pendingForgets -= 1 }
                 DispatchQueue.main.async {
                     loopsCb?(result.loops)
                     cuesCb?(result.cues)
@@ -1394,6 +1402,7 @@ final class AmbientRecordingController: @unchecked Sendable {
     /// Time windows match any episode whose span **overlaps** the window (`end >= cutoff`).
     func forget(_ window: ForgetWindow, completion: ((Int) -> Void)? = nil) {
         BilingualSubtitles.engine.beginForgetting()
+        snapshotLock.withLock { pendingForgets += 1 }
         onPrivacyClosing?()
         workQueue.async { [self] in
             let storage = self.storage
@@ -1513,6 +1522,7 @@ final class AmbientRecordingController: @unchecked Sendable {
                 // A commit that was already queued here may have rewritten recent.md.
                 AmbientAgentContextBridge.clear(at: storage.agentContextURL)
                 Log.info("ambient: privacy forget (\(window.rawValue)) permanently scrubbed \(scrubbedCount) episode(s)")
+                snapshotLock.withLock { pendingForgets -= 1 }
                 DispatchQueue.main.async {
                     loopsCb?(updatedLoops)
                     cuesCb?(updatedCues)

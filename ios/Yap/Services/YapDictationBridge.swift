@@ -632,6 +632,8 @@ final class YapAppModel: ObservableObject {
             self.recapEngine.clearCache()
             self.sync.requestAutoSync(after: 6)
         }
+        // Or their name would go on being put to what is said in Ambient Listening.
+        people.onVoicesForgotten = { [weak self] in self?.forgetAmbientVoices() }
         people.onSyncDecided = { [weak self] in
             self?.reloadFromStore()
             self?.sync.requestAutoSync(after: 2)
@@ -3988,6 +3990,7 @@ final class YapAppModel: ObservableObject {
 
     func clearAmbientTurns() {
         store.clearTurns()
+        forgetAmbientVoices()
         people.timelineCleared()
         store.clearBookmarks()
         forgetTimelineGaps()
@@ -4010,6 +4013,7 @@ final class YapAppModel: ObservableObject {
 
     func deleteTurn(_ turn: YapTranscriptTurn) {
         let gone = store.deleteTurn(id: turn.id)
+        gone.forEach { ambientSpeakers.remove(turnID: $0) }
         YapOfflineTranslationService.shared.forget(turns: gone)
         YapShareInboxCoordinator.shared.forget(turns: gone)
         turns = store.loadTurns()
@@ -4021,6 +4025,7 @@ final class YapAppModel: ObservableObject {
     /// Removes several turns at once: a whole Ambient moment.
     func deleteTurns(_ removing: [YapTranscriptTurn]) {
         let gone = store.deleteTurns(ids: removing.map(\.id))
+        gone.forEach { ambientSpeakers.remove(turnID: $0) }
         YapOfflineTranslationService.shared.forget(turns: gone)
         YapShareInboxCoordinator.shared.forget(turns: gone)
         turns = store.loadTurns()

@@ -2945,7 +2945,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     /// What was said in the last `window`, for an iPhone. The vault is asked first and nothing
     /// is read while it is on: not the live meeting, not Ambient, not a saved session. It is
     /// asked again when the work is done, and a vault switched on in between means `locked`
-    /// and none of what was gathered.
+    /// and none of what was gathered. The same goes for Privacy Mute and for a Forget, which
+    /// leave the iPhone with nothing: what was read before them is not told after them.
     private func phoneSyncRemoteRecap(
         window: QuickRecapWindow, depth: PhoneSyncRemoteDepth, summarizer: QuickRecapSummarizer
     ) async -> PhoneSyncRemoteRecap {
@@ -2957,27 +2958,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         let shutter = vaultShutter, ticket = shutter.beginRequest()
         let started = Date()
-        let recap: PhoneSyncRemoteRecap = await PhoneSyncRemoteRecapEngine.unlessLocked(vaultLocked, locked: .locked) {
-            switch depth {
-            case .live:
-                let liveMeeting = await MainActor.run { self.meetingController.liveRecapInput() }
-                let vaultEnabled = await MainActor.run { self.config.ambientEncryptWithSecureEnclave }
-                return await Task.detached(priority: .utility) {
-                    PhoneSyncRemoteRecapEngine.live(
-                        window: window, activeMeeting: liveMeeting, liveAmbient: ambientCtrl.liveRecapInput(),
-                        ambientVaultEnabled: vaultEnabled)
-                }.value
-            case .full:
-                guard let liveTail = await MainActor.run(body: { self.quickRecapLiveTail }) else { return .locked }
-                let snapshot = await self.quickRecapSnapshot(
-                    window: window, liveTail: liveTail, tailBudgetSeconds: PhoneSyncRemoteRecapEngine.tailSeconds,
-                    withheldWhile: vaultLocked)
-                let left = PhoneSyncRemoteRecapEngine.answerSeconds - Date().timeIntervalSince(started)
-                return await PhoneSyncRemoteRecapEngine.full(
-                    snapshot, summarizer: summarizer, timeout: max(3, left), vaultLocked: vaultLocked)
+        let told = await PhoneSyncRemoteRecapEngine.unlessWithdrawn(
+            PhoneSyncRemoteRecapEngine.pass(ambient: ambientCtrl, epoch: systemPrivacyEpoch)
+        ) { pass in
+            // Between the steps: nothing more is read or shown to a model once it is closed.
+            let isClosed: @Sendable () async -> Bool = {
+                guard pass.isValid else { return true }
+                return await vaultLocked()
+            }
+            return await PhoneSyncRemoteRecapEngine.unlessLocked(isClosed, locked: .locked) {
+                switch depth {
+                case .live:
+                    let liveMeeting = await MainActor.run { self.meetingController.liveRecapInput() }
+                    let vaultEnabled = await MainActor.run { self.config.ambientEncryptWithSecureEnclave }
+                    return await Task.detached(priority: .utility) {
+                        PhoneSyncRemoteRecapEngine.live(
+                            window: window, activeMeeting: liveMeeting, liveAmbient: ambientCtrl.liveRecapInput(),
+                            ambientVaultEnabled: vaultEnabled)
+                    }.value
+                case .full:
+                    guard let liveTail = await MainActor.run(body: { self.quickRecapLiveTail }) else { return .locked }
+                    let snapshot = await self.quickRecapSnapshot(
+                        window: window, liveTail: liveTail, tailBudgetSeconds: PhoneSyncRemoteRecapEngine.tailSeconds,
+                        withheldWhile: isClosed)
+                    let left = PhoneSyncRemoteRecapEngine.answerSeconds - Date().timeIntervalSince(started)
+                    return await PhoneSyncRemoteRecapEngine.full(
+                        snapshot, summarizer: summarizer, timeout: max(3, left), vaultLocked: isClosed)
+                }
             }
         }
-        return shutter.acceptResponse(ticket: ticket, value: recap) ?? .locked
+        return shutter.acceptResponse(ticket: ticket, value: told) ?? .locked
     }
 
     private func toggleQuickRecapFromHotkey() {

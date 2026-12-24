@@ -393,6 +393,26 @@ enum PhoneSyncRemoteRecapEngine {
         return gathered
     }
 
+    /// Leave to tell an iPhone what was said. None while Ambient is muted for privacy or something is
+    /// still being erased, and the first mute, lock or Forget after it was given takes it back for good.
+    static func pass(ambient: AmbientRecordingController, epoch: MacPrivacyEpoch) -> MacPrivacyPass? {
+        MacPrivacyPass(
+            privacy: {
+                MacSystemPrivacy(
+                    privacyLocked: ambient.isPrivacyMutedOrAboutToBe || ambient.isForgetting, vaultLocked: false, macLocked: false)
+            }, epoch: { epoch.count })
+    }
+
+    /// Does `work` only with a pass, and keeps what it made only while the pass is good. Otherwise the
+    /// iPhone is told nothing, and not that the vault is on, which it need not be.
+    static func unlessWithdrawn(
+        _ pass: MacPrivacyPass?, _ work: (MacPrivacyPass) async -> PhoneSyncRemoteRecap
+    ) async -> PhoneSyncRemoteRecap {
+        guard let pass else { return PhoneSyncRemoteRecap() }
+        let recap = await work(pass)
+        return pass.isValid ? recap : PhoneSyncRemoteRecap()
+    }
+
     /// A snapshot with nothing in it: what a catch-up for an iPhone is made of once the vault
     /// is on.
     static func withheld(_ window: QuickRecapWindow, now: Date = Date()) -> QuickRecapActivitySnapshot {

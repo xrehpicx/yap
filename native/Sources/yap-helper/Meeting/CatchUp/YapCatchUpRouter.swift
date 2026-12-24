@@ -60,6 +60,8 @@ public struct YapCatchUpResult: Sendable {
     public var kept = 0
     public var dropped = 0
     public var milliseconds = 0
+    /// Something was locked or forgotten while a model was reading it. Nothing of what was said is in here.
+    public var isWithdrawn = false
 
     /// False for what stands in for a model that may well answer the next time.
     public var isWorthKeeping: Bool {
@@ -115,7 +117,8 @@ public final class YapCatchUpRouter: @unchecked Sendable {
         return YapCatchUpResult(digest: YapCatchUpDigest(request, card: card, engine: .extractive))
     }
 
-    /// The card of the first engine whose answer holds up, or the quotes. Always answers.
+    /// The card of the first engine whose answer holds up, or the quotes. Always answers, with
+    /// nothing in it when something was locked or forgotten while an engine was reading (`isWithdrawn`).
     public func run(_ request: YapCatchUpRequest) async -> YapCatchUpResult {
         let started = Date()
         var result = Self.quick(request)
@@ -131,15 +134,21 @@ public final class YapCatchUpRouter: @unchecked Sendable {
         for engine in engines {
             guard !Task.isCancelled, Date() < deadline else { break }
             let asked = Date()
-            var outcome: Result<Answer, YapCatchUpFailure>
+            let outcome: Result<Answer, YapCatchUpFailure>
+            var wasShown = false
             if let why = await engine.unavailability(for: sample) {
                 outcome = .failure(why)
             } else {
+                wasShown = true
                 outcome = await ask(engine, lines, request, until: min(deadline, asked.addingTimeInterval(engine.totalTimeout)))
             }
             switch outcome {
             case .failure(let failure):
                 result.attempts.append(.init(engine: engine.id, failure: failure, milliseconds: Self.milliseconds(since: asked)))
+                // Closed before it was asked, the engine is only not to be used. Closed while it was
+                // reading, these very words were muted or forgotten: no other engine gets them, and
+                // they are not quoted either.
+                if wasShown, failure == .privacyClosed { return Self.withdrawn(request, attempts: result.attempts, since: started) }
                 if result.digest.notice == nil { result.digest.notice = failure }
             case .success(let answer):
                 result.attempts.append(.init(engine: engine.id, failure: nil, milliseconds: Self.milliseconds(since: asked)))
@@ -156,6 +165,18 @@ public final class YapCatchUpRouter: @unchecked Sendable {
             }
         }
         result.milliseconds = Self.milliseconds(since: started)
+        return result
+    }
+
+    private static func withdrawn(_ request: YapCatchUpRequest, attempts: [YapCatchUpResult.Attempt], since started: Date) -> YapCatchUpResult {
+        var empty = request
+        empty.turns = []
+        empty.missingSeconds = 0
+        var result = YapCatchUpResult(digest: YapCatchUpDigest(empty, card: YapCatchUpCard(), engine: .extractive))
+        result.digest.notice = .privacyClosed
+        result.attempts = attempts
+        result.isWithdrawn = true
+        result.milliseconds = milliseconds(since: started)
         return result
     }
 

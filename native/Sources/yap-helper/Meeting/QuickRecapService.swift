@@ -845,7 +845,7 @@ final class QuickRecapSummarizer: @unchecked Sendable {
     }
 
     /// - Locked Ambient → `.locked` (zero transcript leakage)
-    /// - Empty window → `.empty`
+    /// - Empty window, or locked or forgotten while a model was reading → `.empty`
     /// - Otherwise the cached card, or a new one by the first engine whose answer holds up. Quotes
     ///   that only stand in for a model that was busy, slow or asleep are not kept.
     func summarize(
@@ -861,6 +861,13 @@ final class QuickRecapSummarizer: @unchecked Sendable {
         }
         let (router, asked) = lock.withLock { (self.router, epoch) }
         let written = await router.run(Self.request(for: snapshot, timeout: timeout))
+        // Locked or forgotten while it was being written: neither the card nor the turns are handed on.
+        guard !written.isWithdrawn else {
+            Log.info("catch-up: withdrawn \(written.telemetryLine)")
+            return QuickRecapResult(
+                snapshot: PhoneSyncRemoteRecapEngine.withheld(snapshot.window, now: snapshot.collectedAt),
+                state: .empty(ambientEnabled: snapshot.ambientIsEnabled, meetingRecording: snapshot.meetingIsRecording))
+        }
         let summary = QuickRecapSummary(
             digest: written.digest, mediaBullets: Self.mediaBullets(from: snapshot.turns), generatedAt: now)
         if written.isWorthKeeping, !Task.isCancelled { storeCached(summary, for: key, at: now, epoch: asked) }

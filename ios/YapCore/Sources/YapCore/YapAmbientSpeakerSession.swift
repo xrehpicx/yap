@@ -8,7 +8,7 @@ import Foundation
 /// afternoon, and one Catch-Up never reaches back past such a silence.
 ///
 /// What the voices sounded like is in memory only, never saved, and gone when Ambient Listening ends
-/// or Privacy Lock comes on.
+/// or Privacy Lock comes on, when the timeline is cleared, and when a person or every voice is forgotten.
 public struct YapAmbientSpeakerSession: Sendable {
     /// Longer than the longest Catch-Up window.
     static let silenceThatStartsOver: TimeInterval = 20 * 60
@@ -19,7 +19,7 @@ public struct YapAmbientSpeakerSession: Sendable {
 
     private var clusterer: YapMobileSpeakerClusterer?
     private var names: [Int: String] = [:]
-    private var last: (label: String, at: Date)?
+    private var last: (speaker: Int, label: String, at: Date)?
 
     public init() {}
 
@@ -35,7 +35,7 @@ public struct YapAmbientSpeakerSession: Sendable {
         if let last, date.timeIntervalSince(last.at) > Self.silenceThatStartsOver { self = YapAmbientSpeakerSession() }
         guard let voiceprint else {
             guard let last, date.timeIntervalSince(last.at) <= Self.sameBreath else { return nil }
-            self.last = (last.label, date)
+            self.last = (last.speaker, last.label, date)
             return last.label
         }
         // The speaker model was installed or removed meanwhile: its numbers mean something else.
@@ -49,10 +49,15 @@ public struct YapAmbientSpeakerSession: Sendable {
             names[index] = name
         }
         let label = names[index] ?? YapSpeakerLabel.generated(index)
-        last = (label, date)
+        last = (index, label, date)
         return label
     }
 
-    /// Nothing was left of the turn: its voice is not counted.
-    public mutating func remove(turnID: UUID) { clusterer?.remove(turnID: turnID) }
+    /// Nothing was left of the turn, or it was deleted: its voice is not counted. With the last turn
+    /// of a voice go its average and the name it was recognized by.
+    public mutating func remove(turnID: UUID) {
+        guard let gone = clusterer?.forget(turnID: turnID) else { return }
+        names[gone] = nil
+        if last?.speaker == gone { last = nil }
+    }
 }

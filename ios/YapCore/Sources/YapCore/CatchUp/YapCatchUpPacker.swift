@@ -136,7 +136,8 @@ public enum YapCatchUpPacker {
     /// How `lines` are read within `budget` tokens at a time. Never cut inside a line.
     public static func plan(_ lines: [YapCatchUpLine], now: Date, budget: Int) -> YapCatchUpPlan {
         guard tokens(lines) > budget else { return YapCatchUpPlan(verbatim: lines) }
-        let newest = now.addingTimeInterval(-verbatimSeconds)
+        // Counted from the last thing said: after a silence the end of the talk is still shown as it was.
+        let newest = min(now, lines.last?.end ?? now).addingTimeInterval(-verbatimSeconds)
         var recent = Array(lines.suffix(from: lines.firstIndex { $0.end >= newest } ?? lines.endIndex))
         // Room for the notes of what came before.
         let room = budget - budget / 3
@@ -148,7 +149,7 @@ public enum YapCatchUpPacker {
         let first = recent.first?.number ?? .max
         let older = lines.filter { $0.number < first && $0.end < newest }
         plan.verbatim = recent
-        plan.chunks = grid(older, width: gridSeconds, budget: budget)
+        plan.chunks = grid(older, width: gridSeconds, budget: budget, isTrimmed: &plan.isTrimmed)
         while plan.chunks.count > maxChunks {
             // Most of what is oldest gives way first.
             let joined = plan.chunks.removeFirst() + plan.chunks.removeFirst()
@@ -159,7 +160,10 @@ public enum YapCatchUpPacker {
         return plan
     }
 
-    private static func grid(_ lines: [YapCatchUpLine], width: TimeInterval, budget: Int) -> [[YapCatchUpLine]] {
+    /// `isTrimmed` is set when even the shortest stretch had more in it than there is room for.
+    private static func grid(
+        _ lines: [YapCatchUpLine], width: TimeInterval, budget: Int, isTrimmed: inout Bool
+    ) -> [[YapCatchUpLine]] {
         var chunks: [[YapCatchUpLine]] = []
         var cell: Int?
         for line in lines {
@@ -167,11 +171,19 @@ public enum YapCatchUpPacker {
             if here == cell { chunks[chunks.count - 1].append(line) } else { chunks.append([line]) }
             cell = here
         }
-        return chunks.flatMap { chunk -> [[YapCatchUpLine]] in
-            guard tokens(chunk) > budget, chunk.count > 1 else { return [chunk] }
-            if width > 40 { return grid(chunk, width: width / 2, budget: budget) }
-            return [trimmed(chunk, budget: budget)]
+        var fitted: [[YapCatchUpLine]] = []
+        for chunk in chunks {
+            if tokens(chunk) <= budget || chunk.count == 1 {
+                fitted.append(chunk)
+            } else if width > 40 {
+                fitted += grid(chunk, width: width / 2, budget: budget, isTrimmed: &isTrimmed)
+            } else {
+                let kept = trimmed(chunk, budget: budget)
+                if kept.count < chunk.count { isTrimmed = true }
+                fitted.append(kept)
+            }
         }
+        return fitted
     }
 
     /// As much as fits, the newest third with half of the room and the oldest with a fifth. In
@@ -268,7 +280,9 @@ public struct YapCatchUpPrompt: Equatable, Sendable {
             text += "Earlier, as notes:\n<notes>\n" + notes.map { $0.line.written(now: now, saying: $0.text) }.joined(separator: "\n") + "\n</notes>\n"
         }
         text += "<transcript>\n" + verbatim.map { $0.written(now: now) }.joined(separator: "\n") + "\n</transcript>"
-        return YapCatchUpPrompt(answer: .card, instructions: cardInstructions, text: text, sample: sample(verbatim), maxTokens: 600)
+        return YapCatchUpPrompt(
+            answer: .card, instructions: cardInstructions, text: text, sample: sample(verbatim.isEmpty ? notes.map(\.line) : verbatim),
+            maxTokens: 600)
     }
 
     static func notes(_ lines: [YapCatchUpLine], listenerNames: [String], now: Date) -> YapCatchUpPrompt {
