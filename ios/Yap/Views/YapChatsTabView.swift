@@ -31,8 +31,8 @@ struct YapChatsTabView: View {
                         set: { model.chatsNavigation.path = Array(model.chatsNavigation.path.prefix(1)) + $0 }
                     )) {
                         Group {
-                            if let open {
-                                page(.thread(open)).id(open)
+                            if let first = model.chatsNavigation.path.first {
+                                page(first).id(first)
                             } else {
                                 ContentUnavailableView("No Chat Open", systemImage: "bubble.left.and.bubble.right").yapEditorialCanvas()
                             }
@@ -57,6 +57,9 @@ struct YapChatsTabView: View {
             if let card = chats.card(id) { YapChatInfoView(thread: chats.thread(card), chats: chats, yapper: model.yapper) } else { gone }
         case .codes(let id):
             if let contact = chats.contact(id) { YapChatCodesView(yapper: model.yapper, contact: contact) } else { gone }
+        case .spaces: YapSpacesView(spaces: model.spaces)
+        case .space(let id): YapSpaceView(spaces: model.spaces, id: id).id(id)
+        case .table: YapTableView(spaces: model.spaces, table: model.spaces.table, session: model.spaces.table.session, chats: chats)
         }
     }
 

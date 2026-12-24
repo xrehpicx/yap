@@ -15,6 +15,15 @@ final class MeshDesk: YapMeshChats, @unchecked Sendable {
     private static let nearbyKey = "mesh.nearby"
     private static let answeredKey = "mesh.nearby.answered"
 
+    /// The lock and Ghost Mode as this Mac has them now, for any thread.
+    struct Lock: Sendable {
+        fileprivate let lock: @Sendable () -> Bool
+        fileprivate let ghost: @Sendable () -> Bool?
+        var isOn: Bool { lock() }
+        /// Nil when nobody can tell.
+        var isGhost: Bool? { ghost() }
+    }
+
     /// `UserDefaults` may be read from any thread, and does not say so.
     private struct Saved: @unchecked Sendable { let defaults: UserDefaults }
 
@@ -29,6 +38,12 @@ final class MeshDesk: YapMeshChats, @unchecked Sendable {
 
     let gate: PeoplePrivacyGate
     let yapper: YapperModel
+    /// For whatever else is held to the same lock.
+    let lock: Lock
+    /// The lock went on or off, in the same turn.
+    var onLockChanged: (Bool) -> Void = { _ in }
+    /// Ghost Mode is about to go on or off. For whoever has a last word to send while there is a link.
+    var willTurnGhost: (Bool) -> Void = { _ in }
     private let defaults: UserDefaults
     private let tab: YapMeshTab
     private let mute: Mute
@@ -57,6 +72,11 @@ final class MeshDesk: YapMeshChats, @unchecked Sendable {
         isNearbyOn = defaults.bool(forKey: Self.nearbyKey)
         hasAnsweredNearby = defaults.bool(forKey: Self.answeredKey)
         let isShut = isShut, isGhost = isGhostMode, vault = yapper.vault, key = Self.nearbyKey, saved = Saved(defaults: defaults)
+        lock = Lock(lock: { isShut.isOn || mute.isOn }, ghost: {
+            // Without the vault nobody knows whether this Mac may be seen.
+            guard let snapshot = try? vault.snapshot() else { return nil }
+            return isGhost.isOn || snapshot.visibility.mode(at: Date()) == .ghost ? true : Self.savedGhostMode(ghostFile)
+        })
         super.init(engine: YapMeshEngine(
             gate: YapMeshGate { isShut.isOn || mute.isOn }, folder: folder,
             // A test must never read or change the Keychain of the user of this Mac.
@@ -104,6 +124,7 @@ final class MeshDesk: YapMeshChats, @unchecked Sendable {
 
     private func settle() {
         let locked = isLockedNow
+        onLockChanged(locked)
         if locked { return setLocked(true) }
         if isAwake, isLocked { setLocked(false) }
     }
@@ -136,7 +157,9 @@ final class MeshDesk: YapMeshChats, @unchecked Sendable {
     }
 
     func setGhost(_ state: GhostState) {
-        isGhostMode.set(state.isOn(at: Date()))
+        let isOn = state.isOn(at: Date())
+        if isGhostMode.isOn != isOn { willTurnGhost(isOn) }
+        isGhostMode.set(isOn)
         refresh()
     }
 

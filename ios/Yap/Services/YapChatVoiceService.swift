@@ -3,6 +3,7 @@ import Combine
 import Foundation
 import YapCore
 import YapMesh
+import YapSpaces
 
 /// The one microphone of Yap, for a voice note: the recording is a dictation of `YapSpeechService`, on the engine
 /// and the feed that are there. No second audio session is ever opened.
@@ -163,6 +164,16 @@ final class YapChatPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
     private var isMicrophoneInUse: Bool { YapVisualCaptureService.shared.isMicrophoneInUse }
     /// Privacy Lock as it is saved, and the lock of whatever plays in Yap.
     private var isLocked: Bool { app.yapperLock.isLocked || YapMeetingPlaybackGate.shared.isLocked }
+
+    /// Tells those in the room, by ear, that they are in it.
+    func chime(_ token: UInt32) {
+        let samples = YapTableChime.synthesize(token: token, sampleRate: YapMeshVoiceCodec.sampleRate)
+        // A moment of quiet around it: a speaker that is just waking up swallows the beginning.
+        let quiet = [Float](repeating: 0, count: Int(YapMeshVoiceCodec.sampleRate * 0.4))
+        guard let file = YapMeshVoiceCodec.encode(quiet + samples + quiet, bitRate: 64_000) else { return }
+        stop()
+        toggle(Data("chime".utf8) + withUnsafeBytes(of: token) { Data($0) }, duration: 1.6, file: { file }, failed: { _ in })
+    }
 
     func progress(of id: Data) -> Double { id == current && duration > 0 ? min(1, position / duration) : 0 }
 

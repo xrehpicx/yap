@@ -121,6 +121,8 @@ private struct YapRootTabs: View {
         .modifier(YapAskTheTapeHost())
         // "Send in a Chat", from Ambient or a meeting.
         .modifier(YapChatShareHost(chats: chats))
+        // Somebody nearby asks this person to their table.
+        .modifier(YapTableInvitationHost(session: model.spaces.table.session, spaces: model.spaces))
         // The search of everything, from the top of a tab or Command-K.
         .modifier(YapGlobalSearchHost())
     }

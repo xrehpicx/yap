@@ -68,6 +68,7 @@ struct YapChatListView: View {
                 if let problem = chats.problem { YapPeopleProblem(text: problem) }
                 trouble
                 if !isPicking {
+                    YapTogetherRow(spaces: model.spaces, session: model.spaces.table.session)
                     nearby
                     if chats.conversations.count > 12 {
                         TextField("Search names", text: $filter).textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -251,7 +252,7 @@ struct YapChatListView: View {
         }
         .scrollBounceBehavior(.basedOnSize)
         // Under the card that asks about Nearby.
-        .padding(.top, chats.isNearbyOn || chats.isGhost ? 60 : chats.hasAnsweredNearby ? 90 : 210)
+        .padding(.top, YapTogetherRow.height + (chats.isNearbyOn || chats.isGhost ? 60 : chats.hasAnsweredNearby ? 90 : 210))
         .accessibilityIdentifier("chats_empty")
     }
 

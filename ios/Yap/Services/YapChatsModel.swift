@@ -9,6 +9,12 @@ enum YapChatsRoute: Hashable {
     case thread(String)
     case info(String)
     case codes(String)
+    /// Spaces nearby and those that are kept.
+    case spaces
+    /// One of them, by its id.
+    case space(String)
+    /// The table: begin one, sit down at one, or the one that is going on.
+    case table
 }
 
 /// Chats in the app: held to Privacy Lock, Ghost Mode and who may see this iPhone.
@@ -25,6 +31,8 @@ final class YapChatsModel: YapMeshChats, @unchecked Sendable {
     /// "Not Now" on the card that asks for it: it is one row from then on.
     @Published private(set) var hasAnsweredNearby: Bool
     @Published private(set) var isGhost = false
+    /// Ghost Mode is about to go on or off. For whoever has a last word to send while there is a link.
+    var willTurnGhost: (Bool) -> Void = { _ in }
     /// Something from another tab, waiting for whom it is to go to.
     @Published var sharing: YapChatDraft?
 
@@ -91,6 +99,7 @@ final class YapChatsModel: YapMeshChats, @unchecked Sendable {
         // Before anything is started, and in the same turn as it changes.
         app.ghost.$state.sink { [weak self] state in
             guard let self else { return }
+            if self.ghostMode.isOn != state.isOn(at: Date()) { self.willTurnGhost(state.isOn(at: Date())) }
             self.ghostMode.isOn = state.isOn(at: Date())
             self.refresh()
         }.store(in: &observations)

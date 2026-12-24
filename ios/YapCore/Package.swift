@@ -50,6 +50,12 @@ let package = Package(
         .library(
             name: "YapMesh",
             targets: ["YapMesh"]
+        ),
+        // Spaces, Dimensions and the Table Session. Linked by the Yap app only, like Chats, over whose links
+        // the table talks. What draws a Space (RealityKit, ARKit) is in the app and not in here.
+        .library(
+            name: "YapSpaces",
+            targets: ["YapSpaces"]
         )
     ],
     targets: [
@@ -87,9 +93,14 @@ let package = Package(
             dependencies: ["YapCore"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
+        .target(
+            name: "YapSpaces",
+            dependencies: ["YapCore", "YapMesh"],
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
         .testTarget(
             name: "YapCoreTests",
-            dependencies: ["YapCore", "YapVision", "YapTelemetry", "YapSemantics", "YapTrace", "YapSearch", "YapMesh"],
+            dependencies: ["YapCore", "YapVision", "YapTelemetry", "YapSemantics", "YapTrace", "YapSearch", "YapMesh", "YapSpaces"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         )
     ]

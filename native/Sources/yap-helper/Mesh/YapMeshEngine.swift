@@ -44,6 +44,8 @@ public final class YapMeshEngine: @unchecked Sendable {
         var contacts: [YapperCard]
         var candidates: [YapMeshCandidate]
         var links: [Data: Link] = [:]
+        /// At the same table as this person, and no contacts. Only asides go to and fro (`setGuests`).
+        private(set) var guests: [YapperCard] = []
 
         init(store: YapMeshStore, mailroom: YapMeshMailroom, people: YapMeshPeople) {
             self.store = store
@@ -51,6 +53,14 @@ public final class YapMeshEngine: @unchecked Sendable {
             contacts = people.contacts
             candidates = Self.candidates(people)
         }
+
+        func setGuests(_ cards: [YapperCard]) {
+            let me = mailroom.keys.card.identityKey
+            guests = cards.filter { card in card.identityKey != me && !contacts.contains { $0.identityKey == card.identityKey } }
+            candidates = Self.candidates(YapMeshPeople(keys: mailroom.keys, contacts: contacts + guests))
+        }
+
+        func isGuest(_ identity: Data) -> Bool { guests.contains { $0.identityKey == identity } }
 
         static func candidates(_ people: YapMeshPeople) -> [YapMeshCandidate] {
             [YapMeshCandidate(identityKey: people.keys.card.identityKey, shared: people.keys.ownDevicesKey())]
@@ -63,6 +73,8 @@ public final class YapMeshEngine: @unchecked Sendable {
     private final class Link: @unchecked Sendable {
         let channel: YapMeshChannel
         let exchange: YapMeshExchange
+        let kind: YapperDeviceKind
+        let isGuest: Bool
         var cipher: YapMeshLinkCipher
         /// The device that dialled.
         let dialler: Data
@@ -84,10 +96,12 @@ public final class YapMeshEngine: @unchecked Sendable {
         /// What this side has told last of what is done here, and when.
         var told = (live: YapMeshLive.nothing, at: Date.distantPast)
 
-        init(channel: YapMeshChannel, exchange: YapMeshExchange, cipher: YapMeshLinkCipher, dialler: Data, token: Data,
-             outbox: AsyncStream<Data>.Continuation) {
+        init(channel: YapMeshChannel, exchange: YapMeshExchange, kind: YapperDeviceKind, isGuest: Bool, cipher: YapMeshLinkCipher,
+             dialler: Data, token: Data, outbox: AsyncStream<Data>.Continuation) {
             self.channel = channel
             self.exchange = exchange
+            self.kind = kind
+            self.isGuest = isGuest
             self.cipher = cipher
             self.dialler = dialler
             self.token = token
@@ -148,6 +162,9 @@ public final class YapMeshEngine: @unchecked Sendable {
     private var changed: (@Sendable () -> Void)?
     private var statusChanged: (@Sendable (YapMeshStatus) -> Void)?
     private var arrived: (@Sendable ([YapMeshArrival]) -> Void)?
+    private var overheard: (@Sendable (YapMeshAside) -> Void)?
+    /// Whoever is at the same table. Gone with the lock.
+    private var guests: [YapperCard] = []
     private var expiry: DispatchWorkItem?
     /// Counts what contacts are doing, so that an old one that runs out does not end a new one.
     private var liveCount = 0
@@ -190,6 +207,38 @@ public final class YapMeshEngine: @unchecked Sendable {
             self.arrived = arrived
             statusChanged = status
             status(self.status)
+        }
+    }
+
+    // MARK: - Beside the chats
+
+    /// What comes that is not about chats, on a queue of the engine's.
+    public func observeAsides(_ body: (@Sendable (YapMeshAside) -> Void)?) { queue.sync { overheard = body } }
+
+    /// Only over a link that is up, never kept and never carried.
+    ///
+    /// - Parameter devices: nil for every device that is linked now.
+    public func tell(_ data: Data, topic: UInt8, to devices: Set<Data>? = nil) {
+        guard data.count <= YapMeshAside.maxBytes else { return }
+        queue.async { [weak self] in
+            guard let self, let session = self.mayLink() else { return }
+            for (device, link) in session.links where devices?.contains(device) != false { self.send(.aside(topic, data), link) }
+        }
+    }
+
+    /// The cards of those who are at the same table, for as long as they are. A link can be made with them then. Each
+    /// shows the other who it is, as in any link, and after that nothing but asides goes over it: no chat, and nothing
+    /// about them is written down.
+    public func setGuests(_ cards: [YapperCard]) {
+        queue.async { [weak self] in
+            guard let self, !self.gate.isLocked, self.guests != cards else { return }
+            self.guests = cards
+            guard let session = self.session else { return }
+            session.setGuests(cards)
+            for link in session.links.values where link.isGuest && !session.isGuest(link.exchange.identity) { self.end(link) }
+            // The tags are for them as well now, or not any more.
+            self.tokenMade = .distantPast
+            self.settle()
         }
     }
 
@@ -258,6 +307,7 @@ public final class YapMeshEngine: @unchecked Sendable {
                 }
                 mailroom.isLocked = { [gate] in gate.isLocked }
                 let new = Session(store: store, mailroom: mailroom, people: people)
+                new.setGuests(guests)
                 session = new
                 status.isOpen = true
                 status.trouble = nil
@@ -287,6 +337,7 @@ public final class YapMeshEngine: @unchecked Sendable {
             session.store.close()
         }
         session = nil
+        if gate.isLocked { guests = [] }
         token = Data()
         lastToken = nil
         usedKeys = []
@@ -311,6 +362,7 @@ public final class YapMeshEngine: @unchecked Sendable {
         status.presence = .silent
         status.linked = []
         status.linkedDevices = []
+        status.near = []
         status.live = [:]
         status.isNetworkUnavailable = false
     }
@@ -354,7 +406,7 @@ public final class YapMeshEngine: @unchecked Sendable {
         if isStale || shown == nil || shown?.name != name || !isRunning || status.isNetworkUnavailable {
             let tags: [Data]
             if let shown, !isStale { tags = shown.tags } else {
-                tags = (try? keys.tags(for: session.contacts, token: token, now: now)) ?? []
+                tags = (try? keys.tags(for: session.guests + session.contacts, token: token, now: now)) ?? []
             }
             let next = YapMeshAdvertisement(token: token, ownTag: keys.ownDeviceTag(token: token, now: now), tags: tags, name: name)
             shown = next
@@ -429,7 +481,7 @@ public final class YapMeshEngine: @unchecked Sendable {
         where keys.ownDeviceTag(token: seen.token, now: now.addingTimeInterval(shift)) == seen.ownTag {
             return session.candidates.first
         }
-        guard let card = keys.matches(seen.tags, among: session.contacts, token: seen.token, now: now).first else { return nil }
+        guard let card = keys.matches(seen.tags, among: session.guests + session.contacts, token: seen.token, now: now).first else { return nil }
         return session.candidates.first { $0.identityKey == card.identityKey }
     }
 
@@ -581,7 +633,8 @@ public final class YapMeshEngine: @unchecked Sendable {
         _ channel: YapMeshChannel, _ peer: YapMeshPeer, _ handshake: YapMeshHandshake, isDialler: Bool, _ session: Session
     ) throws {
         // They may have been taken off the contacts since the first message.
-        guard peer.identityKey == session.mailroom.keys.card.identityKey || session.mailroom.isContact(peer.identityKey)
+        let isGuest = session.isGuest(peer.identityKey)
+        guard peer.identityKey == session.mailroom.keys.card.identityKey || session.mailroom.isContact(peer.identityKey) || isGuest
         else { throw YapMeshLinkProblem.stranger }
         let mine = session.mailroom.keys.deviceID, dialler = isDialler ? mine : peer.device
         if let old = session.links[peer.device] {
@@ -598,8 +651,10 @@ public final class YapMeshEngine: @unchecked Sendable {
         status.wrongIdentity.remove(id)
         let (stream, outbox) = AsyncStream<Data>.makeStream()
         let link = Link(
-            channel: channel, exchange: try session.mailroom.begin(peer, over: channel.kind), cipher: try handshake.cipher(now: now()),
-            dialler: dialler, token: peer.hello.token, outbox: outbox)
+            channel: channel,
+            exchange: isGuest ? session.mailroom.visit(peer, over: channel.kind) : try session.mailroom.begin(peer, over: channel.kind),
+            kind: peer.hello.certificate.kind, isGuest: isGuest,
+            cipher: try handshake.cipher(now: now()), dialler: dialler, token: peer.hello.token, outbox: outbox)
         session.links[peer.device] = link
         showLinks(session)
         link.tasks = [
@@ -645,9 +700,16 @@ public final class YapMeshEngine: @unchecked Sendable {
     }
 
     private func showLinks(_ session: Session) {
-        status.linked = Set(session.links.values.map { YapperID.id(of: $0.exchange.identity) })
-        status.linkedDevices = Set(session.links.keys)
+        let known = session.links.filter { !$0.value.isGuest }
+        status.linked = Set(known.values.map { YapperID.id(of: $0.exchange.identity) })
+        status.linkedDevices = Set(known.keys)
+        status.near = session.links.values.map(Self.near).sorted { $0.device.lexicographicallyPrecedes($1.device) }
         status.live = status.live.filter { status.linked.contains($0.key) }
+    }
+
+    private static func near(_ link: Link) -> YapMeshNear {
+        YapMeshNear(
+            identity: link.exchange.identity, device: link.exchange.device, kind: link.kind, isOwn: link.exchange.isOwn, isGuest: link.isGuest)
     }
 
     /// It holds for six seconds, unless it is told again.
@@ -694,6 +756,17 @@ public final class YapMeshEngine: @unchecked Sendable {
             guard let data = try link.cipher.open(message) else { return }
             let frame = try YapMeshFrame(data: data)
             if case .token(let token) = frame { link.token = token }
+            if case .aside(let topic, let data) = frame {
+                guard data.count <= YapMeshAside.maxBytes else { return end(link) }
+                guard !gate.isLocked else { return shut() }
+                overheard?(YapMeshAside(topic: topic, data: data, from: Self.near(link)))
+                return
+            }
+            // Nothing of what a guest says is for the chats.
+            guard !link.isGuest else {
+                if case .bye = frame { end(link) }
+                return
+            }
             let answer = try session.mailroom.handle(frame, link.exchange)
             // The lock may have come on while this was being opened. Nothing of it is said or shown then.
             guard !gate.isLocked else { return shut() }
@@ -722,6 +795,7 @@ public final class YapMeshEngine: @unchecked Sendable {
     }
 
     private func pump(_ link: Link, _ session: Session) {
+        guard !link.isGuest else { return }
         do { for frame in try session.mailroom.pump(link.exchange) { send(frame, link) } } catch { end(link) }
     }
 
@@ -785,9 +859,10 @@ public final class YapMeshEngine: @unchecked Sendable {
         }
         guard people.contacts != session.contacts else { return }
         session.contacts = people.contacts
-        session.candidates = Session.candidates(people)
         session.mailroom.setContacts(people.contacts)
-        for link in session.links.values where !link.exchange.isOwn && !session.mailroom.isContact(link.exchange.identity) { end(link) }
+        session.setGuests(guests)
+        // A guest who is a contact by now is linked anew, and so is a contact who is only a guest now.
+        for link in session.links.values where !link.exchange.isOwn && link.isGuest == session.mailroom.isContact(link.exchange.identity) { end(link) }
         // The tags are for those who are contacts now.
         tokenMade = .distantPast
     }

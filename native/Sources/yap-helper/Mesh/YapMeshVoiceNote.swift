@@ -29,7 +29,10 @@ public enum YapMeshVoiceCodec {
     }
 
     /// 16 kHz, one channel. Nil when this device cannot.
-    public static func encode(_ samples: [Float]) -> Data? {
+    public static func encode(_ samples: [Float]) -> Data? { encode(samples, bitRate: bitRate) }
+
+    /// With more bits for what is not speech.
+    public static func encode(_ samples: [Float], bitRate: Int) -> Data? {
         guard !samples.isEmpty, let pcm, let aac = aac(sampleRate, 1), let converter = AVAudioConverter(from: pcm, to: aac),
               let input = AVAudioPCMBuffer(pcmFormat: pcm, frameCapacity: pieceFrames) else { return nil }
         converter.bitRate = bitRate

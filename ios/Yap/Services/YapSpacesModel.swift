@@ -1,0 +1,287 @@
+import AVFoundation
+import Combine
+import Foundation
+import UIKit
+import YapCore
+import YapMesh
+import YapSpaces
+
+/// Spaces and the table in the app: held to Privacy Lock and Ghost Mode.
+///
+/// What they do is decided in YapSpaces, where it is unit tested. This gives them the vault, the links of Chats, the
+/// microphone, the recognizer and the Timeline. Nothing here is logged: who sits with whom is nobody's to know.
+@MainActor
+final class YapSpacesModel: YapSpaceDesk, @unchecked Sendable {
+    let table: YapTableDesk
+    let players = YapSpacePlayers()
+
+    private unowned let app: YapAppModel
+    private let lock: YapYapperLock
+    private let voices = YapTableVoiceMemory()
+    private var observations: Set<AnyCancellable> = []
+
+    init(app: YapAppModel) {
+        self.app = app
+        let lock = app.yapperLock, vault = app.yapper.vault, store = app.store, chats = app.chats
+        self.lock = lock
+        // The app's own container: no extension has any use for it.
+        let folder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("YapSpaces", isDirectory: true)
+        let gate = YapSpaceGate { lock.isLocked }
+        let engine = YapSpaceEngine(
+            gate: gate, files: YapSpaceFolder(directory: folder), secrets: YapperKeychain(service: YapSpaceEngine.keychainService),
+            people: {
+                let snapshot = try vault.snapshot()
+                guard snapshot.card != nil else { return nil }
+                return YapSpacePeople(keys: try vault.meshKeys(), contacts: snapshot.book.contacts.map(\.card))
+            })
+        let session = YapTableSession(gate: gate, keys: { try vault.meshKeys() }, send: { data, devices in
+            #if DEBUG && targetEnvironment(simulator)
+            if YapSpaceSamples.takes(data, devices) { return }
+            #endif
+            chats.engine.tell(data, topic: Self.tableTopic, to: devices)
+        })
+        table = YapTableDesk(session: session, engine: engine, gate: gate, microphone: YapTableMicrophone(app: app))
+        super.init(engine: engine, gate: gate, isGhost: {
+            // Without the vault nobody knows whether this iPhone may be seen.
+            guard let snapshot = try? vault.snapshot() else { return nil }
+            return snapshot.visibility.mode(at: Date()) == .ghost ? true : store.ghostModeIfKnown()
+        })
+        YapSpaceTemporary.empty()
+        wire(chats, session)
+    }
+
+    private nonisolated static let tableTopic: UInt8 = 1
+
+    private func wire(_ chats: YapChatsModel, _ session: YapTableSession) {
+        chats.engine.observeAsides { [weak session] aside in
+            guard aside.topic == Self.tableTopic else { return }
+            DispatchQueue.main.async { session?.receive(aside.data, from: aside.from.device) }
+        }
+        chats.$status.map(\.near).removeDuplicates().sink { [weak session] near in
+            #if DEBUG && targetEnvironment(simulator)
+            if YapSpaceSamples.isAsked { return }
+            #endif
+            session?.setNear(near.filter { !$0.isOwn }.map { .init(identity: $0.identity, device: $0.device) })
+        }.store(in: &observations)
+        session.onGuests = { [weak chats] in chats?.engine.setGuests($0) }
+        session.playChime = { [weak chats] in chats?.player.chime($0) }
+        // Before the radio goes, so that the others may still hear of it.
+        chats.willTurnGhost = { [weak self] in self?.table.setGhost($0) }
+        chats.$isGhost.removeDuplicates().sink { [weak self] isGhost in
+            self?.table.setGhost(isGhost)
+            self?.settle()
+        }.store(in: &observations)
+        app.yapper.$snapshot.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in self?.reloadPeople() }.store(in: &observations)
+        table.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }.store(in: &observations)
+        table.read = { [weak self] in await self?.read($0) }
+        table.recognize = { [weak self] in await self?.recognize($0) ?? .unknown }
+        table.learn = { [weak self] in self?.voices.learn() }
+        table.share = { [weak self] in self?.share($0) }
+        table.onListening = { [weak self] in self?.listening($0) }
+    }
+
+    // MARK: What it is held to
+
+    /// Said by whoever says it to Chats and to the vault, in the same turn.
+    override func setLocked(_ locked: Bool) {
+        // The table first: nobody is heard or written down while the rest goes.
+        MainActor.assumeIsolated {
+            table.setLocked(locked)
+            if locked { voices.forget() }
+        }
+        super.setLocked(locked)
+    }
+
+    override func letGo() {
+        MainActor.assumeIsolated { players.stop() }
+        super.letGo()
+    }
+
+    /// Somebody nearby asked not to be recorded. The table goes on: this iPhone is only more careful whose words it takes.
+    func somebodyNearbyIsOut(_ isOut: Bool, since cutoff: Date) { table.session.setSomebodyNearbyOut(isOut, since: cutoff) }
+
+    // MARK: The table
+
+    private func listening(_ isOn: Bool) {
+        app.isAtTable = isOn
+        if isOn {
+            if app.isGhostPaused { somebodyNearbyIsOut(true, since: Date()) }
+            // Between two pieces the microphone would go, and in the background it could not be had again.
+            Task { await app.speechService.beginKeepingWarm() }
+        } else {
+            voices.forget()
+            if app.bridgeWarmUntil == nil { app.speechService.stopKeepingWarm() }
+        }
+    }
+
+    private func read(_ samples: [Float]) async -> String? {
+        guard let words = await app.speechService.readAtTable(samples, preferred: app.effectiveSpeechEngine), !lock.isLocked else { return nil }
+        let text = app.formatter.format(words, config: app.settings.formatting, vocabulary: app.settings.activeVocabulary, snippets: [])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? nil : text
+    }
+
+    /// Asked before it is decided whose words they are: by then it is known whether somebody nearby asked not to be
+    /// recorded.
+    private func recognize(_ samples: [Float]) async -> YapTableVoice {
+        await app.speechService.ambientWindow.settled()
+        guard !lock.isLocked else { return .unknown }
+        let seconds = Double(samples.count) / YapMeshVoiceCodec.sampleRate
+        let print = await YapMobileDiarizer.shared.voiceprint(
+            samples: samples, speechSeconds: seconds, meeting: YapMobileDiarizer.ambientSession)
+        guard !lock.isLocked, let print else { return .unknown }
+        return voices.whose(print) { app.people.recognize($0) }
+    }
+
+    /// Into the chat with each of them. There are no group chats yet: everybody gets the same card.
+    private func share(_ record: YapTableRecord) {
+        let me = app.yapper.snapshot.card?.yapperID
+        guard let card = record.card(me: me) else { return }
+        let engine = app.chats.engine
+        let members = table.session.seats.dropFirst().filter { $0.state == .here || $0.state == .left }.map(\.id)
+        for id in members {
+            guard let contact = app.chats.contact(id) else { continue }
+            Task { _ = try? await engine.send(card, to: contact.card) }
+        }
+    }
+
+    // MARK: The Timeline
+
+    /// A picture of a Space, with every pin as it may be shown, among the photos of the day.
+    func keepSnapshot(_ image: UIImage) {
+        guard !lock.isLocked, let data = image.jpegData(compressionQuality: 0.9) else { return }
+        Task { [weak self] in
+            let moment = await YapVisualCaptureService.shared.importFromLibrary(photoData: data)
+            guard let self, !self.isLocked else { return }
+            if moment == nil { self.problem = "The snapshot couldn’t be kept." } else { YapHaptics.success() }
+        }
+    }
+}
+
+/// The microphone for a table: one dictation after another, on the engine that is there. The words of each are read
+/// afterwards, and only of those that are this person's own.
+@MainActor
+final class YapTableMicrophone: @preconcurrency YapMeshMicrophone {
+    private unowned let app: YapAppModel
+    private var turn = 0
+    /// This one's own dictation is still there, recording or being read.
+    private var isMine = false
+    private var recorded: (([Float]) -> Void)?
+
+    init(app: YapAppModel) { self.app = app }
+
+    private var obstacle: String? {
+        if app.activeMeeting != nil { return "A meeting is being recorded. The table hears you again when it ends." }
+        if app.isDictating || app.islandDictation != nil || (app.speechService.isDictating && !isMine) { return "The microphone is in use." }
+        return nil
+    }
+
+    func start(heard: @escaping (Double, String) -> Void, lost: @escaping (String) -> Void) {
+        if let obstacle { return DispatchQueue.main.async { lost(obstacle) } }
+        turn += 1
+        let turn = turn
+        recorded = nil
+        isMine = true
+        app.speechService.startDictation(
+            preferredEngine: app.effectiveSpeechEngine, livePartials: false, usesPairedMac: false,
+            onRecorded: { [weak self] samples in
+                guard let self, self.turn == turn else { return }
+                let recorded = self.recorded
+                self.recorded = nil
+                recorded?(samples)
+            },
+            onTaken: { [weak self] in
+                guard let self, self.turn == turn else { return }
+                self.isMine = false
+                lost("The microphone is in use.")
+            },
+            onPartial: { [weak self] _, level in if self?.turn == turn { heard(level, "") } },
+            onComplete: { [weak self] _, _, _ in if self?.turn == turn { self?.isMine = false } },
+            onError: { [weak self] problem in
+                guard let self, self.turn == turn else { return }
+                self.isMine = false
+                lost(problem)
+            })
+    }
+
+    func stop(_ recorded: @escaping ([Float]) -> Void, transcript: @escaping (YapMeshAttachment.Transcript?) -> Void) {
+        self.recorded = recorded
+        app.speechService.stopDictation()
+    }
+
+    func cancel() {
+        turn += 1
+        recorded = nil
+        guard isMine else { return }
+        isMine = false
+        app.speechService.cancelDictation()
+    }
+}
+
+/// How the owner of this iPhone sounds, for as long as a table lasts. In memory only: learned from what was theirs
+/// while everybody's device was there to say so, and asked once somebody's is not.
+@MainActor
+final class YapTableVoiceMemory {
+    /// Of the speaker model. Two takes of one voice are closer than this, and two people hardly ever.
+    static let likeness: Float = 0.7
+    private var sum: [Float] = []
+    private var count = 0
+    private var last: YapVoiceprint?
+
+    func whose(_ print: YapVoiceprint, recognize: ([Float]) -> String?) -> YapTableVoice {
+        last = print
+        // The simple fingerprint tells voices in one room apart, and is not good enough to say whose one is.
+        guard print.engine == .neural else { return .unknown }
+        if let name = recognize(print.vector) { return YapSpeakerPalette.isYou(name) ? .mine : .somebodyElse }
+        guard count >= 3, let near = YapVoiceprintMath.cosine(print.vector, sum) else { return .unknown }
+        return near >= Self.likeness ? .mine : .unknown
+    }
+
+    func learn() {
+        guard let last, last.engine == .neural else { return }
+        sum = sum.count == last.vector.count ? zip(sum, last.vector).map { $0 + $1 } : last.vector
+        count += 1
+    }
+
+    func forget() {
+        (sum, count, last) = ([], 0, nil)
+    }
+}
+
+/// The videos on the walls. A loop is silent, and only one of the others is heard at a time.
+@MainActor
+final class YapSpacePlayers {
+    private var players: [AVPlayer] = []
+    private var ends: [NSObjectProtocol] = []
+
+    init() {
+        YapMeetingPlaybackGate.shared.register(self) { [weak self] in self?.stop() }
+        YapAudiblePlayback.shared.register(self) { [weak self] in
+            self?.players.contains { !$0.isMuted && $0.timeControlStatus == .playing } == true
+        }
+    }
+
+    func make(_ url: URL, loops: Bool) -> AVPlayer? {
+        guard !YapMeetingPlaybackGate.shared.isLocked else { return nil }
+        let player = AVPlayer(url: url)
+        player.isMuted = loops
+        players.append(player)
+        if loops {
+            ends.append(NotificationCenter.default.addObserver(
+                forName: AVPlayerItem.didPlayToEndTimeNotification, object: player.currentItem, queue: .main
+            ) { [weak player] _ in
+                player?.seek(to: .zero)
+                player?.play()
+            })
+        }
+        return player
+    }
+
+    func stop() {
+        players.forEach { $0.pause() }
+        players = []
+        ends.forEach(NotificationCenter.default.removeObserver)
+        ends = []
+    }
+}

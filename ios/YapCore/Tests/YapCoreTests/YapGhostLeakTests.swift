@@ -211,7 +211,11 @@ final class YapGhostLeakTests: XCTestCase {
         XCTAssertFalse(steps[2].contains("await "), "nobody turns up in between")
         // Those three are called from nowhere else that Ambient Listening has.
         XCTAssertEqual(speech.components(separatedBy: "Self.measureVoice(").count, 2)
-        XCTAssertEqual(speech.components(separatedBy: "await transcribeOnPairedMac(").count, 2)
+        XCTAssertEqual(speech.components(separatedBy: "await transcribeOnPairedMac(").count, 3, "and from a table, which waits as well")
+        let table = try body("    func readAtTable(_ samples: [Float], preferred: YapSpeechEngine) async -> String? {", in: speech)
+        XCTAssertLessThan(
+            try XCTUnwrap(table.range(of: "await ambientWindow.settled()")).lowerBound,
+            try XCTUnwrap(table.range(of: "await transcribeOnPairedMac(")).lowerBound)
 
         let model = try text("ios/Yap/Services/YapDictationBridge.swift")
         let end = try body("    private func endAmbientListening() {", in: model)

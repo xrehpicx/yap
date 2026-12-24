@@ -325,6 +325,9 @@ enum YapMeshFrame: Equatable, Sendable {
     case lacking([Data])
     /// What somebody is doing in a chat now. Never kept and never carried.
     case live(YapMeshLive)
+    /// For something else than chats that goes over the same link (`YapMeshAside`): which one, and what it says.
+    /// Never kept and never carried. A Yap from before there were any leaves it alone.
+    case aside(UInt8, Data)
     /// From a later Yap, or for something that this one does not do yet. Left alone.
     case unknown(UInt8)
 
@@ -348,6 +351,7 @@ enum YapMeshFrame: Equatable, Sendable {
         case .live: return 8
         case .blobHave: return 14
         case .lacking: return 15
+        case .aside: return 32
         case .unknown(let type): return type
         }
     }
@@ -385,6 +389,9 @@ enum YapMeshFrame: Equatable, Sendable {
             writer.number(index)
             writer.raw(piece)
         case .live(let live): writer.byte(live.rawValue)
+        case .aside(let topic, let data):
+            writer.byte(topic)
+            writer.raw(data)
         case .bye, .done, .unknown: break
         }
         return writer.data
@@ -436,6 +443,7 @@ enum YapMeshFrame: Equatable, Sendable {
         case 8: self = YapMeshLive(rawValue: try reader.byte()).map { .live($0) } ?? .unknown(8)
         case 14: self = .blobHave(try ids(YapMeshOp.idBytes))
         case 15: self = .lacking(try ids(YapMeshOp.idBytes))
+        case 32: self = .aside(try reader.byte(), reader.remaining())
         case let type: self = .unknown(type)
         }
     }
