@@ -1185,6 +1185,13 @@ final class YapAppModel: ObservableObject {
         // be no change here.
         YapVisualCaptureService.shared.refreshPrivacyLock()
         let stored = store.loadSettingsWithSource()
+        // The lock may have been on and off again since Yap last looked, which is no change below.
+        // The take knows what the count was when it was cancelled. `settings` need not: it is not
+        // counted up when the lock is switched in here.
+        if let cancelled = cancelledDictation,
+           !cancelled.take.isUntouchedByLock(generation: store.draftsUnlockedGeneration) {
+            forgetCancelledDictation()
+        }
         let loaded = storedSettings.adopt(stored, over: settings, isWaiting: settingsSaveRetry != nil)
         guard loaded != settings else { return }
         let wasLocked = settings.privacyLockEnabled
@@ -1607,6 +1614,8 @@ final class YapAppModel: ObservableObject {
         keyboardNote: YapNoteSpeech? = nil,
         onMurmur: (@MainActor (String?) -> Void)? = nil
     ) {
+        // Wherever this one was begun, the one before it cannot be had back any more.
+        forgetCancelledDictation()
         // What is said into a note is in that note and nowhere else.
         let isForNote = note != nil || keyboardNote != nil
         if isDictating {
@@ -2863,19 +2872,35 @@ final class YapAppModel: ObservableObject {
     /// The dictation being taken goes into this note from here on: not into a field, nor into
     /// history, nor on the clipboard, nor to a paired Mac. Everything said so far goes with it.
     ///
-    /// Said twice it is done once. Returns whether that is where it goes now.
-    @discardableResult
+    /// Said twice it is done once. Returns whether that is where it goes now: never once Privacy
+    /// Lock is on, also if it was going there before.
     private func retargetDictation(_ requestId: UUID?, into noteID: UUID?, isDraft: Bool) -> Bool {
         guard let requestId, let noteID, isDictating, let mine = context, mine.requestId == requestId,
               mine.note == nil else { return false }
-        if mine.keyboardNote?.noteID == noteID { return true }
         // Asked of the store too: the lock may have come on without Yap having heard yet.
-        guard !settings.privacyLockEnabled, !store.loadPrivacyLockEnabled(),
-              let speech = notes.listen(for: noteID, asDraft: isDraft) else { return false }
+        guard !settings.privacyLockEnabled, !store.loadPrivacyLockEnabled(), store.draftsUnlockedGeneration != nil
+        else { return false }
+        if mine.keyboardNote?.noteID == noteID { return true }
+        guard let speech = notes.listen(for: noteID, asDraft: isDraft) else { return false }
         context?.keyboardNote = speech
         speechService.keepDictationOnThisIPhone()
         yapLog(.app, "dictation.retargeted", ["request": requestId, "draft": isDraft])
         return true
+    }
+
+    /// Does what a command says of where its dictation goes, if it says anything. One that may not go
+    /// into its draft is thrown away, and the keyboard is told. It is never finished as one for the
+    /// field instead: that would type it, keep it in history and send it to a paired Mac.
+    ///
+    /// - Returns: `false` when it was thrown away.
+    private func putWhereItGoes(_ command: YapKeyboardCommand) -> Bool {
+        guard command.noteID != nil, isDictating, let requestId = command.requestId,
+              context?.requestId == requestId else { return true }
+        guard !retargetDictation(requestId, into: command.noteID, isDraft: command.isDraft == true) else { return true }
+        yapLog(.app, "dictation.draft_refused", ["request": requestId])
+        cancelDictation()
+        publishSession(status: .idle, requestId: requestId)
+        return false
     }
 
     /// What has to be there for Undo, taken right before the dictation is cancelled.
@@ -2954,8 +2979,9 @@ final class YapAppModel: ObservableObject {
             }
             guard let self else { return }
             self.keyboardNoteTasks[id] = nil
-            // Privacy Lock came on: nothing is kept.
-            guard !Task.isCancelled else {
+            // Privacy Lock came on, or was on for a moment without Yap having heard: nothing is kept.
+            guard !Task.isCancelled,
+                  cancelled.take.isUntouchedByLock(generation: self.store.draftsUnlockedGeneration) else {
                 if self.keyboardSession.requestId == requestId { self.publishSession(status: .idle, requestId: requestId) }
                 return
             }
@@ -5892,7 +5918,9 @@ final class YapAppModel: ObservableObject {
                 return
             }
             let speech = command.noteID.flatMap { notes.listen(for: $0, asDraft: command.isDraft == true) }
-            guard command.noteID == nil || (speech != nil && !settings.privacyLockEnabled) else {
+            // Asked of the store too: the lock may have come on without Yap having heard yet.
+            guard command.noteID == nil
+                    || (speech != nil && !settings.privacyLockEnabled && store.draftsUnlockedGeneration != nil) else {
                 if let requestId = command.requestId {
                     publishSession(status: .error, requestId: requestId, error: "Notes are locked")
                 }
@@ -5908,7 +5936,7 @@ final class YapAppModel: ObservableObject {
         case .stopDictation:
             // Said again here: there is room for one command at a time, and this one may have taken
             // the place of the one that said it first.
-            retargetDictation(command.requestId, into: command.noteID, isDraft: command.isDraft == true)
+            guard putWhereItGoes(command) else { return }
             if isDictating, command.requestId == nil || command.requestId == context?.requestId {
                 stopDictation()
             } else if let requestId = command.requestId {
@@ -5924,7 +5952,7 @@ final class YapAppModel: ObservableObject {
         case .restoreDictation:
             restoreCancelledDictation(command)
         case .retargetDictation:
-            retargetDictation(command.requestId, into: command.noteID, isDraft: command.isDraft == true)
+            _ = putWhereItGoes(command)
         case .triggerCatchUp:
             if let minutes = command.windowMinutes, let window = YapCatchUpWindow(rawValue: minutes) {
                 setCatchUpWindow(window)
@@ -5959,6 +5987,13 @@ final class YapBackgroundHold {
         guard identifier != .invalid else { return }
         UIApplication.shared.endBackgroundTask(identifier)
         identifier = .invalid
+    }
+
+    /// Let go of without `end()`: the handler above has nobody left to ask then.
+    deinit {
+        guard identifier != .invalid else { return }
+        let identifier = identifier
+        Task { @MainActor in UIApplication.shared.endBackgroundTask(identifier) }
     }
 }
 

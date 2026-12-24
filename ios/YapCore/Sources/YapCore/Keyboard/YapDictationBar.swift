@@ -204,8 +204,12 @@ public struct YapCancelledTake: Equatable, Sendable, YapRedactedDebugOutput {
     /// - Parameter grace: only for Yap, which waits for a word from the keyboard.
     public func isRestorable(generation: UInt64?, grace: TimeInterval = 0, now: Date = Date()) -> Bool {
         let age = now.timeIntervalSince(cancelledAt)
-        return generation == self.generation && age >= -1 && age < window + grace
+        return isUntouchedByLock(generation: generation) && age >= -1 && age < window + grace
     }
+
+    /// Whether Privacy Lock has been off all the time since it was cancelled. Asked for as long as
+    /// anything is done with it: reading it may take longer than Undo is on the bar.
+    public func isUntouchedByLock(generation: UInt64?) -> Bool { generation == self.generation }
 
     public var redactedSummary: String { "YapCancelledTake(\(heard.count) graphemes)" }
 }

@@ -1229,8 +1229,11 @@ final class KeyboardExtensionViewModel: ObservableObject {
 
     /// The settings are read only when there is something to lose.
     private func dropWhatWaitsIfLocked() {
-        if cancelledTake != nil || draftBar != nil || pastedDraft != nil, store.draftsUnlockedGeneration == nil {
-            dropAftermath()
+        let take = cancelledTake ?? restoring?.take
+        if take != nil || draftBar != nil || pastedDraft != nil {
+            let generation = store.draftsUnlockedGeneration
+            // It is on, or it was and is off again: a take from before that is gone for good.
+            if generation == nil || take?.isUntouchedByLock(generation: generation) == false { dropAftermath() }
         }
         guard pendingText != nil || overdue != nil, isPrivacyLockOnOrUnknown else { return }
         dropWhatWaits()
@@ -1326,10 +1329,16 @@ final class KeyboardExtensionViewModel: ObservableObject {
         restoring = nil
         // Nothing more will come of it.
         forgetOverdue()
-        guard !take.heard.isEmpty, mayUseDrafts, let drafts else { return flash("Yap didn't answer", duration: 4) }
+        // Not whether its time is up: Yap was asked in time, and took longer than that to say no.
+        guard !take.heard.isEmpty, mayUseDrafts, take.isUntouchedByLock(generation: store.draftsUnlockedGeneration),
+              let drafts else { return flash("Yap didn't answer", duration: 4) }
         let id = UUID()
         drafts.save(take.heard, id) { [weak self] isSaved in
-            if isSaved { self?.show(.ready(id)) } else { self?.flash("Yap didn't answer", duration: 4) }
+            guard let self else { return }
+            guard self.mayUseDrafts, take.isUntouchedByLock(generation: self.store.draftsUnlockedGeneration) else {
+                return self.dropAftermath()
+            }
+            if isSaved { self.show(.ready(id)) } else { self.flash("Yap didn't answer", duration: 4) }
         }
     }
 
@@ -1353,6 +1362,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
     }
 
     private func show(_ bar: YapDraftBar, since: Date = Date()) {
+        guard mayUseDrafts else { return dropAftermath() }
         aftermath?.cancel()
         readySince = since
         cancelledTake = nil
@@ -1385,11 +1395,12 @@ final class KeyboardExtensionViewModel: ObservableObject {
 
     private func moveToDraft() -> YapKeyboardPendingRequest? {
         guard phase.isListening, var request = activeRequest, request.isLipReading != true else { return nil }
-        guard request.noteID == nil else { return request.isDraft == true ? request : nil }
+        // Before anything else: one that goes into a draft already is not opened under the lock either.
         guard mayUseDrafts else {
             flash("Drafts are closed here")
             return nil
         }
+        guard request.noteID == nil else { return request.isDraft == true ? request : nil }
         // It is not sent from here, and not timed.
         stopTimingSend()
         if inkRequest != nil { discardInk?() }
@@ -1498,9 +1509,10 @@ final class KeyboardExtensionViewModel: ObservableObject {
     func liftLastResult() {
         guard let text = lastResult, canUndo else { return }
         guard mayUseDrafts, let drafts else { return flash("Drafts are closed here") }
-        let id = UUID(), document = currentDocumentID?()
+        let id = UUID(), document = currentDocumentID?(), generation = store.draftsUnlockedGeneration
         drafts.save(text, id) { [weak self] isSaved in
             guard let self else { return }
+            guard self.mayUseDrafts, self.store.draftsUnlockedGeneration == generation else { return self.dropAftermath() }
             guard isSaved else { return self.flash("Couldn't save the draft") }
             guard self.currentDocumentID?() == document, self.takeBackInsertion?() == true else {
                 return self.flash("Kept as a draft too", duration: 3)
@@ -1528,9 +1540,18 @@ final class KeyboardExtensionViewModel: ObservableObject {
             dropWhatWaitsIfLocked()
             return flash("Drafts are closed here")
         }
-        let id = UUID()
+        let id = UUID(), generation = store.draftsUnlockedGeneration
         drafts.save(text, id) { [weak self] isSaved in
             guard let self, self.pendingText == text else { return }
+            guard self.store.draftsUnlockedGeneration == generation else {
+                // On, or on and off again: neither the text nor the draft stays on the bar.
+                self.dropAftermath()
+                return self.dropWhatWaits()
+            }
+            guard self.mayUseDrafts else {
+                self.dropWhatWaitsIfLocked()
+                return self.flash("Drafts are closed here")
+            }
             guard isSaved else { return self.flash("Couldn't save the draft") }
             self.pendingText = nil
             self.stopTimingSend()
@@ -3360,6 +3381,8 @@ final class KeyboardViewController: UIInputViewController {
     /// - Returns: whether it is out.
     @discardableResult
     private func performUndo() -> Bool {
+        // What is still landing a word at a time is all there first, or there is nothing to take back.
+        finishLanding()
         typing?.leaveInk()
         guard let count = viewModel.popUndo() else {
             viewModel.flash("Nothing to undo here")

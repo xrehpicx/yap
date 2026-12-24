@@ -171,7 +171,30 @@ final class YapDictationBarTests: XCTestCase {
         XCTAssertNil(store.draftsUnlockedGeneration)
         XCTAssertFalse(take.isRestorable(generation: store.draftsUnlockedGeneration))
         XCTAssertThrowsError(try notes.load()) { XCTAssertEqual($0 as? YapNotesStoreError, .privacyLocked) }
-        XCTAssertThrowsError(try notes.change([(UUID(), { $0.drafting("secret") })]))
+        XCTAssertThrowsError(try notes.change([(UUID(), { @Sendable in $0.drafting("secret") })]))
+    }
+
+    /// Reading it, or finding out that Yap is gone, takes longer than Undo is on the bar. The time is
+    /// not asked for any more then, and the lock still is.
+    func testATakeThatIsBeingBroughtBackOutlivesTheBarButNotTheLock() throws {
+        let long = Date().addingTimeInterval(-600)
+        let take = try XCTUnwrap(cancel(generation: store.draftsUnlockedGeneration, now: long))
+        XCTAssertFalse(take.isRestorable(generation: store.draftsUnlockedGeneration))
+        XCTAssertTrue(take.isUntouchedByLock(generation: store.draftsUnlockedGeneration))
+        // Anything else that is saved is no reason to lose it.
+        var settings = store.loadSettings()
+        settings.bridgeKeepWarmMinutes += 1
+        XCTAssertTrue(store.saveSettings(settings))
+        XCTAssertTrue(take.isUntouchedByLock(generation: store.draftsUnlockedGeneration))
+        setLock(true)
+        XCTAssertFalse(take.isUntouchedByLock(generation: store.draftsUnlockedGeneration))
+        setLock(false)
+        XCTAssertNotNil(store.draftsUnlockedGeneration)
+        XCTAssertFalse(take.isUntouchedByLock(generation: store.draftsUnlockedGeneration), "on and off again")
+        let next = try XCTUnwrap(cancel(generation: store.draftsUnlockedGeneration, now: Date()))
+        XCTAssertTrue(next.isUntouchedByLock(generation: store.draftsUnlockedGeneration), "one from after it")
+        try breakSettings()
+        XCTAssertFalse(next.isUntouchedByLock(generation: store.draftsUnlockedGeneration))
     }
 
     func testDraftsAreOpenOnlyWhereEverythingSaysSo() {
@@ -227,7 +250,7 @@ final class YapDictationBarTests: XCTestCase {
     func testADraftIsANoteInTheOneStoreThereIs() throws {
         let id = UUID()
         let text = "Hi Sam,\n\nrunning late. Two things:\n- the keys\n- the dog"
-        try notes.change([(id, { $0.drafting("  \(text)\n") })])
+        try notes.change([(id, { @Sendable in $0.drafting("  \(text)\n") })])
         let draft = try XCTUnwrap(notes.load().first)
         XCTAssertEqual(draft.id, id)
         XCTAssertEqual(draft.draft?.state, .open)
@@ -277,8 +300,31 @@ final class YapDictationBarTests: XCTestCase {
         archive[place]["draft"] = ["state": "done", "changedAtMillis": now - 8 * day]
         try JSONSerialization.data(withJSONObject: archive).write(to: file)
         XCTAssertEqual(try Set(notes.load().map(\.text)), ["old", "used", "note"])
-        try notes.change([(UUID(), { $0.adding("new") })])
+        try notes.change([(UUID(), { @Sendable in $0.adding("new") })])
         XCTAssertFalse(String(decoding: try Data(contentsOf: file), as: UTF8.self).contains("fresh"))
+    }
+
+    func testADamagedTimeOfADraftStopsNothing() throws {
+        func done(_ millis: Int64) -> YapNote {
+            YapNote(text: "hi", createdAtMillis: 1, draft: YapNoteDraft(.done, changedAtMillis: millis))
+        }
+        for long in [Int64.min, Int64.min + 1, -1] as [Int64] { XCTAssertTrue(done(long).isExpiredDraft(), "\(long)") }
+        XCTAssertFalse(done(.max).isExpiredDraft(), "from the future")
+        XCTAssertFalse(done(.max).isExpiredDraft(now: .min))
+        for state in [YapNoteDraft.State.open, .pasted] {
+            for (then, now) in [(Int64.min, Int64.max), (Int64.max, Int64.min), (Int64.min, 0)] as [(Int64, Int64)] {
+                XCTAssertFalse(YapDraftAge.text(
+                    for: YapNoteDraft(state, changedAtMillis: then), updatedAtMillis: then, now: now).isEmpty)
+            }
+        }
+        // As it comes from the file, with another note that is not to be lost for it.
+        try notes.save([.put(YapNote(text: "kept", createdAtMillis: 1)), .put(done(YapNote.now()))])
+        let file = folder.appendingPathComponent("Notes/notes.json")
+        var archive = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [[String: Any]])
+        let place = try XCTUnwrap(archive.firstIndex { $0["text"] as? String == "hi" })
+        archive[place]["draft"] = ["state": "done", "changedAtMillis": Int64.min]
+        try JSONSerialization.data(withJSONObject: archive).write(to: file)
+        XCTAssertEqual(try notes.load().map(\.text), ["kept"])
     }
 
     func testNotesFromBeforeDraftsAndStrangeStatesAreStillRead() throws {
@@ -300,7 +346,7 @@ final class YapDictationBarTests: XCTestCase {
         desk.unseal(try writer.load())
         _ = desk.editing(one.id)
         // Pasted on the keyboard while it is being written in here.
-        try notes.change([(one.id, { $0.marked(.pasted, now: 30) })])
+        try notes.change([(one.id, { @Sendable in $0.marked(.pasted, now: 30) })])
         desk.edit(one.id) { $0.append("two") }
         desk.keep(one.id)
         XCTAssertNil(writer.saveNow(desk.takeChanges()))
@@ -313,7 +359,7 @@ final class YapDictationBarTests: XCTestCase {
         XCTAssertNil(writer.saveNow(desk.takeChanges()))
         stored = try XCTUnwrap(notes.load().first)
         XCTAssertNil(stored.draft)
-        try notes.change([(one.id, { $0.marked(.done) })])
+        try notes.change([(one.id, { @Sendable in $0.marked(.done) })])
         XCTAssertNil(try notes.load().first?.draft, "the keyboard's card is behind: the note is kept")
     }
 
@@ -387,7 +433,7 @@ final class YapDictationBarTests: XCTestCase {
         XCTAssertEqual(model.notes.card?.draft?.state, .open)
         XCTAssertEqual(try notes.load(), [], "nothing is written before there is something")
         // Yap has written it.
-        try notes.change([(id, { $0.drafting("there") })])
+        try notes.change([(id, { @Sendable in $0.drafting("there") })])
         model.notes.setDictating(nil)
         await settle { model.notes.card?.text == "there" }
     }
@@ -431,7 +477,7 @@ final class YapDictationBarTests: XCTestCase {
 
     func testPrivacyLockShutsDraftsAtOnceWhoeverHearsOfItFirst() async throws {
         let id = UUID()
-        try notes.change([(id, { $0.drafting("secret") })])
+        try notes.change([(id, { @Sendable in $0.drafting("secret") })])
         let model = drawers(), card = model.notes
         model.openDraft(id)
         await settle { card.card?.text == "secret" }
@@ -462,7 +508,7 @@ final class YapDictationBarTests: XCTestCase {
             func open() { lock.withLock { defer { jobs = [] }; return jobs }.forEach { $0() } }
         }
         let id = UUID(), gate = Gate()
-        try notes.change([(id, { $0.drafting("secret") })])
+        try notes.change([(id, { @Sendable in $0.drafting("secret") })])
         let model = YapKeyboardDrawerModel(store: store, worker: { gate.add($0) })
         model.setField(.ordinary)
         var answers = 0
@@ -542,6 +588,15 @@ final class YapDictationBarTests: XCTestCase {
         return text[from.lowerBound..<end.lowerBound]
     }
 
+    /// Each of them after the one before it.
+    private func assertOrder(_ parts: [String], in text: Substring, file: StaticString = #filePath, line: UInt = #line) {
+        var rest = text
+        for part in parts {
+            guard let found = rest.range(of: part) else { return XCTFail("missing, or too early: \(part)", file: file, line: line) }
+            rest = rest[found.upperBound...]
+        }
+    }
+
     func testYapHoldsACancelledDictationInMemoryAndAsksTheLockAgain() throws {
         let app = try source("Yap/Services/YapDictationBridge.swift")
         let keep = try function("private func dictationToKeep(", in: app)
@@ -549,8 +604,11 @@ final class YapDictationBarTests: XCTestCase {
         XCTAssertTrue(keep.contains("generation: store.draftsUnlockedGeneration"))
         let restore = try function("private func restoreCancelledDictation(", in: app)
         XCTAssertTrue(restore.contains("cancelled.take.isRestorable(generation: store.draftsUnlockedGeneration"))
-        XCTAssertTrue(restore.contains("guard !Task.isCancelled else {"))
-        XCTAssertTrue(restore.contains("deliverToKeyboardNote("), "which asks once more")
+        assertOrder([
+            "speechService.read(", "guard !Task.isCancelled,",
+            "cancelled.take.isUntouchedByLock(generation: self.store.draftsUnlockedGeneration) else {",
+            "deliverToKeyboardNote("
+        ], in: restore)
         XCTAssertTrue(try function("private func cancelKeyboardNoteDictation()", in: app).contains("forgetCancelledDictation()"))
         XCTAssertTrue(try function("private func cancelKeyboardNoteDictation()", in: app).contains("continuedDraft = nil"))
         let held = keep + (try function("private func keepCancelledDictation(", in: app)) + restore
@@ -567,6 +625,66 @@ final class YapDictationBarTests: XCTestCase {
         XCTAssertTrue(try function("private func continueDraft(", in: app).contains("store.draftsUnlockedGeneration != nil"))
     }
 
+    /// On and off again elsewhere is no change of the switch, and the audio goes all the same. So it
+    /// does with any new dictation: the Action Button and Yap itself post no command.
+    func testWhatIsHeldForUndoGoesWithTheLockAndWithAnyNewDictation() throws {
+        let app = try source("Yap/Services/YapDictationBridge.swift")
+        assertOrder([
+            "store.loadSettingsWithSource()", "!cancelled.take.isUntouchedByLock(generation: store.draftsUnlockedGeneration)",
+            "forgetCancelledDictation()", "guard loaded != settings else { return }"
+        ], in: try function("private func adoptStoredSettings()", in: app))
+        assertOrder(["forgetCancelledDictation()", "if isDictating {", "context = DictationContext("],
+                    in: try function("    func startDictation(\n        source:", in: app))
+    }
+
+    /// A dictation that was moved to a draft and may not go there is thrown away. Finished as one for
+    /// the field it would be typed, kept in history and sent to a paired Mac.
+    func testADictationThatMayNotGoIntoItsDraftGoesNowhere() throws {
+        let app = try source("Yap/Services/YapDictationBridge.swift")
+        assertOrder(["!store.loadPrivacyLockEnabled(), store.draftsUnlockedGeneration != nil", "return false",
+                     "if mine.keyboardNote?.noteID == noteID { return true }"],
+                    in: try function("private func retargetDictation(", in: app))
+        let put = try function("private func putWhereItGoes(", in: app)
+        assertOrder(["context?.requestId == requestId else { return true }", "guard !retargetDictation(", "cancelDictation()",
+                     "publishSession(status: .idle, requestId: requestId)", "return false"], in: put)
+        XCTAssertFalse(put.contains("stopDictation()"))
+        let commands = try function("private func processPendingKeyboardCommand()", in: app)
+        let cases = commands.components(separatedBy: "\n        case ")
+        func handler(_ name: String) throws -> Substring {
+            try XCTUnwrap(cases.first { $0.hasPrefix(".\(name):") }, name)[...]
+        }
+        assertOrder(["guard putWhereItGoes(command) else { return }", "stopDictation()"], in: try handler("stopDictation"))
+        XCTAssertTrue(try handler("retargetDictation").contains("putWhereItGoes(command)"))
+        XCTAssertFalse(commands.contains("retargetDictation(command"), "nobody passes over what it answers")
+        assertOrder(["speech != nil && !settings.privacyLockEnabled && store.draftsUnlockedGeneration != nil", "Notes are locked",
+                     "return", "startDictation("], in: try handler("startDictation"))
+    }
+
+    func testTheKeyboardAsksAgainOnceADraftIsSaved() throws {
+        let keyboard = try source("YapKeyboard/KeyboardViewController.swift")
+        let keep = try function("private func keepWhatWasOnScreen(", in: keyboard)
+        assertOrder([
+            "mayUseDrafts, take.isUntouchedByLock(generation: store.draftsUnlockedGeneration)", "drafts.save(",
+            "self.mayUseDrafts, take.isUntouchedByLock(generation: self.store.draftsUnlockedGeneration)", "show(.ready(id))"
+        ], in: keep)
+        XCTAssertFalse(keep.contains("isRestorable"), "its time may well be up by now")
+        assertOrder(["generation = store.draftsUnlockedGeneration", "drafts.save(",
+                     "self.mayUseDrafts, self.store.draftsUnlockedGeneration == generation", "takeBackInsertion?()", "show(.ready(id))"],
+                    in: try function("func liftLastResult()", in: keyboard))
+        let goOn = try function("func continueInYap()", in: keyboard)
+        assertOrder(["generation = store.draftsUnlockedGeneration", "drafts.save(", "self.store.draftsUnlockedGeneration == generation",
+                     "self.dropWhatWaits()", "guard self.mayUseDrafts", "show(.ready(id))"], in: goOn)
+        assertOrder(["show(.ready(id))", "self.openInYap("], in: goOn)
+        assertOrder(["guard mayUseDrafts else { return dropAftermath() }", "draftBar = bar"],
+                    in: try function("private func show(_ bar: YapDraftBar", in: keyboard))
+        assertOrder(["guard mayUseDrafts else {", "guard request.noteID == nil else {"],
+                    in: try function("private func moveToDraft()", in: keyboard))
+        assertOrder(["cancelledTake ?? restoring?.take", "take?.isUntouchedByLock(generation: generation) == false", "dropAftermath()"],
+                    in: try function("private func dropWhatWaitsIfLocked()", in: keyboard))
+        // Undo on "Pasted" while it is still landing a word at a time.
+        assertOrder(["finishLanding()", "viewModel.popUndo()"], in: try function("private func performUndo()", in: keyboard))
+    }
+
     func testTheKeyboardAsksBeforeEveryThingItDoesWithADraft() throws {
         let keyboard = try source("YapKeyboard/KeyboardViewController.swift")
         for name in [
@@ -576,7 +694,6 @@ final class YapDictationBarTests: XCTestCase {
         ] {
             XCTAssertTrue(try function(name, in: keyboard).contains("mayUseDrafts"), name)
         }
-        XCTAssertTrue(try function("private func dropWhatWaitsIfLocked()", in: keyboard).contains("store.draftsUnlockedGeneration == nil"))
         XCTAssertTrue(try function("func enteredRestrictedField()", in: keyboard).contains("dropAftermath()"))
         for name in ["YapKeyboard/KeyboardViewController.swift", "YapCore/Sources/YapCore/Keyboard/YapDictationBar.swift"] {
             XCTAssertFalse(try source(name).contains("FoundationModels"), name)

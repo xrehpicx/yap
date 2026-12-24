@@ -31,7 +31,7 @@ extension YapNote {
     /// Done, and its time is up. One from the future is kept: the clock was set back.
     public func isExpiredDraft(now: Int64 = YapNote.now()) -> Bool {
         guard let draft, draft.state == .done else { return false }
-        return now - draft.changedAtMillis >= Int64(YapNoteDraft.lifetime * 1_000)
+        return YapDraftAge.millis(since: draft.changedAtMillis, now: now) >= Int64(YapNoteDraft.lifetime * 1_000)
     }
 
     /// A draft the keyboard still offers.
@@ -76,8 +76,15 @@ public enum YapDraftAge {
         return age == "now" ? "Pasted" : "Pasted \(age) ago"
     }
 
-    static func short(since millis: Int64, now: Int64) -> String {
-        let minutes = max(0, (now - millis) / 60_000)
+    /// The times come from a file, and one that is damaged may say anything. 0 for the future.
+    static func millis(since then: Int64, now: Int64) -> Int64 {
+        guard now >= then else { return 0 }
+        let (age, isTooLong) = now.subtractingReportingOverflow(then)
+        return isTooLong ? .max : age
+    }
+
+    static func short(since then: Int64, now: Int64) -> String {
+        let minutes = millis(since: then, now: now) / 60_000
         switch minutes {
         case 0: return "now"
         case 1..<60: return "\(minutes)m"
