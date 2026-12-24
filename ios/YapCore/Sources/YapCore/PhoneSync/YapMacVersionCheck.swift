@@ -83,10 +83,9 @@ public final class YapMacVersionCheck: @unchecked Sendable {
     public func note(
         _ peer: YapSyncPeerInfo?, from endpoint: YapSyncEndpoint, token: String, askedIn generation: UInt64? = nil
     ) -> YapPeerUpdateRequirement? {
-        let requirement = YapPeerUpdateRequirement(gate.evaluate(local: localPeer, peer: peer, peerRole: .mac))
-        return lock.withLock {
+        lock.withLock {
             if let generation, generation != currentGeneration(for: token) { return nil }
-            if let requirement {
+            if let requirement = YapPeerUpdateRequirement(gate.evaluate(local: localPeer, peer: peer, peerRole: .mac)) {
                 forgotten[token, default: 0] += 1
                 verified = verified.filter { $0.key.token != token }
                 return requirement

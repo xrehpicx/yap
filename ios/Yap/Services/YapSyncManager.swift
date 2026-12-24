@@ -349,6 +349,9 @@ final class YapSyncManager: ObservableObject {
             throw YapPeerSyncError.unauthenticatedRefusal
         }
         var mac = existing ?? YapPairedMac(macName: response.macName)
+        if telemetryUpload?.macID == mac.id {
+            cancelTelemetryUpload()
+        }
         guard tokens.saveToken(response.token, for: mac.id) else {
             yapLog(.sync, "pair.keychain_failed")
             throw YapPeerSyncError.server(status: 0, message: "Couldn't save the pairing in the Keychain.")
