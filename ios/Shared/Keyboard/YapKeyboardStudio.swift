@@ -423,7 +423,12 @@ public final class YapKeyboardStudio: ObservableObject {
         guard let session, count > 0 || !text.isEmpty else { return }
         session.leaveInk()
         for _ in 0..<count { tapeBridge.deleteBackward() }
-        if !text.isEmpty { tapeBridge.insertText(text) }
+        if !text.isEmpty {
+            // What was copied is not what the user writes: it teaches nothing.
+            session.followUpBridge.isUsersOwn = kind != .paste
+            tapeBridge.insertText(text)
+            session.followUpBridge.isUsersOwn = true
+        }
         tapeBridge.settle()
         session.onLocalEdit?()
         session.noteExternalEdit()

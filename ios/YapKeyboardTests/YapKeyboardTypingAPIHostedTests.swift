@@ -252,6 +252,129 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
         try image.pngData()?.write(to: URL(fileURLWithPath: folder).appendingPathComponent(name + ".png"))
     }
 
+    // MARK: - Follow-Ups
+
+    /// Types with the deck's own keys, with the app calling back for each as a real one does.
+    private func write(_ text: String, _ host: Host) throws {
+        for letter in text {
+            try tap(host, typing: String(letter))
+            host.controller.textDidChange(nil)
+        }
+        XCTAssertEqual(field.text.lowercased(), text)
+    }
+
+    /// The app's own Send button: the field is empty, and the keyboard is only told that it changed.
+    private func send(_ host: Host) {
+        field.view.text = ""
+        host.controller.textDidChange(nil)
+    }
+
+    private func followUps(_ host: Host) -> [String] { host.session.followUps.chips.map(\.text) }
+
+    func testASentMessageBringsFollowUpsUntilTheNextLetter() throws {
+        try giveFullAccess()
+        let host = showKeyboard(), session = host.session
+        try write("on my way", host)
+        XCTAssertEqual(followUps(host), [])
+        send(host)
+        XCTAssertEqual(followUps(host), [], "not before the field has settled")
+        wait("the follow-ups are there") { !self.followUps(host).isEmpty }
+        XCTAssertEqual(followUps(host), ["See you soon!", "Need anything?", "Text me if anything changes"])
+        pump(0.15)
+        host.layOut()
+        try save(picture: host, "follow-ups-light")
+        host.container.overrideUserInterfaceStyle = .dark
+        pump(0.15)
+        host.layOut()
+        try save(picture: host, "follow-ups-dark")
+
+        session.followUpTapped(slot: 0)
+        XCTAssertEqual(field.text, "See you soon! ")
+        XCTAssertEqual(followUps(host), [])
+        host.controller.textDidChange(nil)
+        session.backspaceDown(now: YapKeyboardTypingSession.now())
+        session.backspaceUp(now: YapKeyboardTypingSession.now())
+        XCTAssertEqual(field.text, "", "one Backspace takes all of it out")
+        host.controller.textDidChange(nil)
+        pump(0.5)
+        XCTAssertEqual(followUps(host), [], "that was no send")
+
+        try write("on my way", host)
+        send(host)
+        wait("they are there again") { !self.followUps(host).isEmpty }
+        XCTAssertFalse(followUps(host).contains("See you soon!"), "it was taken back out")
+        try tap(host, typing: "h")
+        XCTAssertEqual(followUps(host), [], "in the same turn")
+    }
+
+    func testDictatedMessagesAreLearnedFromAndKept() throws {
+        try giveFullAccess()
+        let host = showKeyboard()
+        func say(_ words: String) throws {
+            let request = try dictate(host)
+            finish(words, host, request)
+            XCTAssertEqual(field.text, words + " ")
+            pump(0.4)
+            host.controller.textDidChange(nil)
+            send(host)
+            pump(0.5)
+        }
+        for _ in 0..<2 {
+            try say("The blue one.")
+            try say("In a medium please.")
+            host.session.followUps.forget()
+            host.controller.textDidChange(nil)
+        }
+        try say("The blue one.")
+        wait("what was said twice before") { self.followUps(host) == ["In a medium please."] }
+        XCTAssertFalse(host.viewModel.showsResultActions, "Undo makes room: the dictation is gone from the field")
+        host.controller.viewWillDisappear(false)
+        let file = YapFollowUpStore.storageURL(inContainer: store.containerURL)
+        wait("it is saved") { ((try? String(contentsOf: file, encoding: .utf8)) ?? "").contains("In a medium please.") }
+        XCTAssertFalse(try String(contentsOf: file, encoding: .utf8).contains("blue one"))
+    }
+
+    func testNoFollowUpsUnderPrivacyLockOrInAPrivateField() throws {
+        try giveFullAccess()
+        let host = showKeyboard()
+        try write("on my way", host)
+        send(host)
+        wait("they are there") { !self.followUps(host).isEmpty }
+        pump(0.15)
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: true)))
+        // The keyboard has not heard yet.
+        host.session.followUpTapped(slot: 0)
+        XCTAssertEqual(field.text, "")
+        XCTAssertEqual(followUps(host), [])
+        host.session.isPrivacyLocked = true
+        try write("on my way", host)
+        send(host)
+        pump(0.6)
+        XCTAssertEqual(followUps(host), [])
+
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true))
+        host.session.isPrivacyLocked = false
+        host.controller.textDidChange(nil)
+        try write("on my way", host)
+        send(host)
+        wait("they are back") { !self.followUps(host).isEmpty }
+        field.isSecureTextEntry = true
+        host.controller.textDidChange(nil)
+        XCTAssertEqual(followUps(host), [])
+        XCTAssertFalse(host.session.followUps.isOpen)
+        field.isSecureTextEntry = false
+        field.returnKeyType = .search
+        host.controller.textDidChange(nil)
+        XCTAssertFalse(host.session.followUps.isOpen)
+        field.returnKeyType = .send
+        host.controller.textDidChange(nil)
+        XCTAssertTrue(host.session.followUps.isOpen)
+        XCTAssertTrue(host.session.followUps.returnSends)
+        store.updateKeyboardPreferences { $0.suggestsFollowUps = false }
+        host.viewModel.reloadKeyboardPreferences()
+        wait("the switch is off") { !host.session.followUps.isOpen }
+    }
+
     // MARK: - Live Ink
 
     func testADictationIsInTheFieldWhileItIsTakenAndUndoTakesItOut() throws {

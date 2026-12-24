@@ -673,6 +673,9 @@ final class YapKeyboardHandsTests: XCTestCase {
             ("Yap/Services/YapDictationBridge", "func resetKeyboardLearning()", "YapEmojiFavouritesStore(store: store).clear()"),
             ("Yap/Services/YapDictationBridge", "func resetKeyboardLearning()", "YapEmojiRecentsStore(store: store).clear()"),
             ("Shared/Keyboard/YapKeyboardTypingSession", "func honorReset(", "drawers.forgetFavourites()"),
+            ("Yap/Services/YapDictationBridge", "func resetKeyboardLearning()", "makeFollowUpStore().resetAllLearnedData()"),
+            ("Shared/Keyboard/YapKeyboardTypingSession", "func honorReset(", "followUps.forgetLearned()"),
+            ("Shared/Keyboard/YapKeyboardTypingSession", "func forgetLearning()", "followUps.forgetLearned()"),
             ("Shared/Keyboard/YapKeyboardTypingSession", "func forgetLearning()", "drawers.forgetFavourites()")
         ] {
             let source = try String(contentsOf: ios.appendingPathComponent("\(file).swift"), encoding: .utf8)

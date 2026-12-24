@@ -397,7 +397,9 @@
 		517EA2000000000000000005 /* YapPocketChipViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 517EA1000000000000000005 /* YapPocketChipViews.swift */; };
 		517EA3000000000000000005 /* YapPocketChipViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 517EA1000000000000000005 /* YapPocketChipViews.swift */; };
 		517EA2000000000000000006 /* YapReplyPadView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 517EA1000000000000000006 /* YapReplyPadView.swift */; };
+		F0110B000000000000000001 /* YapFollowUpBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = F0110A000000000000000001 /* YapFollowUpBar.swift */; };
 		517EA3000000000000000006 /* YapReplyPadView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 517EA1000000000000000006 /* YapReplyPadView.swift */; };
+		F0110C000000000000000001 /* YapFollowUpBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = F0110A000000000000000001 /* YapFollowUpBar.swift */; };
 		517EA2000000000000000007 /* YapBurstOverlayView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 517EA1000000000000000007 /* YapBurstOverlayView.swift */; };
 		517EA3000000000000000007 /* YapBurstOverlayView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 517EA1000000000000000007 /* YapBurstOverlayView.swift */; };
 		517EA2000000000000000008 /* YapSensorLane.swift in Sources */ = {isa = PBXBuildFile; fileRef = 517EA1000000000000000008 /* YapSensorLane.swift */; };
@@ -836,6 +838,7 @@
 		517EA1000000000000000004 /* YapEyesFreeLane.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapEyesFreeLane.swift"; path = "Shared/Keyboard/YapEyesFreeLane.swift"; sourceTree = "<group>"; };
 		517EA1000000000000000005 /* YapPocketChipViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapPocketChipViews.swift"; path = "Shared/Keyboard/YapPocketChipViews.swift"; sourceTree = "<group>"; };
 		517EA1000000000000000006 /* YapReplyPadView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapReplyPadView.swift"; path = "Shared/Keyboard/YapReplyPadView.swift"; sourceTree = "<group>"; };
+		F0110A000000000000000001 /* YapFollowUpBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapFollowUpBar.swift"; path = "Shared/Keyboard/YapFollowUpBar.swift"; sourceTree = "<group>"; };
 		517EA1000000000000000007 /* YapBurstOverlayView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapBurstOverlayView.swift"; path = "Shared/Keyboard/YapBurstOverlayView.swift"; sourceTree = "<group>"; };
 		517EA1000000000000000008 /* YapSensorLane.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapSensorLane.swift"; path = "Shared/Keyboard/YapSensorLane.swift"; sourceTree = "<group>"; };
 		517EA1000000000000000009 /* YapBackbeatSensor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapBackbeatSensor.swift"; path = "Shared/Keyboard/YapBackbeatSensor.swift"; sourceTree = "<group>"; };
@@ -1192,6 +1195,7 @@
 				517EA1000000000000000004 /* YapEyesFreeLane.swift */,
 				517EA1000000000000000005 /* YapPocketChipViews.swift */,
 				517EA1000000000000000006 /* YapReplyPadView.swift */,
+				F0110A000000000000000001 /* YapFollowUpBar.swift */,
 				517EA1000000000000000007 /* YapBurstOverlayView.swift */,
 				517EA1000000000000000008 /* YapSensorLane.swift */,
 				517EA1000000000000000009 /* YapBackbeatSensor.swift */,
@@ -1870,6 +1874,7 @@
 				517EA2000000000000000004 /* YapEyesFreeLane.swift in Sources */,
 				517EA2000000000000000005 /* YapPocketChipViews.swift in Sources */,
 				517EA2000000000000000006 /* YapReplyPadView.swift in Sources */,
+				F0110B000000000000000001 /* YapFollowUpBar.swift in Sources */,
 				517EA2000000000000000007 /* YapBurstOverlayView.swift in Sources */,
 				517EA2000000000000000008 /* YapSensorLane.swift in Sources */,
 				517EA2000000000000000009 /* YapBackbeatSensor.swift in Sources */,
@@ -1930,6 +1935,7 @@
 				517EA3000000000000000004 /* YapEyesFreeLane.swift in Sources */,
 				517EA3000000000000000005 /* YapPocketChipViews.swift in Sources */,
 				517EA3000000000000000006 /* YapReplyPadView.swift in Sources */,
+				F0110C000000000000000001 /* YapFollowUpBar.swift in Sources */,
 				517EA3000000000000000007 /* YapBurstOverlayView.swift in Sources */,
 				517EA3000000000000000008 /* YapSensorLane.swift in Sources */,
 				517EA3000000000000000009 /* YapBackbeatSensor.swift in Sources */,

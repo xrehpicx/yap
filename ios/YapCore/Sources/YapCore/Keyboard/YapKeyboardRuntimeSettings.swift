@@ -42,6 +42,8 @@ public struct YapKeyboardRuntimeSettings: Equatable, Sendable {
     /// Finish sentences with what was heard and dictated lately:
     /// `YapSentencePredictionEngine.useAmbientContextForPredictions`.
     public var useAmbientContextForPredictions: Bool
+    /// Offer what to say next right after a message was sent: `YapFollowUpModel`.
+    public var suggestsFollowUps: Bool
 
     // MARK: Touch, sound and feedback
 
@@ -127,6 +129,7 @@ public struct YapKeyboardRuntimeSettings: Equatable, Sendable {
         doubleSpacePeriod: Bool = true,
         adaptiveHitboxes: Bool = true,
         useAmbientContextForPredictions: Bool = true,
+        suggestsFollowUps: Bool = true,
         keyboardClicks: Bool = true,
         hapticFeedbackEnabled: Bool = true,
         keyPressHaptics: Bool = true,
@@ -161,6 +164,7 @@ public struct YapKeyboardRuntimeSettings: Equatable, Sendable {
         self.doubleSpacePeriod = doubleSpacePeriod
         self.adaptiveHitboxes = adaptiveHitboxes
         self.useAmbientContextForPredictions = useAmbientContextForPredictions
+        self.suggestsFollowUps = suggestsFollowUps
         self.keyboardClicks = keyboardClicks
         self.hapticFeedbackEnabled = hapticFeedbackEnabled
         self.keyPressHaptics = keyPressHaptics
@@ -214,12 +218,12 @@ public struct YapKeyboardRuntimeSettings: Equatable, Sendable {
 
 public extension YapKeyboardRuntimeSettings {
     /// What the keyboard does for these preferences: every setting on Settings → Keyboard,
-    /// one for one, 31 settings into 31 fields.
+    /// one for one, 32 settings into 32 fields.
     ///
     ///   Typing & Autocorrect      autoCapitalization, autoCorrection, checkSpelling,
     ///                             predictiveTextBar, enableCapsLock, smartPunctuation,
     ///                             periodShortcut, adaptiveHitboxes,
-    ///                             useAmbientContextForPredictions
+    ///                             useAmbientContextForPredictions, suggestsFollowUps
     ///   Touch, Sound & Feedback   keyboardClicks, hapticFeedbackEnabled, hapticKeyPress,
     ///                             hapticModifiers, hapticTrackpad, keyPressCallouts,
     ///                             spacebarTrackpad, longPressAlternates, slideChords,
@@ -244,6 +248,7 @@ public extension YapKeyboardRuntimeSettings {
             doubleSpacePeriod: preferences.periodShortcut,
             adaptiveHitboxes: preferences.adaptiveHitboxes,
             useAmbientContextForPredictions: preferences.useAmbientContextForPredictions,
+            suggestsFollowUps: preferences.suggestsFollowUps,
             keyboardClicks: preferences.keyboardClicks,
             hapticFeedbackEnabled: preferences.hapticFeedbackEnabled,
             keyPressHaptics: preferences.hapticKeyPress,

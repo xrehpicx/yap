@@ -2610,13 +2610,14 @@ final class KeyboardViewController: UIInputViewController {
             onVoiceCancel: { [weak self] in self?.viewModel.voiceCancelled() },
             onInsertText: { [weak self] text in
                 self?.viewModel.userTyped()
-                self?.insertTextTracked(text)
+                // A snippet or a recap was not written here. The voice deck's Space was.
+                self?.insertTextTracked(text, isUsersOwn: text == " ")
             },
             onDeleteBackward: { [weak self] in
                 self?.viewModel.userTyped()
                 self?.typing?.leaveInk()
                 self?.viewModel.deletedForSend()
-                self?.textDocumentProxy.deleteBackward()
+                self?.deleteDirectly()
                 self?.viewModel.ownEditHappened()
                 self?.typing?.noteExternalEdit()
             },
@@ -2672,7 +2673,8 @@ final class KeyboardViewController: UIInputViewController {
             drawers: YapKeyboardDrawerModel(store: store, worker: Self.keptRunning(on: "app.yap.keyboard.drawers")),
             macDraft: YapContinueFromMacModel(store: store, worker: Self.keptRunning(on: "app.yap.keyboard.mac")),
             incoming: makeIncomingChips(),
-            keepsakes: store
+            keepsakes: store,
+            followUpWorker: Self.keptRunningFromTheCall(on: "app.yap.keyboard.followups")
         )
         // From here on every change to them reaches the session as it is made.
         viewModel.onKeyboardPreferencesChanged = { [weak self] previous in
@@ -2690,11 +2692,13 @@ final class KeyboardViewController: UIInputViewController {
             typing?.silent.gateMayHaveChanged()
             typing?.macDraft.refresh()
             typing?.incoming.refresh()
+            typing?.followUps.storeWasUpdated()
         }
         connectNotes(typing)
         viewModel.onOwnCopy = { [weak typing] in typing?.incoming.noteOwnCopy() }
         connectInk(typing)
         typing.onLocalEdit = { [weak self] in self?.viewModel.userTyped() }
+        connectFollowUps(typing)
         // The microphone of a letter deck that has one of its own: Yap's is on the bar.
         typing.onMicTap = { [weak self] in self?.viewModel.voiceTapped() }
         typing.onMicHoldBegan = { [weak self] in self?.viewModel.voiceHoldBegan() }
@@ -2810,6 +2814,17 @@ final class KeyboardViewController: UIInputViewController {
         viewModel.takeBackInsertion = { [weak self] in self?.performUndo() ?? false }
         // Not every app says at once that its field has become another, a password's maybe.
         typing.drawers.notes.lookAgain = { [weak self] in
+            guard let self, self.viewModel.isVisible else { return }
+            self.fieldIsNow(self.currentField())
+        }
+    }
+
+    /// The chips after a message, to the field they are for and to Undo.
+    private func connectFollowUps(_ typing: YapKeyboardTypingSession) {
+        // The dictation was sent: there is nothing left in the field to undo.
+        typing.followUps.onOffer = { [weak self] in self?.viewModel.userTyped() }
+        // What the field is by now, and not only what is in it.
+        typing.followUps.lookAgain = { [weak self] in
             guard let self, self.viewModel.isVisible else { return }
             self.fieldIsNow(self.currentField())
         }
@@ -3025,6 +3040,15 @@ final class KeyboardViewController: UIInputViewController {
                 done.wait()
             }
         }
+    }
+
+    /// The same, with iOS asked before the call returns, and not once the queue has got to the job.
+    /// For what is saved as the keyboard goes.
+    nonisolated private static func keptRunningFromTheCall(on label: String) -> YapFollowUpModel.Worker {
+        let work = YapExpiringWork(label: label) { block in
+            ProcessInfo.processInfo.performExpiringActivity(withReason: "Keyboard follow-ups", using: block)
+        }
+        return { job in work.run(job) }
     }
 
     // MARK: - Field And Lexicons
@@ -3247,7 +3271,7 @@ final class KeyboardViewController: UIInputViewController {
                 last = step.delay
                 guard !Task.isCancelled, let self, self.landing != nil else { return }
                 guard self.mayGoOnLanding else { return self.stopLanding() }
-                self.textDocumentProxy.insertText(step.text)
+                self.insertDirectly(step.text)
                 self.typing?.feedback.selectionChanged(now: YapKeyboardTypingSession.now())
                 self.landing?.steps.removeFirst()
             }
@@ -3262,7 +3286,7 @@ final class KeyboardViewController: UIInputViewController {
         guard mayGoOnLanding else { return stopLanding() }
         landing.task.cancel()
         let rest = landing.steps.map(\.text).joined()
-        if !rest.isEmpty { textDocumentProxy.insertText(rest) }
+        if !rest.isEmpty { insertDirectly(rest) }
         landed(landing.text)
     }
 
@@ -3289,12 +3313,24 @@ final class KeyboardViewController: UIInputViewController {
 
     /// Text that did not come from a key: a dictation, a snippet, Catch-Up, the voice
     /// deck's own Space and Return.
-    private func insertTextTracked(_ text: String) {
+    private func insertTextTracked(_ text: String, isUsersOwn: Bool = true) {
         typing?.leaveInk()
         viewModel.willInsertForSend(text, returnKeyType: currentReturnKeyType)
-        textDocumentProxy.insertText(text)
+        insertDirectly(text, isUsersOwn: isUsersOwn)
         viewModel.recordInsertion(text)
         typing?.noteExternalEdit()
+    }
+
+    /// Into the field, and not by way of the typing engine: what follows a message that is sent is
+    /// learned from these words too, so it is told of them here. First, for an app may answer at once.
+    private func insertDirectly(_ text: String, isUsersOwn: Bool = true) {
+        typing?.followUps.inserted(text, isUsersOwn: isUsersOwn)
+        textDocumentProxy.insertText(text)
+    }
+
+    private func deleteDirectly() {
+        typing?.followUps.deleted()
+        textDocumentProxy.deleteBackward()
     }
 
     /// What Return does in this field, as the key on the letter deck says.
@@ -3312,7 +3348,7 @@ final class KeyboardViewController: UIInputViewController {
             for: mark, contextBefore: textDocumentProxy.documentContextBeforeInput
         )
         for _ in 0..<edit.deleteCount {
-            textDocumentProxy.deleteBackward()
+            deleteDirectly()
         }
         insertTextTracked(edit.insert)
     }
@@ -3353,7 +3389,7 @@ final class KeyboardViewController: UIInputViewController {
         typing?.leaveInk()
         viewModel.deletedForSend()
         guard let before = textDocumentProxy.documentContextBeforeInput, !before.isEmpty else {
-            textDocumentProxy.deleteBackward()
+            deleteDirectly()
             return
         }
         var count = 0
@@ -3367,7 +3403,7 @@ final class KeyboardViewController: UIInputViewController {
             count += 1
         }
         for _ in 0..<max(1, count) {
-            textDocumentProxy.deleteBackward()
+            deleteDirectly()
         }
         viewModel.userTyped()
         viewModel.ownEditHappened()
@@ -3391,7 +3427,7 @@ final class KeyboardViewController: UIInputViewController {
         // What is sent after this is no longer what was dictated.
         viewModel.stopTimingSend()
         for _ in 0..<count {
-            textDocumentProxy.deleteBackward()
+            deleteDirectly()
         }
         viewModel.ownEditHappened()
         typing?.noteExternalEdit()

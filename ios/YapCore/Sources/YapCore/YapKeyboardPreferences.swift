@@ -105,6 +105,8 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
     public var adaptiveHitboxes: Bool
     /// Finish sentences with what was heard in Ambient Listening and dictated lately.
     public var useAmbientContextForPredictions: Bool
+    /// Offer what to say next right after a message was sent.
+    public var suggestsFollowUps: Bool
 
     // MARK: - Touch, Sound & Feedback
 
@@ -189,7 +191,7 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
 
     /// How many of the fields above are settings the user sees in Settings → Keyboard. The
     /// studio's `customization`, `haptics` and the two that follow the dictionary reset are not.
-    public static let userConfigurableCount = 31
+    public static let userConfigurableCount = 32
 
     public init(
         autoCapitalization: Bool = true,
@@ -201,6 +203,7 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
         periodShortcut: Bool = true,
         adaptiveHitboxes: Bool = true,
         useAmbientContextForPredictions: Bool = true,
+        suggestsFollowUps: Bool = true,
         keyboardClicks: Bool = true,
         hapticFeedbackEnabled: Bool = true,
         hapticKeyPress: Bool = true,
@@ -237,6 +240,7 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
         self.periodShortcut = periodShortcut
         self.adaptiveHitboxes = adaptiveHitboxes
         self.useAmbientContextForPredictions = useAmbientContextForPredictions
+        self.suggestsFollowUps = suggestsFollowUps
         self.keyboardClicks = keyboardClicks
         self.hapticFeedbackEnabled = hapticFeedbackEnabled
         self.hapticKeyPress = hapticKeyPress
@@ -279,6 +283,7 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
         case periodShortcut
         case adaptiveHitboxes
         case useAmbientContextForPredictions
+        case suggestsFollowUps
         case keyboardClicks
         case hapticFeedbackEnabled
         case hapticKeyPress
@@ -318,6 +323,7 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
         try c.encode(periodShortcut, forKey: .periodShortcut)
         try c.encode(adaptiveHitboxes, forKey: .adaptiveHitboxes)
         try c.encode(useAmbientContextForPredictions, forKey: .useAmbientContextForPredictions)
+        try c.encode(suggestsFollowUps, forKey: .suggestsFollowUps)
         try c.encode(keyboardClicks, forKey: .keyboardClicks)
         try c.encode(hapticFeedbackEnabled, forKey: .hapticFeedbackEnabled)
         try c.encode(hapticKeyPress, forKey: .hapticKeyPress)
@@ -382,6 +388,7 @@ public struct YapKeyboardPreferences: Codable, Equatable, Sendable {
             (try? c.decodeIfPresent(Double.self, forKey: .backspaceSwipeSensitivity)) ?? d.backspaceSwipeSensitivity
         )
         useAmbientContextForPredictions = flag(.useAmbientContextForPredictions, d.useAmbientContextForPredictions)
+        suggestsFollowUps = flag(.suggestsFollowUps, d.suggestsFollowUps)
         // Added after Build 15. A style this build does not know goes by the theme.
         holdSpaceLens = flag(.holdSpaceLens, d.holdSpaceLens)
         dragAnimationStyle = (try? c.decodeIfPresent(String.self, forKey: .dragAnimationStyle))

@@ -1241,15 +1241,17 @@ final class YapKeyboardCustomizationTests: XCTestCase {
         XCTAssertEqual(old.backspaceSwipeSensitivity, 1)
         XCTAssertTrue(old.useAmbientContextForPredictions)
         // Written again it is the same file, key for key and value for value, with the two
-        // settings Build 15 added and the two of Build 16 at their defaults.
+        // settings Build 15 added, the two of Build 16 and the one for follow-ups at their defaults.
         func object(_ data: Data) throws -> NSDictionary { try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? NSDictionary) }
         let again = NSMutableDictionary(dictionary: try object(encoder.encode(old)))
         XCTAssertEqual(again["backspaceSwipeSensitivity"] as? Double, 1)
         XCTAssertEqual(again["useAmbientContextForPredictions"] as? Bool, true)
+        XCTAssertEqual(again["suggestsFollowUps"] as? Bool, true)
         XCTAssertEqual(again["holdSpaceLens"] as? Bool, true)
         XCTAssertEqual(again["dragAnimationStyle"] as? String, "theme")
         again.removeObjects(forKeys: [
-            "backspaceSwipeSensitivity", "useAmbientContextForPredictions", "holdSpaceLens", "dragAnimationStyle"
+            "backspaceSwipeSensitivity", "useAmbientContextForPredictions", "holdSpaceLens", "dragAnimationStyle",
+            "suggestsFollowUps"
         ])
         XCTAssertEqual(again, try object(Data(build13.utf8)))
         XCTAssertEqual(YapKeyboardRuntimeSettings(preferences: old).customization, .default)

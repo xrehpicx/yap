@@ -711,6 +711,8 @@ public struct YapKeyboardView: View {
     @ObservedObject private var studio: YapKeyboardStudio
     /// What Silent & Fast Typing puts on the bar and over the keys.
     @ObservedObject private var silent: YapSilentTypingCoordinator
+    /// What to say next, right after a message was sent.
+    @ObservedObject private var followUps: YapFollowUpModel
 
     @Environment(\.colorScheme) private var colorScheme
     /// Increase Contrast, in Settings → Accessibility → Display & Text Size.
@@ -780,6 +782,7 @@ public struct YapKeyboardView: View {
         self.incoming = typing.incoming
         self.studio = typing.studio
         self.silent = typing.silent
+        self.followUps = typing.followUps
         self.actions = actions
         self._selectedWindow = State(initialValue: defaultCatchUpWindow)
     }
@@ -1138,6 +1141,11 @@ public struct YapKeyboardView: View {
                 incomingBar(wideChip)
             } else if typing.isSentenceMode, offersSentences {
                 sentenceBar
+            } else if showsFollowUps {
+                YapFollowUpBar(
+                    chips: followUps.chips, palette: palette, height: barHeight, capsuleHeight: candidateCapsuleHeight,
+                    onPress: { followUps.pressed($0) }, onTap: { typing.followUpTapped(slot: $0) }
+                )
             } else if let state = quickTypeState {
                 quickTypeBar(state)
             } else {
@@ -1157,6 +1165,12 @@ public struct YapKeyboardView: View {
     private var offersSentences: Bool {
         guard typing.allowsSentenceMode, barMode == .standard, statusText.isEmpty else { return false }
         return takeover == nil && wideChip == nil && shownReceipt == nil && !typing.quickType.isPinned
+    }
+
+    /// A message was just sent, and the bar has nothing of its own to say.
+    private var showsFollowUps: Bool {
+        !followUps.chips.isEmpty && isQwerty && !typing.isPrivacyLocked && !privacyLockEnabled
+            && barMode == .standard && statusText.isEmpty && !typing.quickType.isPinned
     }
 
     /// What Silent & Fast Typing has just written, while the bar has nothing else to say.

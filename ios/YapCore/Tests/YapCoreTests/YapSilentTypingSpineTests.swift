@@ -57,7 +57,7 @@ final class YapSilentTypingSpineTests: XCTestCase {
     }
 
     func testItIsKeptWithThePreferencesAndNotCountedAmongThem() throws {
-        XCTAssertEqual(YapKeyboardPreferences.userConfigurableCount, 31)
+        XCTAssertEqual(YapKeyboardPreferences.userConfigurableCount, 32)
         var preferences = YapKeyboardPreferences.default
         let untouched = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(preferences)) as? [String: Any])
         XCTAssertNil(untouched["customization"])

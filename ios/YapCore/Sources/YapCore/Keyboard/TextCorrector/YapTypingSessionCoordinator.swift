@@ -585,6 +585,23 @@ public final class YapTypingSessionCoordinator {
         return shadowEngine.shadow.tail.last
     }
 
+    /// The field as the app showed it to the last action, for telling when a message was sent.
+    /// Straight after `handleHostCallback` nearly all of it is in hand already.
+    public var hostLook: YapHostLook {
+        let before = hostBefore()
+        let hasText = hostHasText(given: before)
+        let selected: YapHostLook.Selection
+        switch selection {
+        case .unknown: selected = .unknown
+        case .none: selected = .none
+        case .some: selected = .some
+        }
+        return YapHostLook(
+            before: before ?? "", hasTextAfter: hostAfter(given: before, hasText: hasText)?.isEmpty == false,
+            hasText: hasText, selection: selected, documentID: hostDocumentID()
+        )
+    }
+
     /// Recomputes the QuickType bar. In deferred mode, call this off the touch path.
     @discardableResult
     public func refreshQuickType() -> YapQuickTypeBarState {
@@ -1528,14 +1545,19 @@ public final class YapTypingSessionCoordinator {
         }
         return found.map { candidate in
             var shaped = candidate
-            if shift.state == .capsLock {
-                shaped.text = candidate.text.uppercased()
-            } else {
-                shaped.text = YapSentenceText.opening(candidate.text, isCapital: isCapital)
-            }
-            shaped.text = YapKeyboardCorrectorEngine.apostrophe(shaped.text, curly: policy.allowsSmartQuotes)
+            shaped.text = shapedSentence(candidate.text, isCapital: isCapital)
             return shaped
         }
+    }
+
+    /// A message of Yap's own as it goes in at the start of an empty field.
+    public func shapedOpening(_ text: String) -> String {
+        shapedSentence(text, isCapital: shift.isUppercaseActive)
+    }
+
+    private func shapedSentence(_ text: String, isCapital: Bool) -> String {
+        let cased = shift.state == .capsLock ? text.uppercased() : YapSentenceText.opening(text, isCapital: isCapital)
+        return YapKeyboardCorrectorEngine.apostrophe(cased, curly: policy.allowsSmartQuotes)
     }
 
     /// One of `sentencePredictions` was tapped. It goes in after a space where the text needs
