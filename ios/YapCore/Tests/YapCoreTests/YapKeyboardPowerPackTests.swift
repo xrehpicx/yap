@@ -567,8 +567,11 @@ final class YapKeyboardPowerPackTests: XCTestCase {
                 trail.update(style: YapGlideTrailStyle(shape: shape, width: width), now: now)
                 assertSound(trail, label)
                 XCTAssertEqual(trail.outline.isEmpty, !shape.isContinuous, label)
-                XCTAssertEqual(trail.marks.isEmpty, shape.isContinuous, label)
-                XCTAssertEqual(trail.core.isEmpty, shape != .laser, label)
+                if !shape.hasMarks { XCTAssertTrue(trail.marks.isEmpty, label) }
+                // Beside an outline there may be none on a path as short as this.
+                if !shape.isContinuous { XCTAssertFalse(trail.marks.isEmpty, label) }
+                XCTAssertEqual(trail.core.isEmpty, shape.coreKind == .none, label)
+                XCTAssertTrue(shape.isContinuous || shape.hasMarks, label)
                 let head = try XCTUnwrap(trail.nodes.last)
                 XCTAssertEqual(head.center.x, 172, accuracy: 0.01, label)
                 XCTAssertEqual(head.alpha, 1, label)
@@ -658,7 +661,7 @@ final class YapKeyboardPowerPackTests: XCTestCase {
                 XCTAssertEqual(palette.ramp.count, color.variation == .none ? 1 : 32)
             }
         }
-        let odd = Data(#"{"shape":"comet","color":"plasma","width":"bold"}"#.utf8)
+        let odd = Data(#"{"shape":"tinsel","color":"plasma","width":"bold"}"#.utf8)
         XCTAssertEqual(try JSONDecoder().decode(YapGlideTrailStyle.self, from: odd), YapGlideTrailStyle(width: .bold))
 
         let trail = YapGlideTrailGeometry()

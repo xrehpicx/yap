@@ -161,6 +161,186 @@ public extension YapKeyboardTheme {
                 swipe: SwipeHapticSpec(
                     style: .commitOnly, glideIntensity: 0.2, glideSharpness: 0.6, cadence: .sparse, wordCommitIntensity: 0.72)
             )
+        case .fieldSynth:
+            return YapThemeHapticSignature(
+                "Milled key click · Encoder detents", "A short, dry click in machined aluminum, and an encoder turning under a swipe.",
+                click: ClickHapticSpec(
+                    intensity: 0.62, sharpness: 0.84, keyUpEnabled: true, keyUpIntensity: 0.22, modifierAccent: 1.15,
+                    spacebarWeight: 0.95, fallbackStyle: .rigid),
+                swipe: SwipeHapticSpec(
+                    style: .detent, glideIntensity: 0.32, glideSharpness: 0.82, cadence: .dense, wordCommitIntensity: 0.58)
+            )
+        case .drumMachine:
+            return YapThemeHapticSignature(
+                "Step button thunk · Sixteenth-note ticks", "A fat step button going down, and a sequencer counting as you slide.",
+                click: ClickHapticSpec(
+                    intensity: 0.88, sharpness: 0.42, keyUpEnabled: true, keyUpIntensity: 0.34, modifierAccent: 1.2,
+                    spacebarWeight: 1.25, fallbackStyle: .heavy),
+                swipe: SwipeHapticSpec(
+                    style: .detent, glideIntensity: 0.46, glideSharpness: 0.46, wordCommitIntensity: 0.82)
+            )
+        case .cassetteBlue:
+            return YapThemeHapticSignature(
+                "Transport key clunk · Tape glide", "A sprung transport key that latches, and tape running smoothly past.",
+                click: ClickHapticSpec(
+                    intensity: 0.82, sharpness: 0.56, keyUpEnabled: true, keyUpIntensity: 0.44, modifierAccent: 1.25,
+                    spacebarWeight: 1.15, fallbackStyle: .rigid),
+                swipe: SwipeHapticSpec(
+                    style: .silky, glideIntensity: 0.28, glideSharpness: 0.5, wordCommitIntensity: 0.68)
+            )
+        case .instantFilm:
+            return YapThemeHapticSignature(
+                "Shutter button press · Leather grain", "A soft red button with a firm stop, and pebbled leather under the finger.",
+                click: ClickHapticSpec(
+                    intensity: 0.68, sharpness: 0.34, keyUpIntensity: 0.2, modifierAccent: 1.3,
+                    spacebarWeight: 1.1, fallbackStyle: .medium),
+                swipe: SwipeHapticSpec(
+                    style: .grain, glideIntensity: 0.28, glideSharpness: 0.3, wordCommitIntensity: 0.62)
+            )
+        case .yellowBox:
+            return YapThemeHapticSignature(
+                "Film advance click · Sprocket ticks", "The advance lever of a film camera, and sprocket holes going by.",
+                click: ClickHapticSpec(
+                    intensity: 0.72, sharpness: 0.74, keyUpEnabled: true, keyUpIntensity: 0.28, modifierAccent: 1.1,
+                    spacebarWeight: 1.0, fallbackStyle: .rigid),
+                swipe: SwipeHapticSpec(
+                    style: .detent, glideIntensity: 0.34, glideSharpness: 0.7, cadence: .dense, wordCommitIntensity: 0.64)
+            )
+        case .pocketConsole:
+            return YapThemeHapticSignature(
+                "Rubber dome button · D-pad detents", "A button on a rubber dome: soft going down, a small pop coming back.",
+                click: ClickHapticSpec(
+                    intensity: 0.64, sharpness: 0.26, keyUpEnabled: true, keyUpIntensity: 0.32, modifierAccent: 1.15,
+                    spacebarWeight: 1.2, fallbackStyle: .soft),
+                swipe: SwipeHapticSpec(
+                    style: .detent, glideIntensity: 0.38, glideSharpness: 0.3, cadence: .sparse, wordCommitIntensity: 0.56)
+            )
+        case .amberCRT:
+            return YapThemeHapticSignature(
+                "Terminal key clack · Scanline grain", "A long-travel terminal key, and the fine lines of a tube under a swipe.",
+                click: ClickHapticSpec(
+                    intensity: 0.84, sharpness: 0.72, keyUpEnabled: true, keyUpIntensity: 0.3, modifierAccent: 1.05,
+                    spacebarWeight: 1.3, fallbackStyle: .rigid),
+                swipe: SwipeHapticSpec(
+                    style: .grain, glideIntensity: 0.26, glideSharpness: 0.76, cadence: .dense, wordCommitIntensity: 0.6)
+            )
+        case .ePaper:
+            return YapThemeHapticSignature(
+                "Page-turn tap · Matte glide", "Almost nothing: a tap like a page button, and a dry, quiet slide.",
+                click: ClickHapticSpec(
+                    intensity: 0.4, sharpness: 0.4, keyUpIntensity: 0.12, modifierAccent: 1.05,
+                    spacebarWeight: 1.0, fallbackStyle: .soft),
+                swipe: SwipeHapticSpec(
+                    style: .commitOnly, glideIntensity: 0.16, glideSharpness: 0.4, cadence: .sparse, wordCommitIntensity: 0.4)
+            )
+        case .valentine:
+            return YapThemeHapticSignature(
+                "Typebar strike · Carriage ticks", "A typebar hitting the platen, and the carriage stepping on.",
+                click: ClickHapticSpec(
+                    intensity: 0.96, sharpness: 0.88, keyUpEnabled: true, keyUpIntensity: 0.32, modifierAccent: 1.25,
+                    spacebarWeight: 0.9, fallbackStyle: .rigid),
+                swipe: SwipeHapticSpec(
+                    style: .detent, glideIntensity: 0.44, glideSharpness: 0.9, cadence: .sparse, wordCommitIntensity: 0.9)
+            )
+        case .seafoam:
+            return YapThemeHapticSignature(
+                "Enamel key tap · Cushioned glide", "A light portable's key: glossy on top, felt underneath.",
+                click: ClickHapticSpec(
+                    intensity: 0.56, sharpness: 0.5, keyUpEnabled: true, keyUpIntensity: 0.18, modifierAccent: 1.1,
+                    spacebarWeight: 1.15, fallbackStyle: .medium),
+                swipe: SwipeHapticSpec(
+                    style: .silky, glideIntensity: 0.22, glideSharpness: 0.44, cadence: .sparse, wordCommitIntensity: 0.48)
+            )
+        case .titanium:
+            return YapThemeHapticSignature(
+                "Titanium tick · Bead-blast grain", "Hard, cold and exact, with the fine tooth of blasted metal.",
+                click: ClickHapticSpec(
+                    intensity: 0.78, sharpness: 0.96, keyUpEnabled: true, keyUpIntensity: 0.24, modifierAccent: 1.08,
+                    spacebarWeight: 0.92, fallbackStyle: .rigid),
+                swipe: SwipeHapticSpec(
+                    style: .grain, glideIntensity: 0.34, glideSharpness: 0.9, cadence: .dense, wordCommitIntensity: 0.74)
+            )
+        case .espressoLeather:
+            return YapThemeHapticSignature(
+                "Saddle leather press · Suede glide", "A press into thick leather that gives, and comes back slowly.",
+                click: ClickHapticSpec(
+                    intensity: 0.52, sharpness: 0.1, keyUpIntensity: 0.16, modifierAccent: 1.1,
+                    spacebarWeight: 1.3, fallbackStyle: .soft),
+                swipe: SwipeHapticSpec(
+                    style: .silky, glideIntensity: 0.26, glideSharpness: 0.1, wordCommitIntensity: 0.44)
+            )
+        case .risoPrint:
+            return YapThemeHapticSignature(
+                "Drum stamp · Halftone grain", "A print drum coming down once, and halftone dots under the finger.",
+                click: ClickHapticSpec(
+                    intensity: 0.6, sharpness: 0.6, keyUpIntensity: 0.18, modifierAccent: 1.2,
+                    spacebarWeight: 1.1, fallbackStyle: .medium),
+                swipe: SwipeHapticSpec(
+                    style: .grain, glideIntensity: 0.32, glideSharpness: 0.58, cadence: .dense, wordCommitIntensity: 0.5)
+            )
+        case .urushi:
+            return YapThemeHapticSignature(
+                "Lacquer bowl tap · Polished glide", "Thin wood under many coats of lacquer: light, warm and hollow.",
+                click: ClickHapticSpec(
+                    intensity: 0.48, sharpness: 0.58, keyUpEnabled: true, keyUpIntensity: 0.2, modifierAccent: 1.12,
+                    spacebarWeight: 1.05, fallbackStyle: .light),
+                swipe: SwipeHapticSpec(
+                    style: .silky, glideIntensity: 0.18, glideSharpness: 0.6, cadence: .sparse, wordCommitIntensity: 0.46)
+            )
+        case .chalkboard:
+            return YapThemeHapticSignature(
+                "Chalk tap · Slate drag", "Chalk set down on slate, and its dry drag across the board.",
+                click: ClickHapticSpec(
+                    intensity: 0.5, sharpness: 0.22, keyUpIntensity: 0.14, modifierAccent: 1.1,
+                    spacebarWeight: 1.0, fallbackStyle: .soft),
+                swipe: SwipeHapticSpec(
+                    style: .grain, glideIntensity: 0.38, glideSharpness: 0.2, cadence: .dense, wordCommitIntensity: 0.48)
+            )
+        case .bauhaus:
+            return YapThemeHapticSignature(
+                "Even press · Measured steps", "One weight for every key, and one step for every key crossed.",
+                click: ClickHapticSpec(
+                    intensity: 0.72, sharpness: 0.6, keyUpIntensity: 0.2, modifierAccent: 1.0,
+                    spacebarWeight: 1.0, fallbackStyle: .medium),
+                swipe: SwipeHapticSpec(
+                    style: .detent, glideIntensity: 0.3, glideSharpness: 0.6, wordCommitIntensity: 0.7)
+            )
+        case .smokedSapphire:
+            return YapThemeHapticSignature(
+                "Heavy crystal tap · Liquid glide", "A thick pane with weight behind it, and nothing to catch a finger on.",
+                click: ClickHapticSpec(
+                    intensity: 0.74, sharpness: 0.9, keyUpIntensity: 0.22, modifierAccent: 1.15,
+                    spacebarWeight: 1.2, fallbackStyle: .rigid),
+                swipe: SwipeHapticSpec(
+                    style: .silky, glideIntensity: 0.34, glideSharpness: 0.86, wordCommitIntensity: 0.66)
+            )
+        case .glacier:
+            return YapThemeHapticSignature(
+                "Ice tick · Frictionless glide", "A small bright tick like ice cracking, then a slide over wet ice.",
+                click: ClickHapticSpec(
+                    intensity: 0.5, sharpness: 0.98, keyUpEnabled: true, keyUpIntensity: 0.12, modifierAccent: 1.1,
+                    spacebarWeight: 0.9, fallbackStyle: .light),
+                swipe: SwipeHapticSpec(
+                    style: .silky, glideIntensity: 0.16, glideSharpness: 0.94, cadence: .sparse, wordCommitIntensity: 0.42)
+            )
+        case .atomicViolet:
+            return YapThemeHapticSignature(
+                "Shell button pop · Springy glide", "Hollow plastic over a membrane: a pop going down, a spring coming up.",
+                click: ClickHapticSpec(
+                    intensity: 0.6, sharpness: 0.38, keyUpEnabled: true, keyUpIntensity: 0.36, modifierAccent: 1.2,
+                    spacebarWeight: 1.1, fallbackStyle: .medium),
+                swipe: SwipeHapticSpec(
+                    style: .silky, glideIntensity: 0.3, glideSharpness: 0.36, wordCommitIntensity: 0.54)
+            )
+        case .apothecary:
+            return YapThemeHapticSignature(
+                "Bottle glass clink · Ground stopper", "Two bottles touching, and a ground-glass stopper turning in its neck.",
+                click: ClickHapticSpec(
+                    intensity: 0.58, sharpness: 0.82, keyUpEnabled: true, keyUpIntensity: 0.26, modifierAccent: 1.05,
+                    spacebarWeight: 1.25, fallbackStyle: .rigid),
+                swipe: SwipeHapticSpec(
+                    style: .grain, glideIntensity: 0.22, glideSharpness: 0.84, cadence: .sparse, wordCommitIntensity: 0.56)
+            )
         }
     }
 }

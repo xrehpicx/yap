@@ -46,6 +46,46 @@ public enum YapKeyboardThemeID: String, CaseIterable, Codable, Identifiable, Sen
     case graphiteBrass
     /// Black, white and one vermilion key.
     case swissGrid
+    /// A pocket synthesizer milled from one block of aluminum, with four colored encoder caps.
+    case fieldSynth
+    /// The 1980 rhythm composer: a row of sixteen step buttons in red, orange, yellow and white.
+    case drumMachine
+    /// The first personal stereo: blue-anodized steel, brushed silver transport keys, one orange button.
+    case cassetteBlue
+    /// A folding instant camera: brushed chrome, tan leather panels, a red shutter button.
+    case instantFilm
+    /// A box of 35 mm film: signal yellow, black type, one red block.
+    case yellowBox
+    /// The 1989 handheld: a grey brick, navy print, two magenta buttons, a four-shade green screen.
+    case pocketConsole
+    /// An amber monochrome terminal: a beige case round a dark tube, every character lit from behind.
+    case amberCRT
+    /// An e-reader's page: grey paper, black ink, no light of its own.
+    case ePaper
+    /// The 1969 portable typewriter: a lipstick-red shell, black keys, two orange spool caps.
+    case valentine
+    /// A mid-century portable in seafoam enamel, the color of a 1950s kitchen.
+    case seafoam
+    /// Bead-blasted grade 5 titanium with one anodized part.
+    case titanium
+    /// A saddler's bench: vegetable-tanned hide beside dark bridle leather.
+    case espressoLeather
+    /// A two-drum stencil print: fluorescent pink and federal blue on uncoated stock, never quite in register.
+    case risoPrint
+    /// Japanese lacquerware: vermilion and black under a deep gloss, with gold leaf.
+    case urushi
+    /// A classroom slate in a wooden frame, with white, yellow and pink chalk.
+    case chalkboard
+    /// The 1923 exhibition poster: three primaries, black, cream paper and circles.
+    case bauhaus
+    /// A watch crystal over a blue dial: thick, tinted and cold.
+    case smokedSapphire
+    /// Glacier ice: nearly white, blue only where it is deep.
+    case glacier
+    /// The translucent purple shell of a late-1990s handheld.
+    case atomicViolet
+    /// A shelf of amber pharmacy bottles with cream paper labels and black caps.
+    case apothecary
 
     public var id: String { rawValue }
 
@@ -79,6 +119,26 @@ public enum YapKeyboardThemeID: String, CaseIterable, Codable, Identifiable, Sen
         case .draftsmanMono: return "Blueprint"
         case .graphiteBrass: return "Obsidian Brass"
         case .swissGrid: return "Swiss Grid"
+        case .fieldSynth: return "Field Synth"
+        case .drumMachine: return "Drum Machine"
+        case .cassetteBlue: return "Cassette"
+        case .instantFilm: return "Instant Film"
+        case .yellowBox: return "Yellow Box"
+        case .pocketConsole: return "Pocket Console"
+        case .amberCRT: return "Amber Terminal"
+        case .ePaper: return "E-Paper"
+        case .valentine: return "Valentine"
+        case .seafoam: return "Seafoam"
+        case .titanium: return "Titanium"
+        case .espressoLeather: return "Espresso Leather"
+        case .risoPrint: return "Riso Print"
+        case .urushi: return "Urushi"
+        case .chalkboard: return "Chalkboard"
+        case .bauhaus: return "Bauhaus"
+        case .smokedSapphire: return "Smoked Sapphire"
+        case .glacier: return "Glacier"
+        case .atomicViolet: return "Atomic Violet"
+        case .apothecary: return "Apothecary"
         }
     }
 
@@ -101,6 +161,89 @@ public enum YapKeyboardThemeID: String, CaseIterable, Codable, Identifiable, Sen
         case .draftsmanMono: return "Hairlines, mono legends"
         case .graphiteBrass: return "Graphite, brass legends"
         case .swissGrid: return "Black, white, one red"
+        case .fieldSynth: return "Aluminum, four encoders"
+        case .drumMachine: return "Red, orange, yellow keys"
+        case .cassetteBlue: return "Blue steel, hot orange"
+        case .instantFilm: return "Tan leather, red shutter"
+        case .yellowBox: return "Film-box yellow and red"
+        case .pocketConsole: return "Brick body, green screen"
+        case .amberCRT: return "Amber phosphor on glass"
+        case .ePaper: return "Ink on paper, no glare"
+        case .valentine: return "Lipstick red, black keys"
+        case .seafoam: return "Mint enamel, coral key"
+        case .titanium: return "Raw metal, anodized key"
+        case .espressoLeather: return "Saddle tan and espresso"
+        case .risoPrint: return "Two inks, off register"
+        case .urushi: return "Lacquer, vermilion, gold"
+        case .chalkboard: return "Slate green, chalk marks"
+        case .bauhaus: return "Red, yellow, blue, round"
+        case .smokedSapphire: return "Deep blue tinted glass"
+        case .glacier: return "Ice-clear, cyan Return"
+        case .atomicViolet: return "See-through purple shell"
+        case .apothecary: return "Amber glass, paper label"
+        }
+    }
+}
+
+/// The groups the theme picker lists the themes in. Every theme is in exactly one.
+public enum YapKeyboardThemeCollection: String, CaseIterable, Identifiable, Sendable {
+    case glass, keycaps, studio, print, craft
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .glass: return "Glass"
+        case .keycaps: return "Keycaps"
+        case .studio: return "Studio"
+        case .print: return "Print"
+        case .craft: return "Craft"
+        }
+    }
+
+    /// Beside the title.
+    public var caption: String {
+        switch self {
+        case .glass: return "The system’s glass, and glass of its own"
+        case .keycaps: return "Keyboards and typewriters"
+        case .studio: return "Cameras, synthesizers and machines"
+        case .print: return "Paper, ink and the classroom"
+        case .craft: return "Metal, leather, clay and lacquer"
+        }
+    }
+
+    /// In the order they are shown.
+    public var themes: [YapKeyboardThemeID] {
+        switch self {
+        case .glass:
+            return [.systemGlass, .glassBlank, .phantomGlass, .smokedSapphire, .glacier, .atomicViolet, .apothecary]
+        case .keycaps:
+            return [.porcelainSculpt, .bramsOrange, .blank, .atelierBraun, .hhkbClassic, .valentine, .seafoam]
+        case .studio:
+            return [
+                .leicaNoctilux, .fieldSynth, .drumMachine, .cassetteBlue, .instantFilm, .yellowBox, .pocketConsole, .amberCRT
+            ]
+        case .print:
+            return [.editorialPaper, .draftsmanMono, .swissGrid, .ePaper, .risoPrint, .chalkboard, .bauhaus]
+        case .craft:
+            return [.matchaBotanical, .nordicSlate, .kyotoClay, .graphiteBrass, .titanium, .espressoLeather, .urushi]
+        }
+    }
+}
+
+public extension YapKeyboardThemeID {
+    var collection: YapKeyboardThemeCollection {
+        switch self {
+        case .systemGlass, .glassBlank, .phantomGlass, .smokedSapphire, .glacier, .atomicViolet, .apothecary:
+            return .glass
+        case .porcelainSculpt, .bramsOrange, .blank, .atelierBraun, .hhkbClassic, .valentine, .seafoam:
+            return .keycaps
+        case .leicaNoctilux, .fieldSynth, .drumMachine, .cassetteBlue, .instantFilm, .yellowBox, .pocketConsole, .amberCRT:
+            return .studio
+        case .editorialPaper, .draftsmanMono, .swissGrid, .ePaper, .risoPrint, .chalkboard, .bauhaus:
+            return .print
+        case .matchaBotanical, .nordicSlate, .kyotoClay, .graphiteBrass, .titanium, .espressoLeather, .urushi:
+            return .craft
         }
     }
 }
@@ -319,6 +462,12 @@ public enum YapKeycapSurfaceStyle: String, CaseIterable, Sendable {
     case pbtDish
     /// A flat cap with a hairline round it and a thin chamfer of light along the top.
     case hairline
+    /// A milled metal key: a cut edge, a top that is very slightly scooped, no lip.
+    case machinedMetal
+    /// A dome under deep gloss: lacquer, enamel, glossy plastic. A window of light near the top.
+    case lacquerGloss
+    /// A pane of tinted glass that what is behind it shows through.
+    case glassPane
 
     /// Drawn once into a small stretchable image, not as a layer's own fill.
     public var isSculpted: Bool {
@@ -365,10 +514,23 @@ public struct YapKeycapDishTop: Hashable, Sendable {
     }
 }
 
-/// The typeface the legends are set in.
-public enum YapKeycapLegendDesign: String, Sendable {
+/// The glass of `YapKeycapSurfaceStyle.glassPane`.
+public enum YapKeycapGlassPane {
+    /// How much of a pane is its own color. The rest is what is behind it.
+    public static let opacity = 0.84
+}
+
+/// The typeface the legends are set in. Every one of them is on every iPhone.
+public enum YapKeycapLegendDesign: String, CaseIterable, Sendable {
     case system
     case monospaced
+    /// The system's own rounded and serif designs.
+    case rounded
+    case serif
+    /// DIN Condensed Bold.
+    case condensed
+    /// American Typewriter.
+    case typewriter
 }
 
 /// What marks the two home keys of a theme that prints no letters.
@@ -453,6 +615,12 @@ public struct YapKeyboardThemeVariant: Hashable, Sendable {
     public var showsTopRowNumerals: Bool
     /// Shift carries a small lamp that lights while it is on.
     public var showsShiftLamp: Bool
+    /// The function keys the theme sets apart from `modifier`: only Shift, 123, Globe and the
+    /// microphone. Space, Return and Delete have a role each.
+    public var keyFinishes: [YapFunctionKey: YapKeycapFinish] = [:]
+    /// A second ink that shows past the lower right edge of every cap, as in a print that is
+    /// out of register.
+    public var plate: YapThemeColor?
 
     /// The finish of one kind of keycap.
     public func finish(_ role: YapKeycapRoleStyle) -> YapKeycapFinish {
@@ -464,6 +632,11 @@ public struct YapKeyboardThemeVariant: Hashable, Sendable {
         case .delete: return delete
         case .activeModifier: return activeModifier
         }
+    }
+
+    /// The theme's cap for one function key: its own, or its kind's.
+    public func finish(for key: YapFunctionKey) -> YapKeycapFinish {
+        keyFinishes[key] ?? finish(key.role)
     }
 
     /// The finish of one kind of keycap as it is drawn: the theme's own, or with Increase
@@ -531,6 +704,15 @@ public struct YapKeyboardThemeVariant: Hashable, Sendable {
         case .veil(let tint): return tint.composited(over: Self.systemBackdrop(isDark: hostIsDark))
         case .plate(let color, _): return color
         }
+    }
+
+    /// A cap of `role` as it is seen: a glass pane over what is behind the keyboard, and any
+    /// other cap, or a pane that is to be solid, as it is.
+    public func seenCap(_ role: YapKeycapRoleStyle, hostIsDark: Bool, solid: Bool) -> YapThemeColor {
+        let fill = finish(role).fill
+        guard surface == .glassPane, !solid else { return fill.opacity(1) }
+        return fill.opacity(YapKeycapGlassPane.opacity)
+            .composited(over: seenBackdrop(hostIsDark: hostIsDark, solid: false))
     }
 
     /// The same theme with its tray as it is seen, for what is written straight on it: the
@@ -639,14 +821,7 @@ public struct YapKeyboardThemeVariant: Hashable, Sendable {
         }
         let cap = legendBackdrop(.alpha, increaseContrast: increaseContrast).opacity(1)
         let ratio = increaseContrast ? YapKeyboardLegibility.text : YapKeyboardLegibility.symbol
-        let away = YapThemeColor.strongest(on: cap)
-        var ink = accent.opacity(1)
-        var step = 0
-        // Black or white is at least 4.58 to 1 on any cap, so this ends by the last step.
-        while ink.contrast(against: cap) < ratio, step < 50 {
-            step += 1
-            ink = accent.opacity(1).mixed(with: away, Double(step) / 50)
-        }
+        let ink = YapKeycapInk.legible(accent, on: cap, ratio: ratio)
         guard !increaseContrast else { return ink }
         return ink.quieted(to: Self.glideTrailOpacity, on: cap, keeping: ratio)
     }
@@ -760,7 +935,7 @@ public enum YapKeyboardTrayTreatment: Hashable, Sendable {
 
 // MARK: - The Themes
 
-/// The sixteen themes, each in Light and in Dark.
+/// The thirty-six themes, each in Light and in Dark.
 public enum YapKeyboardTheme {
     /// The top letter row of a QWERTY deck, and the numeral over each letter.
     public static let topRowNumerals: [String: String] = [
@@ -810,7 +985,9 @@ public enum YapKeyboardTheme {
         functionLegendOpacity: Double = 1,
         increasedContrastDepth: Double = 0,
         showsTopRowNumerals: Bool = false,
-        showsShiftLamp: Bool = false
+        showsShiftLamp: Bool = false,
+        keyFinishes: [YapFunctionKey: YapKeycapFinish] = [:],
+        plate: YapThemeColor? = nil
     ) -> YapKeyboardThemeVariant {
         YapKeyboardThemeVariant(
             themeID: id,
@@ -838,7 +1015,9 @@ public enum YapKeyboardTheme {
             functionLegendOpacity: functionLegendOpacity,
             increasedContrastDepth: increasedContrastDepth,
             showsTopRowNumerals: showsTopRowNumerals,
-            showsShiftLamp: showsShiftLamp
+            showsShiftLamp: showsShiftLamp,
+            keyFinishes: keyFinishes,
+            plate: plate
         )
     }
 
@@ -985,6 +1164,159 @@ public enum YapKeyboardTheme {
                 action: cap(0xE63312, 0xFFFFFF), stroke: line(0x0A0A0A, 1),
                 usesMediumLegends: true, cornerRadius: 3
             )
+        case .fieldSynth:
+            return make(
+                id, isDark: false, surface: .machinedMetal, tray: 0xC9CCCF, trayInk: 0x1C1F22,
+                alpha: cap(0xF2F3F3, 0x23262A), modifier: cap(0xDCDFE1, 0x23262A),
+                action: cap(0xF05A28, 0x2A0E03),
+                accent: 0x1F6FD0, cornerRadius: 5,
+                keyFinishes: [
+                    .shift: cap(0x3D8FE6, 0x051B36), .mode: cap(0xC8A23A, 0x2A1F04),
+                    .globe: cap(0x8E9499, 0x111316)
+                ]
+            )
+        case .drumMachine:
+            return make(
+                id, isDark: false, surface: .pbtDish, tray: 0xBDB7A8, trayInk: 0x25241F,
+                alpha: cap(0x3B3B37, 0xF3EBD6), modifier: cap(0x262623, 0xE9A23B),
+                action: cap(0xF1ECDD, 0x2A2A26), delete: cap(0xD0382A, 0xFFFFFF),
+                accent: 0xEE8322, legendDesign: .condensed, cornerRadius: 4, printsCapitals: true,
+                showsShiftLamp: true,
+                keyFinishes: [
+                    .shift: cap(0xD0382A, 0xFFFFFF), .mode: cap(0xEE8322, 0x2A1300),
+                    .globe: cap(0xF2C736, 0x2B2000), .mic: cap(0xF2C736, 0x2B2000)
+                ]
+            )
+        case .cassetteBlue:
+            return make(
+                id, isDark: false, surface: .machinedMetal, tray: 0x2B4C8C, trayInk: 0xEEF1F5,
+                alpha: cap(0xD3D7DC, 0x1B2433), modifier: cap(0xAEB4BC, 0x141B27),
+                action: cap(0xF26A1B, 0x2A0F00),
+                accent: 0x2B4C8C, usesMediumLegends: true, cornerRadius: 5, printsCapitals: true
+            )
+        case .instantFilm:
+            return make(
+                id, isDark: false, surface: .sculptedBevel, tray: 0xC9CBCD, trayInk: 0x1C1C1D,
+                alpha: cap(0xC69A6E, 0x2A1A0C), modifier: cap(0x232323, 0xEDEDED),
+                action: cap(0xD6281E, 0xFFFFFF),
+                accent: 0x8A1A12, cornerRadius: 7
+            )
+        case .yellowBox:
+            return make(
+                id, isDark: false, surface: .lacquerGloss, tray: 0xC9C7C1, trayInk: 0x1C1A14,
+                alpha: cap(0xF7B500, 0x1A1400), modifier: cap(0x1E1E20, 0xFFC629),
+                action: cap(0xD4242B, 0xFFFFFF),
+                accent: 0xB3151C, usesMediumLegends: true, cornerRadius: 7, printsCapitals: true
+            )
+        case .pocketConsole:
+            return make(
+                id, isDark: false, surface: .sculptedBevel, tray: 0xC6C4BC, trayInk: 0x2B2F86,
+                alpha: cap(0xDCDAD2, 0x2B2F86), modifier: cap(0x55565C, 0xE9E8E2),
+                action: cap(0x9B1B5A, 0xFFFFFF), delete: cap(0x9B1B5A, 0xFFFFFF),
+                accent: 0x306230, legendDesign: .rounded, usesMediumLegends: true, cornerRadius: 10,
+                printsCapitals: true
+            )
+        case .amberCRT:
+            return make(
+                id, isDark: false, surface: .hairline, tray: 0xD4CFC2, trayInk: 0x2B261C,
+                alpha: cap(0x2A1D08, 0xFFB000), modifier: cap(0x1C1305, 0xE09A00),
+                action: cap(0xFFB000, 0x1F1400),
+                stroke: line(0xFFB000, 0.45), legendDesign: .monospaced, cornerRadius: 3, printsCapitals: true
+            )
+        case .ePaper:
+            return make(
+                id, isDark: false, surface: .hairline, tray: 0xDEDDD6, trayInk: 0x262626,
+                alpha: cap(0xE6E5DF, 0x1F1F1F), modifier: cap(0xCFCEC8, 0x1A1A1A),
+                action: cap(0x2B2B2B, 0xEDECE7),
+                stroke: line(0x262626, 0.22), legendDesign: .serif, cornerRadius: 6
+            )
+        case .valentine:
+            return make(
+                id, isDark: false, surface: .lacquerGloss, tray: 0xAA1520, trayInk: 0xFBF3EC,
+                alpha: cap(0x26262A, 0xF4F2EC), modifier: cap(0x18181B, 0xD9D7D1),
+                action: cap(0xF57C1F, 0x2A1000),
+                legendDesign: .typewriter, cornerRadius: 9, printsCapitals: true
+            )
+        case .seafoam:
+            return make(
+                id, isDark: false, surface: .pbtDish, tray: 0x9CCDBD, trayInk: 0x12392F,
+                alpha: cap(0xDDEEE4, 0x1D4A3E), modifier: cap(0x6FA896, 0x0B2A22),
+                action: cap(0xE5594B, 0x3A0B05),
+                accent: 0xD94A3C, legendDesign: .rounded, cornerRadius: 8
+            )
+        case .titanium:
+            return make(
+                id, isDark: false, surface: .machinedMetal, tray: 0xA9A69E, trayInk: 0x151514,
+                alpha: cap(0xCFCCC4, 0x1A1A19), modifier: cap(0x8D8A83, 0x0D0D0C),
+                action: cap(0x5746D6, 0xFFFFFF),
+                legendDesign: .condensed, cornerRadius: 4, printsCapitals: true
+            )
+        case .espressoLeather:
+            return make(
+                id, isDark: false, surface: .sculptedBevel, tray: 0xD8B48C, trayInk: 0x2E1B0E,
+                alpha: cap(0x5A3A24, 0xF3E4CC), modifier: cap(0x3E2717, 0xEBD9BE),
+                action: cap(0xD9A066, 0x2A1408),
+                legendDesign: .serif, cornerRadius: 8
+            )
+        case .risoPrint:
+            return make(
+                id, isDark: false, surface: .hairline, tray: 0xEFE8D9, trayInk: 0x24348F,
+                alpha: cap(0xFAF6EC, 0x24348F), modifier: cap(0xFFC2DE, 0x24348F),
+                action: cap(0xFF48B0, 0x1A1F5C),
+                stroke: line(0x24348F, 0.55), accent: 0x0078BF, usesMediumLegends: true, cornerRadius: 3,
+                plate: line(0x0078BF, 0.90)
+            )
+        case .urushi:
+            return make(
+                id, isDark: false, surface: .lacquerGloss, tray: 0xE6D8BC, trayInk: 0x2A1A10,
+                alpha: cap(0xA8231A, 0xF8E3A8), modifier: cap(0x1E191A, 0xE6C877),
+                action: cap(0xD8B25C, 0x1F1508),
+                legendDesign: .serif, cornerRadius: 8
+            )
+        case .chalkboard:
+            return make(
+                id, isDark: false, surface: .hairline, tray: 0xD9C49F, trayInk: 0x2A1D0C,
+                alpha: cap(0x2F5B48, 0xF4F3EA), modifier: cap(0x244636, 0xF0EEDF),
+                action: cap(0xF2DC7A, 0x1E2A1E), delete: cap(0xF3A9B8, 0x2A1016),
+                stroke: line(0xF4F3EA, 0.50), legendDesign: .rounded, cornerRadius: 5
+            )
+        case .bauhaus:
+            return make(
+                id, isDark: false, surface: .hairline, tray: 0xDDD7C8, trayInk: 0x141414,
+                alpha: cap(0xF5F1E6, 0x141414), modifier: cap(0x161616, 0xF5F1E6),
+                action: cap(0xD22B20, 0xFFFFFF), space: cap(0xF2C100, 0x141414), delete: cap(0x1F4FA3, 0xFFFFFF),
+                stroke: line(0x141414, 1), accent: 0x1F4FA3, usesMediumLegends: true, cornerRadius: 12
+            )
+        case .smokedSapphire:
+            return make(
+                id, isDark: false, surface: .glassPane, tray: 0xB4C1DC, trayInk: 0x0F2452,
+                alpha: cap(0xDCE5F6, 0x10295F), modifier: cap(0xA7B8DC, 0x0F2452),
+                action: cap(0x1F4FD8, 0xFFFFFF),
+                stroke: line(0xFFFFFF, 0.70), cornerRadius: 8.5
+            )
+        case .glacier:
+            return make(
+                id, isDark: false, surface: .glassPane, tray: 0xD9EEF4, trayInk: 0x0E3A4A,
+                alpha: cap(0xF4FCFE, 0x0E3A4A), modifier: cap(0xC6E6EF, 0x0E3A4A),
+                action: cap(0x18A5C9, 0x021F29),
+                stroke: line(0xFFFFFF, 0.85), accent: 0x0E86A8, cornerRadius: 10
+            )
+        case .atomicViolet:
+            return make(
+                id, isDark: false, surface: .glassPane, tray: 0xD9CDF2, trayInk: 0x2C1466,
+                alpha: cap(0xEEE7FB, 0x341A78), modifier: cap(0xC9B6F0, 0x2A1263),
+                action: cap(0x7B3FE4, 0xFFFFFF),
+                stroke: line(0xFFFFFF, 0.70), accent: 0x6A2FD0, legendDesign: .rounded,
+                usesMediumLegends: true, cornerRadius: 9
+            )
+        case .apothecary:
+            return make(
+                id, isDark: false, surface: .glassPane, tray: 0xE9DFC9, trayInk: 0x2E1D0C,
+                alpha: cap(0xD08A3A, 0x2A1505), modifier: cap(0xF3EAD6, 0x1F1A14),
+                action: cap(0x231C16, 0xF0E4CB),
+                stroke: line(0xFFF3DC, 0.60), accent: 0x4A2505, legendDesign: .serif, cornerRadius: 6,
+                printsCapitals: true
+            )
         }
     }
 
@@ -1106,6 +1438,158 @@ public enum YapKeyboardTheme {
                 alpha: cap(0x141414, 0xFFFFFF), modifier: cap(0x2C2C2C, 0xFFFFFF),
                 action: cap(0xE63312, 0xFFFFFF), stroke: line(0xFFFFFF, 0.55),
                 usesMediumLegends: true, cornerRadius: 3
+            )
+        case .fieldSynth:
+            return make(
+                id, isDark: true, surface: .machinedMetal, tray: 0x0B0C0D, trayInk: 0xE4E7E9,
+                alpha: cap(0x26282B, 0xE9EBEC), modifier: cap(0x191B1D, 0xC9CDD0),
+                action: cap(0xF05A28, 0x2A0E03),
+                accent: 0x4C9BF0, cornerRadius: 5,
+                keyFinishes: [
+                    .shift: cap(0x3586DE, 0x04162D), .mode: cap(0xC29B35, 0x241A03),
+                    .globe: cap(0x7E848A, 0x0D0F11)
+                ]
+            )
+        case .drumMachine:
+            return make(
+                id, isDark: true, surface: .pbtDish, tray: 0x0B0B0A, trayInk: 0xEADFC4,
+                alpha: cap(0x242521, 0xEDE4CE), modifier: cap(0x161614, 0xDF9A38),
+                action: cap(0xE6E0D0, 0x22221F), delete: cap(0xC93527, 0xFFFFFF),
+                accent: 0xEE8322, legendDesign: .condensed, cornerRadius: 4, printsCapitals: true,
+                showsShiftLamp: true,
+                keyFinishes: [
+                    .shift: cap(0xC93527, 0xFFFFFF), .mode: cap(0xE67D1F, 0x2A1300),
+                    .globe: cap(0xEBC033, 0x2B2000), .mic: cap(0xEBC033, 0x2B2000)
+                ]
+            )
+        case .cassetteBlue:
+            return make(
+                id, isDark: true, surface: .machinedMetal, tray: 0x070C18, trayInk: 0xDCE3EE,
+                alpha: cap(0x1F2A40, 0xE3E8F0), modifier: cap(0x141C2C, 0xB9C3D3),
+                action: cap(0xF26A1B, 0x260D00),
+                usesMediumLegends: true, cornerRadius: 5, printsCapitals: true
+            )
+        case .instantFilm:
+            return make(
+                id, isDark: true, surface: .sculptedBevel, tray: 0x0B0B0C, trayInk: 0xE9E4DC,
+                alpha: cap(0x3A2A1E, 0xEBD9C2), modifier: cap(0xA6AAB0, 0x151617),
+                action: cap(0xD6281E, 0xFFFFFF),
+                accent: 0xF0503F, cornerRadius: 7
+            )
+        case .yellowBox:
+            return make(
+                id, isDark: true, surface: .lacquerGloss, tray: 0x0A0903, trayInk: 0xFFC629,
+                alpha: cap(0x25231C, 0xFFC629), modifier: cap(0x171611, 0xE0AC1F),
+                action: cap(0xE0343A, 0xFFFFFF),
+                accent: 0xFFC629, usesMediumLegends: true, cornerRadius: 7, printsCapitals: true
+            )
+        case .pocketConsole:
+            return make(
+                id, isDark: true, surface: .sculptedBevel, tray: 0x0B0E08, trayInk: 0x9BBC0F,
+                alpha: cap(0x1C2414, 0x9BBC0F), modifier: cap(0x121709, 0x8BAC0F),
+                action: cap(0xB32468, 0xFFFFFF), delete: cap(0xB32468, 0xFFFFFF),
+                accent: 0x9BBC0F, legendDesign: .rounded, usesMediumLegends: true, cornerRadius: 10,
+                printsCapitals: true
+            )
+        case .amberCRT:
+            return make(
+                id, isDark: true, surface: .hairline, tray: 0x070502, trayInk: 0xFFB000,
+                alpha: cap(0x1A1206, 0xFFBE2E), modifier: cap(0x100B03, 0xD99A1A),
+                action: cap(0xFFB000, 0x1F1400),
+                stroke: line(0xFFB000, 0.32), legendDesign: .monospaced, cornerRadius: 3, printsCapitals: true
+            )
+        case .ePaper:
+            return make(
+                id, isDark: true, surface: .hairline, tray: 0x0E0E0E, trayInk: 0xD9D8D2,
+                alpha: cap(0x1B1B1B, 0xDAD9D3), modifier: cap(0x2A2A2A, 0xDAD9D3),
+                action: cap(0xDAD9D3, 0x161616),
+                stroke: line(0xD9D8D2, 0.18), legendDesign: .serif, cornerRadius: 6
+            )
+        case .valentine:
+            return make(
+                id, isDark: true, surface: .lacquerGloss, tray: 0x1C0407, trayInk: 0xF0E3DC,
+                alpha: cap(0x1A1A1D, 0xE6E3DC), modifier: cap(0x9A121C, 0xFFF1EA),
+                action: cap(0xE8741A, 0x241000),
+                legendDesign: .typewriter, cornerRadius: 9, printsCapitals: true
+            )
+        case .seafoam:
+            return make(
+                id, isDark: true, surface: .pbtDish, tray: 0x08130F, trayInk: 0xCFEBDD,
+                alpha: cap(0x1D3A32, 0xD5F0E2), modifier: cap(0x12261F, 0xA9D3C2),
+                action: cap(0xEE6A5C, 0x2B0703),
+                legendDesign: .rounded, cornerRadius: 8
+            )
+        case .titanium:
+            return make(
+                id, isDark: true, surface: .machinedMetal, tray: 0x0D0D0C, trayInk: 0xDDDAD2,
+                alpha: cap(0x2E2D2A, 0xE2DFD7), modifier: cap(0x1E1D1B, 0xBDBAB2),
+                action: cap(0x8E7BFF, 0x0B0633),
+                legendDesign: .condensed, cornerRadius: 4, printsCapitals: true
+            )
+        case .espressoLeather:
+            return make(
+                id, isDark: true, surface: .sculptedBevel, tray: 0x0F0A07, trayInk: 0xE9D8BD,
+                alpha: cap(0x2E1F15, 0xEAD9BF), modifier: cap(0x1F150E, 0xCDBCA2),
+                action: cap(0xD9B98A, 0x2A1A0C),
+                legendDesign: .serif, cornerRadius: 8
+            )
+        case .risoPrint:
+            return make(
+                id, isDark: true, surface: .hairline, tray: 0x0C0B1C, trayInk: 0xFF8ACB,
+                alpha: cap(0x1D1B3A, 0xFF9AD2), modifier: cap(0x14132B, 0x8FB8FF),
+                action: cap(0xFF48B0, 0x1A1F5C),
+                stroke: line(0xFF8ACB, 0.40), accent: 0x4FA8FF, usesMediumLegends: true, cornerRadius: 3,
+                plate: line(0xFF48B0, 0.85)
+            )
+        case .urushi:
+            return make(
+                id, isDark: true, surface: .lacquerGloss, tray: 0x070506, trayInk: 0xE3CB8E,
+                alpha: cap(0x1D1718, 0xE9CF8C), modifier: cap(0x7A1710, 0xF3D991),
+                action: cap(0xD8B25C, 0x1F1508),
+                accent: 0xE0452F, legendDesign: .serif, cornerRadius: 8
+            )
+        case .chalkboard:
+            return make(
+                id, isDark: true, surface: .hairline, tray: 0x0A0D0C, trayInk: 0xE9EAE2,
+                alpha: cap(0x202725, 0xECEDE5), modifier: cap(0x161B1A, 0xC9CBC2),
+                action: cap(0xF2DC7A, 0x1E1E12), delete: cap(0xF3A9B8, 0x2A1016),
+                stroke: line(0xECEDE5, 0.28), accent: 0x9CCBEF, legendDesign: .rounded, cornerRadius: 5
+            )
+        case .bauhaus:
+            return make(
+                id, isDark: true, surface: .hairline, tray: 0x0A0A0A, trayInk: 0xF2EEE3,
+                alpha: cap(0x1F1F1F, 0xF2EEE3), modifier: cap(0x333333, 0xF2EEE3),
+                action: cap(0xDA3A2E, 0xFFFFFF), space: cap(0xF2C100, 0x141414), delete: cap(0x2C62C4, 0xFFFFFF),
+                stroke: line(0xF2EEE3, 0.50), accent: 0xF2C100, usesMediumLegends: true, cornerRadius: 12
+            )
+        case .smokedSapphire:
+            return make(
+                id, isDark: true, surface: .glassPane, tray: 0x050A1C, trayInk: 0xDCE6FF,
+                alpha: cap(0x162A5E, 0xE4ECFF), modifier: cap(0x0E1C42, 0xB9C9F2),
+                action: cap(0x4D7CFF, 0x040E2E),
+                stroke: line(0x8FB0FF, 0.30), accent: 0x6E96FF, cornerRadius: 8.5
+            )
+        case .glacier:
+            return make(
+                id, isDark: true, surface: .glassPane, tray: 0x061014, trayInk: 0xD9F3FA,
+                alpha: cap(0x14323B, 0xE3F8FD), modifier: cap(0x0D2229, 0xBFE3EC),
+                action: cap(0x5CD3EE, 0x032530),
+                stroke: line(0xBFEFFF, 0.26), cornerRadius: 10
+            )
+        case .atomicViolet:
+            return make(
+                id, isDark: true, surface: .glassPane, tray: 0x0D0720, trayInk: 0xE4D9FF,
+                alpha: cap(0x2A1A57, 0xEADFFF), modifier: cap(0x1B103B, 0xC9B8F2),
+                action: cap(0xB18CFF, 0x1A0B45),
+                stroke: line(0xC9A8FF, 0.30), legendDesign: .rounded, usesMediumLegends: true, cornerRadius: 9
+            )
+        case .apothecary:
+            return make(
+                id, isDark: true, surface: .glassPane, tray: 0x0C0703, trayInk: 0xF0E0C0,
+                alpha: cap(0x4A2A0E, 0xFFE2AE), modifier: cap(0x24170B, 0xE6CFA4),
+                action: cap(0xF0E4CB, 0x231C16),
+                stroke: line(0xFFC978, 0.26), accent: 0xFFB347, legendDesign: .serif, cornerRadius: 6,
+                printsCapitals: true
             )
         }
     }

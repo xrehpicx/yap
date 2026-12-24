@@ -8,6 +8,12 @@ struct YapKeycapImageSpec: Hashable {
     var fill: YapThemeColor
     /// The line round a hairline cap, and round every cap with Increase Contrast on.
     var stroke: YapThemeColor?
+    /// How wide that line is, in points. Zero is one device pixel.
+    var strokeWidth: CGFloat = 0
+    /// The line is a glass pane's own light, which is only along its top.
+    var strokesTopOnly = false
+    /// The other ink of a print out of register, past the cap's lower right edge.
+    var plate: YapThemeColor?
     var cornerRadius: CGFloat
     var isPressed: Bool
     /// The tray under the cap is dark: shadows are deeper and highlights fainter.
@@ -33,9 +39,10 @@ struct YapKeycapImage {
 /// the pressed image. Nothing is drawn while typing, no `shadowPath` is worked out, and
 /// nothing is rendered offscreen.
 ///
-/// A theme uses at most seven kinds of cap (letters, modifiers, Return, Space, Delete,
-/// Shift while on, and the live microphone), each at rest and pressed: fourteen images at
-/// the outside, about half a megabyte, and less where kinds share a color.
+/// A keyboard uses at most twelve kinds of cap: letters, modifiers, Return, Space, Delete,
+/// Shift while on and the live microphone, and where they are styled apart, Shift (at rest and
+/// on), 123, Globe and the microphone. Each at rest and pressed is twenty-four images at the
+/// outside, about 0.9 MB, and less where kinds share a color.
 ///
 /// All of them are drawn when a theme is first shown (`warm`), not when a key first
 /// needs one: the first tap on Shift finds its white cap already here.
@@ -77,6 +84,8 @@ final class YapKeycapSculptor {
         case .sculptedBevel: return 1
         case .pbtDish: return 1.5
         case .hairline: return 0.5
+        case .machinedMetal, .glassPane: return 0
+        case .lacquerGloss: return 1
         }
     }
 
@@ -155,6 +164,9 @@ final class YapKeycapSculptor {
             case .sculptedBevel: drawBevel(spec, key: key, in: context)
             case .pbtDish: drawDish(spec, key: key, in: context)
             case .hairline: drawHairline(spec, key: key, in: context)
+            case .machinedMetal: drawMetal(spec, key: key, in: context)
+            case .lacquerGloss: drawLacquer(spec, key: key, in: context)
+            case .glassPane: drawPane(spec, key: key, in: context)
             }
         }
         guard let image = rendered.cgImage else { return nil }
@@ -180,9 +192,10 @@ final class YapKeycapSculptor {
         context.fillPath()
     }
 
-    /// Fills `path` from `top` at its upper edge to `bottom` at its lower.
+    /// Fills `path` from `top` at its upper edge to `bottom` at its lower, kept inside `clip`
+    /// where there is one.
     private static func fill(
-        _ path: UIBezierPath, top: YapThemeColor, bottom: YapThemeColor, in context: CGContext
+        _ path: UIBezierPath, top: YapThemeColor, bottom: YapThemeColor, clip: UIBezierPath? = nil, in context: CGContext
     ) {
         guard let gradient = CGGradient(
             colorsSpace: CGColorSpace(name: CGColorSpace.sRGB),
@@ -194,6 +207,10 @@ final class YapKeycapSculptor {
         }
         let bounds = path.bounds
         context.saveGState()
+        if let clip {
+            context.addPath(clip.cgPath)
+            context.clip()
+        }
         context.addPath(path.cgPath)
         context.clip()
         context.drawLinearGradient(
@@ -205,13 +222,13 @@ final class YapKeycapSculptor {
         context.restoreGState()
     }
 
-    /// A hairline just inside `path`, one device pixel wide. `band` keeps only that much
+    /// A line just inside `rect`, one device pixel wide unless a width is given. `band` keeps only that much
     /// of it, measured down from the top of the path: a highlight along the upper edge.
     private static func stroke(
         _ rect: CGRect, radius: CGFloat, _ color: YapThemeColor, scale: CGFloat,
-        band: CGFloat? = nil, in context: CGContext
+        width: CGFloat = 0, band: CGFloat? = nil, in context: CGContext
     ) {
-        let width = 1 / max(scale, 1)
+        let width = max(width, 1 / max(scale, 1))
         let inner = path(rect.insetBy(dx: width / 2, dy: width / 2), radius: radius - width / 2)
         context.saveGState()
         if let band {
@@ -222,6 +239,23 @@ final class YapKeycapSculptor {
         context.addPath(inner.cgPath)
         context.strokePath()
         context.restoreGState()
+    }
+
+    /// A line of light along the upper edge of `rect`, one device pixel wide unless a width is
+    /// given, that thins out down the sides and is gone `reach` points from the top. For the
+    /// surfaces that shine: a line that stopped at once would show where it stops.
+    private static func rim(
+        _ rect: CGRect, radius: CGFloat, _ color: YapThemeColor, scale: CGFloat, reach: CGFloat, width: CGFloat = 0,
+        in context: CGContext
+    ) {
+        let width = max(width, 1 / max(scale, 1))
+        let line = path(rect.insetBy(dx: width / 2, dy: width / 2), radius: radius - width / 2)
+            .cgPath.copy(strokingWithWidth: width, lineCap: .butt, lineJoin: .round, miterLimit: 1)
+        let reach = min(reach, capInset - (rect.minY - bleed.top))
+        fill(
+            UIBezierPath(rect: CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: reach)),
+            top: color, bottom: color.opacity(0), clip: UIBezierPath(cgPath: line), in: context
+        )
     }
 
     /// The soft shadow a cap throws on the tray. Drawn from a copy of the shape that is
@@ -320,7 +354,7 @@ final class YapKeycapSculptor {
             stroke(body, radius: radius, YapThemeColor.white.opacity(0.07), scale: spec.scale, in: context)
         }
         if let line = spec.stroke {
-            stroke(body, radius: radius, line, scale: spec.scale, in: context)
+            stroke(body, radius: radius, line, scale: spec.scale, width: spec.strokeWidth, in: context)
         }
     }
 
@@ -374,7 +408,7 @@ final class YapKeycapSculptor {
             )
         }
         if let line = spec.stroke {
-            stroke(key, radius: radius, line, scale: spec.scale, in: context)
+            stroke(key, radius: radius, line, scale: spec.scale, width: spec.strokeWidth, in: context)
         }
     }
 
@@ -386,6 +420,9 @@ final class YapKeycapSculptor {
         let radius = spec.cornerRadius
         let light = face.luminance > 0.4
 
+        if let plate = spec.plate {
+            fill(path(key.offsetBy(dx: 1.5, dy: 1.5), radius: radius), plate, in: context)
+        }
         if !spec.isPressed {
             // The lip: one point of the cap's own shade under its front edge.
             fill(
@@ -402,7 +439,7 @@ final class YapKeycapSculptor {
             in: context
         )
         if let line = spec.stroke {
-            stroke(body, radius: radius, line, scale: spec.scale, in: context)
+            stroke(body, radius: radius, line, scale: spec.scale, width: spec.strokeWidth, in: context)
         }
         // The chamfer: a line of light just inside the top edge.
         let pixel = 1 / max(spec.scale, 1)
@@ -411,5 +448,114 @@ final class YapKeycapSculptor {
             YapThemeColor.white.opacity(light ? 0.85 : 0.13), scale: spec.scale,
             band: max(radius, 2.5), in: context
         )
+    }
+
+    // MARK: Machined metal
+
+    /// A milled key: a cut edge in shade, a top that is very slightly scooped, and a chamfer of
+    /// light round it.
+    private static func drawMetal(_ spec: YapKeycapImageSpec, key: CGRect, in context: CGContext) {
+        let face = spec.fill
+        let radius = spec.cornerRadius
+        let light = face.luminance > 0.4
+
+        shadow(
+            under: key.insetBy(dx: 0.5, dy: 0), radius: radius, opacity: spec.onDarkTray ? 0.6 : 0.22,
+            blur: 1.2, drop: spec.isPressed ? 0.25 : 0.75, in: context
+        )
+        fill(path(key, radius: radius), face.darkened(light ? 0.22 : 0.45), in: context)
+
+        // Scooped: in shade along the far edge, lit along the near.
+        let body = key.insetBy(dx: 0.5, dy: 0.5).offsetBy(dx: 0, dy: spec.isPressed ? 0.5 : 0)
+        fill(
+            path(body, radius: radius - 0.5),
+            top: spec.isPressed ? face : face.darkened(light ? 0.045 : 0.03),
+            bottom: face.lightened(light ? 0.10 : 0.045),
+            in: context
+        )
+        stroke(
+            body, radius: radius - 0.5, YapThemeColor.white.opacity(light ? 0.22 : 0.05), scale: spec.scale, in: context
+        )
+        rim(
+            body, radius: radius - 0.5, YapThemeColor.white.opacity(light ? 0.80 : 0.16), scale: spec.scale,
+            reach: radius + 5, in: context
+        )
+        if let line = spec.stroke {
+            stroke(key, radius: radius, line, scale: spec.scale, width: spec.strokeWidth, in: context)
+        }
+    }
+
+    // MARK: Lacquer
+
+    /// A dome under deep gloss, with the light above reflected in the top of it.
+    private static func drawLacquer(_ spec: YapKeycapImageSpec, key: CGRect, in context: CGContext) {
+        let face = spec.fill
+        let pale = isPale(face)
+        let radius = spec.cornerRadius
+
+        shadow(
+            under: key.insetBy(dx: 0.5, dy: 0), radius: radius, opacity: spec.onDarkTray ? 0.6 : 0.26,
+            blur: spec.isPressed ? 1.5 : 3.5, drop: spec.isPressed ? 0.5 : 2, in: context
+        )
+        // The foot: the lacquer's own color in deep shade, under the front edge.
+        fill(path(key, radius: radius), face.darkened(pale ? 0.30 : 0.50), in: context)
+
+        let body = CGRect(x: key.minX, y: key.minY + (spec.isPressed ? 1 : 0), width: key.width, height: key.height - 1.5)
+        let bodyPath = path(body, radius: radius)
+        fill(bodyPath, top: face.lightened(spec.isPressed ? 0.02 : 0.07), bottom: face.darkened(0.07), in: context)
+        // The window ends 11 pt down on a key of any height, so it never reaches a legend.
+        let window = CGRect(x: body.minX + 2, y: body.minY + 1.5, width: body.width - 4, height: 9.5)
+        fill(
+            path(window, radius: max(radius - 1.5, 2)),
+            top: YapThemeColor.white.opacity(spec.isPressed ? 0.12 : (pale ? 0.55 : 0.24)),
+            bottom: YapThemeColor.white.opacity(0),
+            clip: bodyPath, in: context
+        )
+        rim(
+            body, radius: radius, YapThemeColor.white.opacity(pale ? 0.90 : 0.34), scale: spec.scale,
+            reach: radius + 5, in: context
+        )
+        if let line = spec.stroke {
+            stroke(body, radius: radius, line, scale: spec.scale, width: spec.strokeWidth, in: context)
+        }
+    }
+
+    // MARK: Glass pane
+
+    /// A pane of tinted glass. Its fill comes let through already, and only what is behind the
+    /// keyboard shows in it. Glass does not travel: pressed, it is another color and no more.
+    private static func drawPane(_ spec: YapKeycapImageSpec, key: CGRect, in context: CGContext) {
+        let face = spec.fill
+        let radius = spec.cornerRadius
+        let light = face.luminance > 0.4
+        let pane = path(key, radius: radius)
+
+        shadow(
+            under: key.insetBy(dx: 0.5, dy: 0), radius: radius, opacity: spec.onDarkTray ? 0.35 : 0.10,
+            blur: 3, drop: 1, in: context
+        )
+        // Nothing of that shadow under the pane itself: a legend was measured on the tray's
+        // tint seen through it, and on nothing else.
+        context.saveGState()
+        context.setBlendMode(.clear)
+        context.addPath(pane.cgPath)
+        context.fillPath()
+        context.restoreGState()
+
+        // One flat tint, so a legend is read against one color.
+        fill(pane, face, in: context)
+        // Light pooling along the near edge.
+        fill(
+            UIBezierPath(rect: CGRect(x: key.minX, y: key.maxY - 4, width: key.width, height: 4)),
+            top: YapThemeColor.white.opacity(0), bottom: YapThemeColor.white.opacity(light ? 0.30 : 0.10),
+            clip: pane, in: context
+        )
+        stroke(key, radius: radius, face.darkened(0.30).opacity(0.35), scale: spec.scale, in: context)
+        guard let line = spec.stroke else { return }
+        if spec.strokesTopOnly {
+            rim(key, radius: radius, line, scale: spec.scale, reach: radius + 5, in: context)
+        } else {
+            stroke(key, radius: radius, line, scale: spec.scale, width: spec.strokeWidth, in: context)
+        }
     }
 }
