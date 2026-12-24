@@ -160,6 +160,16 @@ struct YapYapperSwapView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 18) {
+                // Opens on the camera, and turns to the user's own code once theirs was read.
+                Picker("Swap", selection: Binding(
+                    get: { showsMine },
+                    set: { mine in withAnimation(reduceMotion ? nil : .snappy(duration: 0.35)) { showsMine = mine } }
+                )) {
+                    Text("Scan Theirs").tag(false)
+                    Text("Show Mine").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .accessibilityIdentifier("yapper_swap_flip")
                 Text(title)
                     .font(.yap(22, .bold, relativeTo: .title2, limit: 1.3))
                     .multilineTextAlignment(.center)
@@ -191,11 +201,6 @@ struct YapYapperSwapView: View {
                 }
                 if let problem = yapper.problem { YapPeopleProblem(text: problem) }
                 Spacer(minLength: 0)
-                Button(showsMine ? "Scan Theirs" : "Show Mine") {
-                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.35)) { showsMine.toggle() }
-                }
-                .buttonStyle(YapMatteButtonStyle(height: 44))
-                .accessibilityIdentifier("yapper_swap_flip")
             }
             .padding(.horizontal, YapEditorialPalette.margin)
             .padding(.top, 12)

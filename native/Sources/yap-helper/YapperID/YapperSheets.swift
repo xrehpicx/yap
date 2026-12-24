@@ -229,6 +229,8 @@ struct YapperEditSheet: View {
 
 struct YapperKitSheet: View {
     @ObservedObject var yapper: YapperModel
+    /// "Restore from a Recovery Kit…": the same button holds both. Nil where there is nothing to restore over.
+    var onRestore: (() -> Void)?
     @Environment(\.dismiss) private var dismiss
     @State private var passphrase = ""
     @State private var kit: Data?
@@ -236,23 +238,38 @@ struct YapperKitSheet: View {
 
     var body: some View {
         YapperSheetFrame(yapper: yapper, title: kit == nil ? "Recovery Kit" : "Your Kit Is Ready") {
-            if let kit {
-                YapperHint("Keep it somewhere that isn’t this Mac, and the passphrase somewhere else again.")
+            step("1 Passphrase")
+            if kit != nil {
+                Text(passphrase).font(.system(size: 13, design: .monospaced)).textSelection(.enabled).privacySensitive()
+                YapperHint("Keep it somewhere else.")
+            } else {
                 HStack(spacing: 8) {
-                    Button("Save as PDF…") { save(kit) }.buttonStyle(MatteButtonStyle(prominent: true))
+                    TextField("Passphrase", text: $passphrase).textFieldStyle(.roundedBorder).font(.system(size: 12.5, design: .monospaced))
+                    Button("Suggest Another") { passphrase = YapperRecovery.suggestedPassphrase() }.buttonStyle(MatteButtonStyle())
+                }
+                YapperHint("Write it down, or type your own: \(YapperRecovery.minPassphraseLength) characters or more. Nobody can open the kit without it, and that includes you.")
+            }
+            step("2 Save the kit")
+            if let kit {
+                HStack(spacing: 8) {
+                    Button("Save or Print the Kit…") { save(kit) }.buttonStyle(MatteButtonStyle(prominent: true))
                     Button("Copy as Text") {
+                        guard !yapper.isLocked else { return }
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(YapperRecovery.text(kit), forType: .string)
                     }
                     .buttonStyle(MatteButtonStyle())
                 }
-                Text(passphrase).font(.system(size: 13, design: .monospaced)).textSelection(.enabled).privacySensitive()
+                YapperHint("Keep it somewhere that isn’t this Mac.")
             } else {
-                HStack(spacing: 8) {
-                    TextField("Passphrase", text: $passphrase).textFieldStyle(.roundedBorder).font(.system(size: 12.5, design: .monospaced))
-                    Button("Suggest One") { passphrase = YapperRecovery.suggestedPassphrase() }.buttonStyle(MatteButtonStyle())
+                YapperHint("A page with a code on it. It brings your Yapper ID back when every device is gone.")
+                if let onRestore {
+                    Button("Restore from a Recovery Kit…") {
+                        onRestore()
+                        dismiss()
+                    }
+                    .buttonStyle(QuietButtonStyle()).font(.system(size: 11.5))
                 }
-                YapperHint("Write it down. Nobody can open the kit without it, and that includes you. \(YapperRecovery.minPassphraseLength) characters or more.")
             }
         } buttons: {
             Button(kit == nil ? "Cancel" : "Done") { dismiss() }.buttonStyle(MatteButtonStyle()).keyboardShortcut(.cancelAction)
@@ -261,7 +278,13 @@ struct YapperKitSheet: View {
                     .disabled(isWorking || !YapperRecovery.isStrong(passphrase))
             }
         }
+        // One is there to start with: most people keep it.
+        .onAppear { if passphrase.isEmpty, !yapper.isLocked { passphrase = YapperRecovery.suggestedPassphrase() } }
         .onDisappear { passphrase = ""; kit = nil }
+    }
+
+    private func step(_ title: String) -> some View {
+        Text(title).font(.system(size: 11.5, weight: .semibold)).foregroundStyle(.secondary).accessibilityAddTraits(.isHeader)
     }
 
     private func make() {
@@ -301,7 +324,7 @@ struct YapperRestoreSheet: View {
             if !text.isEmpty, kit == nil { PeopleNote(symbol: "exclamationmark.circle", text: "That isn’t a whole recovery kit.", tint: .orange) }
             SecureField("Passphrase", text: $passphrase).textFieldStyle(.roundedBorder)
             YapperHint(yapper.snapshot.card == nil ? "The passphrase you wrote down when you made the kit."
-                : "This replaces the ID on this Mac. Your contacts stay, and people who have your current card follow you to the restored one.")
+                : "This replaces the ID on this Mac. Your contacts stay.")
         } buttons: {
             Button("Cancel") { dismiss() }.buttonStyle(MatteButtonStyle()).keyboardShortcut(.cancelAction)
             Button(isWorking ? "Opening It…" : "Restore", action: restore).buttonStyle(MatteButtonStyle(prominent: true))
@@ -383,6 +406,14 @@ struct YapperContactPage: View {
         people.first { $0.entry.linkedYapperID.map(contact.allIDs.contains) == true }
     }
 
+    /// Somebody with their name, whom the user has not said no to.
+    private var suggested: QuickSortDesk.Person? {
+        guard linked == nil,
+              let id = YapperVoiceLinks.suggestions(people, in: yapper.snapshot.book).first(where: { $0.contactID == contact.id })?.personID
+        else { return nil }
+        return people.first { $0.id == id }
+    }
+
     var body: some View {
         HStack(spacing: 12) {
             YapperAvatarView(yapper: yapper, card: contact.card, avatar: contact.avatar, size: 46)
@@ -424,18 +455,34 @@ struct YapperContactPage: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         PeopleCard {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Person in People & Voices").font(.system(size: 12.5, weight: .semibold))
-                    YapperHint("Says whose voice in your meetings this is. Only this Mac knows.")
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Person in People & Voices").font(.system(size: 12.5, weight: .semibold))
+                        YapperHint("Says whose voice in your meetings this is. It syncs to your own devices, sealed, and to nobody else.")
+                    }
+                    Spacer(minLength: 8)
+                    // Nobody until the user says who: the one that is suggested is offered below, and can be
+                    // chosen here. Only those with a voice, and the one that is linked whatever it has.
+                    Picker("Person", selection: Binding(get: { linked?.id }, set: link)) {
+                        Text("Nobody").tag(String?.none)
+                        ForEach(people.filter { $0.entry.hasVoiceprint || $0.id == linked?.id }) { Text($0.name).tag(String?.some($0.id)) }
+                    }
+                    .labelsHidden()
+                    .fixedSize()
                 }
-                Spacer(minLength: 8)
-                Picker("Person", selection: Binding(get: { linked?.id }, set: link)) {
-                    Text("Nobody").tag(String?.none)
-                    ForEach(people) { Text($0.name).tag(String?.some($0.id)) }
+                if let suggested {
+                    HStack(spacing: 8) {
+                        Text("Suggested: \(suggested.name)").font(.system(size: 11.5)).foregroundStyle(.secondary)
+                        Spacer(minLength: 6)
+                        Button("Link") { link(suggested.id) }.buttonStyle(MatteButtonStyle())
+                        Button("Not Them") {
+                            YapperVoiceLinks.dismiss(.init(personID: suggested.id, contactID: contact.id))
+                            store.peopleVoices.reload()
+                        }
+                        .buttonStyle(QuietButtonStyle()).font(.system(size: 11.5))
+                    }
                 }
-                .labelsHidden()
-                .fixedSize()
             }
         }
         Button("Remove \(contact.name)…") { isRemoving = true }
@@ -455,9 +502,12 @@ struct YapperContactPage: View {
     }
 
     private func link(_ profile: String?) {
-        guard let target = profile ?? linked?.id else { return }
         do {
-            try SpeakerVoiceprintStore.linkYapperID(profile == nil ? nil : contact.id, toProfile: target, known: contact.allIDs)
+            if let profile {
+                try YapperVoiceLinks.link(profile, to: contact, in: yapper)
+            } else {
+                try YapperVoiceLinks.unlink(contact, from: linked?.id, in: yapper)
+            }
             store.peopleVoices.reload()
         } catch { yapper.problem = "That couldn’t be saved. Try again." }
     }

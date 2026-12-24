@@ -328,7 +328,7 @@ private struct YapTableStartView: View {
             if chats.isGhost {
                 Text("Nobody can find you in Ghost Mode.").foregroundStyle(YapEditorialPalette.ink2)
             } else if !chats.isNearbyOn {
-                Button("Turn On Nearby") { chats.setNearby(true) }.buttonStyle(YapMatteButtonStyle(height: 44)).fixedSize()
+                Button("Be Visible") { chats.startChatting() }.buttonStyle(YapMatteButtonStyle(height: 44)).fixedSize()
             } else if near.isEmpty { Text("Nobody you know is here yet.").foregroundStyle(YapEditorialPalette.ink2) }
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 10)], spacing: 10) {
                 ForEach(book.teams.filter { team in team.members.contains { id in near.contains { $0.id == id } } }) { team in

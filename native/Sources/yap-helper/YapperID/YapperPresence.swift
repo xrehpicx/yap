@@ -45,6 +45,54 @@ public struct YapperVisibility: Codable, Equatable, Sendable {
     }
 }
 
+/// Who Can Find You: the one setting the user sees. Behind it are two things that are kept, what was picked
+/// (`YapperVisibility`) and the say-so to use the radio at all, which is given by a tap and by nothing else.
+public enum YapperReach: String, CaseIterable, Sendable {
+    case contactsOnly
+    case everyone
+    case nobody
+
+    public var label: String {
+        switch self {
+        case .contactsOnly: return "Contacts Only"
+        case .everyone: return "Everyone (10 min)"
+        case .nobody: return "Nobody (Ghost)"
+        }
+    }
+
+    public var mode: YapperVisibility.Mode {
+        switch self {
+        case .contactsOnly: return .contactsOnly
+        case .everyone: return .everyone
+        case .nobody: return .ghost
+        }
+    }
+
+    /// What picking it makes of the say-so: given by the two that can be found, and left as it was by the
+    /// one that hides. Nothing ever takes it for given.
+    public var givesConsent: Bool { self != .nobody }
+
+    /// Everybody who is near, by name: "Maya is nearby", "Maya, Dev and Sana are nearby". Nobody is left out
+    /// or counted: whoever reads it wants to know who.
+    public static func nearbyLine(_ names: [String]) -> String {
+        switch names.count {
+        case 0: return ""
+        case 1: return "\(names[0]) is nearby"
+        default: return "\(names.dropLast().joined(separator: ", ")) and \(names[names.count - 1]) are nearby"
+        }
+    }
+
+    /// What is shown as picked. Without the say-so nobody can find this device, whatever was picked before.
+    public static func shown(_ visibility: YapperVisibility, hasConsent: Bool, now: Date = Date()) -> YapperReach {
+        guard hasConsent else { return .nobody }
+        switch visibility.mode(at: now) {
+        case .contactsOnly: return .contactsOnly
+        case .everyone: return .everyone
+        case .ghost: return .nobody
+        }
+    }
+}
+
 public enum YapperBroadcast: Equatable, Sendable {
     case nothing
     /// `amb=1` and a token that changes. No name, and no key or tag that is this person's or this device's.

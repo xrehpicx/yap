@@ -682,6 +682,32 @@ public final class YapPeopleLibrary {
         try voiceprints.link(id: id, toYapperID: yapperID, known: known)
     }
 
+    /// Every id a person's voice goes by, their own first: what the contact book says of them.
+    public func linkIDs(of person: YapPersonSummary) -> [String] {
+        guard let id = person.profileID else { return [] }
+        return [id] + voiceIDs(of: person).subtracting([id]).sorted()
+    }
+
+    /// The voices as the contact book is held against them (`YapperBook.voiceLinks`). None while Privacy
+    /// Lock is on, or while voices are not remembered.
+    public func linkedVoices() -> [YapperLinkedVoice] {
+        guard !isLocked(), voiceprints.isOptedIn else { return [] }
+        return voiceprints.profiles(privacyLockEnabled: false).filter { !YapSpeakerPalette.isYou($0.displayName) }.map { profile in
+            YapperLinkedVoice(
+                key: profile.id, ids: [profile.id] + profile.origins.subtracting([profile.id]).sorted(), linked: profile.linkedYapperID)
+        }
+    }
+
+    /// Does what the contact book says of who is who. Whether anything was changed.
+    @discardableResult
+    public func apply(_ plan: YapperVoiceLinkPlan) throws -> Bool {
+        guard !isLocked() else { throw YapPeopleError.locked }
+        for id in plan.unlink.sorted() { try voiceprints.link(id: id, toYapperID: nil) }
+        // A contact is one person: whoever else was them no longer is.
+        for (id, contact) in plan.link.sorted(by: { $0.key < $1.key }) { try voiceprints.link(id: id, toYapperID: contact, known: [contact]) }
+        return !plan.unlink.isEmpty || !plan.link.isEmpty
+    }
+
     /// Turns remembering voices on, or off: then every voice is deleted from this iPhone, and none
     /// from a paired Mac.
     ///

@@ -20,6 +20,9 @@ public final class YapperModel: ObservableObject, @unchecked Sendable {
 
     @Published public private(set) var isLocked = true
     @Published public private(set) var hasLoaded = false
+    /// `snapshot` is what the vault says, read since the lock was last off. Until then nobody on it does
+    /// not mean that this device is nobody: it may be that the vault cannot be read.
+    @Published public private(set) var isRead = false
     @Published public private(set) var snapshot = YapperSnapshot()
     @Published public var question: Question?
     /// "Maya is a contact now."
@@ -83,6 +86,7 @@ public final class YapperModel: ObservableObject, @unchecked Sendable {
     private func letGo() {
         // What is on screen first: the vault may be in the middle of something, and is waited for.
         letGoOfPictures()
+        if isRead { isRead = false }
         snapshot = YapperSnapshot()
         question = nil
         notice = nil
@@ -237,7 +241,15 @@ public final class YapperModel: ObservableObject, @unchecked Sendable {
     public func reload() {
         hasLoaded = true
         guard !isLocked else { return }
-        guard let new = run({ try vault.snapshot() }) else { return }
+        guard let new = run({ try vault.snapshot() }) else {
+            // It cannot be read: what was read before is not what it says now, and is not kept or shown.
+            // The lock has let go of everything by itself.
+            guard !isLocked else { return }
+            if isRead { isRead = false }
+            if snapshot != YapperSnapshot() { snapshot = YapperSnapshot() }
+            letGoOfPictures()
+            return
+        }
         // Removed, or somebody else's by now.
         let gone = pictures.keys.filter { !new.photos.contains($0) }
         if !gone.isEmpty {
@@ -247,12 +259,15 @@ public final class YapperModel: ObservableObject, @unchecked Sendable {
         // A photo that was missing may have come: whoever wanted it asks again.
         let hasNews = !snapshot.missingPhotos.subtracting(new.missingPhotos).isEmpty
         if new != snapshot { snapshot = new }
+        if !isRead { isRead = true }
         if hasNews { pictureRound += 1 }
     }
 
     private func reloadAfterChange() {
         let before = snapshot
         reload()
+        // Not read again: nothing is known to have changed.
+        guard isRead else { return }
         if before.share != snapshot.share || before.book != snapshot.book || before.avatar != snapshot.avatar { onEdited() }
     }
 

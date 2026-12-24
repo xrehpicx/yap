@@ -62,9 +62,13 @@ struct MeetingsTabView: View {
                     NotePageView(model: model, noteID: id)
                         .yapNoteZoom(from: id, in: notePapers)
                 case .people:
+                    YapContactsView(yapper: model.yapper, people: model.people, autoSync: model.yapperSync)
+                case .voices:
                     YapPeopleView(people: model.people)
                 case .person(let id):
                     YapPersonView(people: model.people, personID: id)
+                case .contact(let id):
+                    YapYapperContactView(yapper: model.yapper, people: model.people, contactID: id)
                 case .syncHistory:
                     YapSyncHistoryView(people: model.people)
                 }
@@ -219,9 +223,22 @@ private struct MeetingsLibraryView: View {
     }
 
     private var peopleButton: some View {
-        Button { path.append(.people) } label: { Image(systemName: "person.crop.circle") }
-            .accessibilityLabel("People & Voices")
-            .accessibilityIdentifier("meetings_people_button")
+        Button {
+            // Somebody without a Yapper ID is shown how to make one, until they say "Not Now". Anybody else, and
+            // under the lock, gets Contacts: their own card, the people whose card they have, and the voices.
+            let face = YapMeAvatar.face(
+                isLocked: model.settings.privacyLockEnabled || model.yapper.isLocked, isRead: model.yapper.isRead,
+                hasCard: model.yapper.snapshot.card != nil)
+            if face == .nobody, !UserDefaults.standard.bool(forKey: YapYapperSetup.dismissedKey) {
+                model.isSettingUpYapperID = true
+            } else {
+                path.append(.people)
+            }
+        } label: {
+            YapMeAvatar(yapper: model.yapper, size: 28, isLocked: model.settings.privacyLockEnabled)
+        }
+        .accessibilityLabel("Contacts")
+        .accessibilityIdentifier("meetings_people_button")
     }
 
     /// Looks in the meetings first. The sheet has everything else a chip away.

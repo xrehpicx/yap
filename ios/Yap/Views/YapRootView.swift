@@ -102,12 +102,27 @@ private struct YapRootTabs: View {
                 .environmentObject(model.sync)
         }
         .task {
+            // Who the user is, for the face at the top of Meetings and Chats: read once, and never under the lock.
+            model.loadYapperOnce()
             if model.store.shouldPresentOnboardingAtLaunch() {
                 isShowingOnboarding = true
             } else {
                 model.startAmbientAtLaunchIfAsked()
             }
         }
+        // The setup of a Yapper ID, from whichever page asked for it.
+        .sheet(isPresented: $model.isSettingUpYapperID, onDismiss: {
+            // A card that was picked there is taken in once the sheet is gone: it asks on a sheet of its own.
+            let then = model.afterYapperSetup
+            model.afterYapperSetup = nil
+            then?()
+        }) {
+            YapYapperSetupView(yapper: model.yapper, autoSync: model.yapperSync)
+                .environmentObject(model)
+                .environmentObject(model.sync)
+        }
+        // Somebody new, from a link or a file: asked about once, over whichever page is there.
+        .modifier(YapYapperQuestionHost(yapper: model.yapper))
         // Quick Sort, from People & Voices, a meeting or the reminder.
         .modifier(YapQuickSortHost(people: model.people))
         // Yap's camera, wherever it was asked for.

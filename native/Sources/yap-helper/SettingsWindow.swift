@@ -1024,6 +1024,13 @@ final class AppStore: ObservableObject {
         selectedTab = .people
     }
 
+    /// The contact book says who in People & Voices is which contact: the two are brought in step. Nothing is
+    /// read or changed while People is locked.
+    func reconcileYapperVoices() {
+        guard !peopleVoices.gate.isShut, !TestDataGuard.isRunningUnderXCTest else { return }
+        if YapperVoiceLinks.reconcile(yapper.model) { peopleVoices.reload() }
+    }
+
     func openQuickSort(meeting: String? = nil) {
         quickSortMeeting = meeting
         openPeople()
@@ -4230,13 +4237,15 @@ private struct OnboardingView: View {
     @ObservedObject var store: AppStore
     @ObservedObject private var storage = ModelStorageManager.shared
     @Environment(\.colorScheme) private var scheme
-    private let stepCount = 6
+    private let stepCount = 7
     /// Local AI Pack & Storage step: pick Tier 1, 2, or 3 based on real disk space & RAM.
     private let modelsStep = 2
-    /// The Nearby explainer, before shortcuts and the final "try it" step.
+    /// The Nearby explainer, before the card, shortcuts and the final "try it" step.
     private let nearbyStep = 3
+    /// A Yapper ID: a name that is there already and one click, or "Not Now".
+    private let yapperStep = 4
     /// Default shortcuts overview where users can inspect or rebind before starting.
-    private let shortcutsStep = 4
+    private let shortcutsStep = 5
 
     private var step: Int { min(max(store.onboardingStep, 0), stepCount - 1) }
 
@@ -4252,6 +4261,7 @@ private struct OnboardingView: View {
         case 1: return store.needsPermission ? "Two quick\npermissions" : "You’re\nall set"
         case modelsStep: return "Local AI Pack\n& Storage"
         case nearbyStep: return "Other Yappers,\nright here"
+        case yapperStep: return "Your card,\nfor people you meet"
         case shortcutsStep: return "Your shortcuts,\nready to go"
         default: return "Hold \(store.hotkeyDisplay).\nJust talk."
         }
@@ -4273,6 +4283,9 @@ private struct OnboardingView: View {
         case nearbyStep:
             return "Yap can find other Yappers on this network, to share who’s who "
                 + "and record one meeting with every Mac’s mic. Your dictation never leaves this Mac."
+        case yapperStep:
+            return "A Yapper ID lets you chat with people when you’re near each other. "
+                + "No account and no server: it is made on this Mac, and syncs with your paired iPhone."
         case shortcutsStep:
             return "Dictate, read selected text aloud, record meetings, and bookmark moments "
                 + "without leaving your app. Keep the defaults or click any shortcut to change it."
@@ -4328,6 +4341,7 @@ private struct OnboardingView: View {
                 case 1: PermissionsStage(store: store).transition(.opacity)
                 case modelsStep: OnboardingModelsStage(store: store).transition(.opacity)
                 case nearbyStep: NearbyIntroStage(store: store).transition(.opacity)
+                case yapperStep: OnboardingYapperStage(store: store) { store.onboardingStep = yapperStep + 1 }.transition(.opacity)
                 case shortcutsStep: ShortcutsStage(store: store).transition(.opacity)
                 default: DictationStage(store: store, scripted: step == 0).transition(.opacity)
                 }
