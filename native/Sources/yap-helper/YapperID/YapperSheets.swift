@@ -33,6 +33,66 @@ struct YapperHint: View {
     var body: some View { Text(text).font(.system(size: 11.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
 }
 
+/// A photo to click or to drop another one on, with what can be done about it beside it.
+struct YapperPhotoWell<Face: View>: View {
+    @ObservedObject var yapper: YapperModel
+    let hasPhoto: Bool
+    let hint: String
+    let onPick: (Data) -> Void
+    let onRemove: () -> Void
+    @ViewBuilder var face: Face
+    @State private var isTargeted = false
+
+    var body: some View {
+        HStack(spacing: 14) {
+            Button(action: choose) {
+                face.overlay { if isTargeted { Circle().strokeBorder(Color.accentColor, lineWidth: 3) } }.contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(hasPhoto ? "Change Photo" : "Choose Photo")
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 8) {
+                    Button("Choose Photo…", action: choose).buttonStyle(MatteButtonStyle())
+                    if hasPhoto { Button("Remove Photo", action: onRemove).buttonStyle(QuietButtonStyle()).font(.system(size: 11.5)) }
+                }
+                YapperHint(yapper.arePhotosHidden ? "Photos are hidden during Privacy Mute." : hint)
+            }
+        }
+        .disabled(yapper.arePhotosHidden)
+        .onDrop(of: [.fileURL, .image], isTargeted: $isTargeted, perform: drop)
+    }
+
+    private func choose() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.image]
+        panel.prompt = "Choose"
+        // The Mac may have been locked while it was open.
+        guard panel.runModal() == .OK, let url = panel.url, !yapper.isLocked else { return }
+        take(url)
+    }
+
+    private func take(_ url: URL) {
+        Task { @MainActor in
+            let data = await Task.detached { YapperDesk.read(url, upTo: YapperPhoto.maxSourceBytes) }.value
+            onPick(data)
+        }
+    }
+
+    private func drop(_ providers: [NSItemProvider]) -> Bool {
+        guard !yapper.isLocked, !yapper.arePhotosHidden, let provider = providers.first else { return false }
+        if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+            _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                DispatchQueue.main.async { if let url, url.isFileURL { take(url) } }
+            }
+        } else {
+            _ = provider.loadDataRepresentation(for: .image) { data, _ in
+                DispatchQueue.main.async { if let data { onPick(data) } }
+            }
+        }
+        return true
+    }
+}
+
 struct YapperEditSheet: View {
     @ObservedObject var yapper: YapperModel
     @Environment(\.dismiss) private var dismiss
@@ -43,6 +103,10 @@ struct YapperEditSheet: View {
 
     var body: some View {
         YapperSheetFrame(yapper: yapper, title: "Edit Card") {
+            YapperPhotoWell(
+                yapper: yapper, hasPhoto: hasPhoto, hint: "Or drop one here. It goes to your own devices, and is never in your card.",
+                onPick: { data in Task { await yapper.draft(photo: data) } }, onRemove: { yapper.draftNoPhoto() }
+            ) { face }
             TextField("Name", text: $name).textFieldStyle(.roundedBorder)
             TextField("A line about you (optional)", text: $tagline).textFieldStyle(.roundedBorder)
             HStack(spacing: 8) {
@@ -61,7 +125,7 @@ struct YapperEditSheet: View {
         } buttons: {
             Button("Cancel") { dismiss() }.buttonStyle(MatteButtonStyle()).keyboardShortcut(.cancelAction)
             Button("Save") {
-                if yapper.attempt({ try $0.edit(name: name, tagline: tagline, color: color, monogram: monogram) }) != nil { dismiss() }
+                if yapper.edit(name: name, tagline: tagline, color: color, monogram: monogram) { dismiss() }
             }
             .buttonStyle(MatteButtonStyle(prominent: true))
             .disabled(YapperName.name(name).isEmpty)
@@ -70,6 +134,22 @@ struct YapperEditSheet: View {
         .onAppear {
             guard let card = yapper.snapshot.card else { return }
             (name, tagline, monogram, color) = (card.name, card.tagline, card.monogram, card.color)
+            yapper.dropDraft()
+        }
+        .onDisappear { yapper.dropDraft() }
+    }
+
+    private var hasPhoto: Bool { yapper.draft.map { $0.picture != nil } ?? (yapper.snapshot.avatar?.hash != nil) }
+
+    /// As it will be once it is saved.
+    @ViewBuilder private var face: some View {
+        if let card = yapper.snapshot.card, yapper.draft == nil, hasPhoto {
+            YapperAvatarView(yapper: yapper, card: card, avatar: yapper.snapshot.avatar, size: 72)
+        } else {
+            let typed = YapperName.monogram(monogram)
+            YapperFace(
+                monogram: YapperMonogram(text: typed.isEmpty ? YapperName.initials(of: name) : typed, color: color, size: 72),
+                picture: yapper.draft?.picture)
         }
     }
 }
@@ -186,7 +266,7 @@ struct YapperTeamSheet: View {
                         Toggle(isOn: Binding(
                             get: { members.contains(contact.id) },
                             set: { if $0 { members.insert(contact.id) } else { members.remove(contact.id) } }
-                        )) { YapperCardLine(card: contact.card) }
+                        )) { YapperCardLine(yapper: yapper, contact: contact) }
                             .toggleStyle(.checkbox)
                     }
                 }
@@ -232,7 +312,7 @@ struct YapperContactPage: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            YapperMonogram(card: contact.card, size: 46)
+            YapperAvatarView(yapper: yapper, card: contact.card, avatar: contact.avatar, size: 46)
             VStack(alignment: .leading, spacing: 3) {
                 Text(contact.name).font(.system(size: 17, weight: .semibold)).lineLimit(1)
                 Text([contact.card.tagline, contact.trust.label].filter { !$0.isEmpty }.joined(separator: " · "))
@@ -255,6 +335,15 @@ struct YapperContactPage: View {
                     }
                 }
             }
+        }
+        PeopleCard {
+            YapperPhotoWell(
+                yapper: yapper, hasPhoto: contact.avatar?.hash != nil,
+                hint: "A photo of your own for \(contact.name). They aren’t told, and it stays on your devices.",
+                onPick: { data in Task { await yapper.setPhoto(data, ofContact: contact.id) } },
+                onRemove: { Task { await yapper.setPhoto(nil, ofContact: contact.id) } }
+            ) { YapperAvatarView(yapper: yapper, card: contact.card, avatar: contact.avatar, size: 56) }
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
         PeopleCard {
             HStack {

@@ -41,6 +41,8 @@ package final class YapPrivateFolder {
 
     /// When a file can be opened. The numbers are the kernel's.
     package enum Protection: Int32, Sendable {
+        /// `FileProtectionType.complete`: neither read nor made while the iPhone is locked.
+        case complete = 1
         /// `FileProtectionType.completeUnlessOpen`: not while the iPhone is locked, though a new one
         /// can be made then. For voices, and for what a sync changed.
         case unlessOpen = 2

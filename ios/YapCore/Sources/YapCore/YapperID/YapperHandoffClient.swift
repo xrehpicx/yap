@@ -33,6 +33,7 @@ public struct YapperHandoffClient: Sendable {
 
     /// How long somebody has to get to the Mac.
     static let timeout: TimeInterval = 75
+    private static let maxPhotoRounds = 40
 
     private let client: YapMacParityClient
     private let vault: YapperVault
@@ -109,14 +110,51 @@ public struct YapperHandoffClient: Sendable {
     /// contacts comes back, and joins what is here.
     public func send(_ exchange: Exchange) async throws { try await give(.send, exchange) }
 
-    /// Brings the contacts of the two in step. The Mac refuses unless it is the same person.
+    /// Brings the contacts and the photos of the two in step. The Mac refuses unless it is the same person.
     public func merge(with mac: YapPairedMac) async throws { try await give(.merge, begin(with: mac)) }
 
+    /// What the two had when they were last looked at. For whoever asks again and again.
+    public struct Step: Equatable, Sendable {
+        fileprivate let mine: Data
+        fileprivate let theirs: Data
+    }
+
+    /// The same as `merge` without the user having asked, after a sync. Nobody at the Mac is asked either.
+    ///
+    /// What a merge sends has the seed in it, so the Mac first shows that it has that already: a card is
+    /// no proof, since everybody may have one. Nil for a Mac that is somebody else, or has an older Yap.
+    /// - Parameter last: what came of it the last time. When nothing is different since, nothing is sent.
+    public func keepInStep(with mac: YapPairedMac, last: Step? = nil) async throws -> Step? {
+        guard Self.canHandOff(to: mac), let mine = try vault.snapshot().card else { return nil }
+        let exchange = try begin(with: mac)
+        let theirs = try await ask(.status, exchange)
+        let question = YapperHandoff.question(
+            nonce: exchange.nonce, phone: exchange.phoneKey.publicKey.rawRepresentation, mac: exchange.macKey)
+        guard theirs.card?.identityKey == mine.identityKey, let stamp = theirs.stamp, let proof = theirs.proof,
+              try vault.isProof(proof, of: stamp, for: question) else { return nil }
+        let step = Step(mine: try vault.stamp(), theirs: stamp)
+        guard step.mine != step.theirs, step != last else { return step }
+        try await merge(with: mac)
+        return Step(mine: try vault.stamp(), theirs: stamp)
+    }
+
+    /// The photos the other one has not got follow, a few at a time.
     private func give(_ operation: YapperHandoff.Operation, _ exchange: Exchange) async throws {
-        let envelope = try YapperHandoff.seal(
-            vault.bundle(), .toMac, from: exchange.phoneKey, to: exchange.macKey, nonce: exchange.nonce)
-        guard let back = try await ask(operation, exchange, envelope: envelope).envelope else { throw Failure.notAuthentic }
-        try vault.merge(open(back, exchange))
+        var back = try await give(vault.bundle(), operation, exchange)
+        for _ in 0..<Self.maxPhotoRounds {
+            let next = try vault.bundle(for: back)
+            // Nothing for the Mac, and nothing it has just sent some of and has more of.
+            guard next.photos?.isEmpty == false || (next.wants?.isEmpty == false && back.photos?.isEmpty == false) else { return }
+            back = try await give(next, .merge, begin(with: exchange.mac))
+        }
+    }
+
+    private func give(_ bundle: YapperBundle, _ operation: YapperHandoff.Operation, _ exchange: Exchange) async throws -> YapperBundle {
+        let envelope = try YapperHandoff.seal(bundle, .toMac, from: exchange.phoneKey, to: exchange.macKey, nonce: exchange.nonce)
+        guard let answer = try await ask(operation, exchange, envelope: envelope).envelope else { throw Failure.notAuthentic }
+        let back = try open(answer, exchange)
+        try vault.merge(back)
+        return back
     }
 
     /// Whoever the Mac is, once somebody there has said yes. Nothing is changed here until `accept`.

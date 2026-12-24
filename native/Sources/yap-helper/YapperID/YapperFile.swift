@@ -24,3 +24,34 @@ struct YapperFile: YapperFileStoring {
 
     func remove() throws { try folder(creating: false)?.remove(Self.name) }
 }
+
+/// The photos of `YapperVault`, in a folder of their own beside the file. Only this user can open it, and
+/// Time Machine leaves it out.
+struct YapperPhotoFolder: YapperPhotoStoring {
+    static let name = "photos"
+    private static let lockName = ".lock"
+    private static let maxBytes = YapperPhoto.maxBytes + 1_024
+    private let directory: URL
+
+    /// - Parameter directory: that of the `YapperFile`.
+    init(directory: URL = YapperFile().directory) {
+        self.directory = directory.appendingPathComponent(Self.name, isDirectory: true)
+    }
+
+    private func folder(creating: Bool = false) throws -> PrivateFolder? {
+        guard !TestDataGuard.refusesToTouch(directory) else { throw PrivateFolder.Problem.badAddress }
+        return try PrivateFolder.open(directory, creating: creating)
+    }
+
+    func photo(_ name: String) throws -> Data? { try folder()?.read(name, maxBytes: Self.maxBytes) }
+
+    func writePhoto(_ data: Data, _ name: String) throws {
+        guard data.count <= Self.maxBytes else { throw PrivateFolder.Problem.tooLarge }
+        guard let folder = try folder(creating: true) else { throw PrivateFolder.Problem.badAddress }
+        try folder.excludeFromBackup()
+        try folder.withLock(Self.lockName, waiting: 2) { _ = try folder.write(data, to: name) }
+    }
+
+    func removePhoto(_ name: String) throws { try folder()?.remove(name) }
+    func photoNames() throws -> [String] { try folder()?.names().filter { $0 != Self.lockName } ?? [] }
+}

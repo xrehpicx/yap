@@ -16,6 +16,8 @@ public enum YapperHandoff {
     /// A thousand contacts, twice written as base64.
     public static let maxBodyBytes = 2 * 1024 * 1024
     static let nonceBytes = 16
+    /// How many photos are asked for at once. Each is 44 letters here.
+    static let maxWants = 64
     private static let suite = HPKE.Ciphersuite.Curve25519_SHA256_ChachaPoly
 
     public typealias PrivateKey = Curve25519.KeyAgreement.PrivateKey
@@ -32,7 +34,7 @@ public enum YapperHandoff {
         case send
         /// Who are you?
         case fetch
-        /// We are the same person already: here are my contacts, give me yours. The one thing that
+        /// We are the same person already: here are my contacts and photos, give me yours. The one thing that
         /// nobody is asked about, since it takes the seed that somebody has said yes to.
         case merge
     }
@@ -53,6 +55,19 @@ public enum YapperHandoff {
         /// The Mac's own card, so that the iPhone can say whose ID it is.
         var card: YapperCard?
         var envelope: Envelope?
+        /// `YapperVault.stamp()`, and that whoever says so has the seed. An older Yap has neither.
+        var stamp: Data?
+        var proof: Data?
+    }
+
+    /// What a proof is about: this request, between these two devices.
+    static func question(nonce: Data, phone: Data, mac: Data) -> Data { YapperID.hash("handoff-question", phone, mac, nonce) }
+
+    /// How many bytes of photos fit into one request next to `count` bytes of everything else. A photo is
+    /// written as base64 in the bundle, and the sealed bundle once more, each with some slashes escaped.
+    static func photoRoom(beside count: Int) -> Int {
+        let growth = 4.0 / 3 * 1.03
+        return max(0, Int((Double(maxBodyBytes) * 0.95 / growth - Double(count)) / growth))
     }
 
     /// Bound into the envelope: which way it goes, between which two devices, and for which request.

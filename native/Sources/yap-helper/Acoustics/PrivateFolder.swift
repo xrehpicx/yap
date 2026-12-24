@@ -226,6 +226,41 @@ final class PrivateFolder {
         try Self.call(orNil: ENOENT) { unlinkat(descriptor, name, 0) }
     }
 
+    /// The names of everything in it.
+    func names() throws -> [String] {
+        // Opened again: the place reached in the list belongs to the open folder.
+        let opened = try Self.call { openat(descriptor, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC) }
+        guard let list = fdopendir(opened) else {
+            let code = errno
+            close(opened)
+            throw Problem.system(code)
+        }
+        defer { closedir(list) }
+        var names: [String] = []
+        while true {
+            errno = 0
+            guard let entry = readdir(list) else {
+                guard errno == 0 else { throw Problem.system(errno) }
+                return names
+            }
+            let name = withUnsafePointer(to: &entry.pointee.d_name) {
+                $0.withMemoryRebound(to: CChar.self, capacity: Int(entry.pointee.d_namlen) + 1) { String(cString: $0) }
+            }
+            if name != ".", name != ".." { names.append(name) }
+        }
+    }
+
+    /// Keeps the folder and all that is in it out of backups. What `URLResourceValues.isExcludedFromBackup`
+    /// does, which only takes a path.
+    func excludeFromBackup() throws {
+        let mark = try PropertyListSerialization.data(fromPropertyList: "com.apple.backupd", format: .binary, options: 0)
+        try Self.call {
+            mark.withUnsafeBytes {
+                fsetxattr(descriptor, "com.apple.metadata:com_apple_backup_excludeItem", $0.baseAddress, $0.count, 0, 0)
+            }
+        }
+    }
+
     /// About an open file, which has to be a plain one of this user's with exactly one name. Nil when it
     /// has none any more, because it was replaced or deleted after it was opened.
     private static func plainInfo(_ file: Int32) throws -> stat? {

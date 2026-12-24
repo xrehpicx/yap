@@ -708,6 +708,10 @@ final class YapAppModel: ObservableObject {
         sync.onVoicesDue = { [weak people] mac, client, isCurrent in
             await people?.syncVoices(with: mac, over: client, isCurrent: isCurrent)
         }
+        // My Yapper ID and its photo, on this iPhone and on the Mac.
+        let step = YapYapperStep(yapper: yapper, lock: yapperLock) { [weak sync] in sync?.pairedMacs.first(where: \.isPrimarySync) }
+        sync.onYapperDue = { await step.run() }
+        yapper.onEdited = { [weak sync] in sync?.requestYapperSync() }
         people.onSyncDecided = { [weak self] in
             self?.reloadFromStore()
             self?.sync.requestAutoSync(after: 2)

@@ -99,6 +99,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             self.catchUpPrivacyClosed()
             self.fileTranscriber.cancel()
             self.hud.privacyClosed()
+            self.store?.yapper.model.photoPrivacyChanged()
             MainActor.assumeIsolated { self.ghost?.refresh() }
         }
         if Thread.isMainThread { end() } else { DispatchQueue.main.async(execute: end) }
@@ -1025,6 +1026,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         store.yapper.onQuestion = { [weak self] in self?.openSettings(tab: .people) }
         store.yapper.onPresenceChanged = { [weak self] in self?.collab.presenceChanged() }
+        store.yapper.isPrivacyMuted = { [weak ambientController] in ambientController?.isPrivacyMutedOrAboutToBe ?? true }
         store.yapper.start()
     }
 
@@ -5823,7 +5825,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 if self.store?.ambientSnapshot != snapshot {
                     let wasMuted = self.store?.ambientSnapshot.isPrivacyMuted
                     self.store?.ambientSnapshot = snapshot
-                    if wasMuted != snapshot.isPrivacyMuted { self.store?.trace.engine?.privacyChanged() }
+                    if wasMuted != snapshot.isPrivacyMuted {
+                        self.store?.trace.engine?.privacyChanged()
+                        self.store?.yapper.model.photoPrivacyChanged()
+                    }
                 }
                 if self.store?.activeAmbientMutedPeers != snapshot.activeMutedPeerNames {
                     self.store?.activeAmbientMutedPeers = snapshot.activeMutedPeerNames

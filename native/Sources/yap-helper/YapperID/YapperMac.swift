@@ -1,6 +1,7 @@
 import AppKit
 import CoreImage
 import CoreImage.CIFilterBuiltins
+import os
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -9,7 +10,7 @@ import UniformTypeIdentifiers
 
 /// Holds the one `YapperModel` to the lock of People & Voices, and asks what a paired iPhone wants to
 /// know. Main thread but for `host`.
-final class YapperDesk: ObservableObject {
+final class YapperDesk: ObservableObject, @unchecked Sendable {
     let model: YapperModel
     @Published private(set) var handoff: YapperHandoffQuestion?
     /// The page is to open in People.
@@ -23,6 +24,16 @@ final class YapperDesk: ObservableObject {
     var onPresenceChanged: () -> Void = {}
 
     private let gate: PeoplePrivacyGate
+    /// Privacy Mute as it is right now, on any thread: names stay, as everywhere in People, and photos
+    /// do not. Set when the app starts, before anything is read.
+    var isPrivacyMuted: @Sendable () -> Bool {
+        get { mute.withLock { $0 } }
+        set {
+            mute.withLock { $0 = newValue }
+            model.photoPrivacyChanged()
+        }
+    }
+    private let mute: OSAllocatedUnfairLock<@Sendable () -> Bool>
     /// The gate as it is, for threads that cannot ask the main one. Shut until it has been asked.
     private let isShut = PhoneSyncLiveFlag(true)
     private let approvals = PhoneSyncApprovals<YapperHandoffQuestion>()
@@ -31,11 +42,15 @@ final class YapperDesk: ObservableObject {
     init(gate: PeoplePrivacyGate, vault: ((@escaping @Sendable () -> Bool) -> YapperVault)? = nil) {
         self.gate = gate
         let isShut = isShut
+        // On until the app says how to tell.
+        let mute = OSAllocatedUnfairLock<@Sendable () -> Bool>(initialState: { true })
+        self.mute = mute
         let locked: @Sendable () -> Bool = { isShut.isOn }
         // A test must never read or change who the user of this Mac is.
         model = YapperModel(vault: vault?(locked) ?? YapperVault(
             secrets: TestDataGuard.isRunningUnderXCTest ? YapperMemorySecrets() : YapperKeychain() as YapperSecretStoring,
-            file: YapperFile(), kind: .mac, isLocked: locked))
+            file: YapperFile(), photos: YapperPhotoFolder(), kind: .mac, isLocked: locked,
+            arePhotosShut: { mute.withLock { $0 }() }))
         model.onChanged = { [weak self] in self?.presenceChanged() }
         approvals.onChange = { [weak self] in DispatchQueue.main.async { self?.questionChanged() } }
         gate.watch { [weak self] in self?.apply(isShut: $0) }

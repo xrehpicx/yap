@@ -167,7 +167,7 @@ struct YapYapperSwapView: View {
                 ZStack {
                     if showsMine {
                         if let card = yapper.snapshot.card, let share = yapper.snapshot.share {
-                            YapYapperCardView(card: card, share: share)
+                            YapYapperCardView(yapper: yapper, card: card, share: share)
                                 .transition(reduceMotion ? .opacity : .asymmetric(insertion: .push(from: .trailing), removal: .opacity))
                         }
                     } else {

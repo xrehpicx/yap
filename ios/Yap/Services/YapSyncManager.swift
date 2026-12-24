@@ -87,6 +87,8 @@ final class YapSyncManager: ObservableObject {
     /// People & Voices, which has the voices and takes them in: called with the Primary Sync Mac and
     /// the way to it, and with whether it still is that Mac.
     var onVoicesDue: ((YapPairedMac, YapMacParityClient, @escaping @MainActor () -> Bool) async -> Void)?
+    /// My Yapper ID, which looks after its own way to the Macs.
+    var onYapperDue: (() async -> Void)?
     /// Called with the Macs that are no longer paired.
     var onUnpaired: ((Set<UUID>) -> Void)?
     /// Whether automatic sync is switched on in Settings.
@@ -877,6 +879,11 @@ final class YapSyncManager: ObservableObject {
                 guard let self, self.isPrimary(pairing) else { return }
                 await self.syncVoices()
             }
+            // And My Yapper ID with its photo.
+            Task { @MainActor [weak self] in
+                guard let self, self.isPrimary(pairing) else { return }
+                await self.onYapperDue?()
+            }
             // So do this iPhone's resource samples, to the address that just answered.
             Task { @MainActor [weak self] in
                 // Another Mac's address by now, if there is another Mac.
@@ -942,6 +949,12 @@ final class YapSyncManager: ObservableObject {
             syncsVoicesAgain = false
             await syncVoices()
         }
+    }
+
+    /// My Yapper ID was changed here, or is being looked at.
+    func requestYapperSync() {
+        guard state.isPaired, isAutoSyncEnabled(), peerUpdateRequirement == nil else { return }
+        Task { @MainActor [weak self] in await self?.onYapperDue?() }
     }
 
     // MARK: - Versions

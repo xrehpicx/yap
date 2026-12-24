@@ -27,3 +27,27 @@ public struct YapperFile: YapperFileStoring {
         try folder.remove(Self.name)
     }
 }
+
+/// The photos of `YapperVault`, in a folder of their own beside the file: not in a backup, and neither
+/// read nor written while the iPhone is locked.
+public struct YapperPhotoFolder: YapperPhotoStoring {
+    static let name = "photos"
+    private let directory: URL
+
+    /// - Parameter directory: that of the `YapperFile`.
+    public init(directory: URL) { self.directory = directory.appendingPathComponent(Self.name, isDirectory: true) }
+
+    public func photo(_ name: String) throws -> Data? {
+        try YapPrivateFolder.open(directory)?.read(name, protection: .complete)
+    }
+
+    public func writePhoto(_ data: Data, _ name: String) throws {
+        guard let folder = try YapPrivateFolder.open(directory, creating: true) else { throw YapPrivateFolder.Problem.unusable }
+        // Before there is one in it.
+        try folder.excludeFromBackup()
+        try folder.write(data, to: name, protection: .complete)
+    }
+
+    public func removePhoto(_ name: String) throws { try YapPrivateFolder.open(directory)?.remove(name) }
+    public func photoNames() throws -> [String] { try YapPrivateFolder.open(directory)?.names() ?? [] }
+}

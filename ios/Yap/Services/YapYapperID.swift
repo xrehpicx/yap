@@ -27,7 +27,46 @@ extension YapperModel {
             .appendingPathComponent("YapYapperID", isDirectory: true)
         let kind: YapperDeviceKind = UIDevice.current.userInterfaceIdiom == .pad ? .iPad : .iPhone
         return YapperModel(vault: YapperVault(
-            secrets: YapperKeychain(), file: YapperFile(directory: folder), kind: kind, isLocked: { lock.isLocked }))
+            secrets: YapperKeychain(), file: YapperFile(directory: folder), photos: YapperPhotoFolder(directory: folder), kind: kind,
+            isLocked: { lock.isLocked }))
+    }
+}
+
+/// Keeps the ID, contacts and photos of this iPhone and its Primary Sync Mac in step, without anybody
+/// asking for it. Says nothing when it fails: the next sync tries again.
+@MainActor
+final class YapYapperStep {
+    private let yapper: YapperModel
+    private let client: YapperHandoffClient
+    private let mac: () -> YapPairedMac?
+    private var last: (mac: UUID, step: YapperHandoffClient.Step)?
+    private var isRunning = false
+    private var goesAgain = false
+
+    init(yapper: YapperModel, lock: YapYapperLock, mac: @escaping () -> YapPairedMac?) {
+        self.yapper = yapper
+        self.mac = mac
+        client = YapperHandoffClient(vault: yapper.vault, isPrivacyLocked: { lock.isLocked })
+    }
+
+    func run() async {
+        guard !isRunning else {
+            goesAgain = true
+            return
+        }
+        isRunning = true
+        defer { isRunning = false }
+        repeat {
+            goesAgain = false
+            // Opens no Keychain and calls no Mac for somebody who has no Yapper ID.
+            guard !yapper.isLocked, yapper.vault.isInUse, let mac = mac() else { return }
+            let background = YapBackgroundHold(name: "YapYapperStep")
+            defer { background.end() }
+            let before = last?.mac == mac.id ? last?.step : nil
+            guard let step = try? await client.keepInStep(with: mac, last: before) else { continue }
+            last = (mac.id, step)
+            if step != before, !yapper.isLocked, yapper.hasLoaded { yapper.reload() }
+        } while goesAgain
     }
 }
 

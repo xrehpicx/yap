@@ -108,7 +108,7 @@ struct YapperPage: View {
                 }
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 10) {
-                        YapperMonogram(card: card, size: 40)
+                        YapperAvatarView(yapper: yapper, card: card, avatar: snapshot.avatar, size: 48)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(card.name).font(.system(size: 15, weight: .semibold)).lineLimit(2)
                             if !card.tagline.isEmpty { Text(card.tagline).font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(2) }
@@ -116,7 +116,7 @@ struct YapperPage: View {
                         Spacer(minLength: 4)
                         YapperBadgeView(badge: card.badge, size: 32)
                     }
-                    Text("Let them scan this with Yap on an iPhone. It holds your name and your keys, never a photo or your voice.")
+                    Text("Let them scan this with Yap on an iPhone. It holds your name and your keys, never your photo or your voice.")
                         .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     HStack(spacing: 8) {
                         ShareLink(item: YapperCardFile(share: share), preview: SharePreview("\(card.name)’s Yapper ID")) { Text("AirDrop…") }
@@ -157,7 +157,7 @@ struct YapperPage: View {
                 }
                 ForEach(snapshot.book.sorted) { contact in
                     Button { openContactId = contact.id } label: {
-                        YapperCardLine(card: contact.card, detail: contact.trust.label).contentShape(Rectangle())
+                        YapperCardLine(yapper: yapper, contact: contact, detail: contact.trust.label).contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
@@ -280,26 +280,69 @@ struct YapperBadgeView: View {
 }
 
 struct YapperMonogram: View {
-    let card: YapperCard
+    let text: String
+    let color: Int
     var size: CGFloat = 30
 
     var body: some View {
-        Text(card.monogram)
+        Text(text)
             .font(.system(size: size * 0.38, weight: .bold))
-            .foregroundStyle(YapperCard.tint(card.color))
+            .foregroundStyle(YapperCard.tint(color))
             .frame(width: size, height: size)
-            .background(YapperCard.tint(card.color).opacity(0.18), in: Circle())
+            .background(YapperCard.tint(color).opacity(0.18), in: Circle())
             .accessibilityHidden(true)
     }
 }
 
-struct YapperCardLine: View {
+/// A photo, or the monogram when there is none to show.
+struct YapperFace: View {
+    let monogram: YapperMonogram
+    let picture: CGImage?
+
+    var body: some View {
+        if let picture {
+            Image(decorative: picture, scale: 1)
+                .resizable()
+                .interpolation(.high)
+                .aspectRatio(contentMode: .fill)
+                .frame(width: monogram.size, height: monogram.size)
+                .clipShape(Circle())
+                .overlay { Circle().strokeBorder(.primary.opacity(0.08)) }
+        } else {
+            monogram
+        }
+    }
+}
+
+/// Somebody as they are shown everywhere: their monogram while the photo is read, while photos are
+/// hidden, and when they have none.
+struct YapperAvatarView: View {
+    @ObservedObject var yapper: YapperModel
     let card: YapperCard
+    let avatar: YapperAvatar?
+    var size: CGFloat = 30
+
+    private struct Wanted: Equatable {
+        let avatar: YapperAvatar?
+        let round: Int
+    }
+
+    var body: some View {
+        YapperFace(monogram: YapperMonogram(text: card.monogram, color: card.color, size: size), picture: yapper.picture(of: avatar))
+            .task(id: Wanted(avatar: avatar, round: yapper.pictureRound)) { await yapper.loadPicture(of: avatar) }
+    }
+}
+
+struct YapperCardLine: View {
+    let yapper: YapperModel
+    let contact: YapperContact
     var detail: String?
+
+    private var card: YapperCard { contact.card }
 
     var body: some View {
         HStack(spacing: 10) {
-            YapperMonogram(card: card)
+            YapperAvatarView(yapper: yapper, card: card, avatar: contact.avatar)
             VStack(alignment: .leading, spacing: 1) {
                 Text(card.name).font(.system(size: 12.5, weight: .medium)).lineLimit(1)
                 if let detail { Text(detail).font(.system(size: 11)).foregroundStyle(.secondary) }
@@ -320,7 +363,7 @@ struct YapperHubCard: View {
         PeopleCard {
             HStack(spacing: 11) {
                 if let card = yapper.snapshot.card {
-                    YapperMonogram(card: card, size: 34)
+                    YapperAvatarView(yapper: yapper, card: card, avatar: yapper.snapshot.avatar, size: 34)
                 } else {
                     Image(systemName: "person.text.rectangle").font(.system(size: 15)).foregroundStyle(.secondary).frame(width: 34, height: 34)
                 }

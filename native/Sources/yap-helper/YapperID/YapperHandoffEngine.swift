@@ -54,10 +54,19 @@ extension PhoneSyncEngine {
 
         do {
             let mine = try handoff.vault.snapshot().card
-            if asked.operation == .status { return .json(200, YapperHandoff.Answer(card: mine)) }
+            let own = macKey.publicKey.rawRepresentation
+            if asked.operation == .status {
+                var answer = YapperHandoff.Answer(card: mine)
+                // A Mac that has lost its seed can still say whose card it has, and proves nothing.
+                if mine != nil, let stamp = try? handoff.vault.stamp() {
+                    answer.stamp = stamp
+                    answer.proof = try? handoff.vault.proof(
+                        of: stamp, for: YapperHandoff.question(nonce: asked.nonce, phone: phoneKey, mac: own))
+                }
+                return .json(200, answer)
+            }
 
-            let code = YapperHandoff.matchCode(
-                nonce: asked.nonce, phone: phoneKey, mac: macKey.publicKey.rawRepresentation)
+            let code = YapperHandoff.matchCode(nonce: asked.nonce, phone: phoneKey, mac: own)
             func question(_ kind: YapperHandoffQuestion.Kind) -> YapperHandoffQuestion {
                 YapperHandoffQuestion(kind: kind, deviceName: device.deviceName, matchCode: code)
             }
@@ -75,11 +84,12 @@ extension PhoneSyncEngine {
                 return Self.refusal(503, "This Mac is busy", "busy")
             }
             let declined = Self.refusal(403, "Declined on this Mac", "not_allowed")
-            var expected: Data?
+            var expected: Data?, theirs: YapperBundle?
             switch asked.operation {
             case .status: break
             case .send:
                 let bundle = try given()
+                theirs = bundle
                 // The same person already: there is nothing to ask.
                 if mine?.identityKey == bundle.card.identityKey {
                     try handoff.vault.merge(bundle)
@@ -92,10 +102,13 @@ extension PhoneSyncEngine {
                 guard await isApproved(.give(mine)) else { return declined }
                 expected = mine.identityKey
             case .merge:
-                try handoff.vault.merge(given())
+                let bundle = try given()
+                theirs = bundle
+                try handoff.vault.merge(bundle)
             }
             handoff.onCompleted()
-            let bundle = try handoff.vault.bundle()
+            // With the photos that the iPhone has not got. For a fetch those follow once it has accepted.
+            let bundle = try handoff.vault.bundle(for: theirs)
             // The yes was to that ID. This Mac may have become somebody else while it was asked for.
             guard expected == nil || expected == bundle.card.identityKey else { throw YapperID.Failure.notAuthentic }
             let envelope = try YapperHandoff.seal(bundle, .toPhone, from: macKey, to: phoneKey, nonce: asked.nonce)
