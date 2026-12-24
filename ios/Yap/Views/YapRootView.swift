@@ -41,6 +41,9 @@ struct YapRootView: View {
                 }
                 .tag(YapTab.settings)
         }
+        // Photos deleted in the viewer or the grid, over whichever page is there after it.
+        // Clear of the keys on Ambient, which are over the tab bar.
+        .overlay(alignment: .bottom) { YapUndoDeletionPill().padding(.bottom, model.selectedTab == .ambient ? 176 : 64) }
         // What the Meetings and Ambient tabs list, built once for both.
         .environmentObject(model.library)
         // iOS 18 translates only for a view that is on screen.

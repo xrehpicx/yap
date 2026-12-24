@@ -638,12 +638,12 @@ final class YapCameraLensAndSyncTests: XCTestCase {
         // Its thumbnail opens the photo, where the caption, the cover switch, the text
         // and Delete are.
         XCTAssertTrue(camera.contains("onOpen: { open(saved.moment) }"))
-        XCTAssertTrue(camera.contains("YapVisualMomentDetailView(momentID: moment.id)"))
-        let detail = code(try source("Yap/Views/YapVisualMomentViews.swift"))
-        XCTAssertTrue(detail.contains("visual.toggleVoiceCaption(for: moment)"))
+        XCTAssertTrue(camera.contains(".yapMediaViewer($viewing.viewerRequest(\"camera\") { .single($0.id) }, model: model)"))
+        let detail = code(try source("Yap/Views/YapMomentInspector.swift"))
+        XCTAssertTrue(detail.contains("model.visual.toggleVoiceCaption(for: moment)"))
         XCTAssertTrue(detail.contains(".accessibilityIdentifier(\"visual_detail_voice_caption\")"))
         XCTAssertTrue(detail.contains(".accessibilityIdentifier(\"visual_detail_cover_toggle\")"))
-        XCTAssertTrue(detail.contains(".accessibilityIdentifier(\"visual_detail_delete\")"))
+        XCTAssertTrue(code(try source("Yap/Views/YapMediaViewerChrome.swift")).contains(".accessibilityIdentifier(\"visual_detail_delete\")"))
 
         // It goes away by itself, and the next photo or Undo cancels that.
         let show = block(in: camera, from: "private func show(_ notice: YapCaptureNotice, for seconds: TimeInterval) {")
@@ -686,13 +686,13 @@ final class YapCameraLensAndSyncTests: XCTestCase {
         XCTAssertTrue(label.contains("captureDestination.label(for: kind)"))
 
         let undo = block(in: service, from: "func undoCapture(_ moment: YapVisualMoment) -> Bool {")
-        XCTAssertTrue(undo.contains("guard delete(moment) else { return false }"))
+        XCTAssertTrue(undo.contains("guard remove(moment) else { return false }"))
         let calledOff = block(in: service, from: "private func cancelPhotoSave(of id: UUID) {")
         XCTAssertTrue(calledOff.contains("momentPhotoSaves.callOff(id)"))
         XCTAssertTrue(calledOff.contains("photoSaveTasks.removeValue(forKey: ticket)?.cancel()"))
         // Deleting is what takes it back from the Mac, so Delete anywhere does too. A
         // caption being dictated for the photo is dropped first.
-        let delete = block(in: service, from: "func delete(_ moment: YapVisualMoment) -> Bool {")
+        let delete = block(in: service, from: "private func remove(_ moment: YapVisualMoment) -> Bool {")
         XCTAssertTrue(delete.contains("cancelVoiceCaption()"))
         XCTAssertTrue(delete.contains("cancelPhotoSave(of: moment.id)"))
         // Which writes down that the Mac is to be asked before the photo goes.
@@ -1135,7 +1135,7 @@ final class YapCameraLensAndSyncTests: XCTestCase {
         XCTAssertTrue(strip.contains("YapDeckLegend(\"\\(photos.count)\""))
         XCTAssertTrue(strip.contains("viewingPhoto = moment"))
         XCTAssertTrue(strip.contains("YapLiveMeetingVisualTile("))
-        XCTAssertTrue(live.contains(".sheet(item: $viewingPhoto) { moment in\n            YapVisualMomentDetailView(momentID: moment.id)"))
+        XCTAssertTrue(live.contains(".yapMediaViewer($viewingPhoto.viewerRequest(\"live\") { moment in"))
         // Under what the tabs show, and over the transport.
         let workspace = block(in: live, from: "private func workspace(_ meeting: YapMeetingSession) -> some View {")
         let tabs = try XCTUnwrap(workspace.range(of: ".accessibilityIdentifier(\"live_meeting_tabs\")"))

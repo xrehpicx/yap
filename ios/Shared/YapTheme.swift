@@ -90,6 +90,11 @@ public enum YapHaptics {
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
     }
 
+    /// One step along something: a mark on a clip, a picture of the filmstrip, a cell of the grid.
+    public static func selection() {
+        UISelectionFeedbackGenerator().selectionChanged()
+    }
+
     public static func success() {
         UINotificationFeedbackGenerator().notificationOccurred(.success)
     }

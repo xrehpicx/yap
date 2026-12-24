@@ -605,17 +605,35 @@ final class YapSettingsFailClosedTests: XCTestCase {
     func testThePageOfAPhotoPlaysAndSharesOnlyTheCopy() throws {
         let ios = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let page = try String(contentsOf: ios.appendingPathComponent("Yap/Views/YapVisualMomentViews.swift"), encoding: .utf8)
-        XCTAssertTrue(page.contains("ShareLink(item: staged.url)"))
-        XCTAssertEqual(page.components(separatedBy: "ShareLink(").count, 2)
-        XCTAssertTrue(page.contains("copy.map { AVPlayer(url: $0.url) }"))
-        XCTAssertEqual(page.components(separatedBy: "AVPlayer(").count, 2)
-        // The copy goes with the page, and when the lock comes on.
-        for start in [".onChange(of: isPrivacyLocked, initial: true)", ".onDisappear {"] {
-            let block = try XCTUnwrap(page.components(separatedBy: start).last?.components(separatedBy: "\n        }").first)
-            XCTAssertTrue(block.contains("dropStagedCopy()"), start)
-            XCTAssertTrue(block.contains("player = nil"), start)
+        func source(_ path: String) throws -> String {
+            try String(contentsOf: ios.appendingPathComponent("Yap/\(path).swift"), encoding: .utf8)
         }
+        func body(_ start: String, in text: String) throws -> String {
+            try XCTUnwrap(XCTUnwrap(text.components(separatedBy: start).dropFirst().first).components(separatedBy: "\n    }\n").first)
+        }
+        let model = try source("Services/YapMediaViewerModel")
+        XCTAssertTrue(model.contains("YapMomentExport.staged($0.0, in: $0.1, access: access, store: store)"))
+        XCTAssertTrue(model.contains("self.present(copies.map(\\.url), from: presenter)"))
+        XCTAssertEqual(model.components(separatedBy: "UIActivityViewController(activityItems:").count, 2)
+        for path in ["Views/YapMediaViewerController", "Views/YapMediaViewerChrome", "Views/YapMomentInspector", "Views/YapMomentGrid"] {
+            let text = try source(path)
+            XCTAssertFalse(text.contains("ShareLink("), path)
+            XCTAssertFalse(text.contains("UIActivityViewController("), path)
+        }
+        let clip = try source("Services/YapClipPlayback")
+        XCTAssertTrue(clip.contains("AVPlayerItem(url: copy.url)"))
+        XCTAssertEqual(clip.components(separatedBy: "AVPlayerItem(").count, 2)
+        XCTAssertEqual(clip.components(separatedBy: "AVPlayer(").count, 2)
+        // The copy goes with the page, and when the lock comes on.
+        let evicts = try body("    func evict() {", in: clip)
+        for part in ["player.pause()", "player.replaceCurrentItem(with: nil)", "staged?.remove()", "staged = nil"] {
+            XCTAssertTrue(evicts.contains(part), part)
+        }
+        for start in ["    func letGoForPrivacyLock() {", "    func closed() {"] {
+            XCTAssertTrue(try body(start, in: model).contains("evict()"), start)
+        }
+        XCTAssertTrue(try body("    private func evict() {", in: model).contains("clip.evict()"))
+        XCTAssertTrue(try body("    func dismiss() {", in: model).contains("dropCopies()"))
         for case let url as URL in try XCTUnwrap(FileManager.default.enumerator(
             at: ios.appendingPathComponent("Yap"), includingPropertiesForKeys: nil)) where url.pathExtension == "swift" {
             let text = try String(contentsOf: url, encoding: .utf8)

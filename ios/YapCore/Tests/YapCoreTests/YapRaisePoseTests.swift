@@ -320,7 +320,7 @@ final class YapRaisePoseTests: XCTestCase {
         }
         XCTAssertEqual(players, [
             "Services/YapMeetingAudio.swift", "Services/YapEarTape.swift", "Services/YapSpeechService.swift",
-            "Views/YapWhisperBriefCard.swift", "Views/YapVisualMomentViews.swift"
+            "Views/YapWhisperBriefCard.swift", "Services/YapClipPlayback.swift"
         ])
         for file in handedOne {
             XCTAssertFalse(try source("Yap/\(file)").contains("AVPlayer("), file)

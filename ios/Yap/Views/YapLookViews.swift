@@ -184,27 +184,6 @@ struct YapLookRow: View {
     }
 }
 
-/// Share, for a photo that is shown in a look: that picture, or the photo as it was taken. Both are
-/// copies, made for this and deleted with the page.
-struct YapLookShareMenu<Label: View>: View {
-    let moment: YapVisualMoment
-    let drawn: YapStagedMoment
-    let original: YapStagedMoment
-    @ViewBuilder var label: Label
-
-    var body: some View {
-        Menu {
-            ShareLink(item: drawn.url) { SwiftUI.Label("Share Photo", systemImage: "square.and.arrow.up") }
-                .accessibilityIdentifier("visual_detail_share_photo")
-            ShareLink(item: original.url) { SwiftUI.Label("Share Original", systemImage: "photo") }
-                .accessibilityIdentifier("visual_detail_share_original")
-            if YapPostcardComposer.isOffered(for: moment) { YapPostcardComposer(moment: moment) }
-        } label: {
-            label
-        }
-    }
-}
-
 /// `Original`, for as long as a picture is held.
 struct YapLookPeekBadge: View {
     var body: some View {

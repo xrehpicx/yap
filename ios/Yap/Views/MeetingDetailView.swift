@@ -234,10 +234,9 @@ struct MeetingDetailView: View {
         .animation(.snappy(duration: 0.2), value: toast)
         .overlay(alignment: .bottom) { YapEarTapeHint(tape: earTape) }
         .sheet(item: $studio.cleanVoice, onDismiss: { studio.discardVoice() }) { YapCleanVoiceSheet(voice: $0) }
-        .sheet(item: $viewing) { moment in
-            YapVisualMomentDetailView(momentID: moment.id)
-                .environmentObject(model)
-        }
+        .yapMediaViewer($viewing.viewerRequest("meeting") { photo in
+            photo.meetingId.map { .meeting($0) } ?? .single(photo.id)
+        }, model: model)
         .sheet(isPresented: $isShowingCover) {
             MeetingCoverSheet(meetingID: entry.id)
                 .environmentObject(model)
@@ -1923,6 +1922,7 @@ private struct MeetingBriefSection: View {
                                     } label: {
                                         VStack(alignment: .leading, spacing: 6) {
                                             YapVisualThumbnail(moment: photo, side: 120, cornerRadius: 12)
+                                                .yapMediaZoomSource(photo.id, group: "meeting", cornerRadius: 12)
                                             Text(photo.kind.displayLabel)
                                                 .font(.caption)
                                                 .foregroundStyle(.secondary)
@@ -2198,6 +2198,7 @@ struct MeetingVisualCard: View {
         Button(action: onOpen) {
             HStack(alignment: .top, spacing: 12) {
                 YapVisualThumbnail(moment: moment, side: 72, cornerRadius: 10)
+                    .yapMediaZoomSource(moment.id, group: "meeting", cornerRadius: 10)
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
                         Label(moment.kind.displayLabel, systemImage: moment.kind.symbolName)

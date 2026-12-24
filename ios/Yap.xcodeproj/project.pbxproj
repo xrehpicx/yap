@@ -149,9 +149,16 @@
 		CA18A2000000000000000001 /* YapPageVision.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA18A1000000000000000001 /* YapPageVision.swift */; };
 		CA18A2000000000000000002 /* YapMomentAuthenticator.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA18A1000000000000000002 /* YapMomentAuthenticator.swift */; };
 		CA18A2000000000000000003 /* YapMomentViewer.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA18A1000000000000000003 /* YapMomentViewer.swift */; };
+		6A11E7B00000000000000001 /* YapMediaViewerController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6A11E7A00000000000000001 /* YapMediaViewerController.swift */; };
+		6A11E7B00000000000000002 /* YapMediaPager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6A11E7A00000000000000002 /* YapMediaPager.swift */; };
+		6A11E7B00000000000000003 /* YapMediaViewerChrome.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6A11E7A00000000000000003 /* YapMediaViewerChrome.swift */; };
+		6A11E7B00000000000000004 /* YapMomentInspector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6A11E7A00000000000000004 /* YapMomentInspector.swift */; };
+		6A11E7B00000000000000005 /* YapMomentGrid.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6A11E7A00000000000000005 /* YapMomentGrid.swift */; };
+		6A11E7B00000000000000006 /* YapMediaViewerModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6A11E7A00000000000000006 /* YapMediaViewerModel.swift */; };
+		6A11E7B00000000000000007 /* YapClipPlayback.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6A11E7A00000000000000007 /* YapClipPlayback.swift */; };
+		6A11E7B00000000000000008 /* YapSampleMoments.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6A11E7A00000000000000008 /* YapSampleMoments.swift */; };
 		1007A2000000000000000001 /* YapLookRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1007A1000000000000000001 /* YapLookRenderer.swift */; };
 		1007A2000000000000000002 /* YapCameraFrameTap.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1007A1000000000000000002 /* YapCameraFrameTap.swift */; };
-		1007A2000000000000000003 /* YapGlimpsePlayerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1007A1000000000000000003 /* YapGlimpsePlayerView.swift */; };
 		1007A2000000000000000004 /* YapPostcardComposer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1007A1000000000000000004 /* YapPostcardComposer.swift */; };
 		1007A2000000000000000005 /* YapSnapOfferSlot.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1007A1000000000000000005 /* YapSnapOfferSlot.swift */; };
 		1007A2000000000000000006 /* YapLookViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1007A1000000000000000006 /* YapLookViews.swift */; };
@@ -557,9 +564,16 @@
 		CA18A1000000000000000001 /* YapPageVision.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapPageVision.swift"; path = "Yap/Services/YapPageVision.swift"; sourceTree = "<group>"; };
 		CA18A1000000000000000002 /* YapMomentAuthenticator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMomentAuthenticator.swift"; path = "Yap/Services/YapMomentAuthenticator.swift"; sourceTree = "<group>"; };
 		CA18A1000000000000000003 /* YapMomentViewer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMomentViewer.swift"; path = "Yap/Views/YapMomentViewer.swift"; sourceTree = "<group>"; };
+		6A11E7A00000000000000001 /* YapMediaViewerController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMediaViewerController.swift"; path = "Yap/Views/YapMediaViewerController.swift"; sourceTree = "<group>"; };
+		6A11E7A00000000000000002 /* YapMediaPager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMediaPager.swift"; path = "Yap/Views/YapMediaPager.swift"; sourceTree = "<group>"; };
+		6A11E7A00000000000000003 /* YapMediaViewerChrome.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMediaViewerChrome.swift"; path = "Yap/Views/YapMediaViewerChrome.swift"; sourceTree = "<group>"; };
+		6A11E7A00000000000000004 /* YapMomentInspector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMomentInspector.swift"; path = "Yap/Views/YapMomentInspector.swift"; sourceTree = "<group>"; };
+		6A11E7A00000000000000005 /* YapMomentGrid.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMomentGrid.swift"; path = "Yap/Views/YapMomentGrid.swift"; sourceTree = "<group>"; };
+		6A11E7A00000000000000006 /* YapMediaViewerModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMediaViewerModel.swift"; path = "Yap/Services/YapMediaViewerModel.swift"; sourceTree = "<group>"; };
+		6A11E7A00000000000000007 /* YapClipPlayback.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapClipPlayback.swift"; path = "Yap/Services/YapClipPlayback.swift"; sourceTree = "<group>"; };
+		6A11E7A00000000000000008 /* YapSampleMoments.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapSampleMoments.swift"; path = "Yap/Services/YapSampleMoments.swift"; sourceTree = "<group>"; };
 		1007A1000000000000000001 /* YapLookRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapLookRenderer.swift"; path = "Yap/Services/YapLookRenderer.swift"; sourceTree = "<group>"; };
 		1007A1000000000000000002 /* YapCameraFrameTap.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapCameraFrameTap.swift"; path = "Yap/Services/YapCameraFrameTap.swift"; sourceTree = "<group>"; };
-		1007A1000000000000000003 /* YapGlimpsePlayerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapGlimpsePlayerView.swift"; path = "Yap/Views/YapGlimpsePlayerView.swift"; sourceTree = "<group>"; };
 		1007A1000000000000000004 /* YapPostcardComposer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapPostcardComposer.swift"; path = "Yap/Views/YapPostcardComposer.swift"; sourceTree = "<group>"; };
 		1007A1000000000000000005 /* YapSnapOfferSlot.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapSnapOfferSlot.swift"; path = "Yap/Views/YapSnapOfferSlot.swift"; sourceTree = "<group>"; };
 		1007A1000000000000000006 /* YapLookViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapLookViews.swift"; path = "Yap/Views/YapLookViews.swift"; sourceTree = "<group>"; };
@@ -931,9 +945,16 @@
 				CA18A1000000000000000001 /* YapPageVision.swift */,
 				CA18A1000000000000000002 /* YapMomentAuthenticator.swift */,
 				CA18A1000000000000000003 /* YapMomentViewer.swift */,
+				6A11E7A00000000000000001 /* YapMediaViewerController.swift */,
+				6A11E7A00000000000000002 /* YapMediaPager.swift */,
+				6A11E7A00000000000000003 /* YapMediaViewerChrome.swift */,
+				6A11E7A00000000000000004 /* YapMomentInspector.swift */,
+				6A11E7A00000000000000005 /* YapMomentGrid.swift */,
+				6A11E7A00000000000000006 /* YapMediaViewerModel.swift */,
+				6A11E7A00000000000000007 /* YapClipPlayback.swift */,
+				6A11E7A00000000000000008 /* YapSampleMoments.swift */,
 				1007A1000000000000000001 /* YapLookRenderer.swift */,
 				1007A1000000000000000002 /* YapCameraFrameTap.swift */,
-				1007A1000000000000000003 /* YapGlimpsePlayerView.swift */,
 				1007A1000000000000000004 /* YapPostcardComposer.swift */,
 				1007A1000000000000000005 /* YapSnapOfferSlot.swift */,
 				1007A1000000000000000006 /* YapLookViews.swift */,
@@ -1588,9 +1609,16 @@
 				CA18A2000000000000000001 /* YapPageVision.swift in Sources */,
 				CA18A2000000000000000002 /* YapMomentAuthenticator.swift in Sources */,
 				CA18A2000000000000000003 /* YapMomentViewer.swift in Sources */,
+				6A11E7B00000000000000001 /* YapMediaViewerController.swift in Sources */,
+				6A11E7B00000000000000002 /* YapMediaPager.swift in Sources */,
+				6A11E7B00000000000000003 /* YapMediaViewerChrome.swift in Sources */,
+				6A11E7B00000000000000004 /* YapMomentInspector.swift in Sources */,
+				6A11E7B00000000000000005 /* YapMomentGrid.swift in Sources */,
+				6A11E7B00000000000000006 /* YapMediaViewerModel.swift in Sources */,
+				6A11E7B00000000000000007 /* YapClipPlayback.swift in Sources */,
+				6A11E7B00000000000000008 /* YapSampleMoments.swift in Sources */,
 				1007A2000000000000000001 /* YapLookRenderer.swift in Sources */,
 				1007A2000000000000000002 /* YapCameraFrameTap.swift in Sources */,
-				1007A2000000000000000003 /* YapGlimpsePlayerView.swift in Sources */,
 				1007A2000000000000000004 /* YapPostcardComposer.swift in Sources */,
 				1007A2000000000000000005 /* YapSnapOfferSlot.swift in Sources */,
 				1007A2000000000000000006 /* YapLookViews.swift in Sources */,

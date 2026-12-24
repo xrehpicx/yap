@@ -2514,10 +2514,10 @@ final class YapVisualCaptureSurfacesWiringTests: XCTestCase {
         XCTAssertFalse(camera.contains("15 * 60"))
         assertInOrder(["visual.hold.isAway { return }", "dropNotice()"], in: try block(camera, "private func dismissNotice(after seconds: TimeInterval) {"))
         // Held from the tap on Redact on, and until the editor is gone, however it goes.
-        let page = try code("Yap/Views/YapVisualMomentViews.swift")
-        assertInOrder(["visual.beginEditing(moment.id)", "Task {"], in: try block(page, "private func startRedacting(_ moment: YapVisualMoment) {"))
-        XCTAssertTrue(try block(page, ".onChange(of: redacting == nil) { _, isOver in").contains("endHoldForBlocks()"))
-        XCTAssertTrue(try block(page, ".onDisappear {").contains("endHoldForBlocks()"))
+        let page = try code("Yap/Services/YapMediaViewerModel.swift")
+        assertInOrder(["visual.beginEditing(moment.id)", "Task {"], in: try block(page, "func startRedacting(_ moment: YapVisualMoment) {"))
+        XCTAssertTrue(try block(page, "private(set) var redacting: UIImage? {").contains("if redacting == nil { endHoldForBlocks() }"))
+        XCTAssertTrue(try block(page, "func closed() {").contains("endHoldForBlocks()"))
     }
 
     func testACopyToPhotosIsCalledOffBeforeAPhotoIsCoveredLockedOrDeleted() throws {
@@ -2533,7 +2533,8 @@ final class YapVisualCaptureSurfacesWiringTests: XCTestCase {
             ["supersedePhotoSave(of: moment.id)", "mediaSync.callBack(moment.id)", "store.lockVisualMoment(", "cancelPhotoSave(of: moment.id)"],
             in: try block(service, "func lock(_ moment: YapVisualMoment) -> Bool {")
         )
-        assertInOrder(["cancelPhotoSave(of: moment.id)", "guard store.deleteVisualMoment(", "return false", "dropHold(moment.id)"], in: try block(service, "func delete(_ moment: YapVisualMoment) -> Bool {"))
+        assertInOrder(["cancelPhotoSave(of: moment.id)", "guard store.deleteVisualMoment(", "return false", "dropHold(moment.id)"], in: try block(service, "private func remove(_ moment: YapVisualMoment) -> Bool {"))
+        XCTAssertTrue(try block(service, "func delete(_ moment: YapVisualMoment) -> Bool {").contains("return remove(moment)"))
         // What is held stays held when they could not be cleared.
         let clears = try block(service, "func clearTimelinePhotos() -> Bool {")
         assertInOrder(["cancelPhotoSave(of: $0.id)", "guard store.clearVisualMoments() else {", "return false", "dropHold(moment.id)", "mediaSync.takeBackPending()"], in: clears)
@@ -2564,7 +2565,7 @@ final class YapVisualCaptureSurfacesWiringTests: XCTestCase {
         assertInOrder(["authorizationStatus(for: .readWrite)", "else { return false }", "PHAsset.fetchAssets(", "PHAssetChangeRequest.deleteAssets(assets)"], in: takesOut)
         XCTAssertFalse(service.contains("requestAuthorization(for: .readWrite)"))
         XCTAssertTrue(try String(contentsOf: ios.appendingPathComponent("Yap/Info.plist"), encoding: .utf8).contains("NSPhotoLibraryUsageDescription"))
-        XCTAssertTrue(try block(try code("Yap/Views/YapVisualMomentViews.swift"), "private func cards(_ moment: YapVisualMoment) -> some View {").contains("leftoverCard(moment, leftovers)"))
+        XCTAssertTrue(try block(try code("Yap/Views/YapMomentInspector.swift"), "private func content(_ moment: YapVisualMoment) -> some View {").contains("leftoverCard(moment, leftovers)"))
     }
 
     func testAnUploadThatWasCalledBackCountsForNothingWhateverTheMacSays() throws {
@@ -2586,7 +2587,7 @@ final class YapVisualCaptureSurfacesWiringTests: XCTestCase {
     }
 
     func testADeletionThatFailedSaysSoWhereverItWasAskedFor() throws {
-        for path in ["Yap/Views/AmbientTimelineRows.swift", "Yap/Views/YapVisualMomentViews.swift"] {
+        for path in ["Yap/Views/AmbientTimelineRows.swift"] {
             for line in try code(path).components(separatedBy: .newlines) where line.contains("visual.delete(") {
                 XCTAssertTrue(
                     ["deleteFailed = !visual.delete(moment)", ".yapDeleteFailure($deleteFailed) { visual.delete(moment) }", "guard visual.delete(moment) else {"]
@@ -2595,6 +2596,21 @@ final class YapVisualCaptureSurfacesWiringTests: XCTestCase {
             }
             XCTAssertTrue(try code(path).contains(".yapDeleteFailure($deleteFailed)"), path)
         }
+        // The viewer and the grid delete with Undo. One that could not begin says so there and then, and
+        // one that failed once Undo was over says so in the viewer, with the photo back.
+        for (path, call) in [
+            ("Yap/Services/YapMediaViewerModel.swift", "guard visual.deleteSoon([moment]) else {"),
+            ("Yap/Views/YapMomentGrid.swift", "guard visual.deleteSoon(moments) else {")
+        ] {
+            let text = try code(path)
+            XCTAssertFalse(text.contains("visual.delete("), path)
+            XCTAssertEqual(text.components(separatedBy: "deleteSoon(").count - 1, 1, path)
+            XCTAssertTrue(try block(text, call).contains("say(\"Couldn't delete. Try again.\")"), path)
+        }
+        assertInOrder(
+            ["visual.$failedDeletions.dropFirst()", "say(\"Couldn't delete. Try again.\")"],
+            in: try code("Yap/Services/YapMediaViewerModel.swift")
+        )
         let alert = try block(try code("Yap/Views/YapVisualMomentViews.swift"), "func yapDeleteFailure(_ isShown: Binding<Bool>, retry: @escaping () -> Bool) -> some View {")
         assertInOrder(["alert(\"Couldn't delete. Try again.\"", "Button(\"Try Again\"", "if !retry() { isShown.wrappedValue = true }"], in: alert)
     }
@@ -2623,9 +2639,14 @@ final class YapVisualCaptureSurfacesWiringTests: XCTestCase {
         let face = try block(page, "struct YapLockedMomentFace: View {")
         XCTAssertFalse(face.contains("uiImage"))
         XCTAssertFalse(face.contains("blur"))
-        for part in [thumbnail, try block(page, "private struct YapMomentPoster: View {")] {
+        // The viewer's page: its picture is gone before the lock is drawn, and neither fades.
+        let pager = try code("Yap/Views/YapMediaPager.swift")
+        let refresh = try block(pager, "        guard isViewLoaded, let moment = model.moment(id) else { return }\n        guard model.isOpen(id) else {")
+        assertInOrder(["letGo()", "showLock(moment)", "return"], in: refresh)
+        for part in [thumbnail, refresh, try block(pager, "private func showLock(_ moment: YapVisualMoment) {")] {
             XCTAssertFalse(part.contains(".opacity)"), "nothing fades")
             XCTAssertFalse(part.contains("withAnimation"))
+            XCTAssertFalse(part.contains("UIView.animate"))
         }
         // The one the Ambient deck and the live meeting use.
         let deck = try block(try code("Yap/Views/YapDeckKit.swift"), "struct YapDeckVisualThumb: View {")
@@ -2637,7 +2658,7 @@ final class YapVisualCaptureSurfacesWiringTests: XCTestCase {
     }
 
     func testTheEditorAsksForItsGrantAgainOnceThePhotoIsDecoded() throws {
-        let start = try block(try code("Yap/Views/YapVisualMomentViews.swift"), "private func startRedacting(_ moment: YapVisualMoment) {")
+        let start = try block(try code("Yap/Services/YapMediaViewerModel.swift"), "func startRedacting(_ moment: YapVisualMoment) {")
         assertInOrder(["visual.openLocked(", "YapVisualImageProcessor.decode(data)", "visual.access.allowsOriginal(of: current)", "redacting = picture"], in: start)
         XCTAssertEqual(start.components(separatedBy: "redacting = picture").count - 1, 1)
     }
@@ -2655,16 +2676,27 @@ final class YapVisualCaptureSurfacesWiringTests: XCTestCase {
         // Off the screen, and under Privacy Lock, none stays open.
         assertInOrder(["UIApplication.didEnterBackgroundNotification", "self.closeLockedMoments()"], in: service)
 
-        let page = try code("Yap/Views/YapVisualMomentViews.swift")
-        let evict = try block(page, "private func evict() {")
-        for part in ["player?.pause()", "player = nil", "dropStagedCopy()", "image = nil", "letGoOfWords()"] {
-            XCTAssertTrue(evict.contains(part), part)
-        }
-        XCTAssertTrue(try block(page, ".onChange(of: isOpen) { _, isOpen in").contains("evict()"))
+        let model = try code("Yap/Services/YapMediaViewerModel.swift")
+        let evict = try block(model, "private func evict() {")
+        for part in ["settling?.cancel()", "clip.evict()", "letGoOfWords()"] { XCTAssertTrue(evict.contains(part), part) }
+        let clip = try block(try code("Yap/Services/YapClipPlayback.swift"), "func evict() {")
+        for part in ["player.pause()", "player.replaceCurrentItem(with: nil)", "staged?.remove()"] { XCTAssertTrue(clip.contains(part), part) }
+        let words = try block(model, "private func letGoOfWords() {")
+        for part in ["words = YapSealedWords()", "transcript = nil", "lines = []", "redacting = nil"] { XCTAssertTrue(words.contains(part), part) }
+        assertInOrder(
+            ["access = next", "if !isOpen { evict() }", "host?.pagesChanged()"],
+            in: try block(model, "private func accessChanged(_ next: YapMomentAccess) {")
+        )
+        let picture = try block(try code("Yap/Views/YapMediaPager.swift"), "    func letGo() {\n        loading?.cancel()")
+        for part in ["original = nil", "canvas.letGo()"] { XCTAssertTrue(picture.contains(part), part) }
         let locked = try block(try code("Yap/Views/YapMomentViewer.swift"), "struct YapLockedMomentView: View {")
         XCTAssertFalse(locked.contains("blur"))
         XCTAssertFalse(locked.contains("Image(uiImage"))
-        for path in ["Yap/Views/YapMomentViewer.swift", "Yap/Views/YapVisualMomentViews.swift", "Yap/Services/YapMomentAuthenticator.swift"] {
+        for path in [
+            "Yap/Views/YapMomentViewer.swift", "Yap/Views/YapVisualMomentViews.swift", "Yap/Services/YapMomentAuthenticator.swift",
+            "Yap/Views/YapMediaViewerController.swift", "Yap/Views/YapMediaPager.swift", "Yap/Views/YapMediaViewerChrome.swift",
+            "Yap/Views/YapMomentInspector.swift", "Yap/Views/YapMomentGrid.swift", "Yap/Services/YapMediaViewerModel.swift"
+        ] {
             XCTAssertFalse(try code(path).lowercased().contains("encrypt"), "\(path) promises more than the lock is")
         }
     }
@@ -2678,11 +2710,14 @@ final class YapVisualCaptureSurfacesWiringTests: XCTestCase {
         XCTAssertFalse(service.contains("mosaic"))
         let redact = try block(service, "func redact(_ moment: YapVisualMoment, with recipe: YapRedactionRecipe) async -> Bool {")
         assertInOrder(["YapPageVision.paint(", "YapRedactionText.visible(", "store.redactVisualMoment(", "macs: mediaSync.macs(thatMayHave: current)", "mediaSync.takeBack("], in: redact)
-        XCTAssertTrue(try code("Yap/Views/YapVisualMomentViews.swift").contains("isLiveTextEnabled: redacting == nil"))
+        XCTAssertTrue(try code("Yap/Views/YapMediaPager.swift").contains("original != nil && model.redacting == nil"))
     }
 
     func testNothingClaimsToTypeIntoAnotherApp() throws {
-        for path in ["Yap/Views/YapScanSurfaceView.swift", "Yap/Views/YapVisualMomentViews.swift", "Yap/Views/YapMomentViewer.swift"] {
+        for path in [
+            "Yap/Views/YapScanSurfaceView.swift", "Yap/Views/YapVisualMomentViews.swift", "Yap/Views/YapMomentViewer.swift",
+            "Yap/Views/YapMediaViewerChrome.swift", "Yap/Views/YapMomentInspector.swift", "Yap/Services/YapMediaViewerModel.swift"
+        ] {
             let text = try code(path)
             XCTAssertFalse(text.contains("Inserted") || text.contains("\"Insert"), path)
         }
@@ -2697,7 +2732,9 @@ final class YapVisualCaptureSurfacesWiringTests: XCTestCase {
 
     func testTheNewFilesAreTheAppsAloneAndTheExtensionsLinkNoCameraFramework() throws {
         let project = try String(contentsOf: ios.appendingPathComponent("Yap.xcodeproj/project.pbxproj"), encoding: .utf8)
-        for file in ["YapPageVision", "YapMomentAuthenticator", "YapMomentViewer", "YapScanSurfaceView", "YapScanTextIntent"] {
+        for file in ["YapPageVision", "YapMomentAuthenticator", "YapMomentViewer", "YapScanSurfaceView", "YapScanTextIntent",
+                     "YapMediaViewerController", "YapMediaPager", "YapMediaViewerChrome", "YapMomentInspector", "YapMomentGrid",
+                     "YapMediaViewerModel", "YapClipPlayback"] {
             // Defined once, and compiled into one target.
             XCTAssertEqual(project.components(separatedBy: "/* \(file).swift in Sources */").count - 1, 2, file)
         }

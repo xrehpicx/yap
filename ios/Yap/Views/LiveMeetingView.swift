@@ -182,10 +182,9 @@ struct LiveMeetingView: View {
         .yapDeckBars(deck)
         .yapDeckTabBar(deck)
         .animation(.snappy(duration: 0.22), value: isTyping)
-        .sheet(item: $viewingPhoto) { moment in
-            YapVisualMomentDetailView(momentID: moment.id)
-                .environmentObject(model)
-        }
+        .yapMediaViewer($viewingPhoto.viewerRequest("live") { moment in
+            moment.meetingId.map { .meeting($0) } ?? .single(moment.id)
+        }, model: model)
         .toolbar {
             // Done is in the bar, not over the keyboard: there it would sit on the notes.
             if isTyping {
@@ -287,6 +286,7 @@ struct LiveMeetingView: View {
                             scroller.scrollTo(newest, anchor: .trailing)
                         }
                     }
+                    .yapFollowsViewer { scroller.scrollTo($0) }
                 }
             }
             .padding(.top, 10)

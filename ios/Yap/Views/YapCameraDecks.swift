@@ -54,7 +54,8 @@ struct YapCameraDeckState {
     /// Stands in for it on the stage of the theme picker in Settings. Nobody's photo.
     var sampleLast: UIImage?
     /// Where its page grows out of its thumbnail.
-    var zoom: Namespace.ID
+    /// The set of thumbnails the last photo's is in, for its page to grow out of.
+    var zoomGroup = "last"
     /// The system's own scanner for several pages can be used here.
     var canScanPages: Bool
     /// The microphone's level, when Yap is listening: the strip of the sampler shows it.
@@ -404,6 +405,7 @@ struct YapCameraLastCapture<Shape: InsettableShape>: View {
                     }
                 }
                 .clipShape(shape)
+                .yapMediaZoomSource(last.id, group: state.zoomGroup, cornerRadius: radius)
                 .contentShape(shape)
                 .padding(touchOutset)
                 .contentShape(touchOutset == EdgeInsets() ? AnyShape(shape) : AnyShape(Rectangle()))
@@ -412,7 +414,6 @@ struct YapCameraLastCapture<Shape: InsettableShape>: View {
             .padding(EdgeInsets(
                 top: -touchOutset.top, leading: -touchOutset.leading, bottom: -touchOutset.bottom, trailing: -touchOutset.trailing))
             .transition(.identity)
-            .yapMomentZoomSource("last-\(last.id)", in: state.zoom)
             .accessibilityLabel(last.isVideo ? "Last Clip" : "Last Photo")
             .accessibilityHint("Shows it, with its words, Redact, Lock and Delete")
             .accessibilityIdentifier("camera_last_capture")

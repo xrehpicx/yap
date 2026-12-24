@@ -455,6 +455,7 @@ struct AmbientRailRow: View {
                 HStack(alignment: .top, spacing: 10) {
                     // A clip says on its picture how long it is.
                     YapDeckVisualThumb(moment: moment, width: 132, height: 99, radius: 9)
+                        .yapMediaZoomSource(moment.id, group: "ambient", cornerRadius: 9)
                     VStack(alignment: .leading, spacing: 4) {
                         VibeFlowLayout(spacing: 6, lineSpacing: 4) {
                             YapEditorialTag(title: moment.kind.displayLabel, systemImage: moment.kind.symbolName)

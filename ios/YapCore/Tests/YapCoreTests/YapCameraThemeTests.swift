@@ -636,7 +636,7 @@ final class YapCameraThemeTests: XCTestCase {
         XCTAssertTrue(meter.contains("touchOutset: EdgeInsets(top: 11, leading: 6, bottom: 1, trailing: 6)"))
         XCTAssertTrue(meter.contains(".padding(.vertical, 11)"), "all of it is inside the name")
         let last = try block("struct YapCameraLastCapture<Shape: InsettableShape>: View {", in: code("Yap/Views/YapCameraDecks.swift"))
-        assertInOrder([".padding(touchOutset)", ".contentShape(touchOutset", ".padding(EdgeInsets(", ".yapMomentZoomSource("], in: last)
+        assertInOrder([".yapMediaZoomSource(", ".padding(touchOutset)", ".contentShape(touchOutset", ".padding(EdgeInsets("], in: last)
     }
 
     private func assertInOrder(_ parts: [String], in text: String, file: StaticString = #filePath, line: UInt = #line) {
