@@ -25,7 +25,8 @@ import YapCore
 //
 // Nothing of Yap's is shown here but what was just taken: the photos and clips in that one folder
 // (`YapLockedCaptureReview`). Under Privacy Lock the camera is off, as Yap's own is, and so it is
-// while there is no telling.
+// while there is no telling. Which of those it is, is `YapLockedCameraGate`'s to say, and the screen
+// is drawn from it: never only black for longer than a quarter of a second.
 //
 // This is the only one of Yap's extensions that links AVFoundation. The keyboard and the
 // widget extension must not, and none of this file is compiled into either.
@@ -167,9 +168,26 @@ final class YapLockedCamera: NSObject, ObservableObject, @unchecked Sendable {
         return pendingShots.removeValue(forKey: id) ?? Shot(kind: .whiteboard, meetingId: nil)
     }
 
+    /// How this launch went, for the log and for Yap.
+    let trail: YapLockedCameraTrail
+
     init(contentURL: URL) {
         self.contentURL = contentURL
+        // Read as the extension comes up, and only read: asking is `start`'s, which is not before
+        // Yap has said that Privacy Lock is off.
+        trail = YapLockedCameraTrail(folder: contentURL, access: Self.access)
         super.init()
+    }
+
+    /// Whether Yap may use the camera, as iOS has it now.
+    private static var access: YapLockedCameraBreadcrumb.Access {
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .notDetermined: return .notDetermined
+        case .restricted: return .restricted
+        case .denied: return .denied
+        case .authorized: return .authorized
+        @unknown default: return .other
+        }
     }
 
     // MARK: Privacy Lock
@@ -195,7 +213,8 @@ final class YapLockedCamera: NSObject, ObservableObject, @unchecked Sendable {
         isPaused = false
         pendingLock.unlock()
         guard held else {
-            if status == .held { status = .starting }
+            // One that would not start is told to again, each time Yap has been asked.
+            if status == .held || status == .unavailable { status = .starting }
             readSession()
             return
         }
@@ -862,12 +881,10 @@ extension YapLockedCamera {
 final class YapLockedPreviewView: UIView {
     override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
 
-    /// The hardware capture button and both volume buttons, as a shutter.
+    /// The hardware capture button and both volume buttons, as a shutter. They are this view's for as
+    /// long as it is on screen, whatever is drawn over it: iOS ends a locked camera that has no camera
+    /// view taking them. What a press does, and whether it does anything, is the screen's to say.
     var onShutter: ((YapShutterEvent) -> Void)?
-    /// They are the shutter's only while the viewfinder is in front.
-    var isShutterEnabled = true {
-        didSet { captureInteraction?.isEnabled = isShutterEnabled }
-    }
     private var rotation: AVCaptureDevice.RotationCoordinator?
 
     /// The angle that makes what is taken now upright, however the iPhone is held.
@@ -949,7 +966,7 @@ final class YapLockedPreviewView: UIView {
             @unknown default: self.onShutter?(.cancelled)
             }
         }
-        interaction.isEnabled = isShutterEnabled
+        interaction.isEnabled = true
         addInteraction(interaction)
         captureInteraction = interaction
     }
@@ -958,7 +975,6 @@ final class YapLockedPreviewView: UIView {
 struct YapLockedPreview: UIViewRepresentable {
     let session: AVCaptureSession
     @ObservedObject var camera: YapLockedCamera
-    let isShutterEnabled: Bool
     let onShutter: (YapShutterEvent) -> Void
 
     func makeUIView(context: Context) -> YapLockedPreviewView {
@@ -967,7 +983,6 @@ struct YapLockedPreview: UIViewRepresentable {
         view.previewLayer.session = session
         view.previewLayer.videoGravity = .resizeAspectFill
         view.onShutter = onShutter
-        view.isShutterEnabled = isShutterEnabled
         camera.captureRotationAngle = { [weak view] in view?.captureRotationAngle }
         view.currentZoom = { [weak camera] in camera?.currentRawZoom ?? 1 }
         view.onPinchZoom = { [weak camera] zoom in camera?.setPinchZoom(rawFactor: zoom) }
@@ -976,7 +991,6 @@ struct YapLockedPreview: UIViewRepresentable {
 
     func updateUIView(_ view: YapLockedPreviewView, context: Context) {
         view.onShutter = onShutter
-        view.isShutterEnabled = isShutterEnabled
         view.setDevice(camera.activeDevice)
     }
 }
@@ -1006,10 +1020,15 @@ struct YapLockedCaptureView: View {
 /// The viewfinder edge to edge, the user's own housing under it, and a way into Yap for anything more.
 struct YapLockedCameraScreen: View {
     @ObservedObject var camera: YapLockedCamera
-    /// What Yap last said. `nil` when it cannot be read, or when Yap has never said anything.
-    let readContext: () async -> YapCameraCaptureContext?
+    /// What Yap last said. `nil` when it cannot be read, or when Yap has never said anything. It may
+    /// take its time, or never come back: `YapLockedCameraGate.read` does not wait on it for good.
+    let readContext: @Sendable () async -> YapCameraCaptureContext?
     let openApplication: (NSUserActivity) async -> Void
 
+    /// Whether the camera may be on, and what is drawn until that is known. Nothing here starts the
+    /// camera, asks for it or shows a picture unless this is `open`.
+    @State private var gate = YapLockedCameraGate()
+    /// What Yap said as the gate last opened.
     @State private var context: YapCameraCaptureContext?
     /// The camera has been set as the user's own is.
     @State private var hasAdopted = false
@@ -1042,10 +1061,43 @@ struct YapLockedCameraScreen: View {
     @State private var pillDismissal: Task<Void, Never>?
     /// Yap's word being read. One at a time: an older answer must not open what a newer one shut.
     @State private var adoption: Task<Void, Never>?
+    /// Told to start, the camera has not, for too long.
+    @State private var hasStalled = false
+    /// Counts the seconds the camera has to start in.
+    @State private var watchdog: Task<Void, Never>?
+    /// Somebody asked for another try: the wait is said at once, and not after a moment of black.
+    @State private var wasAskedAgain = false
     @Environment(\.scenePhase) private var scenePhase
 
-    private var hasCamera: Bool { camera.status == .running || camera.status == .starting }
-    private var isOperable: Bool { camera.status == .running && !isOpeningApp && !isReviewing }
+    /// What is on screen.
+    private enum Shown {
+        case waiting, camera, locked, unknown, denied, unavailable
+    }
+
+    /// From the gate alone, and from the camera only once the gate is open. So there is no way to a
+    /// screen that is black and says nothing: waiting ends, and everything else has words on it.
+    private var shown: Shown {
+        switch gate.phase {
+        case .checking: return .waiting
+        case .locked: return .locked
+        case .unknown: return .unknown
+        case .open:
+            if hasStalled { return .unavailable }
+            switch camera.status {
+            case .running, .starting: return .camera
+            case .denied: return .denied
+            case .unavailable: return .unavailable
+            // Open with the camera shut is not a thing the screen leaves standing.
+            case .held: return .unknown
+            }
+        }
+    }
+
+    /// The camera was seen to go to the background and has not been seen back. From what was seen
+    /// happen, and never from what the scene is said to be now.
+    private var isAway: Bool { gate.isAway }
+    private var hasCamera: Bool { shown == .camera }
+    private var isOperable: Bool { hasCamera && camera.status == .running && !isOpeningApp && !isReviewing }
 
     var body: some View {
         GeometryReader { geo in
@@ -1055,6 +1107,7 @@ struct YapLockedCameraScreen: View {
             ZStack {
                 Color.black
                     .overlay { viewfinder }
+                    .overlay { cover }
                     .clipped()
                     .ignoresSafeArea()
                     .onChange(of: size, initial: true) { _, size in screen = size }
@@ -1066,9 +1119,10 @@ struct YapLockedCameraScreen: View {
                     .allowsHitTesting(false)
 
                 VStack(spacing: 0) {
-                    topBar
+                    // Whatever else is on screen says what to do by itself.
+                    if hasCamera { topBar }
                     Spacer(minLength: 12)
-                    message.padding(.bottom, 10)
+                    if hasCamera { message.padding(.bottom, 10) }
                     if hasCamera, context != nil {
                         YapCameraDeck(state: deckState(width: geo.size.width, bottomInset: insets.bottom), actions: deckActions)
                     }
@@ -1076,7 +1130,7 @@ struct YapLockedCameraScreen: View {
                 .ignoresSafeArea(.container, edges: .bottom)
                 .accessibilityHidden(isReviewing)
 
-                if isReviewing {
+                if isReviewing, hasCamera {
                     YapLockedCaptureReview(camera: camera) { isReviewing = false }
                         .transition(.opacity)
                 }
@@ -1096,6 +1150,8 @@ struct YapLockedCameraScreen: View {
         .onDisappear {
             holdTimer?.cancel()
             adoption?.cancel()
+            gate.cancel()
+            stopWatching()
             camera.stop()
             pillDismissal?.cancel()
             hintDismissal?.cancel()
@@ -1125,25 +1181,43 @@ struct YapLockedCameraScreen: View {
         .onChange(of: isOperable) { _, isOperable in
             if !isOperable { shutter(.cancelled) }
         }
+        .onChange(of: camera.status) { _, status in
+            // It runs, or has said why it does not: there is nothing left to wait for.
+            guard status != .starting else { return }
+            stopWatching()
+            wasAskedAgain = false
+            camera.trail.camera(Self.word(for: status))
+        }
         .animation(.snappy(duration: 0.25), value: camera.lastSaved?.fileName)
         .animation(.snappy(duration: 0.25), value: showsUndone)
         .animation(.easeOut(duration: 0.18), value: isOpticsOpen)
         .animation(.easeOut(duration: 0.18), value: hint)
         .animation(.easeOut(duration: 0.18), value: camera.isRecording)
         .animation(.easeOut(duration: 0.2), value: isReviewing)
+        .animation(.easeOut(duration: 0.18), value: shown)
         .onChange(of: scenePhase) { _, phase in
             switch phase {
             case .active:
                 // Back from somewhere a meeting can be started or ended, and Privacy Lock turned on.
+                gate.comeBack()
+                camera.trail.scene(.active, gate)
                 readAgain()
             case .background:
                 // Off, and with nothing to see, until that has been read again.
                 adoption?.cancel()
+                gate.leave()
+                stopWatching()
+                wasAskedAgain = false
                 shutter(.cancelled)
                 clearScreen()
                 camera.pause()
+                camera.trail.scene(.background, gate)
             default:
                 shutter(.cancelled)
+                // On its way back from the background. Asked now: it may never be said to be active.
+                let wasAway = gate.comeBack()
+                camera.trail.scene(.inactive, gate)
+                if wasAway { readAgain() }
             }
         }
         .accessibilityElement(children: .contain)
@@ -1152,45 +1226,67 @@ struct YapLockedCameraScreen: View {
 
     // MARK: Viewfinder
 
-    @ViewBuilder
+    /// The viewfinder is there whatever is drawn over it, with the hardware buttons its own: iOS ends
+    /// a locked camera that has no camera view taking them. It has a picture only once the gate is open.
     private var viewfinder: some View {
-        switch camera.status {
-        case .running, .starting:
-            picture
-                .overlay { if showsGrid, !camera.isRecording { YapLockedCameraGrid(ratio: shownRatio, viewport: viewport) } }
-                .overlay { if !camera.isRecording { YapFramelineMatte(ratio: shownRatio, viewport: viewport) } }
-        case .denied:
-            notice(
-                symbol: "camera.fill",
-                title: "Camera Access Is Off",
-                detail: "Open Yap and allow the camera, then try again."
-            )
-        case .unavailable:
-            notice(
-                symbol: "exclamationmark.triangle.fill",
-                title: "Camera Unavailable",
-                detail: "Yap couldn’t start the camera."
-            )
-        case .held:
-            if context == nil {
-                notice(symbol: "lock.fill", title: "Open Yap First", detail: "Unlock your iPhone and open Yap once to use its camera here.")
-            } else {
-                notice(symbol: "lock.fill", title: "Camera Is Off", detail: "Privacy Lock is on. Turn it off in Yap to take photos and clips.")
-            }
-        }
+        picture
+            .overlay { if hasCamera, showsGrid, !camera.isRecording { YapLockedCameraGrid(ratio: shownRatio, viewport: viewport) } }
+            .overlay { if hasCamera, !camera.isRecording { YapFramelineMatte(ratio: shownRatio, viewport: viewport) } }
     }
 
     @ViewBuilder
     private var picture: some View {
-        let preview = YapLockedPreview(
-            session: camera.session, camera: camera, isShutterEnabled: scenePhase == .active && isOperable,
-            onShutter: { shutter($0) }
-        )
+        let preview = YapLockedPreview(session: camera.session, camera: camera, onShutter: { pressed($0) })
         #if DEBUG && targetEnvironment(simulator)
         preview.overlay { if camera.isSimulated { YapLockedCameraSample.Scene().allowsHitTesting(false) } }
         #else
         preview
         #endif
+    }
+
+    /// What is over the viewfinder when there is no picture to see, or none yet. Black all through
+    /// unless the gate is open: a camera that has stopped can leave its last picture behind.
+    private var cover: some View {
+        ZStack {
+            if !hasCamera { Color.black }
+            if shown == .waiting || hasCamera && camera.status == .starting {
+                // One wait, from Yap's word to the first picture. A camera takes a moment to start
+                // every time, so only one that takes longer than that says so by itself.
+                YapLockedCameraWaiting(delay: wasAskedAgain ? .zero : shown == .waiting ? YapLockedCameraGate.spinnerDelay : .seconds(1))
+            } else {
+                notice
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var notice: some View {
+        let open = YapCameraNotice.Action(title: "Open Yap", identifier: "locked_camera_notice_open_app", isDisabled: isOpeningApp, perform: openYap)
+        let again = YapCameraNotice.Action(title: "Try Again", identifier: "locked_camera_try_again", perform: tryAgain)
+        switch shown {
+        case .waiting, .camera:
+            EmptyView()
+        case .locked:
+            YapCameraNotice(
+                symbol: "lock.fill", title: "Camera Is Off",
+                detail: "Privacy Lock is on. Turn it off in Yap to take photos and clips.",
+                primary: open, identifier: "locked_camera_notice")
+        case .unknown:
+            YapCameraNotice(
+                symbol: "lock.fill", title: "Open Yap First",
+                detail: "Yap couldn’t confirm that Privacy Lock is off. Unlock and open Yap once.",
+                primary: open, secondary: again, identifier: "locked_camera_notice")
+        case .denied:
+            YapCameraNotice(
+                symbol: "camera.fill", title: "Camera Access Is Off",
+                detail: "Open Yap and allow the camera, then try again.",
+                primary: open, identifier: "locked_camera_notice")
+        case .unavailable:
+            YapCameraNotice(
+                symbol: "exclamationmark.triangle.fill", title: "Camera Unavailable",
+                detail: "Yap couldn’t start the camera.",
+                primary: again, secondary: open, identifier: "locked_camera_notice")
+        }
     }
 
     private var viewport: YapFramelineViewport {
@@ -1199,24 +1295,6 @@ struct YapLockedCameraScreen: View {
 
     /// A page is kept whole.
     private var shownRatio: YapCameraAspectRatio { mode == .snap ? ratio : .native }
-
-    private func notice(symbol: String, title: String, detail: String) -> some View {
-        VStack(spacing: 10) {
-            Image(systemName: symbol)
-                .font(.largeTitle)
-                .foregroundStyle(.white.opacity(0.8))
-            Text(title)
-                .font(.headline)
-                .foregroundStyle(.white)
-            Text(detail)
-                .font(.subheadline)
-                .foregroundStyle(.white.opacity(0.7))
-                .multilineTextAlignment(.center)
-        }
-        .padding(.horizontal, 32)
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("locked_camera_notice")
-    }
 
     // MARK: Deck
 
@@ -1525,6 +1603,17 @@ struct YapLockedCameraScreen: View {
 
     // MARK: Actions
 
+    /// A volume button or the capture button. They are the camera's in every phase, and take
+    /// something only when the gate is open.
+    private func pressed(_ event: YapShutterEvent) {
+        if case .began = event {
+            // A press is somebody at the camera, whatever the scene last said.
+            if isAway { return tryAgain() }
+            guard gate.phase == .open else { return }
+        }
+        shutter(event)
+    }
+
     /// The on-screen shutter, a volume button or the capture button.
     private func shutter(_ event: YapShutterEvent) {
         switch event {
@@ -1625,12 +1714,22 @@ struct YapLockedCameraScreen: View {
     /// photos' names. Read as the camera opens and each time it comes back to the front. What the user
     /// has set here since is theirs.
     private func adoptAppContext() async {
-        let said = await readContext()
-        // The camera was left meanwhile, or Yap is being asked again.
+        // The read `readAgain` began, by its number.
+        let ticket = gate.ticket
+        // Two seconds, and once more: an answer that does not come is no answer, and the gate says so.
+        let reading = await YapLockedCameraGate.read { [readContext] in await readContext() }
+        // The camera was left meanwhile, or Yap is being asked again. Whichever it was took the gate
+        // in the turn it cancelled this, so nothing is left `checking` by going now.
         guard !Task.isCancelled else { return }
+        // A late answer, to a read that is no longer waited for, changes nothing.
+        guard gate.settle(ticket, reading) else { return }
+        camera.trail.settled(gate, reading)
+        // Only Yap's own word that Privacy Lock is off, read with the camera in front, opens it.
+        let said = gate.phase == .open ? reading.context : nil
         guard let context = said, !context.isPrivacyLocked else {
             // Privacy Lock is on, or there is no telling.
-            self.context = said
+            stopWatching()
+            wasAskedAgain = false
             clearScreen()
             camera.hold(true)
             return
@@ -1645,14 +1744,55 @@ struct YapLockedCameraScreen: View {
         kind = context.lockedKind
         meetingId = context.meetingId
         // Yap may have been left again while that was read: it stays off.
-        guard scenePhase != .background else { return }
+        guard !isAway else { return }
         camera.hold(false)
         camera.start()
+        watchStart()
     }
 
     private func readAgain() {
         adoption?.cancel()
+        gate.begin()
+        camera.trail.reading(gate)
         adoption = Task { await adoptAppContext() }
+    }
+
+    /// Try Again, or a press that says the camera is in front after all.
+    private func tryAgain() {
+        gate.comeBack()
+        stopWatching()
+        wasAskedAgain = true
+        readAgain()
+    }
+
+    /// Told to start, the camera says that it runs, or why it does not, within a few seconds. One that
+    /// says nothing is not waited for in the dark. Should it say so later after all, that is taken.
+    private func watchStart() {
+        stopWatching()
+        guard camera.status == .starting else { return }
+        camera.trail.camera(.starting)
+        watchdog = Task { @MainActor in
+            try? await Task.sleep(for: YapLockedCameraGate.startTimeout)
+            guard !Task.isCancelled, gate.phase == .open, !isAway, camera.status == .starting else { return }
+            hasStalled = true
+            camera.trail.camera(.stalled)
+        }
+    }
+
+    private func stopWatching() {
+        watchdog?.cancel()
+        watchdog = nil
+        hasStalled = false
+    }
+
+    private static func word(for status: YapLockedCamera.Status) -> YapLockedCameraBreadcrumb.Camera {
+        switch status {
+        case .starting: return .starting
+        case .running: return .running
+        case .denied: return .denied
+        case .unavailable: return .unavailable
+        case .held: return .held
+        }
     }
 
     /// Nothing is left on screen of what was being done here.

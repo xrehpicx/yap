@@ -2146,7 +2146,14 @@ struct YapCameraCaptureView: View {
 
                 VStack(spacing: 0) {
                     topBar
-                    Spacer(minLength: 12)
+                    if let viewfinderNotice {
+                        // In the middle of what the housing leaves of the screen, whichever housing it is.
+                        viewfinderNotice
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .padding(.vertical, 12)
+                    } else {
+                        Spacer(minLength: 12)
+                    }
                     codeOffer
                     Group {
                         // Out of the housing that has the look, over what is said there.
@@ -2572,11 +2579,8 @@ struct YapCameraCaptureView: View {
             )
             .environmentObject(model)
         } else if isPrivacyLocked {
-            unavailable(
-                title: "Camera Is Off",
-                message: "Privacy Lock is on. Turn it off in Settings to take photos and clips.",
-                systemImage: "lock.fill"
-            ) {}
+            // Why is said over the housing (`viewfinderNotice`).
+            Color.black
         } else {
             switch camera.state {
             case .starting, .running:
@@ -2588,19 +2592,7 @@ struct YapCameraCaptureView: View {
                     .overlay { YapPageGlow(page: camera.page) }
                     .overlay { YapQRCodeReticle(outline: camera.codes.outline) }
             case .denied:
-                unavailable(
-                    title: "Camera Access Is Off",
-                    message: "Allow the camera for Yap in Settings to snap whiteboards, slides and moments.",
-                    systemImage: "camera.badge.ellipsis"
-                ) {
-                    Button("Open Settings") {
-                        if let url = URL(string: UIApplication.openSettingsURLString) {
-                            UIApplication.shared.open(url)
-                        }
-                    }
-                    .buttonStyle(.bordered)
-                    .accessibilityIdentifier("camera_open_settings")
-                }
+                Color.black
             case .unavailable:
                 #if DEBUG && targetEnvironment(simulator)
                 // The Simulator has no camera. A drawn whiteboard stands where the picture
@@ -2616,44 +2608,59 @@ struct YapCameraCaptureView: View {
                     .overlay { framelines }
                     .overlay { YapQRCodeReticle(outline: camera.codes.outline) }
                 #else
-                unavailable(
-                    title: "No Camera",
-                    message: "This device has no camera Yap can use.",
-                    systemImage: "camera"
-                ) {}
+                Color.black
                 #endif
             case .failed:
-                unavailable(
-                    title: "Camera Unavailable",
-                    message: "The camera couldn't be started. Close other apps using it and try again.",
-                    systemImage: "exclamationmark.triangle"
-                ) {
-                    Button("Try Again") {
-                        startCamera()
-                    }
-                    .buttonStyle(.bordered)
-                }
+                Color.black
             }
         }
     }
 
-    private func unavailable<Actions: View>(
-        title: String,
-        message: String,
-        systemImage: String,
-        @ViewBuilder actions: () -> Actions
-    ) -> some View {
-        ContentUnavailableView {
-            Label(title, systemImage: systemImage)
-        } description: {
-            Text(message)
-        } actions: {
-            actions()
+    /// Why there is no picture, and what to do about it. The same notice the locked camera shows, in
+    /// white on the viewfinder's black. Scan says its own.
+    private var viewfinderNotice: YapCameraNotice? {
+        guard surface == .capture else { return nil }
+        if isPrivacyLocked {
+            return YapCameraNotice(
+                symbol: "lock.fill", title: "Camera Is Off",
+                detail: "Privacy Lock is on. Turn it off to take photos and clips.",
+                primary: .init(title: "Open Privacy Settings", identifier: "camera_open_privacy_settings", perform: openPrivacySettings),
+                identifier: "camera_unavailable")
         }
-        .padding(.horizontal, 24)
-        // Clear of the deck, which takes the lower third of the screen.
-        .padding(.bottom, 260)
-        .accessibilityIdentifier("camera_unavailable")
+        switch camera.state {
+        case .starting, .running:
+            return nil
+        case .denied:
+            return YapCameraNotice(
+                symbol: "camera.fill", title: "Camera Access Is Off",
+                detail: "Allow the camera for Yap in Settings to snap whiteboards, slides and moments.",
+                primary: .init(title: "Open Settings", identifier: "camera_open_settings") {
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        UIApplication.shared.open(url)
+                    }
+                },
+                identifier: "camera_unavailable")
+        case .unavailable:
+            #if DEBUG && targetEnvironment(simulator)
+            return nil
+            #else
+            return YapCameraNotice(
+                symbol: "camera.fill", title: "No Camera", detail: "This device has no camera Yap can use.",
+                identifier: "camera_unavailable")
+            #endif
+        case .failed:
+            return YapCameraNotice(
+                symbol: "exclamationmark.triangle.fill", title: "Camera Unavailable",
+                detail: "The camera couldn't be started. Close other apps using it and try again.",
+                primary: .init(title: "Try Again", identifier: "camera_try_again", perform: startCamera),
+                identifier: "camera_unavailable")
+        }
+    }
+
+    /// To the switch itself. The camera is closed first: it is over all of Yap.
+    private func openPrivacySettings() {
+        dismiss()
+        model.openSettings(.privacy)
     }
 
     // MARK: Natural, Shape and Film

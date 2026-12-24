@@ -1,3 +1,4 @@
+import os
 import SwiftUI
 import UIKit
 import YapCore
@@ -209,6 +210,123 @@ private struct YapLockedCapturePage: View {
             hasFailed = picture == nil
         }
         .onDisappear { picture = nil }
+    }
+}
+
+// MARK: - Waiting
+
+/// Black for a moment, which is how long a camera may take without anybody wondering, and then the
+/// word that it is on its way. Once said it stays said, however long the rest of the wait is.
+struct YapLockedCameraWaiting: View {
+    let delay: Duration
+
+    @State private var isShown = false
+
+    var body: some View {
+        YapCameraWaiting()
+            .opacity(isShown ? 1 : 0)
+            .accessibilityHidden(!isShown)
+            .task(id: delay) {
+                guard !isShown else { return }
+                try? await Task.sleep(for: delay)
+                guard !Task.isCancelled else { return }
+                withAnimation(.easeOut(duration: 0.15)) { isShown = true }
+            }
+    }
+}
+
+// MARK: - What Became of a Launch
+
+/// How this launch of the locked camera went, said in the two places it can be: the system's log, and
+/// one small file in the session folder, which Yap reports once it runs (`YapLockedCameraBreadcrumb`).
+/// Words from fixed lists and numbers, and nothing else: no name, no path, nothing of what was taken.
+/// So it is written under Privacy Lock too. Main thread, but for the writing.
+final class YapLockedCameraTrail: @unchecked Sendable {
+    private static let log = Logger(subsystem: "com.yap-dictate.ios.locked-camera", category: "launch")
+
+    private let folder: URL
+    private let queue = DispatchQueue(label: "app.yap.locked-camera.trail", qos: .utility)
+    private let launched = ProcessInfo.processInfo.systemUptime
+    private var crumb = YapLockedCameraBreadcrumb()
+    private var readBegan: TimeInterval?
+    private var startBegan: TimeInterval?
+    /// Which of the folder's files is this launch's. Only touched on `queue`.
+    private var number: Int?
+
+    init(folder: URL, access: YapLockedCameraBreadcrumb.Access) {
+        self.folder = folder
+        crumb.access = access
+        Self.log.notice("launch access=\(access.rawValue, privacy: .public)")
+        write()
+    }
+
+    private static func milliseconds(since then: TimeInterval) -> Int {
+        Int(((ProcessInfo.processInfo.systemUptime - then) * 1000).rounded())
+    }
+
+    /// Yap's word is being read.
+    func reading(_ gate: YapLockedCameraGate) {
+        readBegan = ProcessInfo.processInfo.systemUptime
+        crumb.reads += 1
+        crumb.read = .pending
+        crumb.readMilliseconds = 0
+        crumb.phase = gate.phase
+        Self.log.notice("read begin n=\(self.crumb.reads, privacy: .public) phase=\(gate.phase.rawValue, privacy: .public)")
+        write()
+    }
+
+    /// And has come back.
+    func settled(_ gate: YapLockedCameraGate, _ reading: YapLockedCameraGate.Reading) {
+        let read = YapLockedCameraBreadcrumb.Read(reading)
+        crumb.read = read
+        crumb.readMilliseconds = readBegan.map(Self.milliseconds(since:)) ?? 0
+        crumb.phase = gate.phase
+        Self.log.notice(
+            "read end result=\(read.rawValue, privacy: .public) ms=\(self.crumb.readMilliseconds, privacy: .public) phase=\(gate.phase.rawValue, privacy: .public)")
+        write()
+    }
+
+    /// The scene was seen to change.
+    func scene(_ scene: YapLockedCameraBreadcrumb.Scene, _ gate: YapLockedCameraGate) {
+        crumb.scene = scene
+        crumb.phase = gate.phase
+        if scene == .background { crumb.leaves += 1 }
+        Self.log.notice("scene=\(scene.rawValue, privacy: .public) phase=\(gate.phase.rawValue, privacy: .public)")
+        write()
+    }
+
+    /// What the camera has come to.
+    func camera(_ camera: YapLockedCameraBreadcrumb.Camera) {
+        guard camera != crumb.camera else { return }
+        crumb.camera = camera
+        if camera == .starting { startBegan = ProcessInfo.processInfo.systemUptime }
+        if camera == .stalled { crumb.stalls += 1 }
+        if camera == .running, let startBegan {
+            crumb.cameraMilliseconds = Self.milliseconds(since: startBegan)
+            self.startBegan = nil
+        }
+        Self.log.notice("camera=\(camera.rawValue, privacy: .public) ms=\(self.crumb.cameraMilliseconds, privacy: .public)")
+        write()
+    }
+
+    /// The newest of it, in place of what this launch wrote before.
+    private func write() {
+        var crumb = crumb
+        crumb.upMilliseconds = Self.milliseconds(since: launched)
+        queue.async { [self] in
+            guard let data = crumb.data else { return }
+            let files = FileManager.default
+            try? files.createDirectory(at: folder, withIntermediateDirectories: true)
+            if number == nil {
+                let names = (try? files.contentsOfDirectory(atPath: folder.path)) ?? []
+                for old in YapLockedCameraBreadcrumb.outdated(inDirectoryListing: names) {
+                    try? files.removeItem(at: folder.appendingPathComponent(old))
+                }
+                number = YapLockedCameraBreadcrumb.nextNumber(inDirectoryListing: names)
+            }
+            guard let number else { return }
+            try? data.write(to: folder.appendingPathComponent(YapLockedCameraBreadcrumb.fileName(number)), options: .atomic)
+        }
     }
 }
 
