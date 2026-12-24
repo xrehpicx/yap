@@ -3836,6 +3836,25 @@ enum SpeakerVoiceprintStore {
         try saveThrowing(entries, root: root)
     }
 
+    /// Several at once, as the contact book has them: people who are a contact, and people who are none any
+    /// more. Whether anything was changed. Neither a voice nor its date changes, so nothing is synced because of it.
+    @discardableResult
+    static func setYapperLinks(link: [String: String], unlink: Set<String>, root: URL = MeetingStore.rootDirectory) throws -> Bool {
+        guard !link.isEmpty || !unlink.isEmpty else { return false }
+        MeetingStore.reviewLock.lock()
+        defer { MeetingStore.reviewLock.unlock() }
+        var entries = try loadThrowing(root: root)
+        let before = entries.map(\.linkedYapperID), theirs = Set(link.values)
+        for index in entries.indices {
+            // A contact is one person: whoever else was them no longer is.
+            if unlink.contains(entries[index].id) || entries[index].linkedYapperID.map(theirs.contains) == true { entries[index].linkedYapperID = nil }
+        }
+        for index in entries.indices { if let contact = link[entries[index].id] { entries[index].linkedYapperID = contact } }
+        guard entries.map(\.linkedYapperID) != before else { return false }
+        try saveThrowing(entries, root: root)
+        return true
+    }
+
     /// Updates a saved speaker's profile (name, role, notes, color). If `newName` matches another existing
     /// profile, merges both profiles and all their voice signature samples cleanly.
     @discardableResult

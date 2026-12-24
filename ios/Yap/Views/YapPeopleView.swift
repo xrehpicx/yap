@@ -1,13 +1,17 @@
 import SwiftUI
 import YapCore
 
-/// People & Voices, pushed on the Meetings tab: you, what is left to sort, and everybody Yap
-/// knows.
+/// People & Voices, pushed from Contacts: your own voice, what is left to sort, and everybody Yap
+/// has heard.
 struct YapPeopleView: View {
     @ObservedObject var people: YapPeopleModel
     @EnvironmentObject private var model: YapAppModel
     @State private var search = ""
     @State private var isTurningOff = false
+
+    private var book: YapperBook { model.yapper.snapshot.book }
+    /// Who may be which contact, by the person.
+    private var suggested: Set<String> { Set(people.suggestions(in: book).map(\.personID)) }
 
     private var shown: [YapPersonSummary] {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -21,7 +25,7 @@ struct YapPeopleView: View {
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
-                        YapYouCard(people: people)
+                        YapYouCard(people: people, yapper: model.yapper, isLocked: model.settings.privacyLockEnabled) { model.isSettingUpYapperID = true }
                         if let problem = people.problem { YapPeopleProblem(text: problem) }
                         if !people.contents.cards.isEmpty { YapSortBanner(people: people) }
                         list
@@ -31,12 +35,16 @@ struct YapPeopleView: View {
                     .padding(.vertical, 14)
                 }
                 .scrollDismissesKeyboard(.interactively)
+                .yapFloatingBarClearance()
             }
         }
         .yapEditorialCanvas()
         .navigationTitle("People & Voices")
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear { people.opened() }
+        .onAppear {
+            people.opened()
+            people.reconcileLinks(with: model.yapper)
+        }
         .onChange(of: model.turns.count) { _, _ in people.reload() }
         .onDisappear { people.cancelBoost() }
         .confirmationDialog("Forget Every Voice?", isPresented: $isTurningOff, titleVisibility: .visible) {
@@ -48,7 +56,7 @@ struct YapPeopleView: View {
 
     @ViewBuilder private var list: some View {
         VStack(alignment: .leading, spacing: 0) {
-            YapEditorialSectionHeader(title: "People", count: people.contents.people.isEmpty ? nil : people.contents.people.count)
+            YapSoftHeader(title: "People", count: people.contents.people.isEmpty ? nil : people.contents.people.count)
                 .padding(.bottom, 6)
             if people.contents.people.count > 8 {
                 TextField("Search", text: $search)
@@ -63,8 +71,13 @@ struct YapPeopleView: View {
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 18)
             }
+            let suggested = suggested
             ForEach(shown) { person in
-                NavigationLink(value: YapMeetingsRoute.person(person.id)) { YapPersonRow(person: person) }
+                NavigationLink(value: YapMeetingsRoute.person(person.id)) {
+                    YapPersonRow(
+                        person: person, yapper: model.yapper, contact: person.linkedYapperID.flatMap { book.contact($0) },
+                        isSuggested: suggested.contains(person.id))
+                }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("people_row")
                 YapHairline(faint: true).padding(.leading, 54)
@@ -75,19 +88,6 @@ struct YapPeopleView: View {
 
     private var footer: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Button { model.openSettings(.yapperID) } label: {
-                HStack {
-                    Label("My Yapper ID & Contacts", systemImage: "person.text.rectangle")
-                    Spacer()
-                    Image(systemName: "chevron.right").imageScale(.small).foregroundStyle(.tertiary)
-                }
-                .font(.yap(15, relativeTo: .subheadline))
-                .frame(minHeight: 32)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("people_yapper_id")
-            YapHairline(faint: true)
             NavigationLink(value: YapMeetingsRoute.syncHistory) {
                 HStack {
                     Label("Sync History", systemImage: "arrow.triangle.2.circlepath")
@@ -201,14 +201,22 @@ enum YapPeopleFormat {
 
 private struct YapPersonRow: View {
     let person: YapPersonSummary
+    let yapper: YapperModel
+    /// The contact they are, when the user said so.
+    let contact: YapperContact?
+    /// A contact has their name: the page asks whether it is them.
+    let isSuggested: Bool
 
     var body: some View {
         HStack(spacing: 14) {
-            YapPersonInitials(name: person.name)
+            YapPersonAvatar(yapper: yapper, name: person.name, contact: contact)
             VStack(alignment: .leading, spacing: 3) {
-                Text(person.name)
-                    .font(.yap(16, .semibold, relativeTo: .body))
-                    .lineLimit(1)
+                HStack(spacing: 8) {
+                    Text(person.name)
+                        .font(.yap(16, .semibold, relativeTo: .body))
+                        .lineLimit(1)
+                    if isSuggested { YapLinkChip() }
+                }
                 YapVoiceStrengthDots(strength: person.strength)
                 Text([YapPeopleFormat.heard(person), person.record.line].compactMap { $0 }.joined(separator: "\n"))
                     .font(.yap(12, relativeTo: .caption1))
@@ -224,27 +232,52 @@ private struct YapPersonRow: View {
     }
 }
 
-/// You: how well Yap knows your voice, ten more seconds of it, and what that is good for.
+/// You: who you are to others, how well Yap knows your voice, ten more seconds of it, and what that is good for.
 private struct YapYouCard: View {
     @ObservedObject var people: YapPeopleModel
+    @ObservedObject var yapper: YapperModel
+    let isLocked: Bool
+    let onSetUp: () -> Void
 
     private var strength: YapVoiceStrength { people.contents.you?.strength ?? .none }
+    private var face: YapMeAvatar.Face {
+        YapMeAvatar.face(isLocked: isLocked || yapper.isLocked, isRead: yapper.isRead, hasCard: yapper.snapshot.card != nil)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 12) {
-                YapPersonInitials(name: YapPeopleLibrary.selfName, size: 44)
+                YapMeAvatar(yapper: yapper, size: 44, isLocked: isLocked, glyph: "person.fill")
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("You").font(.yap(17, .semibold, relativeTo: .headline))
-                    YapVoiceStrengthDots(strength: strength)
+                    Text(face == .card ? yapper.snapshot.card?.name ?? "You" : "You")
+                        .font(.yap(17, .semibold, relativeTo: .headline)).lineLimit(1)
+                        .accessibilityIdentifier("people_you_name")
+                    // Beside each other where both fit whole, and under each other where they do not.
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 8) { whose }
+                        VStack(alignment: .leading, spacing: 3) { whose }
+                    }
                 }
                 Spacer(minLength: 6)
                 if !people.boost.isBusy {
                     Button(strength == .none ? "Record 10 s" : "Boost 10 s") { people.startBoost() }
-                        .buttonStyle(YapMatteButtonStyle())
+                        .buttonStyle(YapPillStyle())
                         .disabled(!people.canBoost)
                         .accessibilityIdentifier("people_boost")
                 }
+            }
+            if face == .nobody {
+                Button(action: onSetUp) {
+                    HStack(spacing: 8) {
+                        Text("Set Up Your Yapper ID").font(.yap(15, .medium, relativeTo: .subheadline))
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.right").imageScale(.small).foregroundStyle(.tertiary)
+                    }
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("people_set_up_id")
             }
             status
             if !people.contents.remembersVoices, people.canBoost, !people.boost.isBusy {
@@ -275,6 +308,11 @@ private struct YapYouCard: View {
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .yapEditorialCard()
+    }
+
+    @ViewBuilder private var whose: some View {
+        if face == .card { Text("You").font(.yap(12, relativeTo: .caption1)).foregroundStyle(.secondary).fixedSize() }
+        YapVoiceStrengthDots(strength: strength).fixedSize()
     }
 
     @ViewBuilder private var status: some View {
@@ -370,6 +408,7 @@ struct YapPersonView: View {
     @State private var picked = Set<UUID>()
 
     private var person: YapPersonSummary? { people.contents.people.first { $0.id == personID } }
+    @State private var isLinking = false
 
     var body: some View {
         Group {
@@ -391,6 +430,7 @@ struct YapPersonView: View {
         .onChange(of: people.isLocked) { _, locked in
             if locked {
                 merging = nil
+                isLinking = false
                 isForgetting = false
                 isSplitting = false
                 picked = []
@@ -401,26 +441,26 @@ struct YapPersonView: View {
     private func page(_ person: YapPersonSummary) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
+                let contact = person.linkedYapperID.flatMap { model.yapper.snapshot.book.contact($0) }
                 HStack(spacing: 14) {
-                    YapPersonInitials(name: person.name, size: 56)
+                    YapPersonAvatar(yapper: model.yapper, name: person.name, contact: contact, size: 56)
                     VStack(alignment: .leading, spacing: 4) {
                         Text(person.name).font(.yap(22, .bold, relativeTo: .title2, limit: 1.3)).lineLimit(2)
                         YapVoiceStrengthDots(strength: person.strength)
                     }
                 }
                 if let problem = people.problem { YapPeopleProblem(text: problem) }
+                if contact == nil { suggestion(for: person) }
                 VStack(alignment: .leading, spacing: 10) {
                     YapEditorialSectionHeader(title: "Voice")
                     line("Last heard", person.lastHeard.map { YapPeopleFormat.day($0).capitalized } ?? "Not yet")
                     // One that came from the Mac may never have been heard here.
                     if person.lastHeard != nil { line("Heard on", "This iPhone") }
                     line("Recognition", person.record.line ?? "Not checked yet")
-                    if let contact = person.linkedYapperID.flatMap({ model.yapper.snapshot.book.contact($0) }) {
-                        line("Yapper ID", "\(contact.name) · \(contact.trust.label)")
-                    }
                 }
                 .padding(16)
                 .yapEditorialCard()
+                yapperContact(person, contact)
                 if !person.conversations.isEmpty {
                     VStack(alignment: .leading, spacing: 10) {
                         YapEditorialSectionHeader(title: "How They Talk")
@@ -469,13 +509,95 @@ struct YapPersonView: View {
         } message: { other in
             Text("Every conversation of \(person.name) is \(other.name)’s from now on.")
         }
+        .sheet(isPresented: $isLinking) {
+            YapPersonContactPicker(people: people, yapper: model.yapper, person: person)
+        }
         .confirmationDialog("Forget \(person.name)’s Voice?", isPresented: $isForgetting, titleVisibility: .visible) {
             Button("Forget Voice", role: .destructive) {
+                // A contact is not the voice of somebody who is forgotten.
+                if let contact = person.linkedYapperID.flatMap({ model.yapper.snapshot.book.contact($0) }) {
+                    people.unlink(contact, in: model.yapper)
+                }
                 people.forget(person)
                 dismiss()
             }
         } message: {
             Text("Yap forgets what they sound like, here and on your paired Mac if you have one. Names already in your transcripts stay. This can’t be undone.")
+        }
+    }
+
+    /// A contact has this person's name: is it them? Nothing is linked until the user says so.
+    @ViewBuilder private func suggestion(for person: YapPersonSummary) -> some View {
+        let book = model.yapper.snapshot.book
+        if let suggestion = people.suggestions(in: book).first(where: { $0.personID == person.id }),
+           let contact = book.contact(suggestion.contactID) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 12) {
+                    YapYapperAvatarView(yapper: model.yapper, card: contact.card, avatar: contact.avatar, size: 36)
+                    Text("Is this \(contact.name) from your contacts?")
+                        .font(.yap(15, .medium, relativeTo: .subheadline, limit: 2)).fixedSize(horizontal: false, vertical: true)
+                }
+                HStack(spacing: 10) {
+                    Button("Link") { people.link(person, to: contact, in: model.yapper) }
+                        .buttonStyle(YapAccentButtonStyle()).frame(minHeight: 44)
+                        .accessibilityIdentifier("person_suggestion_link")
+                    Button("Not Them") { people.dismiss(suggestion) }
+                        .buttonStyle(YapMatteButtonStyle()).frame(minHeight: 44)
+                        .accessibilityIdentifier("person_suggestion_no")
+                }
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .yapEditorialCard()
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("person_suggestion")
+        }
+    }
+
+    /// Which contact they are, and the way to say so. Only for somebody whose voice is known, and only once
+    /// there are contacts to be.
+    @ViewBuilder private func yapperContact(_ person: YapPersonSummary, _ contact: YapperContact?) -> some View {
+        if person.profileID != nil, model.yapper.snapshot.card != nil {
+            VStack(alignment: .leading, spacing: 12) {
+                YapEditorialSectionHeader(title: "Yapper Contact")
+                if let contact {
+                    HStack(spacing: 12) {
+                        YapYapperAvatarView(yapper: model.yapper, card: contact.card, avatar: contact.avatar, size: 44)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(contact.name).font(.yap(16, .semibold, relativeTo: .body)).lineLimit(1)
+                            Text(contact.trust.label).font(.yap(13, relativeTo: .footnote)).foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .accessibilityElement(children: .combine)
+                    HStack(spacing: 10) {
+                        Button { model.chats.show(contact.id) } label: { Label("Message", systemImage: "bubble.left") }
+                            .buttonStyle(YapMatteButtonStyle(height: 44))
+                            .accessibilityIdentifier("person_message")
+                        Button("Unlink") { people.unlink(contact, in: model.yapper) }
+                            .buttonStyle(YapQuietActionStyle()).frame(minHeight: 44)
+                            .accessibilityIdentifier("person_unlink")
+                    }
+                } else {
+                    Button { isLinking = true } label: {
+                        HStack {
+                            Label("Link to a Contact…", systemImage: "link")
+                            Spacer(minLength: 4)
+                            Image(systemName: "chevron.right").imageScale(.small).foregroundStyle(.tertiary)
+                        }
+                        .font(.yap(15, relativeTo: .subheadline))
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("person_link")
+                    Text("Their photo and name from your contacts show here. It syncs to your own devices, sealed, and to nobody else.")
+                        .font(.yap(12, relativeTo: .caption1)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .yapEditorialCard()
         }
     }
 
@@ -536,6 +658,62 @@ struct YapPersonView: View {
             Spacer(minLength: 0)
         }
         .contentShape(Rectangle())
+    }
+}
+
+/// The contacts, to say which of them a person is. One that is somebody already says so, and choosing them
+/// moves the link.
+struct YapPersonContactPicker: View {
+    @ObservedObject var people: YapPeopleModel
+    @ObservedObject var yapper: YapperModel
+    let person: YapPersonSummary
+    @Environment(\.dismiss) private var dismiss
+
+    private func linked(to contact: YapperContact) -> YapPersonSummary? {
+        people.contents.people.first { $0.id != person.id && $0.linkedYapperID.map(contact.allIDs.contains) == true }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if yapper.isLocked || people.isLocked {
+                    YapPeopleLockedView()
+                } else if yapper.snapshot.book.contacts.isEmpty {
+                    ContentUnavailableView(
+                        "No Contacts Yet", systemImage: "person.crop.circle.badge.plus",
+                        description: Text("Add somebody in My Yapper ID, then link them here."))
+                } else {
+                    List(yapper.snapshot.book.sorted) { contact in
+                        Button {
+                            people.link(person, to: contact, in: yapper)
+                            dismiss()
+                        } label: {
+                            HStack(spacing: 12) {
+                                YapYapperAvatarView(yapper: yapper, card: contact.card, avatar: contact.avatar)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(contact.name).foregroundStyle(YapEditorialPalette.ink).lineLimit(1)
+                                    Text(linked(to: contact).map { "Linked to \($0.name)" } ?? contact.trust.label)
+                                        .font(.footnote).foregroundStyle(.secondary).lineLimit(1)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .listRowBackground(YapEditorialPalette.card)
+                        .accessibilityIdentifier("person_link_contact")
+                    }
+                    .scrollContentBackground(.hidden)
+                }
+            }
+            .yapEditorialCanvas()
+            .navigationTitle("Link \(person.name)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
+        }
+        .presentationDetents([.medium, .large])
+        .onChange(of: people.isLocked) { _, locked in if locked { dismiss() } }
     }
 }
 

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 // The contacts of one person, and the teams they put them in. A value and its rules: what keeps it is
@@ -32,6 +33,9 @@ public struct YapperContact: Codable, Equatable, Identifiable, Sendable, YapperS
     public internal(set) var formerKeys: [Data] = []
     /// The photo the user gave them. Only here and on this person's other devices: they are not told.
     public internal(set) var avatar: YapperAvatar?
+    /// Whose voice in People & Voices they are. Only here and on this person's other devices, as the photo
+    /// is. Left out while nobody has said.
+    public internal(set) var voice: YapperVoiceLink?
 
     public var id: String { card.yapperID }
     public var name: String { card.name }
@@ -156,7 +160,11 @@ public struct YapperBook: Codable, Equatable, Sendable, YapperSecret {
         let namesakes = contacts.filter { $0.name.localizedCaseInsensitiveCompare(card.name) == .orderedSame }.count
         var contact = YapperContact(card: card, trust: trust, addedAt: now, changedAt: now, formerKeys: share.formerKeys)
         // The photo went with them, and another device that still has it does not bring it back.
-        if removed[contact.id] != nil { contact.avatar = YapperAvatar(hash: nil, after: nil, now: now) }
+        if removed[contact.id] != nil {
+            contact.avatar = YapperAvatar(hash: nil, after: nil, now: now)
+            // The voice as well: who they were linked to is not who a new card is.
+            contact.voice = YapperVoiceLink(ids: [], after: nil, now: now)
+        }
         contacts.append(contact)
         removed[contact.id] = nil
         return .added(contact, namesakes: namesakes)
@@ -170,6 +178,7 @@ public struct YapperBook: Codable, Equatable, Sendable, YapperSecret {
         contacts[index].trust = old.map(\.trust).reduce(contacts[index].trust, max)
         contacts[index].addedAt = old.map(\.addedAt).reduce(contacts[index].addedAt, min)
         contacts[index].avatar = old.map(\.avatar).reduce(contacts[index].avatar, YapperAvatar.later)
+        contacts[index].voice = old.map(\.voice).reduce(contacts[index].voice, YapperVoiceLink.later)
         for key in old.flatMap({ $0.formerKeys + [$0.card.identityKey] }) + share.formerKeys
         where !contacts[index].formerKeys.contains(key) { contacts[index].formerKeys.append(key) }
         let current = contacts[index].card.identityKey
@@ -195,6 +204,21 @@ public struct YapperBook: Codable, Equatable, Sendable, YapperSecret {
     mutating func setAvatar(_ avatar: YapperAvatar?, _ id: String) throws {
         guard let index = contacts.firstIndex(where: { $0.id == id }) else { throw Failure.unknown }
         contacts[index].avatar = avatar
+    }
+
+    /// Says whose voice a contact is, by the ids that voice goes by, or with none that they are nobody's.
+    /// One voice is one contact: whoever else had one of these ids no longer has. Has a revision of its
+    /// own, as the photo has.
+    public mutating func setVoice(_ ids: [String], _ id: String, now: Date = Date()) throws {
+        guard let index = contacts.firstIndex(where: { $0.id == id }) else { throw Failure.unknown }
+        let link = YapperVoiceLink(ids: ids, after: contacts[index].voice, now: now)
+        for other in contacts.indices where other != index {
+            guard let theirs = contacts[other].voice, !Set(theirs.ids).isDisjoint(with: link.ids) else { continue }
+            contacts[other].voice = YapperVoiceLink(ids: [], after: theirs, now: now)
+        }
+        // The same again is nothing to tell the other devices.
+        if let old = contacts[index].voice, old.ids == link.ids { return }
+        contacts[index].voice = link
     }
 
     public mutating func remove(_ id: String, now: Date = Date()) {
@@ -280,6 +304,7 @@ public struct YapperBook: Codable, Equatable, Sendable, YapperSecret {
             next.changedAt = later.changedAt
             next.formerKeys += contact.formerKeys.filter { !next.formerKeys.contains($0) }
             next.avatar = YapperAvatar.later(known.avatar, contact.avatar)
+            next.voice = YapperVoiceLink.later(known.voice, contact.voice)
             byID[contact.id] = next
         }
         // Those who have moved are not brought back as who they were. When each of two says that it was
@@ -314,5 +339,211 @@ public struct YapperBook: Codable, Equatable, Sendable, YapperSecret {
             .sorted { ($0.name, $0.id.uuidString) < ($1.name, $1.id.uuidString) }
         teams = Array(teams.prefix(Self.teamLimit))
         trimRemoved()
+    }
+}
+
+// MARK: - Voices
+
+/// Whose voice in People & Voices a contact is. It is in the contact book and nowhere else: the book goes
+/// sealed to this person's own devices, and to nobody. Never in a card, a link or a code, and never in
+/// what is kept or sent of a voice.
+public struct YapperVoiceLink: Codable, Equatable, Sendable {
+    /// A voice goes by a few ids: its own, and those of the voices that were made part of it.
+    public static let idLimit = 8
+
+    /// What the voice goes by on every device of this person (`id(_:)`), in order. Empty when they are
+    /// linked to nobody, which the other devices have to hear of too.
+    public let ids: [String]
+    /// Milliseconds since 1970, or one more than the last. Of two the higher is the one that is meant.
+    public let revision: UInt64
+
+    public var isLinked: Bool { !ids.isEmpty }
+
+    /// - Parameter ids: the voice's own first. Each is kept once, as `id(_:)` makes it, and no more than
+    ///   `idLimit` of them.
+    public init(ids: [String], revision: UInt64) {
+        var seen = Set<String>()
+        self.ids = Array(ids.filter { !$0.isEmpty }.map(Self.id).filter { seen.insert($0).inserted }.prefix(Self.idLimit))
+        self.revision = revision
+    }
+
+    init(ids: [String], after last: YapperVoiceLink?, now: Date) {
+        let next = last.map { $0.revision == .max ? .max : $0.revision + 1 } ?? 0
+        self.init(ids: ids, revision: max(YapperID.milliseconds(now), next))
+    }
+
+    private enum CodingKeys: String, CodingKey { case ids, revision }
+
+    /// Whatever another device sent is held to the same rules.
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(ids: try values.decode([String].self, forKey: .ids), revision: try values.decode(UInt64.self, forKey: .revision))
+    }
+
+    /// The one that is meant. The same whichever is asked about first.
+    static func later(_ one: YapperVoiceLink?, _ other: YapperVoiceLink?) -> YapperVoiceLink? {
+        [one, other].compactMap { $0 }.max { ($0.revision, $0.ids.joined(separator: ",")) < ($1.revision, $1.ids.joined(separator: ",")) }
+    }
+
+    /// What a voice is called where it is kept and sent: a UUID as it is, and anything else as "id-" and a
+    /// number made from it, so that an id never says who somebody is. The same for the same id on every
+    /// device, and the same as `YapVoiceprintProfile` makes of it.
+    public static func id(_ raw: String) -> String {
+        if UUID(uuidString: raw) != nil { return raw }
+        if raw.hasPrefix("id-"), raw.utf8.count == 19, raw.dropFirst(3).allSatisfy(\.isHexDigit) { return raw }
+        let hash = raw.lowercased().utf8.reduce(UInt64(0xcbf2_9ce4_8422_2325)) { ($0 ^ UInt64($1)) &* 0x100_0000_01b3 }
+        let hex = String(hash, radix: 16)
+        return "id-" + String(repeating: "0", count: 16 - hex.count) + hex
+    }
+}
+
+/// A voice as one device has it, for `YapperBook.voiceLinks`.
+public struct YapperLinkedVoice: Equatable, Sendable {
+    /// What this device calls it.
+    public var key: String
+    /// Every id it goes by, on this device and on the others.
+    public var ids: [String]
+    /// The contact this device says it is (`YapperContact.id`, or one they had before).
+    public var linked: String?
+
+    public init(key: String, ids: [String], linked: String?) {
+        self.key = key
+        self.ids = ids
+        self.linked = linked
+    }
+}
+
+/// What has to be done so that a device's voices and the book say the same.
+public struct YapperVoiceLinkPlan: Equatable, Sendable {
+    /// Voices to link, by their key, and the contact each is.
+    public var link: [String: String] = [:]
+    /// Voices that are nobody's contact any more.
+    public var unlink: Set<String> = []
+    /// Links only this device knows, from before they were synced: the contact, and the ids of the voice.
+    public var publish: [String: [String]] = [:]
+
+    public var isEmpty: Bool { link.isEmpty && unlink.isEmpty && publish.isEmpty }
+}
+
+extension YapperBook {
+    /// Holds the voices of one device against the book.
+    ///
+    ///   a contact with a link     the voice that goes by one of its ids is that contact
+    ///   a contact with none left  whoever was linked to them is not any more
+    ///   a contact that is gone    the same
+    ///   a contact never spoken of the link this device has for them is to be told, once
+    ///
+    /// Of two contacts that claim one voice, the later link has it.
+    public func voiceLinks(for voices: [YapperLinkedVoice]) -> YapperVoiceLinkPlan {
+        let voices = voices.sorted { $0.key < $1.key }
+        var wanted: [String: String] = [:]
+        for voice in voices {
+            guard let linked = voice.linked, let contact = contact(linked) else { continue }
+            guard let link = contact.voice else {
+                wanted[voice.key] = contact.id
+                continue
+            }
+            if !Set(link.ids).isDisjoint(with: voice.ids.map(YapperVoiceLink.id)) { wanted[voice.key] = contact.id }
+        }
+        let linked = contacts.filter { $0.voice?.isLinked == true }
+            .sorted { ($0.voice!.revision, $0.id) < ($1.voice!.revision, $1.id) }
+        for contact in linked {
+            let theirs = Set(contact.voice!.ids)
+            guard let voice = voices.first(where: { !theirs.isDisjoint(with: $0.ids.map(YapperVoiceLink.id)) }) else { continue }
+            for (key, id) in wanted where id == contact.id && key != voice.key { wanted[key] = nil }
+            wanted[voice.key] = contact.id
+        }
+        var plan = YapperVoiceLinkPlan()
+        for voice in voices {
+            guard let contact = wanted[voice.key] else {
+                if voice.linked != nil { plan.unlink.insert(voice.key) }
+                continue
+            }
+            // Also when it is linked to an ID they had before.
+            if voice.linked != contact { plan.link[voice.key] = contact }
+            if self.contact(contact)?.voice == nil, plan.publish[contact] == nil { plan.publish[contact] = voice.ids }
+        }
+        return plan
+    }
+}
+
+// MARK: - Who may be who
+
+/// Which person in People & Voices may be which contact, going by nothing but their names. Something to
+/// offer, and never a link: the user says yes or no.
+public enum YapPeopleContactMatch {
+    public struct Person: Equatable, Sendable {
+        public var id: String
+        public var name: String
+        public var isYou: Bool
+        /// Known by their voice, and not only by a name in a transcript.
+        public var hasVoice: Bool
+        public var isLinked: Bool
+
+        public init(id: String, name: String, isYou: Bool = false, hasVoice: Bool = true, isLinked: Bool = false) {
+            self.id = id
+            self.name = name
+            self.isYou = isYou
+            self.hasVoice = hasVoice
+            self.isLinked = isLinked
+        }
+    }
+
+    public struct Suggestion: Hashable, Sendable {
+        public var personID: String
+        public var contactID: String
+
+        public init(personID: String, contactID: String) {
+            self.personID = personID
+            self.contactID = contactID
+        }
+
+        /// What is kept of a "Not Them".
+        public var dismissalKey: String { YapPeopleContactMatch.dismissalKey(person: personID, contact: contactID) }
+    }
+
+    /// Two that have the same name, or a person called by the first word of a contact's name, when there is
+    /// exactly one of each. You, people known by name only, and whoever is linked already are left out.
+    ///
+    /// - Parameters:
+    ///   - linked: the contacts somebody is linked to on this device.
+    ///   - dismissed: the keys of the pairs the user said no to (`dismissalKey`).
+    public static func suggestions(
+        people: [Person], contacts: [YapperContact], linked: Set<String> = [], dismissed: Set<String> = []
+    ) -> [Suggestion] {
+        let open = Dictionary(grouping: people.filter { !$0.isYou && $0.hasVoice && !$0.isLinked }, by: { folded($0.name) })
+            .filter { !$0.key.isEmpty && $0.value.count == 1 }.mapValues { $0[0] }
+        var byFull: [String: [YapperContact]] = [:], byFirst: [String: [YapperContact]] = [:]
+        for contact in contacts {
+            let name = folded(contact.name)
+            guard !name.isEmpty else { continue }
+            byFull[name, default: []].append(contact)
+            if let first = name.split(separator: " ").first, first.count < name.count { byFirst[String(first), default: []].append(contact) }
+        }
+        func isFree(_ contact: YapperContact) -> Bool { !linked.contains(contact.id) && contact.voice?.isLinked != true }
+        // Whoever has the whole name first. A first name is only tried for those who are left, on both sides.
+        var found: [Suggestion] = [], taken = Set<String>()
+        for (name, person) in open {
+            guard let full = byFull[name], full.count == 1, isFree(full[0]) else { continue }
+            found.append(Suggestion(personID: person.id, contactID: full[0].id))
+            taken.insert(full[0].id)
+        }
+        for (name, person) in open where byFull[name] == nil {
+            guard let first = byFirst[name], first.count == 1, isFree(first[0]), !taken.contains(first[0].id) else { continue }
+            found.append(Suggestion(personID: person.id, contactID: first[0].id))
+        }
+        return found.filter { !dismissed.contains($0.dismissalKey) }.sorted { ($0.personID, $0.contactID) < ($1.personID, $1.contactID) }
+    }
+
+    /// The same for names that differ in case, accents or spaces only.
+    static func folded(_ name: String) -> String {
+        name.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    /// The first 16 hex digits of a SHA-256 over the two ids. It names nobody: neither id does.
+    public static func dismissalKey(person: String, contact: String) -> String {
+        let digest = SHA256.hash(data: Data("yap/people-contact\n\(person)\n\(contact)".utf8))
+        return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
     }
 }

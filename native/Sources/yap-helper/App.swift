@@ -1035,6 +1035,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         store.yapper.onQuestion = { [weak self] in self?.openSettings(tab: .people) }
         store.yapper.onPresenceChanged = { [weak self] in self?.collab.presenceChanged() }
+        store.yapper.onBookChanged = { [weak store] in store?.reconcileYapperVoices() }
         store.yapper.isPrivacyMuted = { [weak ambientController] in ambientController?.isPrivacyMutedOrAboutToBe ?? true }
         store.yapper.start()
         setUpChats(store)
@@ -1043,6 +1044,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     /// Chats: what shuts them, and the microphone and the recognizer for voice notes.
     private func setUpChats(_ store: AppStore) {
         store.mesh.follow(mute: { [ambientController] in ambientController.isPrivacyMutedOrAboutToBe })
+        store.mesh.onSetUpIdentity = { [weak store] in
+            store?.selectedTab = .people
+            store?.yapper.wantsSetup = true
+        }
+        store.mesh.onOpenIdentity = { [weak store] in
+            store?.selectedTab = .people
+            store?.yapper.wantsPage = true
+        }
         chatsObservation = store.mesh.$unreadChats.removeDuplicates().dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in self?.refresh() }
         let writers = LylaChatWriters.live(
             keepsModelWarm: { [weak self] in self?.config.localPolish ?? false }, isOpen: { [weak desk = store.mesh] in desk?.isLockedNow == false })

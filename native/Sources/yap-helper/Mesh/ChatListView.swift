@@ -17,6 +17,7 @@ struct ChatListView: View {
                 }
                 .padding(.horizontal, 8).frame(height: 26)
                 .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Surface.stage(scheme)))
+                if desk.hasIdentity { reachMenu }
                 if desk.hasIdentity { Button { model.isStarting = true } label: { Image(systemName: "square.and.pencil").font(.system(size: 13)).frame(width: 28, height: 26) }
                     .buttonStyle(.plain).keyboardShortcut("n", modifiers: .command).help("New Chat").accessibilityLabel("New Chat")
                     .popover(isPresented: $model.isStarting, arrowEdge: .bottom) { ChatNewList(model: model) }
@@ -29,6 +30,8 @@ struct ChatListView: View {
             if desk.hasIdentity { notices.padding(.horizontal, 10) }
             ScrollView {
                 if model.search.isEmpty { ChatLylaRow(lyla: desk.lyla, model: model).padding(.horizontal, 6) }
+                // Under Lyla, and never in her place.
+                if desk.hasIdentity, model.search.isEmpty, !desk.isGhost, !desk.isNearbyOn, !desk.hasAnsweredNearby { welcome.padding(.horizontal, 10) }
                 LazyVStack(spacing: 1) { ForEach(model.shown) { row($0) } }.padding(.horizontal, 6)
                 if !desk.hasIdentity || (desk.hasLoaded && desk.conversations.isEmpty) { empty }
             }
@@ -50,9 +53,55 @@ struct ChatListView: View {
             Text(!desk.hasIdentity ? "Chat With People Too" : desk.yapper.snapshot.book.contacts.isEmpty ? "Add Somebody First" : "Nobody Here Yet").font(.system(size: 13, weight: .semibold))
             Text("Chats travel between devices that are near each other. No account, no server.").font(.system(size: 11.5))
                 .foregroundStyle(.secondary).multilineTextAlignment(.center)
-            if !desk.hasIdentity { YapperHint("Make your Yapper ID in People → My Yapper ID.").multilineTextAlignment(.center) }
+            if !desk.hasIdentity {
+                Button("Make My Yapper ID") { desk.onSetUpIdentity() }.buttonStyle(MatteButtonStyle(prominent: true)).padding(.top, 4)
+            }
         }
         .padding(24)
+    }
+
+    /// Who can find this Mac, beside New Chat: the three choices, and the way to the card.
+    private var reachMenu: some View {
+        TimelineView(.periodic(from: .now, by: 10)) { context in
+            let reach = desk.reach(at: context.date), isHidden = reach == .nobody || desk.isGhost
+            Menu {
+                Section("Who Can Find You") {
+                    ForEach(YapperReach.allCases, id: \.self) { choice in
+                        Button { desk.choose(choice) } label: {
+                            if choice == reach { Label(choice.label, systemImage: "checkmark") } else { Text(choice.label) }
+                        }
+                    }
+                }
+                Divider()
+                Button("My Yapper ID…") { desk.onOpenIdentity() }
+            } label: {
+                Image(systemName: isHidden ? "antenna.radiowaves.left.and.right.slash" : "antenna.radiowaves.left.and.right")
+                    .font(.system(size: 12.5)).foregroundStyle(isHidden ? Color.secondary : Color.primary)
+                    .frame(width: 28, height: 26)
+            }
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help(isHidden ? "Who Can Find You: nobody" : "Who Can Find You: \(reach.label)")
+            .accessibilityLabel("Who Can Find You")
+            .accessibilityValue(desk.isGhost ? YapperReach.nobody.label : reach.label)
+        }
+    }
+
+    /// What chats with people are, and the one click that starts them.
+    private var welcome: some View {
+        PeopleCard {
+            VStack(alignment: .leading, spacing: 7) {
+                Text("Chat with people near you").font(.system(size: 12.5, weight: .semibold))
+                YapperHint("Yap has no server. Messages go straight between your devices and your contacts’ when you’re near each other. Only people whose card you have can tell it’s you.")
+                HStack(spacing: 8) {
+                    Button("Start Chatting") { desk.startChatting() }.buttonStyle(MatteButtonStyle(prominent: true))
+                    Button("Stay Hidden") { desk.answerNearby() }.buttonStyle(QuietButtonStyle()).font(.system(size: 11.5))
+                }
+            }
+        }
+        .padding(.vertical, 4)
     }
 
     private func row(_ chat: YapMeshConversation) -> some View {
@@ -81,42 +130,44 @@ struct ChatListView: View {
             case .removed: PeopleNote(symbol: "exclamationmark.circle", text: "This Mac was removed from your devices.", tint: .orange)
             case nil: EmptyView()
             }
-            if desk.isGhost {
-                HStack {
-                    YapperHint("Ghost is on. Messages wait until you turn it off.")
-                    Button("Turn Off") { MainActor.assumeIsolated { desk.turnOffGhost() } }.buttonStyle(QuietButtonStyle())
+            if desk.isGhost || (!desk.isNearbyOn && desk.hasAnsweredNearby) {
+                HStack(spacing: 6) {
+                    YapperHint("You’re hidden. Messages wait until you’re visible.")
+                    Spacer(minLength: 4)
+                    Button("Be Visible") { MainActor.assumeIsolated { desk.beVisible() } }.buttonStyle(QuietButtonStyle()).font(.system(size: 11.5))
                 }
             } else if !desk.isNearbyOn {
-                if desk.hasAnsweredNearby {
-                    HStack {
-                        YapperHint("Nearby is off. Messages wait.")
-                        Button("Turn On") { desk.setNearby(true) }.buttonStyle(QuietButtonStyle())
-                    }
-                } else {
-                    PeopleCard {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("Find your contacts nearby?").font(.system(size: 12.5, weight: .semibold))
-                            YapperHint("Their devices can tell when you’re near, and messages travel between you. Nobody else can tell it’s you.")
-                            HStack {
-                                Button("Turn On") { desk.setNearby(true) }.buttonStyle(MatteButtonStyle(prominent: true))
-                                Button("Not Now") { desk.answerNearby() }.buttonStyle(QuietButtonStyle())
-                            }
-                        }
-                    }
-                }
+                // Never asked: the card under Lyla does.
+                EmptyView()
             } else if desk.status.isNetworkUnavailable {
                 YapperHint("Yap can’t look for people nearby. Allow it in System Settings → Privacy & Security → Local Network.")
             } else if !near.isEmpty {
-                HStack(spacing: 5) {
-                    Circle().fill(Palette.accent).frame(width: 7, height: 7)
-                    Text(YapMeshWords.nearby(near.map(\.name))).font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(1)
-                    Spacer(minLength: 0)
-                    Button("Turn Off") { desk.setNearby(false) }.buttonStyle(QuietButtonStyle()).help("Turn Off Nearby")
-                }
-                .padding(.horizontal, 4)
+                NearbyLine(names: near.map(\.name)).padding(.horizontal, 4)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// Who is near, by name: the whole sentence where there is room, the names alone where there is less, and how
+/// many where even those do not fit, with the names in the tooltip. A name is never cut short.
+struct NearbyLine: View {
+    let names: [String]
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Circle().fill(Palette.accent).frame(width: 7, height: 7).accessibilityHidden(true)
+            ViewThatFits(in: .horizontal) {
+                Text(YapperReach.nearbyLine(names)).fixedSize()
+                Text(names.joined(separator: ", ")).fixedSize()
+                Text("\(names.count) nearby").fixedSize()
+            }
+            .font(.system(size: 11.5)).foregroundStyle(.secondary)
+            Spacer(minLength: 0)
+        }
+        .help(names.joined(separator: ", "))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(YapperReach.nearbyLine(names))
     }
 }
 

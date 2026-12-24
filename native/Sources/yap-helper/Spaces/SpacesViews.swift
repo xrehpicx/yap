@@ -450,7 +450,7 @@ struct TableSheet: View {
             Section {
                 TextField("Name", text: $title, prompt: Text("Friday Dinner"))
                 if near.isEmpty {
-                    Text(mesh.isNearbyOn ? "Nobody you know is nearby." : "Turn on Nearby in Chats to find people.").foregroundStyle(.secondary)
+                    Text(mesh.isNearbyOn ? "Nobody you know is nearby." : "Be visible in Chats to find people.").foregroundStyle(.secondary)
                 }
                 ForEach(near) { contact in
                     Toggle(contact.name, isOn: Binding(

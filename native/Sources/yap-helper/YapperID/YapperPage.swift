@@ -14,7 +14,7 @@ struct YapperPage: View {
     let onBack: () -> Void
 
     private enum Sheet: String, Identifiable {
-        case edit, kit, restore, team
+        case edit, kit, restore, team, setup
         var id: String { rawValue }
     }
 
@@ -22,7 +22,8 @@ struct YapperPage: View {
     @State private var editedTeam: YapperTeam?
     @State private var openContactId: String?
     @State private var isErasing = false
-    @State private var name = ""
+    /// The sheet that opens once the one that is up has gone.
+    @State private var next: Sheet?
 
     private var snapshot: YapperSnapshot { yapper.snapshot }
 
@@ -42,7 +43,7 @@ struct YapperPage: View {
                 if let contact = openContactId.flatMap({ snapshot.book.contact($0) }) {
                     YapperContactPage(store: store, yapper: yapper, contact: contact, people: people) { openContactId = nil }
                 } else if let card = snapshot.card, let share = snapshot.share {
-                    if let phone = desk.other(among: phoneSync.snapshot.devices), let theirs = phone.card { conflict(phone.name, theirs) }
+                    if let phone = desk.other(among: phoneSync.snapshot.devices), let theirs = phone.card { conflict(phone.name, card, theirs) }
                     mine(card, share)
                     contacts
                     teams
@@ -62,12 +63,17 @@ struct YapperPage: View {
             yapper.reload()
             desk.ask()
         }
-        .sheet(item: $sheet) { sheet in
+        .sheet(item: $sheet, onDismiss: {
+            guard let next else { return }
+            self.next = nil
+            if !yapper.isLocked { sheet = next }
+        }) { sheet in
             switch sheet {
             case .edit: YapperEditSheet(yapper: yapper)
-            case .kit: YapperKitSheet(yapper: yapper)
+            case .kit: YapperKitSheet(yapper: yapper) { next = .restore }
             case .restore: YapperRestoreSheet(yapper: yapper)
             case .team: YapperTeamSheet(yapper: yapper, team: editedTeam)
+            case .setup: YapperSetupSheet(store: store, desk: desk, yapper: yapper, phoneSync: phoneSync)
             }
         }
     }
@@ -77,17 +83,20 @@ struct YapperPage: View {
     private var start: some View {
         PeopleCard {
             VStack(alignment: .leading, spacing: 11) {
-                Text("My Yapper ID").font(.system(size: 13.5, weight: .semibold))
-                Text(snapshot.hasForgottenIdentity
-                    ? "This Mac still has the ID you had before. It is used again."
-                    : "A card you hand to people you meet. No account and no server: it is made on this Mac and stays with you.")
-                    .font(.system(size: 11.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                HStack(spacing: 8) {
-                    TextField("Your name", text: $name, prompt: Text(CollabNames.defaultDisplayName))
-                        .textFieldStyle(.roundedBorder).frame(maxWidth: 220).onSubmit(create)
-                    Button("Create My Yapper ID", action: create).buttonStyle(MatteButtonStyle(prominent: true))
+                HStack(spacing: 12) {
+                    MeAvatar(yapper: yapper, size: 44, glyph: "person.fill")
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Your Yapper ID").font(.system(size: 14, weight: .semibold))
+                        Text(snapshot.hasForgottenIdentity
+                            ? "This Mac still has the ID you had before. It is used again."
+                            : "A card you hand to people you meet. No account and no server: it is made on this Mac and stays with you.")
+                            .font(.system(size: 11.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
                 }
-                Button("Restore from a Recovery Kit…") { sheet = .restore }.buttonStyle(QuietButtonStyle()).font(.system(size: 11.5))
+                HStack(spacing: 8) {
+                    Button("Set Up Your Yapper ID…") { sheet = .setup }.buttonStyle(MatteButtonStyle(prominent: true))
+                    Button("Restore from a Recovery Kit…") { sheet = .restore }.buttonStyle(QuietButtonStyle()).font(.system(size: 11.5))
+                }
                 phoneNote
             }
         }
@@ -117,57 +126,101 @@ struct YapperPage: View {
     }
 
     /// Chosen on the iPhone, which is the one that can ask, and confirmed here with the same four digits.
-    private func conflict(_ name: String, _ theirs: YapperCard) -> some View {
-        PeopleCard {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("\(name) Has a Different ID").font(.system(size: 12.5, weight: .semibold)).accessibilityAddTraits(.isHeader)
-                YapperCardLine(card: theirs, detail: "On \(name)")
-                Text("Nothing was changed. To choose the one to keep, open Settings → My Yapper ID on \(name). This Mac asks you before anything is replaced.")
-                    .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+    private func conflict(_ name: String, _ mine: YapperCard, _ theirs: YapperCard) -> some View {
+        PeopleCard(isHighlighted: true) {
+            VStack(alignment: .leading, spacing: 11) {
+                Text("Two Yapper IDs").font(.system(size: 13.5, weight: .semibold)).accessibilityAddTraits(.isHeader)
+                Text("This Mac and \(name) each have their own. Nothing was changed. Keep one on both, and your contacts stay.")
+                    .font(.system(size: 11.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                HStack(alignment: .top, spacing: 10) {
+                    side(mine, snapshot.avatar, "On this Mac")
+                    side(theirs, nil, "On \(name)")
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    numbered(1, "Open Yap on \(name)")
+                    numbered(2, "Choose the one to keep")
+                    numbered(3, "Click Allow here when both show the same four digits")
+                }
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Waiting for \(name)…").font(.system(size: 11.5)).foregroundStyle(.secondary)
+                    Spacer(minLength: 6)
+                    Button("Check Again") { desk.ask() }.buttonStyle(MatteButtonStyle())
+                        .help("Asks \(name) again. Yap has to be open there.")
+                }
             }
         }
     }
 
-    private func create() {
-        let typed = YapperName.name(name)
-        if yapper.attempt({ try $0.create(name: typed.isEmpty ? CollabNames.defaultDisplayName : typed) }) != nil { name = "" }
+    private func side(_ card: YapperCard, _ avatar: YapperAvatar?, _ place: String) -> some View {
+        HStack(spacing: 10) {
+            YapperAvatarView(yapper: yapper, card: card, avatar: avatar, size: 38)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(card.name).font(.system(size: 12.5, weight: .semibold)).lineLimit(2)
+                Text(place).font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 4)
+            YapperBadgeView(badge: card.badge, size: 24)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.primary.opacity(0.05)))
+        .accessibilityElement(children: .combine)
+    }
+
+    private func numbered(_ number: Int, _ text: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text("\(number)").font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                .frame(width: 17, height: 17).background(Circle().fill(Color.primary.opacity(0.09)))
+            Text(text).font(.system(size: 12)).fixedSize(horizontal: false, vertical: true)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Step \(number): \(text)")
     }
 
     // MARK: Me
 
     private func mine(_ card: YapperCard, _ share: YapperShare) -> some View {
         PeopleCard {
-            HStack(alignment: .top, spacing: 18) {
-                if let code = YapperQRCode.image(share.link.absoluteString) {
-                    Image(decorative: code, scale: 1)
-                        .interpolation(.none).resizable().aspectRatio(1, contentMode: .fit)
-                        .padding(9)
-                        .frame(width: 208, height: 208)
-                        .background(Color.white, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .accessibilityElement()
-                        .accessibilityLabel("QR code of your Yapper ID")
-                }
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 10) {
-                        YapperAvatarView(yapper: yapper, card: card, avatar: snapshot.avatar, size: 48)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(card.name).font(.system(size: 15, weight: .semibold)).lineLimit(2)
-                            if !card.tagline.isEmpty { Text(card.tagline).font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(2) }
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .top, spacing: 18) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack(alignment: .top, spacing: 12) {
+                            Button { sheet = .edit } label: { YapperAvatarView(yapper: yapper, card: card, avatar: snapshot.avatar, size: 64) }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Edit Photo")
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(card.name).font(.system(size: 20, weight: .bold)).lineLimit(2)
+                                if !card.tagline.isEmpty { Text(card.tagline).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(2) }
+                                YapperBadgeView(badge: card.badge, size: 24).padding(.top, 4)
+                            }
+                            Spacer(minLength: 6)
+                            Button("Edit") { sheet = .edit }.buttonStyle(MatteButtonStyle())
                         }
-                        Spacer(minLength: 4)
-                        YapperBadgeView(badge: card.badge, size: 32)
+                        HStack(spacing: 8) {
+                            ShareLink(item: share.webLink, preview: SharePreview("\(card.name)’s Yapper ID")) { Text("Share Card…") }
+                                .buttonStyle(MatteButtonStyle(prominent: true))
+                            Button("Copy Link") { copy(share.webLink) }.buttonStyle(MatteButtonStyle())
+                            ShareLink(item: YapperCardFile(share: share), preview: SharePreview("\(card.name)’s Yapper ID")) { Text("AirDrop File…") }
+                                .buttonStyle(QuietButtonStyle()).font(.system(size: 11.5))
+                                .help("A file works with no internet.")
+                        }
+                        Text("Your card has your name and your public keys. Never your photo, your voice or your contacts. Whoever gets it can pass it on.")
+                            .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
-                    Text("Let them scan this with Yap on an iPhone. It holds your name and your keys, never your photo or your voice.")
-                        .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    HStack(spacing: 8) {
-                        ShareLink(item: YapperCardFile(share: share), preview: SharePreview("\(card.name)’s Yapper ID")) { Text("AirDrop…") }
-                            .buttonStyle(MatteButtonStyle(prominent: true))
-                        Menu("Copy Link") {
-                            Button("For Any Messenger") { copy(share.webLink) }
-                            Button("For Yap (yap://)") { copy(share.link) }
+                    VStack(spacing: 6) {
+                        if let code = YapperQRCode.image(share.link.absoluteString) {
+                            Image(decorative: code, scale: 1)
+                                .interpolation(.none).resizable().aspectRatio(1, contentMode: .fit)
+                                .padding(7)
+                                .frame(width: 148, height: 148)
+                                .background(Color.white, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                .accessibilityElement()
+                                .accessibilityLabel("QR code of your Yapper ID")
                         }
-                        .fixedSize()
-                        Button("Edit…") { sheet = .edit }.buttonStyle(MatteButtonStyle())
+                        Text("Let them scan this with Yap on an iPhone.")
+                            .font(.system(size: 10.5)).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true).frame(width: 148)
                     }
                 }
             }
@@ -178,7 +231,7 @@ struct YapperPage: View {
         guard !yapper.isLocked else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(url.absoluteString, forType: .string)
-        yapper.notice = "Copied."
+        yapper.notice = "Link copied."
     }
 
     // MARK: People
@@ -189,11 +242,15 @@ struct YapperPage: View {
                 HStack(spacing: 8) {
                     Text("Contacts").font(.system(size: 12.5, weight: .semibold)).accessibilityAddTraits(.isHeader)
                     Spacer()
-                    Button("Paste Link") { yapper.paste(NSPasteboard.general.string(forType: .string) ?? "") }.buttonStyle(MatteButtonStyle())
-                    Button("Open File…", action: openFile).buttonStyle(MatteButtonStyle())
+                    Menu("Add Contact") {
+                        Button("Paste Link") { yapper.paste(NSPasteboard.general.string(forType: .string) ?? "") }
+                        Button("Open .yapper File…", action: openFile)
+                    }
+                    .fixedSize()
+                    .accessibilityLabel("Add Contact")
                 }
                 if snapshot.book.contacts.isEmpty {
-                    Text("Nobody yet. Paste a link somebody sent you, or open their .yapper file.")
+                    Text("Nobody yet. Add somebody from a link they sent you, or from their .yapper file.")
                         .font(.system(size: 11.5)).foregroundStyle(.secondary)
                 }
                 ForEach(snapshot.book.sorted) { contact in
@@ -244,21 +301,9 @@ struct YapperPage: View {
     private var visibility: some View {
         PeopleCard {
             VStack(alignment: .leading, spacing: 8) {
-                Text("Nearby").font(.system(size: 12.5, weight: .semibold)).accessibilityAddTraits(.isHeader)
-                TimelineView(.periodic(from: .now, by: 10)) { context in
-                    Picker("Visible to", selection: Binding(
-                        get: { snapshot.visibility.mode(at: context.date) },
-                        set: { mode in yapper.attempt { try $0.setVisibility(mode) } }
-                    )) {
-                        Text("Contacts Only").tag(YapperVisibility.Mode.contactsOnly)
-                        Text("Public (10 min)").tag(YapperVisibility.Mode.everyone)
-                        Text("Ghost").tag(YapperVisibility.Mode.ghost)
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .accessibilityLabel("Visible to")
-                }
-                Text("Public shows your name to Macs nearby. Contacts Only leaves the name out. A Ghost isn’t announced at all, except that Ambient is listening, without saying whose Mac it is. While People is locked this Mac is a Ghost.")
+                Text("Who Can Find You").font(.system(size: 12.5, weight: .semibold)).accessibilityAddTraits(.isHeader)
+                WhoCanFindYouPicker(desk: store.mesh, yapper: yapper)
+                Text("Contacts Only lets the people whose card you have tell when you’re near. Everyone shows your name to Yaps nearby for ten minutes. As Nobody you’re a Ghost: this Mac isn’t announced at all, except that Ambient is listening, without saying whose Mac it is. While People is locked this Mac is a Ghost.")
                     .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -269,14 +314,13 @@ struct YapperPage: View {
     private var safekeeping: some View {
         PeopleCard {
             VStack(alignment: .leading, spacing: 8) {
-                Text("Keep It Safe").font(.system(size: 12.5, weight: .semibold)).accessibilityAddTraits(.isHeader)
+                Text("Devices & Recovery").font(.system(size: 12.5, weight: .semibold)).accessibilityAddTraits(.isHeader)
                 Text("There’s no account, so nobody can reset this for you. If every device is gone, the kit is the only way back.")
                     .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: 8) {
-                    Button("Recovery Kit…") { sheet = .kit }.buttonStyle(MatteButtonStyle())
-                    Button("Restore…") { sheet = .restore }.buttonStyle(MatteButtonStyle())
+                    Button("Recovery Kit…") { sheet = .kit }.buttonStyle(MatteButtonStyle()).help("Make a kit, or restore from one")
                     Spacer()
-                    Button("Delete…") { isErasing = true }.buttonStyle(QuietButtonStyle()).font(.system(size: 11.5))
+                    Button("Delete My Yapper ID…") { isErasing = true }.buttonStyle(QuietButtonStyle()).font(.system(size: 11.5))
                 }
                 let phones = phoneSync.snapshot
                 if let note = YapperPhoneNote.of(phones.devices, isRunning: phones.isRunning, phones: [:], snapshot: snapshot),
@@ -293,6 +337,25 @@ struct YapperPage: View {
             Button("Delete ID, Contacts & Teams", role: .destructive) { yapper.attempt { try $0.erase() } }
         } message: {
             Text("It is deleted from this Mac only. Without a recovery kit or your iPhone nobody can bring it back.")
+        }
+    }
+}
+
+/// The one setting. Picking who can find this Mac is also what says that it may be looked for at all, and
+/// nothing else says so.
+struct WhoCanFindYouPicker: View {
+    @ObservedObject var desk: MeshDesk
+    /// Watched here: Everyone ends by itself, and the choice is kept in the vault.
+    @ObservedObject var yapper: YapperModel
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 10)) { context in
+            Picker("Who Can Find You", selection: Binding(get: { desk.reach(at: context.date) }, set: { desk.choose($0) })) {
+                ForEach(YapperReach.allCases, id: \.self) { Text($0.label).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .accessibilityLabel("Who Can Find You")
         }
     }
 }
@@ -421,37 +484,6 @@ struct YapperCardLine: View {
     }
 }
 
-/// On the People page: you to others, and how to get to all of it.
-struct YapperHubCard: View {
-    @ObservedObject var yapper: YapperModel
-    let onOpen: () -> Void
-
-    var body: some View {
-        PeopleCard {
-            HStack(spacing: 11) {
-                if let card = yapper.snapshot.card {
-                    YapperAvatarView(yapper: yapper, card: card, avatar: yapper.snapshot.avatar, size: 34)
-                } else {
-                    Image(systemName: "person.text.rectangle").font(.system(size: 15)).foregroundStyle(.secondary).frame(width: 34, height: 34)
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("My Yapper ID").font(.system(size: 12.5, weight: .semibold))
-                    Text(detail).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
-                }
-                Spacer(minLength: 6)
-                Button(yapper.snapshot.card == nil ? "Set Up" : "Open", action: onOpen).buttonStyle(MatteButtonStyle())
-            }
-        }
-        .onAppear { yapper.reload() }
-    }
-
-    private var detail: String {
-        guard yapper.snapshot.card != nil else { return "A card to hand to people you meet, without an account." }
-        let count = yapper.snapshot.book.contacts.count
-        return count == 0 ? "No contacts yet" : count == 1 ? "1 contact" : "\(count) contacts"
-    }
-}
-
 /// On the locked page: that a card waits, and not whose.
 struct YapperHoldingNote: View {
     @ObservedObject var yapper: YapperModel
@@ -479,25 +511,9 @@ struct YapperQuestions: ViewModifier {
                     ? "You already have a contact with this name, and this is somebody else’s key. Check with them before you add it."
                     : "A link is only as sure as the chat it came through. Swap in person when you meet.")
             }
-            .alert(
-                title, isPresented: Binding(get: { desk.handoff != nil }, set: { _ in }), presenting: desk.handoff
-            ) { question in
-                // Not what Return does: it gives an identity away, or replaces one.
-                Button("Don’t Allow", role: .cancel) { desk.answer(false) }
-                Button("Allow") { desk.answer(true) }
-            } message: { question in
-                switch question.kind {
-                case .adopt(let card):
-                    Text("\(question.deviceName) shows \(question.matchCode)? Then this Mac becomes \(card.name), with the same contacts. An ID that is on this Mac now signs that it moved. If the number is another one, or you aren’t doing this right now, don’t allow it.")
-                case .give(let card):
-                    Text("\(question.deviceName) shows \(question.matchCode)? Then it becomes \(card.name) too, with the same contacts. If the number is another one, or you aren’t doing this right now, don’t allow it.")
-                }
+            // A sheet, and not an alert: both cards fit on it, and Return allows nothing.
+            .sheet(item: Binding(get: { desk.handoff }, set: { _ in })) { question in
+                YapperApprovalSheet(desk: desk, yapper: yapper, question: question)
             }
-    }
-
-    private var title: String {
-        guard let question = desk.handoff else { return "" }
-        if case .adopt = question.kind { return "Use the Yapper ID From Your iPhone? \(question.matchCode)" }
-        return "Give Your Yapper ID to Your iPhone? \(question.matchCode)"
     }
 }

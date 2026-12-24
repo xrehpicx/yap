@@ -225,6 +225,37 @@ final class YapChatsModel: YapMeshChats, @unchecked Sendable {
         hasAnsweredNearby = true
     }
 
+    // MARK: - Who can find this iPhone
+
+    /// What the one setting shows. Nobody while the person has not said that this iPhone may be looked for.
+    func reach(at now: Date = Date()) -> YapperReach { YapperReach.shown(app.yapper.snapshot.visibility, hasConsent: isNearbyOn, now: now) }
+
+    /// A tap on one of the three. The two that can be found are what says that the radio may be used: nothing
+    /// else does. Hiding leaves that as it was.
+    func choose(_ reach: YapperReach) {
+        guard !isLockedNow, app.yapper.attempt({ try $0.setVisibility(reach.mode) }) != nil else { return }
+        guard reach.givesConsent else {
+            answerNearby()
+            return refresh()
+        }
+        setNearby(true)
+        if hasIdentity { wake() }
+    }
+
+    /// "Start Chatting", on the card that asks: this iPhone may be looked for, by whoever the setting says.
+    func startChatting() {
+        guard !isLockedNow else { return }
+        // Somebody who picked Nobody before has said who may find them. This is not the place to change it.
+        setNearby(true)
+        if hasIdentity { wake() }
+    }
+
+    /// "Be Visible": Contacts Only, as in the setting, and out of Ghost Mode when that is what hides this iPhone.
+    func beVisible() {
+        if app.ghost.state.isOn(at: Date()) { app.ghost.set(false) }
+        choose(.contactsOnly)
+    }
+
     /// Whichever of the two it is.
     func turnOffGhost() {
         if app.ghost.state.isOn(at: Date()) { app.ghost.set(false) }

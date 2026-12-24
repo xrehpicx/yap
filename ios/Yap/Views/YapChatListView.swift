@@ -13,6 +13,7 @@ struct YapChatListView: View {
     @State private var filter = ""
     @State private var isStarting = false
     @State private var isSwapping = false
+    @State private var isResolving = false
     @State private var deleting: [YapMeshConversation] = []
     @State private var picked: Set<Data> = []
     @State private var editMode = EditMode.inactive
@@ -44,6 +45,11 @@ struct YapChatListView: View {
                 }
             }
             .fullScreenCover(isPresented: $isSwapping) { YapYapperSwapView(yapper: model.yapper, isLocked: { model.yapperLock.isLocked }) }
+            .sheet(isPresented: $isResolving, onDismiss: { model.yapperSync.request() }) {
+                YapYapperHandoffView(
+                    yapper: model.yapper, macs: handoffMacs, isLocked: model.yapperLock, onCreate: { model.isSettingUpYapperID = true }
+                ) { model.yapperSync.settled(with: $0) }
+            }
             .confirmationDialog(
                 deleting.count == 1 ? deleting[0].group == nil ? "Delete the chat with \(name(deleting[0]))?" : "Delete what is in “\(name(deleting[0]))”?" : "Delete \(deleting.count) chats?",
                 isPresented: Binding(get: { !deleting.isEmpty }, set: { if !$0 { deleting = [] } }), titleVisibility: .visible
@@ -57,6 +63,7 @@ struct YapChatListView: View {
             .onChange(of: chats.isLocked) { _, isLocked in
                 guard isLocked else { return }
                 (filter, isStarting, isSwapping, deleting) = ("", false, false, [])
+                isResolving = false
                 stopPicking()
             }
     }
@@ -77,6 +84,7 @@ struct YapChatListView: View {
                 if let problem = chats.problem { YapPeopleProblem(text: problem) }
                 trouble
                 if !isPicking {
+                    YapYapperConflictBanner(autoSync: model.yapperSync, yapper: model.yapper, macs: handoffMacs) { isResolving = true }
                     YapTogetherRow(spaces: model.spaces, session: model.spaces.table.session)
                     if chats.hasIdentity { nearby }
                     if chats.conversations.count > 12 {
@@ -101,6 +109,9 @@ struct YapChatListView: View {
         .yapFloatingBarClearance()
         .accessibilityIdentifier("chats_list")
     }
+
+    /// The Macs an ID can be handed to.
+    private var handoffMacs: [YapPairedMac] { model.sync.pairedMacs.filter(YapperHandoffClient.canHandOff) }
 
     private var insets: EdgeInsets {
         EdgeInsets(top: 4, leading: YapEditorialPalette.margin, bottom: 4, trailing: YapEditorialPalette.margin)
@@ -158,16 +169,13 @@ struct YapChatListView: View {
 
     // MARK: Who is near
 
+    /// One of: hidden, never asked, no network, who is near. Visible with nobody near says nothing.
     @ViewBuilder private var nearby: some View {
         let people = book.sorted.filter { chats.status.linked.contains($0.id) }
-        if chats.isGhost {
-            if chats.conversations.contains(where: { if case .waiting? = $0.lastMessage?.state { return true } else { return false } }) {
-                notice("Ghost is on. Messages wait until you turn it off.", "Turn Off", "chats_ghost") { chats.turnOffGhost() }
-            }
+        if chats.isGhost || (!chats.isNearbyOn && chats.hasAnsweredNearby) {
+            notice("You’re hidden. Messages wait until you’re visible.", "Be Visible", "chats_hidden") { chats.beVisible() }
         } else if !chats.isNearbyOn {
-            if chats.hasAnsweredNearby {
-                notice("Nearby is off. Messages wait.", "Turn On", "chats_nearby_off") { chats.setNearby(true) }
-            } else { question }
+            welcome
         } else if chats.status.isNetworkUnavailable {
             notice("Yap can’t look for people nearby. Allow Local Network in Settings.", "Open Settings", "chats_network") {
                 if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
@@ -177,18 +185,23 @@ struct YapChatListView: View {
         }
     }
 
+    /// Everybody who is near, by name. Nothing here offers to turn it off: that is a choice in the menu.
     private func strip(_ people: [YapperContact]) -> some View {
         Menu {
             ForEach(people) { person in Button(person.name) { chats.show(person.id) } }
             Divider()
-            Button("Turn Off Nearby", systemImage: "antenna.radiowaves.left.and.right.slash") { chats.setNearby(false) }
+            Button("Go Ghost", systemImage: "eye.slash") { chats.choose(.nobody) }
         } label: {
-            HStack(spacing: 10) {
-                HStack(spacing: -8) { ForEach(people.prefix(5)) { YapChatAvatar(card: $0.card, size: 26) } }
-                Text(YapMeshWords.nearby(people.map(\.name))).font(.yap(14, .medium, relativeTo: .subheadline, limit: 3))
+            HStack(alignment: .top, spacing: 10) {
+                HStack(spacing: -8) {
+                    ForEach(people.prefix(5)) { YapYapperAvatarView(yapper: model.yapper, card: $0.card, avatar: $0.avatar, size: 26) }
+                }
+                Text(YapperReach.nearbyLine(people.map(\.name))).font(.yap(14, .medium, relativeTo: .subheadline, limit: 3))
                     .foregroundStyle(YapEditorialPalette.ink).multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 4)
                 Spacer(minLength: 0)
-                Circle().fill(YapEditorialPalette.accent).frame(width: 8, height: 8).accessibilityHidden(true)
+                Circle().fill(YapEditorialPalette.accent).frame(width: 8, height: 8).padding(.top, 9).accessibilityHidden(true)
             }
             .frame(minHeight: 44)
             .contentShape(Rectangle())
@@ -196,15 +209,29 @@ struct YapChatListView: View {
         .accessibilityIdentifier("chats_nearby_strip")
     }
 
-    private var question: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Find your contacts nearby?").font(.yap(17, .semibold, relativeTo: .headline, limit: 3))
-            Text("Their devices can tell when you’re near, and messages travel between you. Nobody else can tell it’s you.")
-                .font(.yap(14, relativeTo: .subheadline, limit: 3)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+    /// Under Lyla and Spaces, and never in their place: what chats with people are, and the one tap that starts them.
+    private var welcome: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Chat with people near you").font(.yap(17, .semibold, relativeTo: .headline, limit: 3))
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach([
+                    ("server.rack", "Yap has no server."),
+                    ("arrow.left.arrow.right", "Messages go straight between your devices and your contacts’ when you’re near each other."),
+                    ("person.crop.circle.badge.checkmark", "Only people whose card you have can tell it’s you."),
+                ], id: \.1) { symbol, text in
+                    Label {
+                        Text(text).fixedSize(horizontal: false, vertical: true)
+                    } icon: {
+                        Image(systemName: symbol).foregroundStyle(.secondary).frame(width: 22)
+                    }
+                    .font(.yap(14, relativeTo: .subheadline, limit: 3)).foregroundStyle(.secondary)
+                }
+            }
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 10) { answers }
                 VStack(alignment: .leading, spacing: 8) { answers }
             }
+            .padding(.top, 2)
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -215,19 +242,20 @@ struct YapChatListView: View {
     }
 
     @ViewBuilder private var answers: some View {
-        Button("Turn On") { chats.setNearby(true) }.buttonStyle(YapMatteButtonStyle(height: 44)).accessibilityIdentifier("chats_nearby_on")
-        Button("Not Now") { chats.answerNearby() }.buttonStyle(YapQuietActionStyle()).frame(minHeight: 44)
+        Button("Start Chatting") { chats.startChatting() }.buttonStyle(YapAccentButtonStyle()).frame(minHeight: 44)
+            .accessibilityIdentifier("chats_nearby_on")
+        Button("Stay Hidden") { chats.answerNearby() }.buttonStyle(YapQuietActionStyle()).frame(minHeight: 44)
             .accessibilityIdentifier("chats_nearby_later")
     }
 
     private func notice(_ text: String, _ action: String, _ id: String, _ act: @escaping () -> Void) -> some View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 12) { noticeParts(text, action, act) }
-            VStack(alignment: .leading, spacing: 4) { noticeParts(text, action, act) }
+            VStack(alignment: .leading, spacing: 6) { noticeParts(text, action, act) }
         }
-        .padding(.horizontal, 14).padding(.vertical, 4)
+        .padding(.leading, 16).padding(.trailing, 8).padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(YapEditorialPalette.stage, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(YapEditorialPalette.stage, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(id)
     }
@@ -235,7 +263,7 @@ struct YapChatListView: View {
     @ViewBuilder private func noticeParts(_ text: String, _ action: String, _ act: @escaping () -> Void) -> some View {
         Text(text).font(.yap(14, relativeTo: .subheadline, limit: 3)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
-        Button(action, action: act).buttonStyle(YapQuietActionStyle(emphasized: true)).frame(minHeight: 44)
+        Button(action, action: act).buttonStyle(YapPillStyle())
     }
 
     @ViewBuilder private var trouble: some View {
@@ -261,7 +289,7 @@ struct YapChatListView: View {
                     Button("Start a Chat") { isStarting = true }.buttonStyle(YapMatteButtonStyle(height: 44)).accessibilityIdentifier("chats_start")
                 }
             } else {
-                Button("Make My Yapper ID") { model.openSettings(.yapperID) }.buttonStyle(YapMatteButtonStyle(height: 44))
+                Button("Make My Yapper ID") { model.isSettingUpYapperID = true }.buttonStyle(YapMatteButtonStyle(height: 44))
                     .accessibilityIdentifier("chats_make_id")
             }
         }
@@ -279,9 +307,17 @@ struct YapChatListView: View {
             ToolbarItem(placement: .confirmationAction) { Button("Done", action: stopPicking) }
         } else {
             ToolbarItem(placement: .topBarLeading) {
-                Button { model.openSettings(.yapperID) } label: { Image(systemName: "person.crop.circle") }
-                    .accessibilityLabel("My Yapper ID")
-                    .accessibilityIdentifier("chats_my_id")
+                Button {
+                    // Somebody without one is shown how to make it. Under the lock the page says that it is locked.
+                    let face = YapMeAvatar.face(
+                        isLocked: chats.isLocked || model.settings.privacyLockEnabled || model.yapper.isLocked,
+                        isRead: model.yapper.isRead, hasCard: model.yapper.snapshot.card != nil)
+                    if face == .nobody { model.isSettingUpYapperID = true } else { model.openSettings(.yapperID) }
+                } label: {
+                    YapMeAvatar(yapper: model.yapper, size: 28, isLocked: chats.isLocked || model.settings.privacyLockEnabled)
+                }
+                .accessibilityLabel("My Yapper ID")
+                .accessibilityIdentifier("chats_my_id")
             }
             if chats.hasIdentity {
                 ToolbarItem(placement: .topBarTrailing) {

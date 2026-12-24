@@ -47,6 +47,10 @@ final class MeshDesk: YapMeshChats, @unchecked Sendable {
     var onLockChanged: (Bool) -> Void = { _ in }
     /// Ghost Mode is about to go on: before the links go, and before anybody is told.
     var willTurnGhost: () -> Void = {}
+    /// "Make My Yapper ID": the setup, which is in People & Voices.
+    var onSetUpIdentity: () -> Void = {}
+    /// "My Yapper ID…": the card, the contacts and who can find this Mac.
+    var onOpenIdentity: () -> Void = {}
     private let defaults: UserDefaults
     private let tab: YapMeshTab
     private let mute: Mute
@@ -200,6 +204,35 @@ final class MeshDesk: YapMeshChats, @unchecked Sendable {
         guard !hasAnsweredNearby else { return }
         defaults.set(true, forKey: Self.answeredKey)
         hasAnsweredNearby = true
+    }
+
+    // MARK: Who can find this Mac
+
+    /// What the one setting shows. Nobody while the person has not said that this Mac may be looked for.
+    func reach(at now: Date = Date()) -> YapperReach { YapperReach.shown(yapper.snapshot.visibility, hasConsent: isNearbyOn, now: now) }
+
+    /// A click on one of the three. The two that can be found are what says that the radio may be used: nothing
+    /// else does. Hiding leaves that as it was.
+    func choose(_ reach: YapperReach) {
+        guard !isLockedNow, yapper.attempt({ try $0.setVisibility(reach.mode) }) != nil else { return }
+        guard reach.givesConsent else {
+            answerNearby()
+            return refresh()
+        }
+        setNearby(true)
+    }
+
+    /// "Start Chatting", on the card that asks: this Mac may be looked for, by whoever the setting says.
+    func startChatting() {
+        guard !isLockedNow else { return }
+        setNearby(true)
+    }
+
+    /// "Be Visible": Contacts Only, as in the setting, and out of Ghost Mode when that is what hides this Mac.
+    @MainActor
+    func beVisible() {
+        if isGhostMode.isOn { (ghost as? GhostService)?.set(false) }
+        choose(.contactsOnly)
     }
 
     /// Yap is quitting.

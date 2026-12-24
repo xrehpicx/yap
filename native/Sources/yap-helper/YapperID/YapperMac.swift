@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import CoreImage
 import CoreImage.CIFilterBuiltins
 import os
@@ -18,9 +19,14 @@ final class YapperDesk: ObservableObject, @unchecked Sendable {
     @Published private(set) var phones: [String: YapperPhone] = [:]
     /// The page is to open in People.
     @Published var wantsPage = false
+    /// The setup is to open in People.
+    @Published var wantsSetup = false
 
     /// Something on this Mac must not be interrupted by a question.
     var isBusy: () -> Bool = { false }
+    /// The contact book changed, here or on the user's iPhone: who is whose voice is held against it again.
+    var onBookChanged: () -> Void = {}
+    private var bookWatch: AnyCancellable?
     /// A question has come: whoever is at this Mac has to see it.
     var onQuestion: () -> Void = {}
     /// Whether, and as what, this Mac may be seen has changed.
@@ -68,6 +74,9 @@ final class YapperDesk: ObservableObject, @unchecked Sendable {
         model.onChanged = { [weak self] in self?.presenceChanged() }
         model.onEdited = { [weak self] in self?.ask() }
         approvals.onChange = { [weak self] in DispatchQueue.main.async { self?.questionChanged() } }
+        // Published before it is set, so a turn later.
+        bookWatch = model.$snapshot.map(\.book).removeDuplicates().dropFirst().receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.onBookChanged() }
         gate.watch { [weak self] in self?.apply(isShut: $0) }
         apply(isShut: gate.isShut)
     }
@@ -247,6 +256,70 @@ final class YapperDesk: ObservableObject, @unchecked Sendable {
             }
         }
         onPresenceChanged()
+    }
+}
+
+// MARK: - Whose voice a contact is
+
+/// Who in People & Voices is which contact. The contact book has it, sealed, for the user's own devices: no
+/// voice that is kept, synced or shared in a room says anything of it.
+enum YapperVoiceLinks {
+    private static let dismissedKey = "people.contactSuggestions.dismissed"
+    private static let dismissedLimit = 400
+
+    /// The people as the contact book is held against them. Not this Mac's own user.
+    static func voices(_ entries: [SpeakerVoiceprintStore.Entry]) -> [YapperLinkedVoice] {
+        entries.filter { !$0.isSelfProfile }.map { YapperLinkedVoice(key: $0.id, ids: [$0.id], linked: $0.linkedYapperID) }
+    }
+
+    /// Brings the people and the book in step, and tells the book once of a link from before links were
+    /// synced. Whether a person changed.
+    @discardableResult
+    static func reconcile(_ model: YapperModel, root: URL = MeetingStore.rootDirectory) -> Bool {
+        guard !model.isLocked, model.isRead, model.snapshot.card != nil,
+              let entries = try? SpeakerVoiceprintStore.loadThrowing(root: root) else { return false }
+        let plan = model.snapshot.book.voiceLinks(for: voices(entries))
+        guard !plan.isEmpty else { return false }
+        let changed = (try? SpeakerVoiceprintStore.setYapperLinks(link: plan.link, unlink: plan.unlink, root: root)) ?? false
+        if !plan.publish.isEmpty {
+            model.attempt { vault in
+                try vault.changeBook { book in
+                    for (contact, ids) in plan.publish.sorted(by: { $0.key < $1.key }) { try? book.setVoice(ids, contact) }
+                }
+            }
+        }
+        return changed
+    }
+
+    /// Says that a person is a contact, here and in the book, which takes it to the user's iPhone.
+    static func link(_ profile: String, to contact: YapperContact, in model: YapperModel, root: URL = MeetingStore.rootDirectory) throws {
+        try SpeakerVoiceprintStore.linkYapperID(contact.id, toProfile: profile, known: contact.allIDs, root: root)
+        model.attempt { try $0.changeBook { try $0.setVoice([profile], contact.id) } }
+    }
+
+    /// Says that a contact is nobody in People & Voices, here and on the user's iPhone.
+    static func unlink(_ contact: YapperContact, from profile: String?, in model: YapperModel, root: URL = MeetingStore.rootDirectory) throws {
+        if let profile { try SpeakerVoiceprintStore.linkYapperID(nil, toProfile: profile, known: contact.allIDs, root: root) }
+        // Only when it was said before: there is nothing to take back otherwise.
+        if contact.voice?.isLinked == true { model.attempt { try $0.changeBook { try $0.setVoice([], contact.id) } } }
+    }
+
+    /// Who may be which contact, going by their names, less those the user said no to.
+    static func suggestions(_ people: [QuickSortDesk.Person], in book: YapperBook, defaults: UserDefaults = .standard) -> [YapPeopleContactMatch.Suggestion] {
+        YapPeopleContactMatch.suggestions(
+            people: people.map {
+                .init(id: $0.id, name: $0.name, isYou: $0.entry.isSelfProfile, hasVoice: $0.entry.hasVoiceprint, isLinked: $0.entry.linkedYapperID != nil)
+            },
+            contacts: book.contacts, linked: Set(people.compactMap(\.entry.linkedYapperID)),
+            dismissed: Set(defaults.stringArray(forKey: dismissedKey) ?? []))
+    }
+
+    /// "Not Them". What is kept names nobody.
+    static func dismiss(_ suggestion: YapPeopleContactMatch.Suggestion, defaults: UserDefaults = .standard) {
+        var kept = defaults.stringArray(forKey: dismissedKey) ?? []
+        guard !kept.contains(suggestion.dismissalKey) else { return }
+        kept.append(suggestion.dismissalKey)
+        defaults.set(Array(kept.suffix(dismissedLimit)), forKey: dismissedKey)
     }
 }
 

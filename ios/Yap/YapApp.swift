@@ -59,10 +59,12 @@ struct YapApp: App {
                 model.people.appOpened()
                 YapTraceService.shared.becameActive()
                 model.sync.resumeBrowsing()
+                model.loadYapperOnce()
                 model.chats.appBecameActive()
                 model.spaces.settle()
                 #if DEBUG && targetEnvironment(simulator)
                 YapSpaceSamples.addIfAsked(to: model)
+                YapYapperSamples.addIfAsked(to: model)
                 #endif
                 YapShareInboxCoordinator.shared.refresh()
                 YapSpotlightService.shared.becameActive()

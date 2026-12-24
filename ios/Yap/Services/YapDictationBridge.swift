@@ -40,17 +40,21 @@ enum YapMeetingsRoute: Hashable {
     case note(UUID)
     /// One meeting, open at one line of its transcript.
     case meetingTurn(String, UUID)
-    /// People & Voices.
+    /// Contacts: the user's own card, the people whose card they have, and the way to the voices.
     case people
+    /// People & Voices: everybody Yap has heard, Quick Sort, Sync History and Remember Voices.
+    case voices
     /// One person, by their id there.
     case person(String)
+    /// One contact, by their Yapper ID.
+    case contact(String)
     case syncHistory
 
     /// A page of Dictation's, and not of the meetings.
     var isNotes: Bool {
         switch self {
         case .notes, .note: return true
-        case .live, .meeting, .meetingTurn, .people, .person, .syncHistory: return false
+        case .live, .meeting, .meetingTurn, .people, .voices, .person, .contact, .syncHistory: return false
         }
     }
 }
@@ -550,6 +554,12 @@ final class YapAppModel: ObservableObject {
     let yapperLock: YapYapperLock
     /// Keeps it the same on the paired Macs.
     let yapperSync: YapperAutoSync
+    /// The setup of a Yapper ID is open: one sheet, whichever page asked for it.
+    @Published var isSettingUpYapperID = false
+    /// What the setup asked for on its way out, done once its sheet is gone.
+    var afterYapperSetup: (() -> Void)?
+    /// Holds the people of People & Voices to what the contact book says of them.
+    var yapperLinks: AnyCancellable?
     /// Chats with devices nearby. Opens nothing before somebody comes to the tab, or has left Nearby on.
     private(set) lazy var chats = YapChatsModel(app: self)
     /// Spaces, their Dimensions and the table. Nothing is looked for before somebody opens them.
