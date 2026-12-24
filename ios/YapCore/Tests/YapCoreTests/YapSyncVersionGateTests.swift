@@ -328,6 +328,92 @@ final class YapSyncVersionGateTests: XCTestCase {
         XCTAssertTrue(wire.payloads.isEmpty)
     }
 
+    /// The Mac answered, and was forgotten before the answer got here: it may be another Yap by now.
+    func testAnAnswerFromBeforeTheMacWasForgottenIsAskedForAgain() async {
+        for forgetsAll in [false, true] {
+            let wire = Wire(mac), told = Told(), check = strictCheck(told), old = oldMac
+            wire.answer = Self.saved
+            // `whileAsked` runs before the answer is made up, so the first one is still the newer Yap's.
+            let asked = Told()
+            wire.whileAsked = {
+                asked.note("", YapPeerUpdateRequirement(side: .mac, currentVersion: nil, requiredVersion: nil))
+                if asked.sides.count == 1 {
+                    if forgetsAll { check.forgetAll() } else { check.forget(token: "t") }
+                } else {
+                    wire.peer = old
+                }
+            }
+            let result = await YapVisualMediaClient(transport: wire, versions: check)
+                .upload(photo, candidates: [address], token: "t")
+            XCTAssertEqual(result.outcome, .updateRequired)
+            XCTAssertEqual(wire.paths, ["/v1/update/status", "/v1/update/status"])
+            XCTAssertTrue(wire.payloads.isEmpty)
+            XCTAssertEqual(told.sides, [.mac])
+            XCTAssertFalse(check.isVerified(address, token: "t"))
+        }
+    }
+
+    func testAMacThatIsForgottenOnceWhileAskedStillGetsThePhoto() async {
+        let wire = Wire(mac), check = strictCheck(), asked = Told()
+        wire.answer = Self.saved
+        wire.whileAsked = {
+            asked.note("", YapPeerUpdateRequirement(side: .mac, currentVersion: nil, requiredVersion: nil))
+            if asked.sides.count == 1 { check.forget(token: "t") }
+            check.forget(token: "other")
+        }
+        let result = await YapVisualMediaClient(transport: wire, versions: check)
+            .upload(photo, candidates: [address], token: "t")
+        XCTAssertEqual(result.outcome, .saved)
+        XCTAssertEqual(wire.paths, ["/v1/update/status", "/v1/update/status", "/v1/media"], "another Mac's do not count")
+    }
+
+    func testAMacThatIsForgottenEveryTimeIsAskedTwiceAndSentNothing() async {
+        let wire = Wire(mac), told = Told(), check = strictCheck(told)
+        wire.answer = Self.saved
+        wire.whileAsked = { check.forget(token: "t") }
+        let result = await YapVisualMediaClient(transport: wire, versions: check)
+            .upload(photo, candidates: [address], token: "t")
+        XCTAssertEqual(result.outcome, .unreachable)
+        XCTAssertEqual(wire.paths, ["/v1/update/status", "/v1/update/status"])
+        let words = await ask(wire, check)
+        XCTAssertEqual(words, .failure(.offline))
+        XCTAssertEqual(wire.paths.count, 4)
+        XCTAssertTrue(wire.payloads.isEmpty)
+        XCTAssertTrue(told.sides.isEmpty, "no version is to blame")
+        XCTAssertFalse(check.isVerified(address, token: "t"))
+    }
+
+    /// Between the answer and the sending.
+    func testAMacThatIsForgottenRightBeforeItIsSentSomethingIsNotSentIt() async {
+        let wire = Wire(mac), check = strictCheck()
+        wire.answer = Self.saved
+        do {
+            _ = try await check.send(
+                YapHTTPRequest(method: "POST", path: "/v1/media"), to: address, token: "t", over: wire,
+                timeout: 5, connectTimeout: 5, mayGo: { check.forget(token: "t") })
+            XCTFail("sent")
+        } catch {
+            guard case .unreachable? = error as? YapPeerSyncError else { return XCTFail("\(error)") }
+        }
+        XCTAssertTrue(wire.payloads.isEmpty)
+    }
+
+    func testAnAnswerCountsOnlyForTheGenerationItWasAskedIn() {
+        let check = strictCheck()
+        for forget in [{ check.forget(token: "t") }, { check.forgetAll() }] {
+            let before = check.generation(for: "t")
+            forget()
+            XCTAssertGreaterThan(check.generation(for: "t"), before)
+            XCTAssertNil(check.note(mac, from: address, token: "t", askedIn: before))
+            XCTAssertFalse(check.isVerified(address, token: "t"))
+            XCTAssertNil(check.note(mac, from: address, token: "t", askedIn: check.generation(for: "t")))
+            XCTAssertTrue(check.isVerified(address, token: "t"))
+        }
+        let other = check.generation(for: "other")
+        check.forget(token: "t")
+        XCTAssertEqual(check.generation(for: "other"), other)
+    }
+
     private func failure(_ body: () async throws -> Void) async -> YapMacParityExtraFailure? {
         do {
             try await body()

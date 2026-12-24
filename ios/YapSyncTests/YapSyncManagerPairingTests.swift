@@ -44,6 +44,14 @@ final class YapSyncManagerPairingTests: XCTestCase {
         }
         var syncs: [YapSyncPayload] { lock.withLock { _syncs } }
         var onSync: @Sendable () async -> Void = {}
+        /// Runs while it answers any request at all, before it has made up its mind.
+        var onRequest: @MainActor @Sendable (_ path: String) async -> Void = { _ in }
+        /// What it answers `/v1/logs` and `/v1/telemetry` with. It has neither otherwise.
+        var extras: [String: Int] {
+            get { lock.withLock { _extras } }
+            set { lock.withLock { _extras = newValue } }
+        }
+        private var _extras: [String: Int] = [:]
         /// Takes a sync, and is gone before it has answered.
         var breaksOff: Bool {
             get { lock.withLock { _breaksOff } }
@@ -110,7 +118,7 @@ final class YapSyncManagerPairingTests: XCTestCase {
             lock.withLock { _requests.append(request) }
             if let answer = try pairing(request) { return answer }
             let says = ["x-yap-e2ee": "2"]
-            guard case .sealed(let status) = mood else { return YapHTTPResponse(status: 401, headers: says) }
+            guard case .sealed = mood else { return YapHTTPResponse(status: 401, headers: says) }
             guard let raw = E2EE.Header.raw(inAuthorization: request.headers["Authorization"]) else {
                 return YapHTTPResponse(status: request.path == "/v1/ping" ? 200 : 401, headers: says)
             }
@@ -119,11 +127,16 @@ final class YapSyncManagerPairingTests: XCTestCase {
                 E2EE.Envelope(header: raw, body: request.body), direction: .toMac, context: context, keys: keys)
             context.requestSalt = opened.header.salt
             var frame = E2EE.Frame(status: 200)
-            if request.path.hasPrefix("/v1/update/"), !updates.isEmpty {
+            await onRequest(request.path)
+            if let status = extras[request.path] {
+                frame.status = status
+                frame.body = status == 200 ? Data(#"{"ok":true,"accepted":1}"#.utf8) : refusal
+            } else if request.path.hasPrefix("/v1/update/"), !updates.isEmpty {
                 XCTAssertEqual(opened.frame.headers["x-yap-sync-version"], "2", "said inside the seal")
                 guard let report = nextUpdate() else { throw YapPeerSyncError.unreachable("") }
                 frame.body = try JSONEncoder().encode(report)
             } else if request.path != E2EE.helloPath {
+                guard case .sealed(let status) = mood else { throw YapPeerSyncError.badResponse }
                 frame.status = request.path == "/v1/sync" ? status : 404
                 if frame.status == 200 {
                     let payload = try JSONDecoder().decode(YapSyncPayload.self, from: opened.frame.body)
@@ -142,6 +155,15 @@ final class YapSyncManagerPairingTests: XCTestCase {
                 timestamp: E2EE.milliseconds(Date()))
             let sealed = try E2EE.seal(frame, header: header, context: context, keys: keys)
             return YapHTTPResponse(status: 200, headers: says, body: sealed.header + sealed.body)
+        }
+    }
+
+    /// Two Macs on one network, told apart by their address.
+    private struct Network: YapSyncTransport {
+        var macs: [String: FakeMac]
+        func send(_ request: YapHTTPRequest, to endpoint: YapSyncEndpoint, timeout: TimeInterval) async throws -> YapHTTPResponse {
+            guard let mac = macs[endpoint.name] else { throw YapPeerSyncError.unreachable("") }
+            return try await mac.send(request, to: endpoint, timeout: timeout)
         }
     }
 
@@ -298,9 +320,9 @@ final class YapSyncManagerPairingTests: XCTestCase {
     private let phone = YapSyncPeerInfo.current(role: .iPhone, appVersion: "0.1.87 (20)")
 
     /// As the app makes it: a Mac that does not say which Yap it runs is taken for an old one.
-    private func launchStrict(_ versions: YapMacVersionCheck? = nil) -> YapSyncManager {
+    private func launchStrict(_ versions: YapMacVersionCheck? = nil, over network: Network? = nil) -> YapSyncManager {
         let versions = versions ?? YapMacVersionCheck(gate: .strict, localPeer: phone)
-        let transport = YapPhoneSyncE2EETransport(base: mac, pins: pins, identity: phone)
+        let transport = YapPhoneSyncE2EETransport(base: network ?? mac, pins: pins, identity: phone)
         let manager = YapSyncManager(
             store: store, client: YapPeerSyncClient(transport: transport), tokens: tokens,
             diagnosticLog: YapDiagnosticLog(directory: folder.appendingPathComponent("log")),
@@ -322,8 +344,8 @@ final class YapSyncManagerPairingTests: XCTestCase {
 
     /// What was asked of the Mac sealed: the first request of all goes twice, since the Mac turns it
     /// away until it is.
-    private func paths() -> [String] {
-        mac.requests
+    private func paths(_ other: FakeMac? = nil) -> [String] {
+        (other ?? mac).requests
             .filter { $0.headers["Authorization"]?.hasPrefix("Yap-E2EE ") == true && $0.path != E2EE.helloPath }
             .map(\.path)
     }
@@ -476,6 +498,210 @@ final class YapSyncManagerPairingTests: XCTestCase {
             await manager.syncNow(full: true)
             XCTAssertNil(manager.peerUpdateRequirement)
             XCTAssertEqual(manager.activity, .idle)
+        }
+    }
+
+    /// More lines than a sync carries, which go in three requests after it, and more samples than go
+    /// in one.
+    private func leaveABacklog() {
+        let log = YapDiagnosticLog(directory: folder.appendingPathComponent("log"))
+        for line in 0..<1_300 { log.log(.sync, "test.line", ["n": line]) }
+        let samples = YapResourceTelemetryStore(directory: folder.appendingPathComponent("telemetry"))
+        let now = Date()
+        for second in 0..<500 {
+            XCTAssertTrue(samples.append(YapResourceSample(
+                timestamp: now.addingTimeInterval(Double(second - 600)), memoryMB: 100, cpuPercent: 1, activity: .idle)))
+        }
+    }
+
+    private func count(_ path: String, _ other: FakeMac? = nil) -> Int { paths(other).filter { $0 == path }.count }
+
+    /// What follows a sync by itself has had its turn.
+    private func letTheRestGo() async { try? await Task.sleep(for: .milliseconds(300)) }
+
+    private var ahead: YapSyncPeerInfo {
+        YapSyncPeerInfo(
+            role: .mac, appVersion: "0.3", syncCompatibilityVersion: 3, minPeerSyncVersion: 3, minPeerAppVersion: "Build 31")
+    }
+
+    func testABacklogFollowsASync() async throws {
+        leaveABacklog()
+        mac.updates = [report(.idle, "0.1.90")]
+        mac.extras = ["/v1/logs": 200, "/v1/telemetry": 200]
+        let manager = launchStrict()
+        await manager.syncNow(full: true)
+        XCTAssertEqual(count("/v1/logs"), 3)
+        await settle { self.count("/v1/telemetry") == 2 && !manager.telemetrySync.isSyncing }
+        XCTAssertNil(manager.peerUpdateRequirement)
+    }
+
+    /// A photo is turned away, or the lines themselves are, with more of them still to go.
+    func testAHoldThatComesWithTheLogsStopsTheRestOfThemAndTheSamples() async throws {
+        leaveABacklog()
+        for isRefused in [false, true] {
+            let versions = YapMacVersionCheck(gate: .strict, localPeer: phone)
+            let manager = launchStrict(versions)
+            let old = report(.idle, "0.1.89", peer: YapSyncPeerInfo(role: .mac, syncCompatibilityVersion: 1))
+            mac.updates = [report(.idle, "0.1.90")]
+            mac.extras = ["/v1/logs": isRefused ? 426 : 200, "/v1/telemetry": 200]
+            mac.refusal = try JSONEncoder().encode(YapSyncUpdateRequired(error: "Update", peer: ahead))
+            if !isRefused {
+                mac.onRequest = { [mac] path in
+                    guard path == "/v1/logs" else { return }
+                    mac?.updates = [old]
+                    versions.forgetAll()
+                    let outcome = await self.upload(versions)
+                    XCTAssertEqual(outcome, .updateRequired)
+                    await self.settle { manager.peerUpdateRequirement != nil }
+                }
+            }
+            let before = count("/v1/logs")
+            await manager.syncNow(full: true)
+            mac.onRequest = { _ in }
+            XCTAssertEqual(count("/v1/logs"), before + 1, "\(isRefused)")
+            let requirement = try XCTUnwrap(manager.peerUpdateRequirement, "\(isRefused)")
+            XCTAssertEqual(requirement.side, isRefused ? .iPhone : .mac)
+            XCTAssertEqual(manager.activity, .updateRequired(requirement))
+            XCTAssertFalse(versions.isVerified(endpoint, token: token))
+
+            await letTheRestGo()
+            for reason in [YapResourceFlushReason.manual, .background, .afterSync] {
+                let isSent = await manager.flushResourceTelemetry(reason: reason)
+                XCTAssertFalse(isSent)
+            }
+            XCTAssertEqual(count("/v1/telemetry"), 0, "\(isRefused)")
+        }
+    }
+
+    /// The same with the samples: turned away themselves, or held while the first of them are out.
+    func testAHoldThatComesWithTheSamplesStopsTheRestOfThem() async throws {
+        leaveABacklog()
+        for isRefused in [false, true] {
+            let versions = YapMacVersionCheck(gate: .strict, localPeer: phone)
+            let manager = launchStrict(versions)
+            let old = report(.idle, "0.1.89", peer: YapSyncPeerInfo(role: .mac, syncCompatibilityVersion: 1))
+            mac.updates = [old]
+            mac.extras = ["/v1/telemetry": isRefused ? 426 : 200]
+            mac.refusal = try JSONEncoder().encode(YapSyncUpdateRequired(error: "Update", peer: ahead))
+            if !isRefused {
+                mac.onRequest = { path in
+                    guard path == "/v1/telemetry" else { return }
+                    _ = await self.upload(versions)
+                    await self.settle { manager.peerUpdateRequirement != nil }
+                }
+            }
+            let before = count("/v1/telemetry")
+            let isSent = await manager.flushResourceTelemetry(reason: .manual)
+            XCTAssertFalse(isSent)
+            await letTheRestGo()
+            mac.onRequest = { _ in }
+            XCTAssertEqual(count("/v1/telemetry"), before + 1, "\(isRefused)")
+            XCTAssertEqual(manager.peerUpdateRequirement?.side, isRefused ? .iPhone : .mac)
+            XCTAssertFalse(manager.telemetrySync.isSyncing)
+        }
+    }
+
+    /// A second Mac, with a token and an address of its own.
+    private func pairASecondMac() -> (id: UUID, mac: FakeMac, network: Network) {
+        let id = UUID(), secondToken = String(repeating: "cd", count: 32)
+        let second = FakeMac(token: secondToken)
+        second.answer = YapSyncResponse(serverTime: 0, macName: "MacBook")
+        second.updates = [report(.idle, "0.1.90")]
+        tokens.saveToken(secondToken, for: id)
+        var paired = YapPairedMac(id: id, macName: "MacBook")
+        paired.notePairing(
+            via: YapSyncEndpoint(host: "192.168.1.21", port: 48391), reportedHost: "192.168.1.21", reportedPort: 48391)
+        var state = store.loadSyncState()
+        // An address of its own, too: the typed one is what Settings say it is.
+        var first = YapPairedMac(id: macID, macName: "Mac Studio")
+        first.notePairing(via: endpoint, reportedHost: endpoint.name, reportedPort: endpoint.port)
+        state.upsertPairedMac(first, makePrimary: true)
+        state.upsertPairedMac(paired, makePrimary: false)
+        store.saveSyncState(state)
+        return (id, second, Network(macs: [endpoint.name: mac, "192.168.1.21": second]))
+    }
+
+    /// Whatever the outgoing primary answers a sync with, it is not about its replacement.
+    func testALateAnswerOfTheOldPrimaryIsNotTakenForTheNewOnes() async throws {
+        let second = pairASecondMac()
+        mac.updates = [report(.idle, "0.1.90")]
+        mac.refusal = try JSONEncoder().encode(YapSyncUpdateRequired(error: "Update", peer: ahead))
+        for status in [426, 200, 401, 500] {
+            var state = store.loadSyncState()
+            _ = state.setPrimarySyncMac(id: macID)
+            store.saveSyncState(state)
+            let manager = launchStrict(over: second.network)
+            XCTAssertEqual(manager.primaryMac?.id, macID)
+            mac.mood = .sealed(status)
+            mac.onRequest = { path in
+                if path == "/v1/sync" { manager.setPrimarySyncMac(second.id) }
+            }
+            let asked = count("/v1/sync"), synced = second.mac.syncs.count
+            let lastSyncedAt = store.loadSyncState().pairedMac(id: second.id)?.lastSyncedAt
+            await manager.syncNow(full: true)
+            mac.onRequest = { _ in }
+            XCTAssertEqual(count("/v1/sync"), asked + 1)
+            XCTAssertEqual(second.mac.syncs.count, synced, "not yet")
+            XCTAssertNil(manager.peerUpdateRequirement, "\(status)")
+            XCTAssertEqual(manager.activity, .idle, "\(status)")
+            XCTAssertEqual(manager.primaryMac?.id, second.id, "\(status)")
+            XCTAssertEqual(manager.state.macName, "MacBook", "\(status)")
+            XCTAssertEqual(manager.primaryMac?.lastSyncedAt, lastSyncedAt, "\(status)")
+            XCTAssertNil(manager.state.lastErrorMessage, "\(status)")
+            XCTAssertEqual(Set(store.loadSyncState().macs.map(\.id)), [macID, second.id], "\(status)")
+
+            // And the new one syncs right after.
+            await settle { second.mac.syncs.count > synced && manager.activity == .idle }
+            XCTAssertNil(manager.peerUpdateRequirement, "\(status)")
+            XCTAssertEqual(count("/v1/sync"), asked + 1)
+        }
+    }
+
+    func testTheOldPrimaryGetsNoMoreLogsAndItsRefusalOfThemHoldsNothing() async throws {
+        leaveABacklog()
+        let second = pairASecondMac()
+        mac.updates = [report(.idle, "0.1.90")]
+        mac.refusal = try JSONEncoder().encode(YapSyncUpdateRequired(error: "Update", peer: ahead))
+        for status in [200, 426] {
+            var state = store.loadSyncState()
+            _ = state.setPrimarySyncMac(id: macID)
+            store.saveSyncState(state)
+            let manager = launchStrict(over: second.network)
+            mac.extras = ["/v1/logs": status, "/v1/telemetry": 200]
+            mac.onRequest = { path in
+                if path == "/v1/logs" { manager.setPrimarySyncMac(second.id) }
+            }
+            let logs = count("/v1/logs"), synced = second.mac.syncs.count
+            await manager.syncNow(full: true)
+            mac.onRequest = { _ in }
+            XCTAssertEqual(count("/v1/logs"), logs + 1, "\(status)")
+            XCTAssertNil(manager.peerUpdateRequirement, "\(status)")
+            await settle { second.mac.syncs.count > synced && manager.activity == .idle }
+            await letTheRestGo()
+            XCTAssertNil(manager.peerUpdateRequirement, "\(status)")
+            XCTAssertEqual(count("/v1/telemetry"), 0, "\(status)")
+        }
+    }
+
+    /// Something else that went to the Mac failed while a sync asked it: that answer is from before.
+    func testASyncAsksAgainWhenTheMacWasForgottenMeanwhile() async throws {
+        for isForgottenEveryTime in [false, true] {
+            let versions = YapMacVersionCheck(gate: .strict, localPeer: phone)
+            let manager = launchStrict(versions)
+            mac.updates = [report(.idle, "0.1.90")]
+            let asked = count("/v1/update/status"), synced = mac.syncs.count
+            let token = token
+            mac.onRequest = { path in
+                guard path == "/v1/update/status",
+                      isForgottenEveryTime || self.count(path) == asked + 1 else { return }
+                versions.forget(token: token)
+            }
+            await manager.syncNow(full: true)
+            mac.onRequest = { _ in }
+            XCTAssertEqual(count("/v1/update/status"), asked + 2)
+            XCTAssertEqual(mac.syncs.count, synced + (isForgottenEveryTime ? 0 : 1))
+            XCTAssertEqual(versions.isVerified(endpoint, token: token), !isForgottenEveryTime)
+            XCTAssertNil(manager.peerUpdateRequirement)
         }
     }
 

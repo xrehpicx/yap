@@ -33,6 +33,10 @@ public final class YapMacVersionCheck: @unchecked Sendable {
     private let lock = NSLock()
     /// The ones that may be sent things, and since when that is known.
     private var verified: [Key: Date] = [:]
+    /// How often each Mac was forgotten, and how often all of them were. An answer to a question from
+    /// before that is about a Mac that may be gone.
+    private var forgotten: [String: UInt64] = [:]
+    private var resets: UInt64 = 0
     private var listener: (@Sendable (_ token: String, _ requirement: YapPeerUpdateRequirement) -> Void)?
 
     /// A lenient `gate` asks nothing and lets everything go. A Mac's own refusal counts all the same.
@@ -60,16 +64,33 @@ public final class YapMacVersionCheck: @unchecked Sendable {
         return at.map { (0..<Self.trust).contains(now().timeIntervalSince($0)) } ?? false
     }
 
+    /// Goes up whenever the Mac of `token` is forgotten. Taken before it is asked something, and
+    /// handed to `note` with the answer.
+    public func generation(for token: String) -> UInt64 {
+        lock.withLock { currentGeneration(for: token) }
+    }
+
+    /// With the lock held. Both only go up, so the sum does.
+    private func currentGeneration(for token: String) -> UInt64 {
+        resets + forgotten[token, default: 0]
+    }
+
     /// Takes in what a Mac says it runs, `nil` for one that says nothing. Returns what has to be
     /// updated, or `nil` when the two go together.
+    ///
+    /// - Parameter generation: from before the Mac was asked. When it was forgotten since, that the two
+    ///   go together is not taken in: `isVerified` says whether it was.
     public func note(
-        _ peer: YapSyncPeerInfo?, from endpoint: YapSyncEndpoint, token: String
+        _ peer: YapSyncPeerInfo?, from endpoint: YapSyncEndpoint, token: String, askedIn generation: UInt64? = nil
     ) -> YapPeerUpdateRequirement? {
         if let requirement = YapPeerUpdateRequirement(gate.evaluate(local: localPeer, peer: peer, peerRole: .mac)) {
             forget(token: token)
             return requirement
         }
-        lock.withLock { verified[Key(token: token, endpoint: endpoint)] = now() }
+        lock.withLock {
+            guard generation == nil || generation == currentGeneration(for: token) else { return }
+            verified[Key(token: token, endpoint: endpoint)] = now()
+        }
         return nil
     }
 
@@ -84,13 +105,19 @@ public final class YapMacVersionCheck: @unchecked Sendable {
 
     /// About every Mac.
     public func forgetAll() {
-        lock.withLock { verified = [:] }
+        lock.withLock {
+            resets += 1
+            verified = [:]
+        }
     }
 
     /// About the Mac of `token`, at every address. For whoever sent it something without `send`, and
     /// had that fail: it may be back as another Yap.
     public func forget(token: String) {
-        lock.withLock { verified = verified.filter { $0.key.token != token } }
+        lock.withLock {
+            forgotten[token, default: 0] += 1
+            verified = verified.filter { $0.key.token != token }
+        }
     }
 
     private func mismatch(_ requirement: YapPeerUpdateRequirement, token: String) -> Mismatch {
@@ -109,24 +136,40 @@ public final class YapMacVersionCheck: @unchecked Sendable {
 
     /// Asks the Mac at `endpoint` which Yap it runs, unless that is known. Throws a `Mismatch` when it
     /// may not be sent anything, and what went wrong when that could not be found out.
+    ///
+    /// A Mac that is forgotten while it is asked is asked once more, and no more than that.
     func verify(
         _ endpoint: YapSyncEndpoint, token: String, over transport: YapSyncTransport,
         timeout: TimeInterval, connectTimeout: TimeInterval
     ) async throws {
-        guard !isVerified(endpoint, token: token) else { return }
-        let limit = min(timeout, YapPeerSyncClient.updateTimeout)
-        let report: YapMacUpdateReport?
-        do {
-            let response = try await transport.send(
-                identified(YapPeerSyncClient.macUpdateRequest("GET", YapMacUpdateReport.statusPath, token: token)),
-                to: endpoint, timeout: limit, connectTimeout: min(limit, connectTimeout))
-            report = try YapPeerSyncClient.macUpdateReport(in: response)
-        } catch YapPeerSyncError.timedOut {
-            // `.timedOut` means that what was asked may have been done. It was never sent.
-            throw YapPeerSyncError.unreachable("No answer in time.")
+        let startedAt = ContinuousClock.now
+        for _ in 0..<2 {
+            guard !isVerified(endpoint, token: token) else { return }
+            let left = timeout - (ContinuousClock.now - startedAt) / .seconds(1)
+            guard left > 0 else { throw YapPeerSyncError.unreachable("No answer in time.") }
+            let limit = min(left, YapPeerSyncClient.updateTimeout)
+            let generation = generation(for: token)
+            let report: YapMacUpdateReport?
+            do {
+                let response = try await transport.send(
+                    identified(YapPeerSyncClient.macUpdateRequest("GET", YapMacUpdateReport.statusPath, token: token)),
+                    to: endpoint, timeout: limit, connectTimeout: min(limit, connectTimeout))
+                report = try YapPeerSyncClient.macUpdateReport(in: response)
+            } catch YapPeerSyncError.timedOut {
+                // `.timedOut` means that what was asked may have been done. It was never sent.
+                throw YapPeerSyncError.unreachable("No answer in time.")
+            }
+            if let requirement = note(report?.peer, from: endpoint, token: token, askedIn: generation) {
+                throw mismatch(requirement, token: token)
+            }
         }
-        if let requirement = note(report?.peer, from: endpoint, token: token) {
-            throw mismatch(requirement, token: token)
+        try requireVerified(endpoint, token: token)
+    }
+
+    /// Throws for a Mac that was forgotten since it was asked. Nothing was sent to it.
+    private func requireVerified(_ endpoint: YapSyncEndpoint, token: String) throws {
+        guard isVerified(endpoint, token: token) else {
+            throw YapPeerSyncError.unreachable("Your Mac may have restarted.")
         }
     }
 
@@ -168,6 +211,7 @@ public final class YapMacVersionCheck: @unchecked Sendable {
         }
         try Task.checkCancellation()
         try mayGo()
+        try requireVerified(endpoint, token: token)
         return try await deliver(
             request, to: endpoint, token: token, over: transport, timeout: left,
             connectTimeout: min(left, connectTimeout))
