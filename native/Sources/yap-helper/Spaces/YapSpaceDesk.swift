@@ -219,7 +219,9 @@ open class YapSpaceDesk: ObservableObject, @unchecked Sendable {
         let hasDimension = room(id)?.dimensions.isEmpty == false
         let done: Void? = attempt { engine in
             try engine.changeSpace(id, planes: scan.planes, objects: scan.objects, map: .some(Self.keep(map, engine)), movesPins: true)
-            if !hasDimension, engine.me != nil { try engine.addDimension(Self.firstName, access: .personal, in: id) }
+            // The room is written down by now. That there is no place for a Dimension does not undo it, and the page has
+            // a button for one.
+            if !hasDimension, engine.me != nil { _ = try? engine.addDimension(Self.firstName, access: .personal, in: id) }
         }
         return done != nil
     }

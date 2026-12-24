@@ -358,6 +358,25 @@ final class SpacesTests: XCTestCase {
         XCTAssertNil(view)
     }
 
+    /// One made right after another was given back stays empty, so the next one comes a moment later, and only to
+    /// whoever still wants it.
+    @MainActor
+    func testTheNextViewComesAMomentAfterTheLast() async throws {
+        let stage = YapSpaceStage()
+        _ = stage.view
+        stage.rest()
+        XCTAssertGreaterThan(YapSpaceGap.left, 0)
+        let early = YapSpaceStageHost(stage)
+        XCTAssertTrue(early.subviews.isEmpty)
+        stage.rest()
+        let host = YapSpaceStageHost(stage)
+        for _ in 0..<100 where host.subviews.isEmpty { try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertEqual(YapSpaceGap.left, 0)
+        XCTAssertTrue(host.subviews.first === stage.view)
+        XCTAssertTrue(early.subviews.isEmpty, "it was given back once more after that one")
+        XCTAssertFalse(YapSpaceStageHost(YapSpaceStage()).subviews.isEmpty, "and with nothing given back there is no wait")
+    }
+
     /// Whatever was measured from wherever, all of it is in sight; and the view goes when a camera needs its place.
     @MainActor
     func testAStageGivesItsViewBack() {

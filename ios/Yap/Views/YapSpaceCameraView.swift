@@ -96,7 +96,8 @@ final class YapSpaceEyeHost: UIView {
 struct YapSpaceEyeSurface: UIViewRepresentable {
     let eye: YapSpaceEye
     func makeUIView(context: Context) -> YapSpaceEyeHost {
-        YapSpaceEyeHost(eye.makeSurface()) { [weak eye] in eye?.surfaceIsReady() }
+        let turn = eye.turn
+        return YapSpaceEyeHost(eye.makeSurface()) { [weak eye] in eye?.surfaceIsReady(turn) }
     }
     func updateUIView(_ view: YapSpaceEyeHost, context: Context) {}
 }
@@ -123,6 +124,7 @@ class YapSpaceEye: NSObject, ObservableObject {
     fileprivate var isSupported: Bool { ARWorldTrackingConfiguration.isSupported }
     fileprivate func makeSurface() -> UIView { UIView() }
     fileprivate func begin() {}
+    /// Also called when nothing began: there may be a view already, and it has to go.
     fileprivate func end() {}
     /// Whether there is a picture that knows where it is. Asked while it starts.
     fileprivate var hasPicture: Bool { false }
@@ -133,7 +135,6 @@ class YapSpaceEye: NSObject, ObservableObject {
         let turn = turn
         guard !isLocked() else { return fail(.locked) }
         guard isSupported else { return fail(.unsupported) }
-        phase = .starting
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized: break
         case .notDetermined:
@@ -145,11 +146,21 @@ class YapSpaceEye: NSObject, ObservableObject {
         case .restricted: return fail(.restricted)
         default: return fail(.denied)
         }
+        // The room was on the screen until now.
+        while YapSpaceGap.left > 0 {
+            try? await Task.sleep(for: .seconds(YapSpaceGap.left))
+            guard self.turn == turn else { return }
+            guard !isLocked() else { return fail(.locked) }
+        }
         isAllowed = true
+        // Only now is there a view: with none, nothing of the camera or of Metal is held while somebody is asked.
+        phase = .starting
         beginIfReady()
     }
 
-    fileprivate func surfaceIsReady() {
+    /// - Parameter turn: when the view was made. One from before says nothing about the one there is now.
+    fileprivate func surfaceIsReady(_ turn: Int) {
+        guard self.turn == turn else { return }
         hasSurface = true
         beginIfReady()
     }
@@ -183,7 +194,7 @@ class YapSpaceEye: NSObject, ObservableObject {
 
     /// Something else has the camera for now.
     fileprivate func wait() {
-        guard isRunning else { return }
+        guard mayGoOn() else { return }
         waited = 0
         phase = .starting
     }
@@ -208,10 +219,18 @@ class YapSpaceEye: NSObject, ObservableObject {
         turn += 1
         pulse?.invalidate()
         pulse = nil
-        let wasRunning = isRunning
         (isRunning, isAllowed, hasSurface) = (false, false, false)
-        if wasRunning { end() }
+        end()
         phase = .idle
+    }
+
+    /// Put away, it is off. Whoever comes back finds it as it was opened, or was in Settings and may have allowed it.
+    func follow(_ scene: ScenePhase, start: () -> Void) {
+        switch scene {
+        case .background: close()
+        case .active where phase == .idle || phase == .trouble(.denied): start()
+        default: break
+        }
     }
 
     #if DEBUG && targetEnvironment(simulator)
@@ -345,7 +364,7 @@ struct YapSpaceCameraView: View {
         ZStack {
             Color.black.ignoresSafeArea()
             if !isLocked {
-                if camera.phase == .starting || camera.phase == .live { YapSpaceEyeSurface(eye: camera).ignoresSafeArea() }
+                if camera.phase == .starting || camera.phase == .live { YapSpaceEyeSurface(eye: camera).id(camera.turn).ignoresSafeArea() }
                 YapSpaceEyeCover(phase: camera.phase, retry: start)
             }
             VStack {
@@ -356,7 +375,7 @@ struct YapSpaceCameraView: View {
                             .accessibilityIdentifier("space_camera_hint")
                     }
                     Spacer()
-                    Button { dismiss() } label: { Image(systemName: "xmark") }.buttonStyle(YapSpaceCapsuleStyle())
+                    Button(action: close) { Image(systemName: "xmark") }.buttonStyle(YapSpaceCapsuleStyle())
                         .accessibilityLabel("Close").accessibilityIdentifier("space_camera_close")
                 }
                 Spacer()
@@ -374,18 +393,21 @@ struct YapSpaceCameraView: View {
         }
         .statusBarHidden()
         .task { start() }
-        // Back from Settings, where it may have been allowed.
-        .onChange(of: scenePhase) { _, phase in if phase == .active, camera.phase == .trouble(.denied) { start() } }
+        .onChange(of: scenePhase) { _, phase in camera.follow(phase, start: start) }
         .onChange(of: spaces.pins) { _, pins in camera.show(pins) }
-        .onChange(of: isLocked) { _, isLocked in
-            guard isLocked else { return }
-            camera.close()
-            dismiss()
-        }
+        // Also when it was on before this page came up.
+        .onChange(of: isLocked, initial: true) { _, isLocked in if isLocked { close() } }
         .onDisappear { camera.close() }
     }
 
+    /// The room behind it wants its view back, so the camera is off before that comes into sight.
+    private func close() {
+        camera.close()
+        dismiss()
+    }
+
     private func start() {
+        guard !isLocked else { return }
         camera.prepare(room.space, dimension, spaces)
         Task { await camera.open(isLocked: { [lock = model.yapperLock] in lock.isLocked }) }
     }
@@ -450,8 +472,10 @@ final class YapSpaceCamera: YapSpaceEye, @preconcurrency ARSessionDelegate {
     }
 
     override fileprivate func end() {
+        if view != nil { YapSpaceGap.begin() }
         view?.session.delegate = nil
         view?.session.pause()
+        view?.removeFromSuperview()
         view = nil
         scene.stop()
         scene.root.removeFromParent()
@@ -531,7 +555,7 @@ final class YapSpaceCamera: YapSpaceEye, @preconcurrency ARSessionDelegate {
     func sessionInterruptionEnded(_ session: ARSession) { wait() }
 
     func session(_ session: ARSession, didFailWithError error: Error) {
-        guard isRunning else { return }
+        guard mayGoOn() else { return }
         fail(Self.trouble(of: error))
     }
 }
@@ -614,14 +638,17 @@ final class YapSpaceRoomScanner: YapSpaceEye, @preconcurrency ARSessionDelegate 
 
     override fileprivate func end() {
         listener?.isOver = true
+        if capture != nil || view != nil { YapSpaceGap.begin() }
         if let capture {
             capture.captureSession.delegate = nil
             capture.delegate = nil
             capture.captureSession.stop()
             capture.captureSession.arSession.pause()
+            capture.removeFromSuperview()
         }
         view?.session.delegate = nil
         view?.session.pause()
+        view?.removeFromSuperview()
         (capture, listener, latest, view) = (nil, nil, nil, nil)
         (flats, marks) = ([:], [:])
         #if DEBUG && targetEnvironment(simulator)
@@ -703,7 +730,7 @@ final class YapSpaceRoomScanner: YapSpaceEye, @preconcurrency ARSessionDelegate 
     fileprivate func ended(_ data: CapturedRoomData, _ error: Error?, map: Data?, _ turn: Int) {
         guard self.turn == turn, mayGoOn() else { return }
         // It gave up by itself, too hot or lost. What it has seen until then is still a room.
-        if error != nil, latest == nil { return fail(.failed(error?.localizedDescription ?? "Try again.")) }
+        if let error, latest == nil || scan.isEmpty { return fail(.failed(error.localizedDescription)) }
         isBuilding = true
         Task { [weak self] in
             let built = try? await RoomBuilder(options: [.beautifyObjects]).capturedRoom(from: data)
@@ -809,7 +836,7 @@ final class YapSpaceRoomScanner: YapSpaceEye, @preconcurrency ARSessionDelegate 
     func sessionInterruptionEnded(_ session: ARSession) { wait() }
 
     func session(_ session: ARSession, didFailWithError error: Error) {
-        guard isRunning else { return }
+        guard mayGoOn() else { return }
         fail(Self.trouble(of: error))
     }
 
@@ -885,19 +912,20 @@ struct YapSpaceRoomScannerView: View {
             Color.black.ignoresSafeArea()
             if !isLocked {
                 if let found = scanner.found {
-                    YapSpaceFoundView(spaces: spaces, found: found, room: room, again: again, cancel: { dismiss() }, keep: { keep(found, $0) })
+                    YapSpaceFoundView(spaces: spaces, found: found, room: room, again: again, cancel: close, keep: { keep(found, $0, leave: $1) })
                 } else { scanning }
             }
         }
         .statusBarHidden(scanner.found == nil)
         .task { start() }
-        .onChange(of: scenePhase) { _, phase in if phase == .active, scanner.phase == .trouble(.denied) { start() } }
-        .onChange(of: isLocked) { _, isLocked in
+        // A room that was found stays, and needs no camera.
+        .onChange(of: scenePhase) { _, phase in scanner.follow(phase) { if scanner.found == nil { start() } } }
+        // Also when it was on before this page came up.
+        .onChange(of: isLocked, initial: true) { _, isLocked in
             guard isLocked else { return }
-            scanner.close()
+            close()
             scanner.forget()
             YapSpaceFurniture.forget()
-            dismiss()
         }
         .onDisappear { scanner.close() }
         // Nobody touches the screen while walking around.
@@ -907,7 +935,16 @@ struct YapSpaceRoomScannerView: View {
 
     private var isSaved: () -> Bool { { [lock = model.yapperLock] in lock.isLocked } }
 
-    private func start() { Task { await scanner.open(isLocked: isSaved) } }
+    private func start() {
+        guard !isLocked else { return }
+        Task { await scanner.open(isLocked: isSaved) }
+    }
+
+    /// The camera is off before the room behind it comes into sight.
+    private func close() {
+        scanner.close()
+        dismiss()
+    }
 
     private func again() {
         scanner.forget()
@@ -918,15 +955,21 @@ struct YapSpaceRoomScannerView: View {
         #endif
     }
 
-    private func keep(_ found: YapSpaceFound, _ name: String) {
+    /// When it could not be written down the page says why, and stays with the room on it.
+    ///
+    /// - Parameter leave: gives the 3D view back. Before the page of the Space is there, which has one of its own.
+    private func keep(_ found: YapSpaceFound, _ name: String, leave: () -> Void) {
         guard !isSaved() else { return spaces.setLocked(true) }
+        let id: String
         if let room {
             guard spaces.replace(room.id, with: found.scan, map: found.map) else { return }
-            onMade(room.id)
+            id = room.id
         } else {
             guard let made = spaces.add(found.scan, name: name, map: found.map) else { return }
-            onMade(made.id)
+            id = made.id
         }
+        leave()
+        onMade(id)
         YapHaptics.success()
         dismiss()
     }
@@ -943,11 +986,12 @@ struct YapSpaceRoomScannerView: View {
 
     private var scanning: some View {
         ZStack {
-            if isSample {
-                YapSpaceScanSample(scan: scanner.scan).ignoresSafeArea()
-            } else if scanner.phase == .starting || scanner.phase == .live {
-                YapSpaceEyeSurface(eye: scanner).ignoresSafeArea()
+            if !isSample, scanner.phase == .starting || scanner.phase == .live {
+                YapSpaceEyeSurface(eye: scanner).id(scanner.turn).ignoresSafeArea()
             }
+            #if DEBUG && targetEnvironment(simulator)
+            if isSample { YapSpaceScanSample(scan: scanner.scan).ignoresSafeArea() }
+            #endif
             YapSpaceEyeCover(
                 phase: scanner.phase, title: scanner.phase == .trouble(.unsupported) ? "Room Scanning Needs an iPhone Camera" : nil,
                 text: scanner.phase == .trouble(.unsupported) ? "A Space is made from a room you walk through with an iPhone." : nil,
@@ -974,7 +1018,7 @@ struct YapSpaceRoomScannerView: View {
             }
             VStack(spacing: 10) {
                 HStack {
-                    Button("Cancel") { dismiss() }.buttonStyle(YapSpaceCapsuleStyle()).accessibilityIdentifier("space_scan_cancel")
+                    Button("Cancel", action: close).buttonStyle(YapSpaceCapsuleStyle()).accessibilityIdentifier("space_scan_cancel")
                     Spacer()
                     if scanner.phase == .live, !scanner.isBuilding {
                         Button("Done") { scanner.finish() }.buttonStyle(YapSpaceCapsuleStyle(isMain: true)).disabled(!scanner.canFinish)
@@ -1014,7 +1058,8 @@ struct YapSpaceFoundView: View {
     let room: YapSpaceRoom?
     let again: () -> Void
     let cancel: () -> Void
-    let keep: (String) -> Void
+    /// With what to call once it is kept, before anything else is shown.
+    let keep: (String, _ leave: () -> Void) -> Void
     @Environment(\.colorScheme) private var scheme
     @StateObject private var stage = YapSpaceStage()
     @State private var name = ""
@@ -1030,9 +1075,9 @@ struct YapSpaceFoundView: View {
         }
         .safeAreaInset(edge: .top) {
             HStack {
-                Button("Cancel", action: cancel).accessibilityIdentifier("space_name_cancel")
+                Button("Cancel") { leave(cancel) }.accessibilityIdentifier("space_name_cancel")
                 Spacer()
-                Button("Scan Again", action: again).accessibilityIdentifier("space_scan_again")
+                Button("Scan Again") { leave(again) }.accessibilityIdentifier("space_scan_again")
             }
             .buttonStyle(YapMatteButtonStyle(height: 44))
             .padding(.horizontal, YapEditorialPalette.margin).padding(.top, 8)
@@ -1041,6 +1086,17 @@ struct YapSpaceFoundView: View {
         .onAppear(perform: draw)
         .onChange(of: scheme) { _, _ in draw() }
         .onDisappear { stage.leave() }
+    }
+
+    /// A camera or the page of the Space comes next, and either needs what Metal holds for this one.
+    private func leave(_ next: () -> Void) {
+        stage.leave()
+        next()
+    }
+
+    private func make() {
+        guard isNamed else { return }
+        keep(name) { stage.leave() }
     }
 
     private func draw() {
@@ -1058,12 +1114,12 @@ struct YapSpaceFoundView: View {
             if let problem = spaces.problem { YapPeopleProblem(text: problem) }
             if room == nil {
                 TextField("Living Room", text: $name).font(.yap(17, .medium, relativeTo: .body, limit: 2)).focused($isNaming)
-                    .textInputAutocapitalization(.words).submitLabel(.done).onSubmit { if isNamed { keep(name) } }
+                    .textInputAutocapitalization(.words).submitLabel(.done).onSubmit(make)
                     .padding(.horizontal, 14).frame(minHeight: 50)
                     .background(YapEditorialPalette.control, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .accessibilityLabel("Name").accessibilityIdentifier("space_name")
             }
-            Button { keep(name) } label: { Text(room == nil ? "Make Space" : "Use This Scan").frame(maxWidth: .infinity) }
+            Button(action: make) { Text(room == nil ? "Make Space" : "Use This Scan").frame(maxWidth: .infinity) }
                 .buttonStyle(YapSpaceMainStyle()).disabled(!isNamed).accessibilityIdentifier("space_make")
             Text(room == nil
                 ? "People nearby see the name and the shape of the room only while you share your Spaces."
@@ -1091,6 +1147,7 @@ struct YapSpaceMainStyle: ButtonStyle {
     }
 }
 
+#if DEBUG && targetEnvironment(simulator)
 /// Where the picture of the camera would be. Said to be a sample, so that nobody takes it for one.
 private struct YapSpaceScanSample: View {
     let scan: YapSpaceScan
@@ -1111,3 +1168,4 @@ private struct YapSpaceScanSample: View {
         stage.show(planes: scan.planes, objects: scan.objects, isDark: true)
     }
 }
+#endif

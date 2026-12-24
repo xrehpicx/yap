@@ -264,6 +264,46 @@ final class YapSpaceTests: XCTestCase {
         XCTAssertTrue(YapSpaceScan(flats: []).isEmpty)
     }
 
+    /// The room is what was asked for. A Dimension that cannot come with it is no reason to say it was not kept.
+    @MainActor
+    func testAScanIsKeptAlsoWhenItsDimensionIsNot() throws {
+        final class Disk: YapSpaceFiling, @unchecked Sendable {
+            let files = YapSpaceMemoryFiles()
+            /// How many more times something is written before the disk is full.
+            var left = Int.max
+            func read(_ name: String) throws -> Data? { try files.read(name) }
+            func write(_ data: Data, _ name: String) throws {
+                guard left > 0 else { throw CocoaError(.fileWriteOutOfSpace) }
+                left -= 1
+                try files.write(data, name)
+            }
+            func remove(_ name: String) throws { try files.remove(name) }
+            func names() throws -> [String] { try files.names() }
+        }
+        let keys = try YapMeshBench.Person("Ada").keys(now: YapMeshBench.start), disk = Disk(), gate = YapSpaceGate { false }
+        let engine = YapSpaceEngine(
+            gate: gate, files: disk, secrets: YapperMemorySecrets(), people: { YapSpacePeople(keys: keys, contacts: []) }, now: { YapMeshBench.start })
+        let desk = YapSpaceDesk(engine: engine, gate: gate, usesPeerToPeer: false) { true }
+        desk.setLocked(false)
+        defer { desk.setLocked(true) }
+        let made = try XCTUnwrap(desk.add(Self.scan(), name: "Living Room", map: nil)), next = Self.scan(yaw: -1.2)
+        try engine.removeDimension(XCTUnwrap(engine.contents().rooms.first?.dimensions.first).id)
+        desk.reload()
+        disk.left = 1
+        XCTAssertTrue(desk.replace(made.id, with: next, map: nil))
+        XCTAssertNil(desk.problem)
+        XCTAssertEqual(desk.room(made.id)?.space.planes, next.planes)
+        XCTAssertEqual(desk.room(made.id)?.dimensions, [])
+        // The room itself could not be written: that is said, and it stays as it was.
+        XCTAssertFalse(desk.replace(made.id, with: Self.scan(yaw: 2), map: nil))
+        XCTAssertNotNil(desk.problem)
+        XCTAssertEqual(desk.room(made.id)?.space.planes, next.planes)
+        // With room for both there is one again.
+        disk.left = .max
+        XCTAssertTrue(desk.replace(made.id, with: Self.scan(), map: nil))
+        XCTAssertEqual(desk.room(made.id)?.dimensions.map(\.name), [YapSpaceDesk.firstName])
+    }
+
     func testAScannedRoomIsMadeWithADimensionInIt() throws {
         let ada = try YapMeshBench.Person("Ada"), ben = try YapMeshBench.Person("Ben"), clock = YapMeshBench.Clock()
         let phone = try YapSpaceBench(ada, clock: clock), mac = try YapSpaceBench(ben, clock: clock), scan = Self.scan()

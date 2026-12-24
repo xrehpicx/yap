@@ -76,7 +76,7 @@ struct YapSpaceView: View {
                 stage.scene.stop()
                 spaces.players.stop()
                 stage.rest()
-            } else {
+            } else if !isLocked {
                 drawRoom()
                 stage.scene.show(spaces.pins)
             }
@@ -85,6 +85,7 @@ struct YapSpaceView: View {
             guard isLocked else { return isShown ? enter() : () }
             (sheet, cover, isAskingToRemove, showsScan) = (nil, nil, false, false)
             stage.scene.stop()
+            stage.rest()
             YapSpaceFurniture.forget()
         }
         .sheet(item: $sheet) { sheet in

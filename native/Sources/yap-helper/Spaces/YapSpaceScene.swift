@@ -638,6 +638,19 @@ enum YapSpacePaper {
 
 // MARK: - Looking at it
 
+/// Between one RealityKit view and the next. One that is made right after another was given back stays empty for good:
+/// seen on the Simulator, where a room that came back at once was never drawn, and one that came a moment later was.
+@MainActor
+enum YapSpaceGap {
+    static let length: TimeInterval = 0.5
+    private static var end: TimeInterval = 0
+
+    /// A view was given back.
+    static func begin() { end = ProcessInfo.processInfo.systemUptime + length }
+    /// How long the next one has to wait.
+    static var left: TimeInterval { max(0, end - ProcessInfo.processInfo.systemUptime) }
+}
+
 /// A Space seen from outside: turned with a finger or a mouse. No camera is on for it.
 @MainActor
 final class YapSpaceStage: ObservableObject {
@@ -650,6 +663,8 @@ final class YapSpaceStage: ObservableObject {
     var covered: (top: CGFloat, bottom: CGFloat) = (0, 0) { didSet { if covered != oldValue { fit() } } }
 
     private var made: ARView?
+    /// Counts how often it was given back. A host from before then gets no view any more.
+    private var rests = 0
     private let anchor = AnchorEntity(world: .zero)
     private let camera = PerspectiveCamera()
     private let sun = DirectionalLight()
@@ -696,10 +711,23 @@ final class YapSpaceStage: ObservableObject {
 
     /// Gives the view back, with all that Metal holds for it: a camera is about to need it. What is in the room stays.
     func rest() {
+        rests += 1
         guard let made else { return }
         self.made = nil
+        YapSpaceGap.begin()
         made.scene.removeAnchor(anchor)
         made.removeFromSuperview()
+    }
+
+    /// Puts the view into its host, now or as soon as there may be another one.
+    func settle(in host: YapSpaceStageHost) {
+        let wait = YapSpaceGap.left, rests = rests
+        guard wait > 0 else { return host.take(view) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self, weak host] in
+            guard let self, let host, self.rests == rests else { return }
+            // Another one may have gone in the meantime.
+            self.settle(in: host)
+        }
     }
 
     /// Whoever showed it is gone. What it calls holds the page, which holds the stage: left like that every visit to a
@@ -839,12 +867,16 @@ final class YapSpaceStageHost: YapSpaceNativeView {
     init(_ stage: YapSpaceStage) {
         self.stage = stage
         super.init(frame: .zero)
-        let view = stage.view
-        view.frame = bounds
-        addSubview(view)
+        stage.settle(in: self)
     }
 
     required init?(coder: NSCoder) { nil }
+
+    func take(_ view: ARView) {
+        addSubview(view)
+        size = .zero
+        settle()
+    }
 
     private func settle() {
         guard let view = subviews.first else { return }

@@ -123,6 +123,7 @@ struct SpacesSheet: View {
         .onChange(of: desk.isLocked) { _, isLocked in
             guard isLocked else { return }
             stage.scene.stop()
+            stage.rest()
             YapSpaceFurniture.forget()
             (isNaming, isMaking, isAskingAboutPhotos, isChoosingScan, name, selected, openRoom) = (false, false, false, false, "", nil, nil)
         }
