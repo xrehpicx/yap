@@ -5,7 +5,7 @@ import XCTest
 /// sources and the project, so it holds before anything is built.
 final class YapSpaceExtensionLeakTests: XCTestCase {
     private let extensions = ["YapKeyboard", "YapLiveActivity", "YapShareExtension", "YapLockedCameraCapture"]
-    private let threeD = ["RealityKit", "ARKit", "RealityFoundation", "YapSpaces"]
+    private let threeD = ["RealityKit", "ARKit", "RealityFoundation", "RoomPlan", "YapSpaces"]
 
     private var root: URL {
         URL(fileURLWithPath: #filePath)
@@ -63,6 +63,11 @@ final class YapSpaceExtensionLeakTests: XCTestCase {
                 for name in threeD { XCTAssertFalse(lines.contains { $0.trimmingCharacters(in: .whitespaces).hasSuffix("import \(name)") }, "\(file): \(name)") }
             }
         }
+        // RoomPlan is where the camera of Spaces is, and in no other file of the app.
+        for file in try swiftFiles(in: "ios/Yap") where !file.hasSuffix("/YapSpaceCameraView.swift") {
+            XCTAssertFalse(try text(file).contains("import RoomPlan"), file)
+        }
+        XCTAssertFalse(try text("ios/Yap.xcodeproj/project.pbxproj").contains("RoomPlan"), "linked by its import alone")
         // Nor does what decides about Spaces need to know how they are drawn.
         for file in try swiftFiles(in: "ios/YapCore/Sources/YapSpaces") {
             for line in try text(file).components(separatedBy: "\n") where line.hasPrefix("import ") {
@@ -116,13 +121,72 @@ final class YapSpaceExtensionLeakTests: XCTestCase {
         XCTAssertTrue(model.contains("private var isLocked: Bool { app.yapperLock.isLocked || YapMeetingPlaybackGate.shared.isLocked }"))
     }
 
+    /// An iPhone has room for one of them: with two, the camera stayed black.
+    func testTheRoomIsOffTheScreenWhileTheCameraIsOn() throws {
+        let page = try text("ios/Yap/Views/YapSpaceView.swift"), camera = try text("ios/Yap/Views/YapSpaceCameraView.swift")
+        XCTAssertTrue(page.contains("if cover != nil { Color.clear }"))
+        XCTAssertTrue(page.contains("stage.rest()"))
+        XCTAssertTrue(page.contains("stage.leave()"), "and nothing is left of it afterwards")
+        XCTAssertTrue(page.contains(".fullScreenCover(item: $cover)"))
+        XCTAssertFalse(camera.contains("frame: .zero"))
+        XCTAssertTrue(camera.contains("view.environment.background = .cameraFeed()"))
+        XCTAssertTrue(camera.contains("guard !hasSaid, window != nil, bounds.width > 1, bounds.height > 1 else { return }"))
+        // Each goes before the next comes: on the way out, to another scan, and under the lock.
+        XCTAssertEqual(camera.components(separatedBy: ".close()\n        dismiss()").count - 1, 2)
+        XCTAssertEqual(camera.components(separatedBy: "dismiss()").count - 1, 3, "the third is after the room was kept, with no camera on")
+        for leaves in ["stage.leave()\n        next()", "keep(name) { stage.leave() }", "leave()\n        onMade(id)"] { XCTAssertTrue(camera.contains(leaves), leaves) }
+        for lock in [page, try text("native/Sources/yap-helper/Spaces/SpacesViews.swift")] {
+            XCTAssertTrue(lock.contains("stage.scene.stop()\n            stage.rest()\n            YapSpaceFurniture.forget()"))
+        }
+        // And never at once: a view that is made right after another went stays empty.
+        XCTAssertEqual(camera.components(separatedBy: "!= nil { YapSpaceGap.begin() }").count - 1, 2)
+        XCTAssertTrue(camera.contains("while YapSpaceGap.left > 0 {"))
+        XCTAssertTrue(try text("ios/Yap/Views/YapSpaceScene.swift").contains("self.made = nil\n        YapSpaceGap.begin()"))
+        // The sample is for the Simulator.
+        XCTAssertTrue(camera.contains("#if DEBUG && targetEnvironment(simulator)\n/// Where the picture of the camera would be."))
+        // No Space without a scan.
+        for file in try appFiles() { XCTAssertFalse(try text(file).contains("YapSpacePlane.room("), file) }
+        XCTAssertFalse(try text("ios/Yap/Views/YapSpacesView.swift").contains("addSpace("))
+    }
+
     /// The camera, the host and the microphone each ask for the lock themselves.
     func testThePlacesThatOpenSomethingAskForTheLock() throws {
         let camera = try text("ios/Yap/Views/YapSpaceCameraView.swift")
-        let start = try XCTUnwrap(camera.range(of: "view.session.run(")), before = camera[..<start.lowerBound]
-        XCTAssertTrue(before.contains("guard !isLocked(), self.turn == turn else { return }"), "after the question for the camera")
-        XCTAssertEqual(camera.components(separatedBy: "session.run(").count - 1, 1)
-        XCTAssertTrue(camera.contains("func session(_ session: ARSession, didUpdate frame: ARFrame) {\n        guard isRunning else { return }\n        // Saved by somebody who has not told this page.\n        guard !isLocked() else { return stop() }"))
+        func body(_ start: String, in text: String) throws -> String {
+            let from = try XCTUnwrap(text.range(of: start), start)
+            return String(text[from.upperBound...].components(separatedBy: "\n    }\n")[0])
+        }
+        // Before the question for the camera, and after it.
+        let open = try body("func open(isLocked: @escaping () -> Bool) async {", in: camera)
+        let parts = open.components(separatedBy: "requestAccess(for: .video)")
+        XCTAssertEqual(parts.count, 2)
+        for part in parts { XCTAssertTrue(part.contains("guard !isLocked() else { return fail(.locked) }")) }
+        XCTAssertEqual(camera.components(separatedBy: "requestAccess(").count - 1, 1)
+        // No view before the answer, and none left when it is closed before anything began.
+        XCTAssertEqual(open.components(separatedBy: "phase = .starting").count - 1, 1)
+        XCTAssertTrue(open.contains("isAllowed = true\n"))
+        XCTAssertLessThan(try XCTUnwrap(open.range(of: "isAllowed = true")).lowerBound, try XCTUnwrap(open.range(of: "phase = .starting")).lowerBound)
+        XCTAssertTrue(try body("    func close() {\n        turn += 1", in: camera).contains("\n        end()\n"))
+        XCTAssertEqual(camera.components(separatedBy: "YapSpaceEyeSurface(eye: ").count, camera.components(separatedBy: ".turn).ignoresSafeArea()").count)
+        // Both pages hear of a lock that was on before them, and of Yap being put away.
+        XCTAssertEqual(camera.components(separatedBy: ".onChange(of: isLocked, initial: true)").count - 1, 2)
+        XCTAssertEqual(camera.components(separatedBy: ".follow(phase").count - 1, 2)
+        XCTAssertTrue(try body("func follow(_ scene: ScenePhase, start: () -> Void) {", in: camera).contains("case .background: close()"))
+        // One place begins, right after it has asked. Every session is run in a `begin` of its kind.
+        XCTAssertTrue(try body("private func beginIfReady() {", in: camera).contains("guard !isLocked() else { return fail(.locked) }\n        isRunning = true\n        begin()"))
+        XCTAssertEqual(camera.components(separatedBy: " begin()\n").count - 1, 1)
+        let begins = camera.components(separatedBy: "override fileprivate func begin() {").dropFirst().map { $0.components(separatedBy: "\n    }\n")[0] }
+        let runs = { (text: String) in text.components(separatedBy: "ession.run(").count - 1 }
+        XCTAssertEqual(begins.map(runs), [1, 2])
+        XCTAssertEqual(runs(camera), 3)
+        XCTAssertTrue(try body("fileprivate func mayGoOn() -> Bool {", in: camera).contains("guard !isLocked() else {\n            fail(.locked)"))
+        // Whatever a session says goes through that.
+        for line in camera.components(separatedBy: "\n    func session(").dropFirst() {
+            XCTAssertTrue(line.components(separatedBy: "\n    }\n")[0].contains("mayGoOn()") || line.contains("{ take(anchors) }"), String(line.prefix(80)))
+        }
+        for name in ["take(_ anchors: [ARAnchor]) {", "saw(_ room: CapturedRoom, _ turn: Int) {", "keep(_ found: YapSpaceFound) {", "finish() {", "wait() {"] {
+            XCTAssertTrue(try body("func \(name)", in: camera).contains("mayGoOn()"), name)
+        }
         let lock = try text("ios/Yap/Services/YapYapperID.swift")
         let first = try XCTUnwrap(lock.range(of: "spaces.setLocked(true)")), then = try XCTUnwrap(lock.range(of: "chats.setLocked(isShut)"))
         XCTAssertLessThan(first.lowerBound, then.lowerBound, "the table hears, so it goes first")

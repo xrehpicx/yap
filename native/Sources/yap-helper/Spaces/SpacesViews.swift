@@ -113,22 +113,25 @@ struct SpacesSheet: View {
             desk.setShown(false)
             desk.close()
             desk.stopPlayers()
-            stage.scene.stop()
+            stage.leave()
         }
         .onChange(of: desk.pins) { _, pins in stage.scene.show(pins) }
         .onChange(of: desk.opened) { _, _ in draw() }
+        .onChange(of: room?.space) { _, _ in draw() }
         .onChange(of: showsScan) { _, _ in draw() }
         .onChange(of: scheme) { _, _ in draw() }
         .onChange(of: desk.isLocked) { _, isLocked in
             guard isLocked else { return }
             stage.scene.stop()
+            stage.rest()
+            YapSpaceFurniture.forget()
             (isNaming, isMaking, isAskingAboutPhotos, isChoosingScan, name, selected, openRoom) = (false, false, false, false, "", nil, nil)
         }
         .alert("New Space", isPresented: $isNaming) {
             TextField("Living Room", text: $name)
             Button("Cancel", role: .cancel) { name = "" }
             Button("Make") {
-                if let made = desk.attempt({ try $0.addSpace(name: name) }) { open(made.id) }
+                if let made = desk.attempt({ try $0.addSpace(name: name, personal: SpacesDesk.firstName) }) { open(made.id) }
                 name = ""
             }
         } message: { Text("People nearby see this name.") }
@@ -171,8 +174,8 @@ struct SpacesSheet: View {
         guard !desk.isLocked, let room else { return }
         stage.setDark(scheme == .dark)
         if showsScan, case .splat(let asset) = walk, let data = desk.data(of: asset), let cloud = try? YapSplatCloud(ply: data),
-           stage.scene.show(splat: cloud) { return }
-        stage.scene.show(planes: room.space.planes, isDark: scheme == .dark)
+           stage.show(splat: cloud) { return }
+        stage.show(planes: room.space.planes, objects: room.space.objects, isDark: scheme == .dark)
     }
 
     // MARK: Pieces
@@ -233,8 +236,10 @@ struct SpacesSheet: View {
                         .buttonStyle(MatteButtonStyle(prominent: one.id == desk.opened))
                         .accessibilityLabel("\(one.name), \(one.access.label)")
                 }
-                Button { isMaking = true } label: { Image(systemName: "plus") }.buttonStyle(MatteButtonStyle()).help("New Dimension")
-                    .accessibilityLabel("New Dimension")
+                if !room.dimensions.isEmpty {
+                    Button { isMaking = true } label: { Image(systemName: "plus") }.buttonStyle(MatteButtonStyle()).help("New Dimension")
+                        .accessibilityLabel("New Dimension")
+                }
                 Spacer(minLength: 0)
                 if walk != .plain { Button(showsScan ? "Plan" : "Walk Through") { showsScan.toggle() }.buttonStyle(MatteButtonStyle()) }
                 if let dimension, dimension.owner == desk.engine.me {
@@ -245,18 +250,25 @@ struct SpacesSheet: View {
                 }
             }
             if let problem = desk.problem { PeopleNote(symbol: "exclamationmark.circle", text: problem, tint: .orange) }
+            // The room is there also when nobody has put anything into it.
+            Group {
+                if showsScan, case .photos(let photos) = walk { SpacePhotoWalk(photos: photos, desk: desk) } else { YapSpaceStageView(stage: stage) }
+            }
+            .frame(maxWidth: .infinity, minHeight: 280)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Surface.hairline(scheme), lineWidth: 0.5))
             if let dimension {
-                Group {
-                    if showsScan, case .photos(let photos) = walk { SpacePhotoWalk(photos: photos, desk: desk) } else { YapSpaceStageView(stage: stage) }
-                }
-                .frame(maxWidth: .infinity, minHeight: 280)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Surface.hairline(scheme), lineWidth: 0.5))
                 Text(dimension.access.explanation).font(.system(size: 11.5)).foregroundStyle(.secondary)
                 ScrollView { VStack(spacing: 0) { ForEach(desk.pins) { row($0, dimension) } } }.frame(height: 150)
             } else {
-                ContentUnavailableView("No Dimensions Yet", systemImage: "square.3.layers.3d", description: Text("Make one for yourself, for a group, or for anybody who comes by."))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Add a Dimension").font(.system(size: 13, weight: .semibold))
+                        Text("For yourself, for a group, or for anybody who comes by.").font(.system(size: 11.5)).foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                    Button("New Dimension…") { isMaking = true }.buttonStyle(MatteButtonStyle(prominent: true))
+                }
             }
         }
         .padding(14)

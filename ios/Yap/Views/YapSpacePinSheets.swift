@@ -75,6 +75,9 @@ struct YapDimensionSheet: View {
 struct YapSpaceAddPinSheet: View {
     @ObservedObject var spaces: YapSpacesModel
     let planes: [YapSpacePlane]
+    var objects: [YapSpaceObject] = []
+    /// Where the finger was, if it was on something.
+    var spot: YapSpaceSpot?
     @Environment(\.dismiss) private var dismiss
     @State private var note = ""
     @State private var surface = YapSpaceSurface.wall
@@ -130,6 +133,7 @@ struct YapSpaceAddPinSheet: View {
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
         }
         .toggleStyle(YapSwitchStyle())
+        .onAppear { if let spot { surface = spot.surface } }
         .onChange(of: photo) { _, item in take(item) { data in YapSpacePicture.forPin(data).map { ($0, .jpeg) } } made: { .image($0) } }
         .onChange(of: sticker) { _, item in take(item) { data in YapSpacePicture.forSticker(data).map { ($0, .png) } } made: { .sticker($0) } }
         .onChange(of: video) { _, item in takeVideo(item) }
@@ -139,7 +143,8 @@ struct YapSpaceAddPinSheet: View {
 
     private func add(_ content: YapSpacePin.Content) {
         guard let opened = spaces.opened else { return }
-        let place = YapSpacePlacement.next(content, on: surface, in: planes, beside: spaces.pins.filter { $0.surface == surface }.count)
+        let place = spot.flatMap { $0.surface == surface ? $0.place(for: content) : nil }
+            ?? YapSpacePlacement.next(content, on: surface, in: planes, beside: spaces.pins.filter { $0.surface == surface }.count, around: objects)
         if spaces.attempt({ try $0.addPin(content, surface: surface, place: place, in: opened) }) != nil {
             YapHaptics.light()
             dismiss()
@@ -295,8 +300,9 @@ struct YapSpacePinSheet: View {
     private func place(_ pin: YapSpacePin) -> some View {
         Section("Place") {
             Picker("Where", selection: Binding(get: { pin.surface }, set: { surface in
-                let planes = spaces.contents.rooms.first { $0.dimensions.contains { $0.id == spaces.opened } }?.space.planes ?? []
-                let place = YapSpacePlacement.next(pin.content, on: surface, in: planes, beside: spaces.pins.filter { $0.surface == surface }.count)
+                let space = spaces.contents.rooms.first { $0.dimensions.contains { $0.id == spaces.opened } }?.space
+                let place = YapSpacePlacement.next(
+                    pin.content, on: surface, in: space?.surfaces ?? [], beside: spaces.pins.filter { $0.surface == surface }.count, around: space?.objects ?? [])
                 (start, turn, offset) = (place, 0, .init())
                 change { ($0.surface, $0.place) = (surface, place.scaled(to: $0.place.scale)) }
             })) { ForEach(YapSpaceSurface.allCases, id: \.self) { Text($0.label).tag($0) } }
