@@ -49,7 +49,8 @@ struct YapChatFileCard: View {
     let width: CGFloat
     let ink: Color
     let quiet: Color
-    @ObservedObject var thread: YapChatThreadModel
+    /// Asked, and not listened to: a key in the field is nothing to draw a file again for.
+    let thread: YapChatThreadModel
     @ObservedObject var chats: YapChatsModel
     let onOpen: (YapMeshMessage) -> Void
     @EnvironmentObject private var model: YapAppModel
@@ -90,7 +91,7 @@ struct YapChatFileCard: View {
             }
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.yap(15, .semibold, relativeTo: .subheadline, limit: 2.8)).lineLimit(2).truncationMode(.middle)
-                Text(detail).font(.yap(12, mono: true, relativeTo: .caption1, limit: 1.6)).foregroundStyle(quiet)
+                Text(detail).font(YapChatType.figures(12, relativeTo: .caption1, limit: 1.6)).foregroundStyle(quiet)
             }
             Spacer(minLength: 0)
             ring
@@ -130,7 +131,7 @@ struct YapChatFileCard: View {
         }
         .frame(width: width, height: width / ratio)
         .overlay(alignment: .bottomTrailing) {
-            Text(YapMeshWords.clock(attachment.duration)).font(.yap(12, .semibold, mono: true, relativeTo: .caption1, limit: 1.3)).foregroundStyle(.white)
+            Text(YapMeshWords.clock(attachment.duration)).font(YapChatType.figures(12, .semibold, relativeTo: .caption1, limit: 1.3)).foregroundStyle(.white)
                 .padding(.horizontal, 6).padding(.vertical, 2).background(.black.opacity(0.6), in: Capsule()).padding(8)
         }
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))

@@ -14,7 +14,6 @@ struct ChatThreadView: View {
     let goBack: (() -> Void)?
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var hovered: Data?
     @State private var asking: YapMeshMessage?
     @State private var details: YapMeshMessage?
     @State private var viewing: YapMeshMessage?
@@ -112,9 +111,12 @@ struct ChatThreadView: View {
                     Text(name).font(.system(size: 13, weight: .semibold)).lineLimit(1)
                     if contact?.trust == .verifiedInPerson { Image(systemName: "checkmark.seal").font(.system(size: 10)).foregroundStyle(.secondary) }
                 }
-                HStack(spacing: 4) {
-                    if thread.lyla == nil, (group == nil ? standing.isNear : near > 0) { Circle().fill(Palette.accent).frame(width: 6, height: 6) }
-                    Text(thread.lyla == nil ? words : "On this Mac").font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                // Where her answers are written stays there while she answers: how far she is stands under it.
+                if let lyla = thread.lyla { ChatLylaStanding(lyla: lyla) } else {
+                    HStack(spacing: 4) {
+                        if group == nil ? standing.isNear : near > 0 { Circle().fill(Palette.accent).frame(width: 6, height: 6) }
+                        Text(words).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                    }
                 }
             }
             Spacer(minLength: 0)
@@ -167,35 +169,25 @@ struct ChatThreadView: View {
 
     // MARK: Messages
 
-    private var shown: [YapMeshMessage] {
-        let words = finding.trimmingCharacters(in: .whitespaces)
-        guard !words.isEmpty else { return thread.messages }
-        return thread.messages.filter { message in
-            var text = YapMeshWords.line(message.body, isMine: message.isMine, name: author(message)).text
-            if case .media(let media) = message.body { text += " " + (media.transcript?.text ?? "") }
-            return text.localizedCaseInsensitiveContains(words)
-        }
+    /// What the lines are drawn from. A key in the field, a toast and a tick of what plays change nothing of it.
+    private func seen(_ width: CGFloat) -> ChatSeen {
+        ChatSeen(
+            rows: thread.rowsRevision, finding: finding.trimmingCharacters(in: .whitespaces), width: min(width * 0.72, 520),
+            typing: (group == nil ? desk.status.live[id] : nil) ?? (thread.lyla?.isAnswering == true ? .typing : nil), name: name,
+            names: group?.members.map { desk.contact($0.id)?.name ?? $0.name } ?? [], near: desk.status.linked, hasMore: thread.hasMore,
+            isReady: thread.hasLoaded, hasRecord: !store.meetingSessions.isEmpty)
     }
 
     private var messages: some View {
         GeometryReader { place in
             ScrollViewReader { scroller in
                 ScrollView {
-                    LazyVStack(spacing: 0) {
-                        if thread.hasMore { Button("Earlier Messages") { thread.loadOlder() }.buttonStyle(QuietButtonStyle()).padding(8) }
-                        if thread.hasLoaded, thread.messages.isEmpty {
-                            if let lyla = thread.lyla { ChatLylaStart(lyla: lyla) } else {
-                                YapperHint("Say something. It goes when you’re near each other.").padding(40)
-                            }
-                        }
-                        ForEach(YapMeshRow.rows(shown, firstNew: thread.firstNew)) { row($0, min(place.size.width * 0.72, 520)) }
-                        if let live = (group == nil ? desk.status.live[id] : nil) ?? (thread.lyla?.isAnswering == true ? .typing : nil) {
-                            Text(live == .recording ? "recording…" : "typing…").font(.system(size: 12)).foregroundStyle(.secondary)
-                                .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 8)
-                        }
-                        Color.clear.frame(height: 1).id("end")
-                    }
-                    .padding(.horizontal, 14).padding(.bottom, 8)
+                    ChatMessageList(
+                        seen: seen(place.size.width), thread: thread, model: model, desk: desk,
+                        does: .init(
+                            open: { viewing = $0 }, info: { details = $0 }, remove: { asking = $0 },
+                            source: { if !store.open($0) { thread.show("That isn’t there any more.") } }))
+                        .equatable()
                 }
                 .defaultScrollAnchor(.bottom)
                 .onChange(of: thread.hasLoaded, initial: true) { _, hasLoaded in
@@ -206,72 +198,6 @@ struct ChatThreadView: View {
                 }
             }
         }
-    }
-
-    @ViewBuilder private func row(_ row: YapMeshRow, _ width: CGFloat) -> some View {
-        switch row.content {
-        case .day(let day):
-            Text(day).font(.system(size: 10.5, weight: .medium)).foregroundStyle(.secondary).padding(.horizontal, 10).padding(.vertical, 3)
-                .chatGlass(in: Capsule()).padding(.vertical, 10).accessibilityAddTraits(.isHeader)
-        case .new:
-            HStack(spacing: 6) {
-                RoundedRectangle(cornerRadius: 1).fill(Palette.accent).frame(width: 2, height: 11)
-                Text("New").font(.system(size: 11, weight: .semibold))
-                Rectangle().fill(Surface.hairline(scheme)).frame(height: 0.5)
-            }
-            .padding(.vertical, 6)
-        case .event(let message, let event):
-            Text(YapMeshWords.line(event, isMine: message.isMine, name: author(message))).font(.system(size: 11.5))
-                .foregroundStyle(event == .screenshotTaken ? ChatInk.ochre : Color.secondary).multilineTextAlignment(.center)
-                .frame(maxWidth: .infinity).padding(.vertical, 7)
-        case .message(let message, let isFirst, let isLast):
-            HStack(spacing: 4) {
-                if message.isMine { Spacer(minLength: 0); tools(message) }
-                ChatBubble(
-                    message: message, name: author(message), isFirst: isFirst, isLast: isLast, maxWidth: width, thread: thread, model: model,
-                    player: model.player, onOpen: { viewing = $0 })
-                    .contextMenu { menu(message) }
-                if !message.isMine { tools(message); Spacer(minLength: 0) }
-            }
-            .padding(.top, isFirst ? 7 : 2)
-            .onHover { hovered = $0 ? message.id : hovered == message.id ? nil : hovered }
-            .accessibilityElement(children: .contain)
-            .accessibilityLabel(YapMeshWords.spoken(message, name: author(message)))
-            .accessibilityActions { menu(message) }
-            if let lyla = thread.lyla, !message.isMine, let turn = lyla.turn(message.id) {
-                ChatLylaSources(turn: turn, lyla: lyla, maxWidth: width) { if !store.open($0) { thread.show("That isn’t there any more.") } }
-            }
-        }
-    }
-
-    private func isText(_ message: YapMeshMessage) -> Bool { if case .text = message.body { return true } else { return false } }
-    private func isRemoved(_ message: YapMeshMessage) -> Bool { if case .removed = message.body { return true } else { return false } }
-
-    /// Reply and React beside the bubble that the pointer is over.
-    @ViewBuilder private func tools(_ message: YapMeshMessage) -> some View {
-        if !isRemoved(message) {
-            HStack(spacing: 0) {
-                Button { thread.answering = message } label: { Image(systemName: "arrowshape.turn.up.left").frame(width: 24, height: 24) }
-                    .buttonStyle(.plain).help("Reply").accessibilityHidden(true)
-                if thread.lyla == nil { Menu {
-                    ForEach(ChatInk.emoji, id: \.emoji) { one in Button("\(one.emoji)  \(one.name)") { thread.react(message, one.emoji) } }
-                } label: { Image(systemName: "face.smiling") }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden).tint(.secondary).frame(width: 24, height: 24).help("React").accessibilityHidden(true) }
-            }
-            .font(.system(size: 11.5)).foregroundStyle(.secondary).opacity(hovered == message.id ? 1 : 0)
-        }
-    }
-
-    @ViewBuilder private func menu(_ message: YapMeshMessage) -> some View {
-        if !isRemoved(message) {
-            Button("Reply") { thread.answering = message }
-            if thread.lyla == nil { Menu("React") { ForEach(ChatInk.emoji, id: \.emoji) { one in Button("\(one.emoji)  \(one.name)") { thread.react(message, one.emoji) } } } }
-            if isText(message) { Button("Copy") { thread.copy(message) } }
-            if thread.lyla == nil { Button("Info") { details = message } }
-            if thread.lyla == nil, message.isMine, isText(message) { Button("Edit") { thread.edit(message) } }
-            Divider()
-        }
-        if thread.lyla == nil, message.isMine, case .media = message.body { Button("Take Back…") { asking = message } } else { Button("Delete…") { asking = message } }
     }
 
     private var question: String {
@@ -298,9 +224,218 @@ struct ChatThreadView: View {
         }
     }
 
+    private func isText(_ message: YapMeshMessage) -> Bool { if case .text = message.body { return true } else { return false } }
+
     private func drop(_ items: [NSItemProvider]) -> Bool {
         guard contact != nil || group.map({ !$0.isOver }) == true else { return false }
         let desk = desk, thread = thread
         return ChatMedia.take(items, isLocked: { desk.isLockedNow }, done: { thread.preview($0) })
+    }
+}
+
+/// What the lines of a chat are drawn from. As long as it is the same, none of them is drawn again: not for a key in
+/// the field, not for a toast, and not for the tenth of a second that a note has played on.
+private struct ChatSeen: Equatable {
+    /// `YapMeshThread.rowsRevision`: the messages, where the new ones begin, the day, and for Lyla her cards and how
+    /// far she is.
+    var rows: Int
+    /// The words that are looked for in this chat.
+    var finding: String
+    /// How wide a bubble may be.
+    var width: CGFloat
+    /// Somebody types or records, or Lyla answers.
+    var typing: YapMeshLive?
+    var name: String
+    /// Of a group: its people, as the contacts call them.
+    var names: [String]
+    var near: Set<String>
+    var hasMore: Bool
+    var isReady: Bool
+    /// This Mac has heard something, whenever that was.
+    var hasRecord: Bool
+}
+
+/// The pictures of the window are made without a pointer: with this on, the buttons beside a bubble are shown as if
+/// it were over each of them.
+enum ChatHover { static var isShownForPictures = false }
+
+/// A bubble with its buttons close beside it, in a pill that is there while the pointer is over the row. It takes no
+/// click while it is not.
+private struct ChatHoverRow<Bubble: View, Tools: View>: View {
+    let isMine: Bool
+    @ViewBuilder let bubble: Bubble
+    @ViewBuilder let tools: Tools
+    @Environment(\.colorScheme) private var scheme
+    @State private var isOver = false
+
+    private var isShown: Bool { isOver || ChatHover.isShownForPictures }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 6) {
+            if isMine {
+                Spacer(minLength: 0)
+                pill
+            }
+            bubble
+            if !isMine {
+                pill
+                Spacer(minLength: 0)
+            }
+        }
+        .onHover { isOver = $0 }
+    }
+
+    private var pill: some View {
+        HStack(spacing: 0) { tools }
+            .font(.system(size: 11.5)).foregroundStyle(.secondary)
+            .background(Capsule().fill(Surface.card(scheme)))
+            .overlay(Capsule().strokeBorder(Surface.hairline(scheme), lineWidth: 0.5))
+            .opacity(isShown ? 1 : 0)
+            .allowsHitTesting(isShown)
+            .animation(.easeOut(duration: 0.12), value: isShown)
+    }
+}
+
+/// The newest message comes in from its own corner, and fades in. Without motion it fades alone. One that was there
+/// when the chat was opened stands as it is.
+private struct ChatArrival: ViewModifier {
+    /// When it came, if it came while the chat was open.
+    let since: Date?
+    let isMine: Bool
+    @State private var isIn: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    init(since: Date?, isMine: Bool) {
+        (self.since, self.isMine) = (since, isMine)
+        _isIn = State(initialValue: since.map { Date().timeIntervalSince($0) > 1 } ?? true)
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .scaleEffect(isIn || reduceMotion ? 1 : 0.96, anchor: isMine ? .bottomTrailing : .bottomLeading)
+            .opacity(isIn ? 1 : 0)
+            .onAppear {
+                guard !isIn else { return }
+                // Scrolled back to, long after it came.
+                guard let since, Date().timeIntervalSince(since) < 2 else { return isIn = true }
+                withAnimation(reduceMotion ? .easeOut(duration: 0.2) : .spring(duration: 0.28, bounce: 0.15)) { isIn = true }
+            }
+    }
+}
+
+/// Everything that was said, line by line.
+private struct ChatMessageList: View, Equatable {
+    /// What a line does to the page around it.
+    struct Does {
+        let open: (YapMeshMessage) -> Void
+        let info: (YapMeshMessage) -> Void
+        /// Asks before it is deleted or taken back.
+        let remove: (YapMeshMessage) -> Void
+        /// To where a card of Lyla's is from.
+        let source: (YapLylaSource) -> Void
+    }
+
+    let seen: ChatSeen
+    let thread: ChatThreadModel
+    let model: ChatsModel
+    let desk: MeshDesk
+    let does: Does
+    @Environment(\.colorScheme) private var scheme
+
+    static func == (a: ChatMessageList, b: ChatMessageList) -> Bool { a.seen == b.seen }
+
+    private var group: YapMeshGroup? { thread.group }
+    private func author(_ message: YapMeshMessage) -> String { group == nil ? seen.name : desk.contact(message.author)?.name ?? message.authorName }
+
+    /// All of them, or those with the words that are looked for.
+    private var rows: [YapMeshRow] {
+        guard !seen.finding.isEmpty else { return thread.rows }
+        return YapMeshRow.rows(thread.messages.filter { message in
+            var text = YapMeshWords.line(message.body, isMine: message.isMine, name: author(message)).text
+            if case .media(let media) = message.body { text += " " + (media.transcript?.text ?? "") }
+            return text.localizedCaseInsensitiveContains(seen.finding)
+        }, firstNew: thread.firstNew)
+    }
+
+    var body: some View {
+        LazyVStack(spacing: 0) {
+            if seen.hasMore { Button("Earlier Messages") { thread.loadOlder() }.buttonStyle(QuietButtonStyle()).padding(8) }
+            if seen.isReady, thread.messages.isEmpty {
+                if let lyla = thread.lyla { ChatLylaStart(lyla: lyla, hasMore: seen.hasRecord) } else {
+                    YapperHint("Say something. It goes when you’re near each other.").padding(40)
+                }
+            }
+            ForEach(rows) { row($0) }
+            if let live = seen.typing {
+                Text(live == .recording ? "recording…" : "typing…").font(.system(size: 12)).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 8)
+            }
+            Color.clear.frame(height: 1).id("end")
+        }
+        .padding(.horizontal, 16).padding(.bottom, 14)
+    }
+
+    @ViewBuilder private func row(_ row: YapMeshRow) -> some View {
+        switch row.content {
+        case .day(let day):
+            // As in Messages: a quiet line in the middle, and nothing around it.
+            Text(day).font(.system(size: 10.5, weight: .semibold)).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity).padding(.top, 12).padding(.bottom, 4).accessibilityAddTraits(.isHeader)
+        case .new:
+            HStack(spacing: 6) {
+                RoundedRectangle(cornerRadius: 1).fill(Palette.accent).frame(width: 2, height: 11)
+                Text("New").font(.system(size: 11, weight: .semibold))
+                Rectangle().fill(Surface.hairline(scheme)).frame(height: 0.5)
+            }
+            .padding(.vertical, 6)
+        case .event(let message, let event):
+            Text(YapMeshWords.line(event, isMine: message.isMine, name: author(message))).font(.system(size: 11.5))
+                .foregroundStyle(event == .screenshotTaken ? ChatInk.ochre : Color.secondary).multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity).padding(.vertical, 7)
+        case .message(let message, let isFirst, let isLast):
+            ChatHoverRow(isMine: message.isMine) {
+                ChatBubble(
+                    message: message, name: author(message), isFirst: isFirst, isLast: isLast, maxWidth: seen.width,
+                    tint: YapperCard.tint(thread.contact.color), isNear: seen.near.contains(message.author),
+                    doing: ChatBubbleDoing(thread: thread, model: model, player: model.player, open: does.open))
+                    .equatable()
+                    .contextMenu { menu(message) }
+            } tools: { tools(message) }
+            .modifier(ChatArrival(since: thread.arrived.flatMap { $0.id == message.id ? $0.at : nil }, isMine: message.isMine))
+            .padding(.top, isFirst ? 9 : 2)
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel(YapMeshWords.spoken(message, name: author(message)))
+            .accessibilityActions { menu(message) }
+            if let lyla = thread.lyla, !message.isMine, let turn = lyla.turn(message.id) {
+                ChatLylaSources(turn: turn, lyla: lyla, maxWidth: seen.width, open: does.source).equatable()
+            }
+        }
+    }
+
+    private func isText(_ message: YapMeshMessage) -> Bool { if case .text = message.body { return true } else { return false } }
+    private func isRemoved(_ message: YapMeshMessage) -> Bool { if case .removed = message.body { return true } else { return false } }
+
+    /// Reply and React, each 26 by 24. To Lyla there is only Reply, and the pill is as wide as that.
+    @ViewBuilder private func tools(_ message: YapMeshMessage) -> some View {
+        if !isRemoved(message) {
+            Button { thread.answering = message } label: { Image(systemName: "arrowshape.turn.up.left").frame(width: 26, height: 24).contentShape(Rectangle()) }
+                .buttonStyle(.plain).help("Reply").accessibilityHidden(true)
+            if thread.lyla == nil { Menu {
+                ForEach(ChatInk.emoji, id: \.emoji) { one in Button("\(one.emoji)  \(one.name)") { thread.react(message, one.emoji) } }
+            } label: { Image(systemName: "face.smiling") }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).tint(.secondary).frame(width: 26, height: 24).help("React").accessibilityHidden(true) }
+        }
+    }
+
+    @ViewBuilder private func menu(_ message: YapMeshMessage) -> some View {
+        if !isRemoved(message) {
+            Button("Reply") { thread.answering = message }
+            if thread.lyla == nil { Menu("React") { ForEach(ChatInk.emoji, id: \.emoji) { one in Button("\(one.emoji)  \(one.name)") { thread.react(message, one.emoji) } } } }
+            if isText(message) { Button("Copy") { thread.copy(message) } }
+            if thread.lyla == nil { Button("Info") { does.info(message) } }
+            if thread.lyla == nil, message.isMine, isText(message) { Button("Edit") { thread.edit(message) } }
+            Divider()
+        }
+        if thread.lyla == nil, message.isMine, case .media = message.body { Button("Take Back…") { does.remove(message) } } else { Button("Delete…") { does.remove(message) } }
     }
 }

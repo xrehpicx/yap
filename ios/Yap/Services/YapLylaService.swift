@@ -40,7 +40,7 @@ final class YapLylaService {
         chat.means = YapLylaMeans(
             known: { [weak self] in self?.known ?? [] }, gather: { [weak self] in await self?.gather($0) },
             writers: [
-                .init(room: .computer) { [weak self] in await self?.askComputer($0) },
+                .init(room: .computer, by: { [weak self] in self?.computer }) { [weak self] in await self?.askComputer($0) },
                 .init(room: .device) { [weak self] in await self?.askThisPhone($0) },
             ],
             act: { [weak self] in await self?.act($0) }, confirm: { [weak self] in await self?.confirm($0) ?? .init("Nothing was done.") })
@@ -64,12 +64,31 @@ final class YapLylaService {
         return Array(Set(spoken).union(people))
     }
 
+    /// The days and the meetings as they are now. The library has them a pass after the app does: right after Yap
+    /// is opened, or a Mac has sent its meetings, it is asked of the app itself, and never an empty list searched in
+    /// the place of what there is.
+    private var record: (days: [YapAmbientDay], entries: [YapMeetingLibraryEntry]) {
+        var days = app.library.ambient.days, entries = app.library.entries
+        let fromMac = app.vibes.snapshot.meetings + app.sampleMacMeetings
+        if entries.count < app.meetings.count || (entries.isEmpty && !fromMac.isEmpty) {
+            entries = YapMeetingLibrary.entries(
+                sessions: app.meetings, vibes: fromMac, turns: app.turns, annotations: app.meetingAnnotations, recordingMeeting: app.activeMeeting?.id,
+                privacyLockEnabled: lock.isLocked)
+        }
+        if days.isEmpty, !app.turns.isEmpty {
+            days = YapAmbientTimeline.days(
+                turns: app.turns, bookmarks: app.bookmarks, visualMoments: [], savedItems: [], sessions: app.meetings,
+                recordingMeeting: app.activeMeeting?.id)
+        }
+        return (days, entries)
+    }
+
     private func gather(_ question: YapLylaQuestion) async -> (sources: [YapLylaSource], meaning: [String: Double])? {
         // Not read before somebody wants them.
         if !lock.isLocked { app.notes.open() }
         let near = question.namesASubject ? await YapSemanticSearchModel.shared.lookUp(question.text) : []
         guard !lock.isLocked else { return nil }
-        let days = app.library.ambient.days, entries = app.library.entries, notes = app.notes.notes
+        let (days, entries) = record, notes = app.notes.notes
         let photos = YapVisualCaptureService.shared.moments
         let sources = await Task.detached(priority: .userInitiated) { Self.sources(days, entries, notes, photos) }.value
         guard !lock.isLocked else { return nil }
@@ -86,18 +105,8 @@ final class YapLylaService {
                 YapLylaSource(kind: .ambient, session: episode.id, item: $0.id.uuidString, speaker: $0.speaker, text: $0.text, at: $0.timestamp)
             }
         }
-        for entry in entries where !entry.isLocked && !entry.isRecording && !entry.isAmbient {
-            all += entry.turns.map {
-                YapLylaSource(
-                    kind: .meeting, session: entry.id, item: $0.id.uuidString, title: entry.title, speaker: $0.speaker, text: $0.text,
-                    at: $0.timestamp, offset: max(0, $0.timestamp.timeIntervalSince(entry.startedAt)))
-            }
-            // A meeting from the Mac comes without its transcript. With one, the rest is the same words again.
-            let told = entry.turns.isEmpty ? (entry.vibes?.highlights ?? []) + [entry.brief.summary ?? ""] : []
-            for (index, text) in ([entry.notes] + told).enumerated() where !text.isEmpty {
-                all.append(YapLylaSource(kind: .meeting, session: entry.id, item: "\(entry.id)#\(index)", title: entry.title, text: text, at: entry.startedAt))
-            }
-        }
+        // Also one from a Mac that came without a word of what was said: it is there by its title at least.
+        for entry in entries where !entry.isLocked && !entry.isRecording && !entry.isAmbient { all += YapLylaSource.lines(of: entry) }
         all += notes.filter { !$0.isBlank }.map {
             YapLylaSource(
                 kind: .note, item: $0.id.uuidString, title: $0.title, text: $0.text,
@@ -110,10 +119,19 @@ final class YapLylaService {
         return all
     }
 
+    // MARK: - What to ask
+
+    /// The questions there is something to answer from, read from what is here now. None under Privacy Lock.
+    func suggestions() async -> YapLylaSuggestions { await chat.suggestions() }
+
     // MARK: - Who writes it
 
     /// The Mac or the server a question would go to now, by name.
     var computer: String? { lock.isLocked ? nil : app.sync.route(for: .lyla).macs.first?.macName }
+
+    /// Somebody can write an answer: a Mac or a server in reach, or Apple Intelligence on this iPhone. Without one the
+    /// lines that fit are the answer.
+    var hasWriter: Bool { app.sync.route(for: .lyla).usesMac || YapOnDeviceRewriter.availability.isAvailable }
 
     private func askComputer(_ prompt: YapLylaPrompt) async -> (draft: YapLylaDraft, by: String?)? {
         let sync = app.sync, route = sync.route(for: .lyla), lock = lock

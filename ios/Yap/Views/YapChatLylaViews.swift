@@ -39,11 +39,29 @@ struct YapChatLylaClearing: ViewModifier {
     }
 }
 
-/// Before anything was asked.
+/// Above her chat, under her picture: her name, where her answers are written, and how far the one she is on is. It
+/// leads nowhere, and is quiet glass so that it does not look as if it did.
+struct YapChatLylaTitle: View {
+    @ObservedObject var lyla: YapLylaChat
+    let name: String
+    /// The Mac or the server that writes her answers, when one does.
+    let computer: String?
+
+    var body: some View {
+        // Where her answers are written when that is not here. Everything else stays on this iPhone. It is said as
+        // long as the chat is open, also while she answers: how far she is stands under it, and not in its place.
+        YapChatTitle(name: name, line: computer.map { "With \($0)" } ?? "On this iPhone", more: lyla.stage?.words) { EmptyView() }
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("chat_title")
+    }
+}
+
+/// Before anything was asked: what she is, and questions there is something to answer from.
 struct YapChatLylaStart: View {
     let lyla: YapLylaChat
-
-    private static let asks = ["What happened today?", "What did I promise this week?", "Summarize yesterday"]
+    let service: YapLylaService
+    /// Nil until what is here was looked at: nothing is offered that may lead nowhere.
+    @State private var suggestions: YapLylaSuggestions?
 
     var body: some View {
         VStack(spacing: 10) {
@@ -52,8 +70,13 @@ struct YapChatLylaStart: View {
             Text("Ask about anything Yap heard, or that you wrote down or took a photo of. Every answer shows where it’s from.")
                 .font(.yap(15, relativeTo: .subheadline, limit: 2.6)).foregroundStyle(.secondary)
                 .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+            if let note = suggestions?.note { quiet(note).accessibilityIdentifier("lyla_nothing_yet") }
+            if !service.hasWriter {
+                quiet("Written answers need Apple Intelligence or your Mac. Until then Lyla shows the lines that fit.")
+                    .accessibilityIdentifier("lyla_no_writer")
+            }
             VStack(spacing: 4) {
-                ForEach(Self.asks, id: \.self) { text in
+                ForEach(suggestions?.asks ?? [], id: \.self) { text in
                     Button(text) { lyla.ask(text) }
                         .font(.yap(15, .medium, relativeTo: .subheadline, limit: 2.2))
                         .foregroundStyle(YapEditorialPalette.ink)
@@ -63,27 +86,45 @@ struct YapChatLylaStart: View {
                         .frame(minHeight: 44)
                         .contentShape(Rectangle())
                         .buttonStyle(.plain)
+                        .accessibilityIdentifier("lyla_suggestion")
                 }
             }
             .padding(.top, 6)
         }
         .padding(.horizontal, 20).padding(.vertical, 40)
         .frame(maxWidth: .infinity)
+        .task { suggestions = await service.suggestions() }
+    }
+
+    private func quiet(_ text: String) -> some View {
+        Text(text).font(.yap(13, relativeTo: .footnote, limit: 2.6)).foregroundStyle(.secondary)
+            .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
     }
 }
 
-/// Under something Lyla says: the lines it is from, each a tap away, those of one conversation together. And the
-/// two buttons when a Mac waits for a yes.
-struct YapChatLylaSources: View {
+/// Under something Lyla says: the lines it is from, each a tap away, those of one conversation together. Two of
+/// them, and the rest for whoever asks. And the two buttons when a Mac waits for a yes.
+///
+/// It is what the turn it is given says: drawn again when that is another one, and not when she says something else.
+struct YapChatLylaSources: View, Equatable {
     let turn: YapLylaTurn
     let lyla: YapLylaChat
     let maxWidth: CGFloat
     /// It is not there any more.
     let onGone: () -> Void
     @EnvironmentObject private var model: YapAppModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var showsAll = false
 
+    static let shownAtFirst = 2
+
+    static func == (a: YapChatLylaSources, b: YapChatLylaSources) -> Bool { a.turn == b.turn && a.maxWidth == b.maxWidth }
+
+    private var hidden: Int { max(0, turn.sources.count - Self.shownAtFirst) }
+
+    /// Of those that are shown, the ones of one conversation together.
     private var groups: [[YapLylaSource]] {
-        turn.sources.reduce(into: []) { groups, source in
+        turn.sources.prefix(showsAll ? turn.sources.count : Self.shownAtFirst).reduce(into: []) { groups, source in
             if let last = groups.last?.last, let session = source.session, last.session == session {
                 groups[groups.count - 1].append(source)
             } else { groups.append([source]) }
@@ -100,6 +141,13 @@ struct YapChatLylaSources: View {
                     }
                 }
                 .background(YapEditorialPalette.stage, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
+            if hidden > 0 {
+                Button(showsAll ? "Show fewer" : "Show \(hidden) more") {
+                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) { showsAll.toggle() }
+                }
+                .buttonStyle(YapQuietActionStyle()).padding(.leading, 12).frame(minHeight: 44)
+                .accessibilityIdentifier("lyla_sources_more")
             }
             if turn.asks {
                 HStack(spacing: 10) {

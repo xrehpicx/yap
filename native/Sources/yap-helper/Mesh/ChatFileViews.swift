@@ -43,7 +43,8 @@ struct ChatFileCard: View {
     let name: String
     let ink: Color
     let quiet: Color
-    @ObservedObject var thread: ChatThreadModel
+    /// Asked, and not listened to: a key in the field is nothing to draw a file again for.
+    let thread: ChatThreadModel
     let model: ChatsModel
     let onOpen: (YapMeshMessage) -> Void
     @State private var saved: (id: String, isSaved: Bool, hasSound: Bool)?
@@ -64,7 +65,7 @@ struct ChatFileCard: View {
                 .frame(width: 38, height: 38).clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 VStack(alignment: .leading, spacing: 1) {
                     Text(title).font(.system(size: 12.5, weight: .semibold)).lineLimit(2).truncationMode(.middle)
-                    Text(detail).font(.system(size: 10.5, design: .monospaced)).foregroundStyle(quiet)
+                    Text(detail).font(ChatInk.figures).foregroundStyle(quiet)
                 }
                 Spacer(minLength: 0)
                 if media.standing != .here {

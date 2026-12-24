@@ -147,6 +147,134 @@ final class YapLylaTests: XCTestCase {
         XCTAssertTrue(found.contains { $0.session == "a" })
     }
 
+    // MARK: - Typed in a hurry
+
+    /// "Summerize yesterday" asks for yesterday, and not for what was said about a summer.
+    func testAWordOfAskingWithALetterWrongIsNoSubject() {
+        for text in [
+            "summerize yesterday", "Sumarize what happened yesterday", "summarise yestrday", "what hapened yesturday", "give me a rundown of yesterday",
+            "overview of yesterday", "yesterday's highlights", "what did I hear yesterday", "wrap up yesterday", "Summerise everthing from yesterday",
+        ] {
+            let question = ask(text)
+            XCTAssertFalse(question.namesASubject, text)
+            XCTAssertEqual(question.when?.phrase, "yesterday", text)
+            XCTAssertEqual(find(text).count, 3, text)
+        }
+        XCTAssertEqual(find("summerize yesterday"), find("Summarize yesterday"))
+        XCTAssertEqual(ask("What did I promisd yesterday?").people, ["You"])
+        XCTAssertEqual(ask("what happened on wendsday").when?.phrase, "on Wednesday")
+        // A word that is one is still one, also beside a word of asking it looks like.
+        XCTAssertTrue(ask("What was said about the summer yesterday?").namesASubject)
+        XCTAssertEqual(find("What was said about the summer yesterday?"), [])
+        XCTAssertTrue(ask("Who mentored Arjun?").namesASubject)
+        XCTAssertTrue(ask("What about the harbour yesterday?").namesASubject)
+        XCTAssertEqual(find("What about the harbour yesterday?").map(\.speaker), ["Arjun"])
+    }
+
+    func testLettersAreCountedAsTheyAreTypedWrong() {
+        for (a, b, count) in [("summerize", "summarize", 1), ("sumarize", "summarize", 1), ("yestrday", "yesterday", 1), ("yesturday", "yesterday", 1),
+                              ("hapened", "happened", 1), ("teh", "the", 1), ("summer", "summarize", 4), ("", "abc", 3), ("same", "same", 0)] {
+            XCTAssertEqual(YapLylaText.distance(a, b), count, "\(a) \(b)")
+            XCTAssertEqual(YapLylaText.distance(b, a), count, "\(b) \(a)")
+        }
+        XCTAssertTrue(YapLylaText.isMisspelt("summerize", "summarize"))
+        XCTAssertFalse(YapLylaText.isMisspelt("summer", "summary"), "a word of its own")
+        XCTAssertFalse(YapLylaText.isMisspelt("heating", "meeting"), "it begins as another one does")
+        XCTAssertFalse(YapLylaText.isMisspelt("what", "that"), "too short to tell")
+        XCTAssertEqual(YapLylaText.mended(["summerize", "the", "summer", "of", "yestrday", "hardened"]), ["summarize", "the", "summer", "of", "yesterday", "hardened"])
+    }
+
+    /// A word that may only be typed wrong is held to as long as it finds something. After that, the time or the
+    /// person that was asked for is what counts.
+    func testAWordThatMayBeTypedWrongDoesNotEmptyADay() {
+        XCTAssertTrue(ask("the meating yesterday").namesASubject)
+        XCTAssertEqual(find("the meating yesterday").count, 3, "all of yesterday, and not nothing")
+        XCTAssertEqual(find("What did Pooja say in the meating?").map(\.speaker), ["Pooja Rao", "Pooja Rao", "Arjun"])
+        XCTAssertEqual(find("anything about the meating?"), [], "with no time and nobody named, it is all there is to go by")
+        XCTAssertEqual(find("What did Pooja say yesterday about the van?"), [], "a word that is plainly one is held to")
+    }
+
+    // MARK: - A meeting from the Mac
+
+    private func macMeeting(_ title: String, summary: String? = nil, highlights: [String] = [], isLocked: Bool = false) throws -> YapMeetingLibraryEntry {
+        let meeting = YapVibesMeeting(
+            id: "mac-1", title: title, createdAt: YapVibesDates.iso(day(-1, 15)), durationSeconds: 4, isLocked: isLocked, speakerCount: 2, wordCount: 12,
+            summary: summary, highlights: highlights)
+        return try XCTUnwrap(YapMeetingLibrary.entries(sessions: [], vibes: [meeting], turns: []).first)
+    }
+
+    /// It comes without its transcript, and sometimes before the Mac has made anything of it. It was a meeting all
+    /// the same, and a day with one in it is not a day on which nothing happened.
+    func testAMeetingFromTheMacIsThereByItsTitleWhenThatIsAllThereIs() throws {
+        let bare = try macMeeting("Critique of Cardiac Meeting Performance")
+        XCTAssertEqual(bare.source, .mac)
+        XCTAssertEqual(bare.turns, [])
+        let lines = YapLylaSource.lines(of: bare)
+        XCTAssertEqual(lines.map(\.text), ["Meeting: Critique of Cardiac Meeting Performance."])
+        XCTAssertEqual(lines.map(\.session), ["mac-1"])
+        XCTAssertEqual(lines.map(\.at), [day(-1, 15)])
+        for text in ["Summarize yesterday", "summerize yesterday", "sumarize what happened yesterday", "What happened yesterday?"] {
+            let question = ask(text)
+            XCTAssertEqual(YapLylaSearch.find(question, in: lines, limit: 20), lines, text)
+            XCTAssertEqual(YapLylaAnswer.excerpts(question, lines).text, "Here’s what I found yesterday.", text)
+        }
+        XCTAssertEqual(YapLylaSearch.find(ask("What about the cardiac critique?"), in: lines, limit: 20), lines, "found by its title too")
+        XCTAssertEqual(YapLylaSearch.find(ask("What happened today?"), in: lines, limit: 20), [])
+    }
+
+    func testWhatTheMacMadeOfAMeetingStandsForItsLines() throws {
+        let told = try macMeeting("Launch Review", summary: "The budget was agreed.", highlights: ["Ship on Friday.", "The budget was agreed."])
+        let lines = YapLylaSource.lines(of: told)
+        XCTAssertEqual(lines.map(\.text), ["The budget was agreed.", "Ship on Friday."], "each once, and no line for the title alone")
+        XCTAssertEqual(Set(lines.map(\.id)).count, lines.count)
+        XCTAssertEqual(YapLylaSearch.find(ask("summerize yesterday"), in: lines, limit: 20).count, 2)
+        XCTAssertEqual(YapLylaSearch.find(ask("What about the budget?"), in: lines, limit: 20).map(\.text), ["The budget was agreed."])
+        // One that is sealed says nothing, also not what it is called.
+        let sealed = try macMeeting("Launch Review", summary: "The budget was agreed.", isLocked: true)
+        XCTAssertFalse(YapLylaSource.lines(of: sealed).contains { $0.text.contains("budget") || $0.text.contains("Launch") })
+        // With its transcript here, the lines are what there is.
+        var whole = told
+        whole.turns = [YapTranscriptTurn(speaker: "Sam", text: "Fourteen thousand, and not more.", timestamp: day(-1, 15))]
+        XCTAssertEqual(YapLylaSource.lines(of: whole).map(\.text), ["Fourteen thousand, and not more."])
+    }
+
+    // MARK: - What to ask
+
+    private func heard(_ offset: Int, _ hour: Double, _ speaker: String = "", isMeeting: Bool = false) -> YapLylaSuggestions.Heard {
+        .init(at: day(offset, hour), speaker: speaker, isMeeting: isMeeting)
+    }
+
+    func testOnlyWhatCanBeAnsweredIsOffered() {
+        func asks(_ heard: [YapLylaSuggestions.Heard], isLocked: Bool = false) -> YapLylaSuggestions {
+            YapLylaSuggestions(heard, isLocked: isLocked, now: now, calendar: calendar)
+        }
+        let nothing = asks([])
+        XCTAssertEqual(nothing.asks, [])
+        XCTAssertEqual(nothing.note, "Lyla answers from what Yap hears. Record a meeting or turn on Ambient first.")
+        XCTAssertEqual(asks([heard(0, 9)]).asks, ["What happened today?"])
+        XCTAssertNil(asks([heard(0, 9)]).note)
+        XCTAssertEqual(asks([heard(-1, 9)]).asks, ["Summarize yesterday"])
+        XCTAssertEqual(asks([heard(-1, 9, "You"), heard(-1, 10, "Speaker 2"), heard(-2, 9, "Pooja Rao"), heard(-1, 8, "Arjun")]).asks, [
+            "Summarize yesterday", "What did Arjun say this week?",
+        ], "the last one who has a name and is somebody else")
+        XCTAssertEqual(asks([heard(0, 9, "You", isMeeting: true)]).asks, ["What happened today?", "What did I promise this week?"])
+        XCTAssertEqual(asks([heard(-9, 9, "Pooja Rao", isMeeting: true)]).asks, [], "longer ago than this week: nothing is made up for it")
+        XCTAssertNil(asks([heard(-9, 9, "Pooja Rao", isMeeting: true)]).note)
+        XCTAssertEqual(asks([heard(0, 9, "Pooja Rao", isMeeting: true), heard(-1, 9, "Arjun")]).asks, [
+            "What happened today?", "Summarize yesterday", "What did Pooja Rao say this week?", "What did I promise this week?",
+        ])
+        // Under Privacy Lock there is nothing, also not that there is nothing.
+        let locked = asks([heard(0, 9, "Pooja Rao", isMeeting: true)], isLocked: true)
+        XCTAssertEqual(locked.asks, [])
+        XCTAssertNil(locked.note)
+        XCTAssertFalse("\(asks([heard(0, 9, "Pooja Rao")]))\(heard(0, 9, "Pooja Rao"))".contains("Pooja"), "never in a log")
+        // Each of them finds what it was offered for.
+        for text in asks([heard(0, 9, "You", isMeeting: true), heard(-1, 9, "Arjun")]).asks {
+            XCTAssertTrue(ask(text).isAnswerable, text)
+            XCTAssertFalse(find(text).isEmpty, text)
+        }
+    }
+
     // MARK: - What a model is shown
 
     private func prompt(_ text: String = "What did Pooja say yesterday?", room: YapLylaPrompt.Room = .device) -> YapLylaPrompt {
@@ -266,7 +394,7 @@ final class YapLylaTests: XCTestCase {
                     self?.gathered += 1
                     return (sources, [:])
                 },
-                writers: [.init(room: .computer) { [weak self] prompt in
+                writers: [.init(room: .computer, by: { "Studio" }) { [weak self] prompt in
                     guard let self else { return nil }
                     self.written.append(prompt)
                     while self.holds { try? await Task.sleep(nanoseconds: 5_000_000) }
@@ -543,6 +671,118 @@ final class YapLylaTests: XCTestCase {
         for _ in 0..<200 where rig.chat.turns.last?.sources.isEmpty == false { try? await Task.sleep(nanoseconds: 10_000_000) }
         XCTAssertEqual(rig.chat.turns.count, 2)
         XCTAssertEqual(rig.chat.turns.last?.sources, [])
+    }
+
+    /// What her chat offers is read from what can be looked through, and never under the lock.
+    @MainActor
+    func testWhatIsOfferedComesFromWhatIsThereAndNotUnderTheLock() async {
+        let rig = Rig(self, now: now)
+        rig.open(record())
+        await rig.settle()
+        let offered = await rig.chat.suggestions()
+        XCTAssertEqual(offered.asks, ["What happened today?", "Summarize yesterday", "What did Arjun say this week?", "What did I promise this week?"])
+        XCTAssertEqual(rig.gathered, 1)
+        rig.open([])
+        let nothing = await rig.chat.suggestions()
+        XCTAssertEqual(nothing.asks, [])
+        XCTAssertEqual(nothing.note, YapLylaSuggestions.nothingYet)
+        let older = await rig.chat.suggestions(hasMore: true)
+        XCTAssertEqual(older.asks, [])
+        XCTAssertNil(older.note)
+        rig.open(record())
+        rig.locked.isOn = true
+        let gathered = rig.gathered
+        let locked = await rig.chat.suggestions()
+        XCTAssertEqual(locked.asks, [])
+        XCTAssertNil(locked.note)
+        XCTAssertEqual(rig.gathered, gathered, "nothing is looked through for it")
+    }
+
+    /// The page says how far she is, and stops saying it however the answer ends.
+    @MainActor
+    func testHowFarAnAnswerIsIsSaidAndIsOverWithIt() async {
+        let rig = Rig(self, now: now)
+        rig.open(record())
+        await rig.settle()
+        XCTAssertNil(rig.chat.stage)
+        var stages: [YapLylaChat.Stage?] = []
+        let watching = rig.chat.$stage.dropFirst().sink { stages.append($0) }
+        rig.holds = true
+        let before = rig.chat.revision
+        rig.chat.ask("What did Pooja say about the lens hood?")
+        for _ in 0..<200 where rig.written.isEmpty { try? await Task.sleep(nanoseconds: 5_000_000) }
+        XCTAssertEqual(rig.chat.stage, .writing(by: "Studio"))
+        XCTAssertEqual(rig.chat.stage?.words, "Writing on Studio…")
+        XCTAssertGreaterThan(rig.chat.revision, before, "the page hears of it")
+        rig.holds = false
+        await rig.settle()
+        XCTAssertNil(rig.chat.stage, "done")
+        XCTAssertEqual(stages, [.finding, .writing(by: "Studio"), nil])
+        XCTAssertEqual(YapLylaChat.Stage.finding.words, "Finding what fits…")
+        XCTAssertEqual(YapLylaChat.Stage.writing(by: nil).words, "Writing…")
+        // Nothing to look for: she says so at once, and was never looking.
+        stages = []
+        rig.chat.ask("Why?")
+        await rig.settle()
+        XCTAssertEqual(rig.chat.turns.last?.text, "Ask me about something you heard, wrote down or took a photo of. A name or a day helps.")
+        XCTAssertEqual(stages.compactMap { $0 }, [])
+        // Nobody could write it: the lines are the answer, and it is over.
+        rig.draft = nil
+        rig.chat.ask("What did Pooja say about the lens hood?")
+        await rig.settle()
+        XCTAssertNil(rig.chat.stage)
+        // Cleared in the middle of it.
+        rig.draft = YapLylaDraft(sentences: [.init(text: "The lens hood fits the old mount.", lines: ["T1"])])
+        rig.holds = true
+        rig.chat.ask("What did Pooja say about the lens hood?")
+        for _ in 0..<200 where rig.chat.stage == nil { try? await Task.sleep(nanoseconds: 5_000_000) }
+        XCTAssertNotNil(rig.chat.stage)
+        rig.chat.clear()
+        XCTAssertNil(rig.chat.stage, "cleared")
+        rig.holds = false
+        await rig.settle()
+        // And the lock.
+        rig.holds = true
+        rig.chat.ask("What did Pooja say about the lens hood?")
+        for _ in 0..<200 where rig.chat.stage == nil { try? await Task.sleep(nanoseconds: 5_000_000) }
+        XCTAssertNotNil(rig.chat.stage)
+        rig.locked.isOn = true
+        rig.chat.setLocked(true)
+        XCTAssertNil(rig.chat.stage, "locked")
+        rig.holds = false
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertNil(rig.chat.stage, "and what comes late does not bring it back")
+        watching.cancel()
+    }
+
+    /// Nobody else is in her chat whose words would need keeping: it can be photographed, always.
+    @MainActor
+    func testHerChatIsNeverKeptOutOfScreenshots() async throws {
+        let rig = Rig(self, now: now)
+        rig.open(record())
+        await rig.settle()
+        let ada = try YapMeshBench.Person("Ada"), ben = try YapMeshBench.Person("Ben")
+        let yap = try YapMeshBench.Yap(self, ada, [ben], YapMeshLoopbackTransport(room: .init()))
+        let chats = YapMeshChats(engine: yap.engine)
+        chats.setLocked(false)
+        let hers = YapMeshThread(contact: YapLyla.card, chats: chats, lyla: rig.chat)
+        XCTAssertTrue(hers.allowsScreenshots, "before anything was read")
+        hers.setSeen(true)
+        hers.reload()
+        XCTAssertTrue(hers.allowsScreenshots)
+        hers.letGo()
+        XCTAssertTrue(hers.allowsScreenshots, "after a lock")
+        hers.reload()
+        XCTAssertTrue(hers.allowsScreenshots)
+        // With somebody else in it, a chat is kept out of them until both say otherwise.
+        let theirs = YapMeshThread(contact: ben.card, chats: chats)
+        XCTAssertFalse(theirs.allowsScreenshots)
+        theirs.reload()
+        for _ in 0..<100 where !theirs.hasLoaded { try? await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertTrue(theirs.hasLoaded)
+        XCTAssertFalse(theirs.allowsScreenshots)
+        theirs.letGo()
+        XCTAssertFalse(theirs.allowsScreenshots)
     }
 
     /// The same page as any other chat, and the engine never hears of it.

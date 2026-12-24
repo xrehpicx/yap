@@ -158,13 +158,13 @@ struct ChatRow: View {
                     if contact?.trust == .verifiedInPerson { Image(systemName: "checkmark.seal").font(.system(size: 10)).foregroundStyle(.secondary) }
                     if chat.isMuted { Image(systemName: "bell.slash.fill").font(.system(size: 9)).foregroundStyle(.secondary) }
                     Spacer(minLength: 4)
-                    Text(chat.sortTime == 0 ? "" : YapMeshWords.row(YapMeshClock.date(chat.sortTime))).font(.system(size: 10.5, design: .monospaced)).foregroundStyle(.secondary)
+                    Text(chat.sortTime == 0 ? "" : YapMeshWords.row(YapMeshClock.date(chat.sortTime))).font(ChatInk.figures).foregroundStyle(.secondary)
                 }
                 HStack(spacing: 4) {
                     preview.font(.system(size: 12)).lineLimit(1)
                     Spacer(minLength: 4)
                     if chat.unreadCount > 0 {
-                        Text("\(chat.unreadCount)").font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        Text("\(chat.unreadCount)").font(ChatInk.figures.weight(.semibold))
                             .foregroundStyle(chat.isMuted ? Color.secondary : Palette.paper(scheme))
                             .padding(.horizontal, 5).frame(minWidth: 17, minHeight: 17)
                             .background(Capsule().fill(chat.isMuted ? Surface.wash(scheme) : Palette.ink(scheme)))

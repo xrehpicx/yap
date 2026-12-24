@@ -69,7 +69,18 @@ public enum YapLylaSearch {
         _ question: YapLylaQuestion, in all: [YapLylaSource], meaning: [String: Double] = [:], limit: Int
     ) -> [YapLylaSource] {
         guard question.isAnswerable, limit > 0 else { return [] }
-        let hard = question.terms.subtracting(soft), gentle = question.terms.intersection(soft)
+        let found = find(question, in: all, meaning: meaning, limit: limit, holdingTo: question.terms)
+        // A time or a person was asked for, and nothing of theirs has the one word that may only be typed wrong:
+        // "the meating yesterday". Then it is all of that time, or of that person.
+        let firm = question.terms.subtracting(question.doubtful)
+        guard found.isEmpty, firm != question.terms, question.when != nil || !question.people.isEmpty else { return found }
+        return find(question, in: all, meaning: meaning, limit: limit, holdingTo: firm)
+    }
+
+    private static func find(
+        _ question: YapLylaQuestion, in all: [YapLylaSource], meaning: [String: Double], limit: Int, holdingTo terms: Set<String>
+    ) -> [YapLylaSource] {
+        let hard = terms.subtracting(soft), gentle = terms.intersection(soft)
         let title = question.title.map { YapLylaText.words($0) }
         let firstNames = Set(question.people.compactMap { YapLylaText.words($0).first }).subtracting(YapLylaQuestion.selfNames)
         struct Found { let source: YapLylaSource; let matched: Set<String>; let gentle: Int; let isTheirs: Bool; let meaning: Double; let length: Int }
@@ -378,3 +389,96 @@ public struct YapLylaAnswer: Equatable, Sendable, YapperSecret {
         return words
     }
 }
+
+// MARK: - What to ask
+
+/// What her chat offers before anything was asked: only questions there is something to answer from. With nothing
+/// on the record there is none, and a line that says why. Under Privacy Lock there is neither.
+public struct YapLylaSuggestions: Equatable, Sendable, YapperSecret {
+    /// Something on the record, as far as this needs to know it.
+    public struct Heard: Equatable, Sendable, YapperSecret {
+        public var at: Date
+        /// Whoever said it, when somebody did.
+        public var speaker: String
+        public var isMeeting: Bool
+
+        public init(at: Date, speaker: String = "", isMeeting: Bool = false) {
+            (self.at, self.speaker, self.isMeeting) = (at, speaker, isMeeting)
+        }
+    }
+
+    public static let nothingYet = "Lyla answers from what Yap hears. Record a meeting or turn on Ambient first."
+    /// Names nobody gave: "Speaker 2" is not somebody to ask about.
+    private static let labels: Set<String> = ["speaker", "voice", "unknown", "guest", "person"]
+
+    public let asks: [String]
+    /// In place of them, when there is nothing to ask about yet.
+    public let note: String?
+
+    public init(_ heard: [Heard], isLocked: Bool, now: Date = Date(), calendar: Calendar = .current) {
+        guard !isLocked else {
+            (asks, note) = ([], nil)
+            return
+        }
+        guard !heard.isEmpty else {
+            (asks, note) = ([], Self.nothingYet)
+            return
+        }
+        // The same days a question about them is held to.
+        func range(_ words: String) -> Range<Date>? { YapLylaWhen.read(words, now: now, calendar: calendar)?.range }
+        func has(_ range: Range<Date>?) -> Bool { range.map { range in heard.contains { range.contains($0.at) } } ?? false }
+        let week = range("this week")
+        var asks: [String] = []
+        if has(range("today")) { asks.append("What happened today?") }
+        if has(range("yesterday")) { asks.append("Summarize yesterday") }
+        let named = heard.filter { one in
+            guard week?.contains(one.at) == true, let first = YapLylaText.words(one.speaker).first else { return false }
+            return !YapLylaQuestion.selfNames.contains(first) && !Self.labels.contains(first)
+        }
+        if let latest = named.max(by: { $0.at < $1.at }) {
+            asks.append("What did \(String(YapLylaText.oneLine(latest.speaker).prefix(40))) say this week?")
+        }
+        if heard.contains(where: { $0.isMeeting && week?.contains($0.at) == true }) { asks.append("What did I promise this week?") }
+        (self.asks, note) = (asks, nil)
+    }
+}
+
+// MARK: - A meeting
+
+#if canImport(YapCore)
+public extension YapLylaSource {
+    /// What a meeting has for her. With its transcript here that is every line of it, and its notes. One
+    /// from a Mac comes without the lines: what the Mac made of it stands for them. And when it made nothing yet, that
+    /// there was such a meeting, so that a day with one in it is never a day on which nothing happened.
+    ///
+    /// Nothing of one that is sealed, or that is still being recorded.
+    static func lines(of entry: YapMeetingLibraryEntry) -> [YapLylaSource] {
+        guard !entry.isLocked, !entry.isRecording else { return [] }
+        var all = entry.turns.map { turn in
+            YapLylaSource(
+                kind: .meeting, session: entry.id, item: turn.id.uuidString, title: entry.title, speaker: turn.speaker, text: turn.text,
+                at: turn.timestamp, offset: max(0, turn.timestamp.timeIntervalSince(entry.startedAt)))
+        }
+        var told = [entry.notes]
+        // With the transcript, the rest is the same words again.
+        if entry.turns.isEmpty {
+            told += [entry.brief.summary ?? "", entry.vibes?.summary ?? ""] + entry.brief.keyPoints
+            told += (entry.brief.decisions + entry.brief.actions + entry.brief.questions).map { item in
+                item.speaker.map { "\($0): \(item.text)" } ?? item.text
+            }
+            told += entry.vibes?.highlights ?? []
+        }
+        var seen = Set<String>()
+        for (index, text) in told.map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) }).enumerated() where !text.isEmpty {
+            guard seen.insert(text).inserted else { continue }
+            all.append(YapLylaSource(kind: .meeting, session: entry.id, item: "\(entry.id)#\(index)", title: entry.title, text: text, at: entry.startedAt))
+        }
+        let title = entry.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard all.isEmpty, !title.isEmpty else { return all }
+        var words = "Meeting: \(title)"
+        if !entry.speakers.isEmpty { words += ". With \(entry.speakers.prefix(6).joined(separator: ", "))" }
+        if let mood = entry.vibes?.dominantMoodLabel, !mood.isEmpty { words += ". Mood: \(mood)" }
+        return [YapLylaSource(kind: .meeting, session: entry.id, item: "\(entry.id)#title", title: title, text: words + ".", at: entry.startedAt)]
+    }
+}
+#endif

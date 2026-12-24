@@ -3,154 +3,198 @@ import SwiftUI
 import YapCore
 import YapMesh
 
-/// What to send: a photo, one from Yap's camera, a moment of today, or a part of a meeting.
-struct YapChatAttachSheet: View {
-    @ObservedObject var chats: YapChatsModel
-    let chosen: (YapChatDraft) -> Void
+/// What can go into a chat, in the order of the menu on the `+`.
+enum YapChatAttachSource: String, CaseIterable, Identifiable {
+    case photos, camera, file, moments, meetings
 
-    private enum Source: String, CaseIterable, Identifiable {
-        case photos = "Photos", camera = "Camera", moments = "Moments", meetings = "Meetings", files = "Files"
-        var id: String { rawValue }
-        var symbol: String {
-            switch self {
-            case .photos: return "photo.on.rectangle"
-            case .camera: return "camera"
-            case .moments: return "waveform"
-            case .meetings: return "person.2.wave.2"
-            case .files: return "folder"
-            }
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .photos: return "Photo Library"
+        case .camera: return "Camera"
+        case .file: return "File"
+        case .moments: return "Moment from Today"
+        case .meetings: return "Meeting Clip"
         }
     }
 
-    @EnvironmentObject private var model: YapAppModel
-    @EnvironmentObject private var library: YapEditorialLibraryModel
-    @ObservedObject private var visual = YapVisualCaptureService.shared
-    @Environment(\.dismiss) private var dismiss
-    @State private var source = Source.photos
-    @State private var picked: PhotosPickerItem?
-    @State private var cameraOpened: Date?
-    @State private var isWorking = false
-    @State private var problem: String?
-    @State private var isChoosingFile = false
+    var symbol: String {
+        switch self {
+        case .photos: return "photo.on.rectangle"
+        case .camera: return "camera"
+        case .file: return "doc"
+        case .moments: return "waveform"
+        case .meetings: return "person.2.wave.2"
+        }
+    }
+
+    /// What somebody would not expect of it.
+    var note: String? { self == .camera ? "Also kept in Ambient" : nil }
+}
+
+/// What of choosing an attachment is on the screen, or under way. All of it lies over the chat: nothing that comes in
+/// meanwhile is read. Privacy Lock puts it back to nothing.
+struct YapChatAttaching: Equatable {
+    var isPickingPhoto = false
+    var isPickingFile = false
+    /// Today's moments, or the meetings.
+    var list: YapChatAttachSource?
+    /// Yap's camera is open for a chat since then. What it takes after that is what is meant.
+    var cameraOpened: Date?
+    /// Something was chosen, and is being made ready.
+    var isWorking = false
+
+    var isUp: Bool { isPickingPhoto || isPickingFile || list != nil || cameraOpened != nil || isWorking }
+
+    /// Chosen in the menu. Whoever calls this has asked the lock, as it is saved.
+    @MainActor
+    mutating func begin(_ source: YapChatAttachSource) {
+        guard !isUp else { return }
+        switch source {
+        case .photos: isPickingPhoto = true
+        case .file: isPickingFile = true
+        case .moments, .meetings: list = source
+        case .camera:
+            cameraOpened = Date()
+            // Yap's own camera, over everything. What it takes is kept in Ambient like every photo of it.
+            YapVisualCaptureService.shared.openCamera(from: .ambientTab)
+        }
+    }
+}
+
+/// The `+` of a chat: a menu of the system, which grows out of the button by itself. While something is made ready
+/// it turns.
+struct YapChatAttachMenu: View {
+    let isWorking: Bool
+    let choose: (YapChatAttachSource) -> Void
 
     var body: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
-                if let problem { YapPeopleProblem(text: problem).padding(.horizontal, 16) }
-                Group {
-                    switch source {
-                    case .photos:
-                        // The system's own: it runs apart from Yap, which needs no leave to see the library.
-                        PhotosPicker(selection: $picked, matching: .images) { Text("Photos") }
-                            .photosPickerStyle(.inline)
-                            .photosPickerDisabledCapabilities([.selectionActions, .collectionNavigation])
-                    case .camera: camera
-                    case .moments: moments
-                    case .meetings: meetings
-                    case .files: files
-                    }
+        Menu {
+            ForEach(YapChatAttachSource.allCases) { source in
+                Button { choose(source) } label: {
+                    Label(source.title, systemImage: source.symbol)
+                    if let note = source.note { Text(note) }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                strip
+                .accessibilityIdentifier("chat_attach_\(source.rawValue)")
             }
-            .overlay { if isWorking { ProgressView().controlSize(.large).padding(20).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14)) } }
-            .yapEditorialCanvas()
-            .navigationTitle(source.rawValue)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
-            .navigationDestination(for: String.self) { id in
-                if let entry = library.entry(id) { YapChatMeetingRange(entry: entry) { first, last in make { await $0.draft(meeting: entry, from: first, to: last) } } }
+        } label: {
+            ZStack {
+                if isWorking { ProgressView() } else { Image(systemName: "plus").font(.system(size: 18, weight: .medium)) }
             }
+            .yapChatTarget()
         }
-        .presentationDetents([.medium, .large])
-        .onChange(of: picked) { _, item in
-            guard let item else { return }
-            picked = nil
-            make { media in
-                guard let data = try? await item.loadTransferable(type: Data.self) else { return nil }
-                return await media.draft(photo: data, source: .library, takenAt: Date())
+        // The first is at the top, also when the menu opens upward.
+        .menuOrder(.fixed)
+        .tint(YapEditorialPalette.ink)
+        .disabled(isWorking)
+        .accessibilityLabel(isWorking ? "Getting It Ready" : "Attach")
+        .accessibilityIdentifier("chat_attach")
+    }
+}
+
+/// Everything the menu leads to, on the page of a chat: the system's photo picker and its files by themselves at full
+/// height, Yap's camera, and a list of moments or meetings. What is chosen becomes a draft, and goes to `chosen`.
+struct YapChatAttachFlow: ViewModifier {
+    @Binding var attaching: YapChatAttaching
+    let chats: YapChatsModel
+    /// Privacy Lock as it is saved, and as the page was told.
+    let isLocked: () -> Bool
+    let failed: (String) -> Void
+    let chosen: (YapChatDraft) -> Void
+
+    @ObservedObject private var visual = YapVisualCaptureService.shared
+    @State private var picked: PhotosPickerItem?
+    @State private var work: Task<Void, Never>?
+    /// When what was on the screen has gone from it. The look at a draft is another sheet, and waits for that.
+    @State private var settled = Date.distantPast
+
+    func body(content: Content) -> some View {
+        content
+            // The system's own: it runs apart from Yap, which needs no leave to see the library.
+            .photosPicker(isPresented: $attaching.isPickingPhoto, selection: $picked, matching: .images)
+            .fileImporter(isPresented: $attaching.isPickingFile, allowedContentTypes: [.item]) { result in
+                guard case .success(let url) = result else { return }
+                make { await $0.draft(file: url) }
             }
-        }
-        // Yap's camera is over everything, and what it took is the newest photo there is.
-        .onChange(of: visual.isCameraPresented) { _, isOpen in
-            guard !isOpen, let opened = cameraOpened else { return }
-            cameraOpened = nil
-            if let taken = visual.moments.filter({ $0.capturedAt >= opened }).max(by: { $0.capturedAt < $1.capturedAt }) {
-                make { taken.isVideo ? await $0.draft(clip: taken) : await $0.draft(visual: taken) }
+            .sheet(item: $attaching.list) { source in
+                NavigationStack {
+                    Group {
+                        if source == .moments {
+                            YapChatAttachMoments { episode in make { await $0.draft(moment: episode) } }
+                        } else {
+                            YapChatAttachMeetings { entry, first, last in make { await $0.draft(meeting: entry, from: first, to: last) } }
+                        }
+                    }
+                    .yapEditorialCanvas()
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { attaching.list = nil } } }
+                }
+                .presentationDetents([.medium, .large])
             }
-        }
+            .onChange(of: picked) { _, item in
+                guard let item else { return }
+                picked = nil
+                make { media in
+                    guard let data = try? await item.loadTransferable(type: Data.self) else { return nil }
+                    return await media.draft(photo: data, source: .library, takenAt: Date())
+                }
+            }
+            // Yap's camera is over everything, and what it took is the newest photo there is.
+            .onChange(of: visual.isCameraPresented) { _, isOpen in
+                guard !isOpen, let opened = attaching.cameraOpened else { return }
+                attaching.cameraOpened = nil
+                if let taken = visual.moments.filter({ $0.capturedAt >= opened }).max(by: { $0.capturedAt < $1.capturedAt }) {
+                    make { taken.isVideo ? await $0.draft(clip: taken) : await $0.draft(visual: taken) }
+                }
+            }
+            // The lock, or the page went: nobody waits for what was being made.
+            .onChange(of: attaching.isWorking) { _, isWorking in if !isWorking { stop() } }
+            .onDisappear(perform: stop)
+    }
+
+    private func stop() {
+        work?.cancel()
+        work = nil
+        picked = nil
     }
 
     private func make(_ body: @escaping (YapChatMediaService) async -> YapChatDraft?) {
-        guard !isWorking, let media = chats.media else { return }
-        isWorking = true
-        problem = nil
-        Task {
+        guard !attaching.isWorking, !isLocked(), let media = chats.media else { return }
+        attaching.list = nil
+        attaching.isWorking = true
+        settled = Date().addingTimeInterval(0.55)
+        work = Task {
             let draft = await body(media)
-            isWorking = false
-            if let draft { chosen(draft) } else if !chats.isLocked { problem = "That couldn’t be read. Try another one." }
-        }
-    }
-
-    private var strip: some View {
-        HStack(spacing: 0) {
-            ForEach(Source.allCases) { one in
-                Button { source = one } label: {
-                    VStack(spacing: 3) {
-                        Image(systemName: one.symbol).font(.system(size: 18, weight: .medium))
-                        Text(one.rawValue).font(.yap(11, .medium, relativeTo: .caption2, limit: 1.3)).lineLimit(1).minimumScaleFactor(0.8)
-                    }
-                    .foregroundStyle(source == one ? YapEditorialPalette.ink : Color.secondary)
-                    .frame(maxWidth: .infinity, minHeight: 52)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(source == one ? .isSelected : [])
-                .accessibilityIdentifier("chat_attach_\(one.rawValue.lowercased())")
+            // One sheet at a time: what was chosen from goes first.
+            let wait = settled.timeIntervalSinceNow
+            if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
+            // Called off by the lock or by leaving, while it was being made.
+            guard !Task.isCancelled, attaching.isWorking, !isLocked() else {
+                draft?.discard()
+                return
             }
-        }
-        .yapChatGlass(in: Capsule())
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-    }
-
-    private var files: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "doc").font(.system(size: 34, weight: .light)).accessibilityHidden(true)
-            Text("Any file, of any size. It stays on this iPhone, and they get it from here while you’re near each other.")
-                .font(.yap(15, relativeTo: .subheadline, limit: 2.4)).foregroundStyle(.secondary).multilineTextAlignment(.center)
-            Button("Choose a File") { isChoosingFile = true }.buttonStyle(YapMatteButtonStyle(height: 44)).accessibilityIdentifier("chat_choose_file")
-        }
-        .padding(24)
-        .fileImporter(isPresented: $isChoosingFile, allowedContentTypes: [.item]) { result in
-            guard case .success(let url) = result else { return }
-            make { await $0.draft(file: url) }
+            work = nil
+            if let draft { chosen(draft) } else { failed("That couldn’t be read. Try another one.") }
+            attaching.isWorking = false
         }
     }
+}
 
-    private var camera: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "camera").font(.system(size: 34, weight: .light)).accessibilityHidden(true)
-            Text("Take a photo or a clip with Yap’s camera. It’s kept in Ambient too.").font(.yap(15, relativeTo: .subheadline, limit: 2.4))
-                .foregroundStyle(.secondary).multilineTextAlignment(.center)
-            Button("Open Camera") {
-                cameraOpened = Date()
-                visual.openCamera(from: .ambientTab)
-            }
-            .buttonStyle(YapMatteButtonStyle(height: 44))
-        }
-        .padding(24)
-    }
+/// What Ambient heard today, the newest first.
+private struct YapChatAttachMoments: View {
+    let chosen: (YapAmbientEpisode) -> Void
+    @EnvironmentObject private var library: YapEditorialLibraryModel
 
-    private var moments: some View {
+    var body: some View {
         let calendar = Calendar.current
         let today = library.ambient.days.first {
             YapVibesDates.date(fromDayKey: $0.key, calendar: calendar).map(calendar.isDateInToday) ?? false
         }
         let episodes: [YapAmbientEpisode] = (today?.episodes ?? []).sorted { a, b in a.start > b.start }
         return List(episodes) { episode in
-            Button { make { await $0.draft(moment: episode) } } label: {
-                row(seed: episode.id, glyph: "waveform", title: episode.headline, detail: "\(YapMeshWords.time(episode.start)) · \(episode.metaLine)")
+            Button { chosen(episode) } label: {
+                YapChatAttachRow(seed: episode.id, glyph: "waveform", title: episode.headline, detail: "\(YapMeshWords.time(episode.start)) · \(episode.metaLine)")
             }
             .buttonStyle(.plain).listRowBackground(Color.clear).accessibilityIdentifier("chat_attach_moment")
         }
@@ -160,13 +204,21 @@ struct YapChatAttachSheet: View {
                 ContentUnavailableView("No Moments Today", systemImage: "waveform", description: Text("What Ambient hears today shows up here."))
             }
         }
+        .navigationTitle(YapChatAttachSource.moments.title)
     }
+}
 
-    private var meetings: some View {
+/// The meetings of this iPhone, and then which lines of one.
+private struct YapChatAttachMeetings: View {
+    let chosen: (YapMeetingLibraryEntry, UUID, UUID) -> Void
+    @EnvironmentObject private var library: YapEditorialLibraryModel
+
+    var body: some View {
         let entries = library.entries.filter { !$0.isLocked && !$0.isRecording && $0.hasTranscript }.prefix(30)
         return List(entries) { entry in
             NavigationLink(value: entry.id) {
-                row(seed: entry.id, glyph: "person.2.wave.2", title: entry.title,
+                YapChatAttachRow(
+                    seed: entry.id, glyph: "person.2.wave.2", title: entry.title,
                     detail: "\(YapMeshWords.day(entry.startedAt)) · \(YapMeshWords.clock(entry.durationSeconds))")
             }
             .listRowBackground(Color.clear).accessibilityIdentifier("chat_attach_meeting")
@@ -177,14 +229,25 @@ struct YapChatAttachSheet: View {
                 ContentUnavailableView("No Meetings", systemImage: "person.2.wave.2", description: Text("Meetings recorded on this iPhone show up here."))
             }
         }
+        .navigationTitle(YapChatAttachSource.meetings.title)
+        .navigationDestination(for: String.self) { id in
+            if let entry = library.entry(id) { YapChatMeetingRange(entry: entry) { first, last in chosen(entry, first, last) } }
+        }
     }
+}
 
-    private func row(seed: String, glyph: String, title: String, detail: String) -> some View {
+private struct YapChatAttachRow: View {
+    let seed: String
+    let glyph: String
+    let title: String
+    let detail: String
+
+    var body: some View {
         HStack(spacing: 12) {
             YapEditorialCoverSleeve(seed: seed, style: .crispThumb, glyph: glyph)
             VStack(alignment: .leading, spacing: 3) {
                 Text(title).font(.yap(16, .semibold, relativeTo: .callout, limit: 2.8)).foregroundStyle(YapEditorialPalette.ink).lineLimit(2)
-                Text(detail).font(.yap(13, relativeTo: .footnote, limit: 2.4)).foregroundStyle(.secondary).lineLimit(2)
+                Text(detail).font(YapChatType.figures(13, relativeTo: .footnote, limit: 2.4)).foregroundStyle(.secondary).lineLimit(2)
             }
             Spacer(minLength: 0)
         }

@@ -189,8 +189,10 @@ struct YapChatInfoView: View {
                 LazyVStack(spacing: 8) {
                     ForEach(all) { message in
                         YapChatBubble(
-                            message: message, name: author(message), isFirst: true, isLast: true, maxWidth: 320, thread: thread, chats: chats,
-                            player: chats.player, onOpen: { viewing = $0 }, onQuote: { _ in })
+                            message: message, name: author(message), isFirst: true, isLast: true, maxWidth: 320, tint: thread.contact.tint,
+                            isNear: chats.status.linked.contains(message.author), isProtected: !thread.allowsScreenshots,
+                            doing: YapChatBubbleDoing(thread: thread, chats: chats, player: chats.player, open: { viewing = $0 }))
+                            .equatable()
                             .modifier(YapChatSpoken(message: message, name: author(message), thread: thread, player: chats.player, onOpen: { viewing = $0 }))
                     }
                 }

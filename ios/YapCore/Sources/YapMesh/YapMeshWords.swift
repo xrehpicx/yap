@@ -306,6 +306,44 @@ public enum YapMeshWords {
     }
 }
 
+/// The marks beside the time of one's own message: a clock while it waits, one tick when it is delivered, two when it
+/// is read. In a box of 16 by 10 that is as high as the letters of the time, and the same for each of them, so the
+/// time never moves when a message is read. The iPhone and the Mac both draw them from these points.
+public enum YapMeshTicks {
+    public struct Point: Equatable, Sendable {
+        public let x: Double
+        public let y: Double
+        public init(_ x: Double, _ y: Double) { (self.x, self.y) = (x, y) }
+    }
+
+    public static let width = 16.0
+    public static let height = 10.0
+    /// Of the line, with round ends and corners.
+    public static let stroke = 1.3
+    /// The clock of one that waits: its face, and the two hands from the middle.
+    public static let face = (center: Point(10.8, 5), radius: 4.2)
+    static let hands = [Point(10.8, 2.6), Point(10.8, 5), Point(12.6, 5.9)]
+    /// Delivered.
+    static let tick = [Point(5.4, 5.6), Point(8.5, 8.7), Point(14.8, 1.3)]
+    /// Read: another one before it, and the first begins where it comes out from under that one.
+    static let before = [Point(0.8, 5.6), Point(3.9, 8.7), Point(10.2, 1.3)]
+    static let behind = [Point(7.4, 7.6), Point(8.5, 8.7), Point(14.8, 1.3)]
+
+    /// Each drawn in one go. None for a message that was not sent: that has a sign of its own.
+    public static func lines(_ state: YapMeshDeliveryState) -> [[Point]] {
+        switch state {
+        case .waiting: return [hands]
+        case .delivered: return [tick]
+        case .read: return [before, behind]
+        case .notSent: return []
+        }
+    }
+
+    public static func circle(_ state: YapMeshDeliveryState) -> (center: Point, radius: Double)? {
+        if case .waiting = state { return face } else { return nil }
+    }
+}
+
 /// One line of a thread: a day, where the new ones begin, or a message.
 public struct YapMeshRow: Identifiable, Equatable, Sendable {
     public enum Content: Equatable, Sendable {

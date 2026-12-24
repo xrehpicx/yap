@@ -12,6 +12,20 @@ enum YapChatSamples {
     static var isAsked: Bool { UserDefaults.standard.bool(forKey: "YapSampleChats") }
     static let room = YapMeshLoopbackRoom()
     private static var maya: YapMeshEngine?
+    private static var typing: Task<Void, Never>?
+
+    /// `-YapSampleTicks 1`: each of the marks beside the time. Maya reads one message and gets the next, is gone before
+    /// the one after it, and the last is shown as one her iPhone could not open, which takes four tries of a real one.
+    static var showsTicks: Bool { UserDefaults.standard.bool(forKey: "YapSampleTicks") }
+    private static let neverLeft = "Sent from the tunnel"
+
+    /// A message as the page shows it.
+    static func shown(_ message: YapMeshMessage) -> YapMeshMessage {
+        guard showsTicks, message.isMine, message.body == .text(neverLeft) else { return message }
+        var one = message
+        one.state = .notSent(.refused)
+        return one
+    }
 
     /// `-YapSampleLyla "What happened today?|And yesterday?"`: the sample conversations when there are none, and these
     /// asked of Lyla one after the other, answered the way everything is answered.
@@ -95,8 +109,9 @@ enum YapChatSamples {
         (clip.kind, clip.source, clip.title, clip.start, clip.end) = (.clip, .meeting, "Trip planning", 40, 52)
         fill(&clip)
         try await mine.send(clip, to: maya.card)
-        try await engine.send("Got it. Leaving at six?", to: me)
+        let asked = try await engine.send("Got it. Leaving at six?", to: me)
         try await addGroup(mine, engine, maya: maya.card, dev: dev.card, me: me, chats)
+        try await addShort(mine, engine, maya: maya.card, me: me, after: asked)
         app.selectedTab = .chats
         // `-YapSampleChat trip` opens the group, and `maya` the other one.
         switch UserDefaults.standard.string(forKey: "YapSampleChat") {
@@ -147,6 +162,36 @@ enum YapChatSamples {
         for url in [shared.url, map].compactMap({ $0 }) { YapChatMediaService.discard(url) }
         chats.reload()
         try await until { await MainActor.run { chats.conversations.contains { $0.group != nil } } }
+    }
+
+    /// Short ones, an answer to one of hers, and how each stands. `-YapSampleTyping 1` has her go on typing.
+    private static func addShort(_ mine: YapMeshEngine, _ engine: YapMeshEngine, maya: YapperCard, me: YapperCard, after asked: Data) async throws {
+        try await until { try await mine.messages(with: maya).contains { $0.id == asked } }
+        let ok = try await mine.send("ok", to: maya, replyTo: asked)
+        try await until { try await engine.messages(with: me).contains { $0.id == ok } }
+        try await engine.markRead(me)
+        try await until {
+            if case .read? = try await mine.messages(with: maya).first(where: { $0.id == ok })?.state { return true } else { return false }
+        }
+        try await engine.send("helo", to: me)
+        let gate = try await mine.send("See you at the gate", to: maya)
+        try await until {
+            if case .delivered? = try await mine.messages(with: maya).first(where: { $0.id == gate })?.state { return true } else { return false }
+        }
+        if UserDefaults.standard.bool(forKey: "YapSampleTyping") {
+            typing = Task {
+                while !Task.isCancelled {
+                    engine.tell(.typing, to: me)
+                    try? await Task.sleep(for: .seconds(2))
+                }
+            }
+        }
+        guard showsTicks else { return }
+        // She is out of reach from here on.
+        engine.lock()
+        try await Task.sleep(for: .milliseconds(600))
+        try await mine.send("Running five minutes late", to: maya)
+        try await mine.send(neverLeft, to: maya)
     }
 
     private static func until(_ isSo: () async throws -> Bool) async throws {

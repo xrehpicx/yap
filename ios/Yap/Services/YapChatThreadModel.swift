@@ -30,6 +30,9 @@ final class YapChatThreadModel: YapMeshThread, @unchecked Sendable {
     private var asked: Data?
     private static let notedKey = "yap.chats.waiting.noted"
 
+    /// Privacy Lock as it is saved, and not as this was last told.
+    var isLockedNow: Bool { app.yapperLock.isLocked }
+
     init(contact: YapperCard, group: YapMeshGroup? = nil, chats: YapChatsModel, app: YapAppModel, lyla: YapLylaChat? = nil) {
         self.app = app
         super.init(contact: contact, group: group, chats: chats, lyla: lyla)
@@ -182,6 +185,13 @@ final class YapChatThreadModel: YapMeshThread, @unchecked Sendable {
         chats.send(draft, to: [address], replyTo: answering?.id) { [weak self] in self?.problem = $0 }
         answering = nil
         chats.askToNotify()
+    }
+
+    /// One that was not sent says why. Its words go back into the field, when that is empty, to be sent again.
+    func again(_ message: YapMeshMessage, name: String) {
+        guard !isLockedNow, let state = message.state, case .notSent = state else { return }
+        if case .text(let text) = message.body, draft.isEmpty, editing == nil { draft = text }
+        show(YapMeshWords.detail(state, name: name))
     }
 
     func copy(_ message: YapMeshMessage) {

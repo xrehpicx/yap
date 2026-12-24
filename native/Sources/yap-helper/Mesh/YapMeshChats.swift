@@ -128,10 +128,16 @@ open class YapMeshChats: ObservableObject, @unchecked Sendable {
 open class YapMeshThread: ObservableObject, @unchecked Sendable {
     public static let page = 60
 
-    @Published public private(set) var messages: [YapMeshMessage] = []
+    @Published public private(set) var messages: [YapMeshMessage] = [] { didSet { makeRows() } }
     @Published public private(set) var hasLoaded = false
     /// Above which "New" stands: the first that was not read when the chat was opened.
-    @Published public private(set) var firstNew: Data?
+    @Published public private(set) var firstNew: Data? { didSet { if firstNew != oldValue { makeRows() } } }
+    /// The page, line by line. Made when what is in it changes or another day begins, and not each time it is drawn.
+    public private(set) var rows: [YapMeshRow] = []
+    /// Another one whenever `rows` are others, or what stands under one of them is: a card of Lyla's, or how far she is.
+    @Published public private(set) var rowsRevision = 0
+    /// The last message, when it came while the chat was open: it is drawn coming in.
+    public private(set) var arrived: (id: Data, at: Date)?
     @Published public var draft = "" { didSet { if draft != oldValue { draftChanged() } } }
     @Published public var answering: YapMeshMessage?
     /// The words of this one are in the field, and Send changes it.
@@ -142,7 +148,8 @@ open class YapMeshThread: ObservableObject, @unchecked Sendable {
     public let address: YapMeshAddress
     /// Nil for a chat of two.
     @Published public private(set) var group: YapMeshGroup?
-    /// Off until the store says otherwise: nothing is shown unprotected while it is asked.
+    /// Off until the store says otherwise: nothing is shown unprotected while it is asked. Always on in the chat with
+    /// Lyla: nobody else is in it whose words would need keeping, and one's own are one's own to take a picture of.
     @Published public private(set) var allowsScreenshots = false
     @Published public private(set) var iAllowScreenshots = false
     /// Of a chat of two. Of a group whoever is its admin, or this person until that is known.
@@ -152,6 +159,10 @@ open class YapMeshThread: ObservableObject, @unchecked Sendable {
     /// hears of it.
     public let lyla: YapLylaChat?
     private var lylaChanges: AnyCancellable?
+    private var lylaRevision = 0
+    /// The day `rows` were made on: "Today" is another one after midnight.
+    private var rowsDay = Date.distantPast
+    private var dayChange: NSObjectProtocol?
     public var hasMore: Bool { lyla == nil && messages.count >= limit }
     public var lastLink: Date? { devices.compactMap(\.lastLink).max() }
     public var waitsOnOwnDevice: Bool { messages.last { $0.isMine }?.state == .waiting(on: .ownDevice) }
@@ -177,9 +188,23 @@ open class YapMeshThread: ObservableObject, @unchecked Sendable {
         address = group.map { .group($0.id) } ?? .person(contact)
         self.chats = chats
         self.lyla = lyla
+        allowsScreenshots = lyla != nil
         chats.add(self)
         // Told before it is so, and read a turn later.
         lylaChanges = lyla?.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] in self?.reload() }
+        dayChange = NotificationCenter.default.addObserver(forName: .NSCalendarDayChanged, object: nil, queue: .main) { [weak self] _ in
+            self?.makeRows()
+        }
+    }
+
+    deinit { if let dayChange { NotificationCenter.default.removeObserver(dayChange) } }
+
+    private func makeRows(now: Date = Date()) {
+        rowsDay = now
+        let made = YapMeshRow.rows(messages, firstNew: firstNew, now: now)
+        guard made != rows else { return }
+        rows = made
+        rowsRevision += 1
     }
 
     /// Something is said to the other end while it is being typed or recorded. Lyla and groups have no single other end.
@@ -190,6 +215,7 @@ open class YapMeshThread: ObservableObject, @unchecked Sendable {
         turn += 1
         saving?.cancel()
         saving = nil
+        arrived = nil
         messages = []
         devices = []
         firstNew = nil
@@ -202,7 +228,7 @@ open class YapMeshThread: ObservableObject, @unchecked Sendable {
         isFilling = false
         hasDraft = false
         hasLoaded = false
-        allowsScreenshots = false
+        allowsScreenshots = lyla != nil
         iAllowScreenshots = false
         limit = Self.page
     }
@@ -213,8 +239,14 @@ open class YapMeshThread: ObservableObject, @unchecked Sendable {
         guard let chats, !chats.isLocked else { return }
         if let lyla {
             guard !lyla.isLocked else { return }
+            if !allowsScreenshots { allowsScreenshots = true }
             problem = lyla.problem
             if lyla.hasLoaded { show(lyla.messages, [], lyla.draft) }
+            // Her cards and how far she is are not in the messages.
+            if lylaRevision != lyla.revision {
+                lylaRevision = lyla.revision
+                rowsRevision += 1
+            }
             return
         }
         guard !isReloading else {
@@ -256,7 +288,9 @@ open class YapMeshThread: ObservableObject, @unchecked Sendable {
             }
         }
         if !hasLoaded { firstNew = read.first { $0.isUnread }?.id }
-        if messages != read { messages = read }
+        // Not the first ones that are read, and not one that is last because the one after it went.
+        if hasLoaded, let last = read.last, !messages.contains(where: { $0.id == last.id }) { arrived = (last.id, Date()) }
+        if messages != read { messages = read } else if !Calendar.current.isDate(rowsDay, inSameDayAs: Date()) { makeRows() }
         if self.devices != devices { self.devices = devices }
         // Answering something that is gone by now.
         if let id = answering?.id, let one = read.first(where: { $0.id == id }), case .removed = one.body { answering = nil }
@@ -297,6 +331,15 @@ open class YapMeshThread: ObservableObject, @unchecked Sendable {
     // MARK: Writing
 
     public var canSend: Bool { !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+    /// A key was pressed in a field that keeps its words to itself for a moment: the other end goes on hearing of it.
+    public func typed() {
+        guard let chats, !chats.isLocked else { return }
+        tell(.typing)
+    }
+
+    /// The field has settled, or goes: what is in it is kept now, and not a moment later.
+    public func keepDraftNow() { if saving != nil { keepDraft(isDone: false) } }
 
     private func draftChanged() {
         guard !isFilling, let chats, !chats.isLocked else { return }

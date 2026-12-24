@@ -128,7 +128,7 @@ struct YapChatVoiceRecorderView: View {
 
     @ViewBuilder private var meter: some View {
         Circle().fill(YapEditorialPalette.stop).frame(width: 9, height: 9).accessibilityHidden(true)
-        Text(YapMeshWords.clock(recorder.seconds)).font(.yap(15, .medium, mono: true, relativeTo: .subheadline, limit: 1.4))
+        Text(YapMeshWords.clock(recorder.seconds)).font(YapChatType.figures(15, .medium, relativeTo: .subheadline, limit: 1.4))
             .foregroundStyle(recorder.isNearlyOver ? YapEditorialPalette.ochre : YapEditorialPalette.ink)
             .accessibilityLabel("Recording, \(YapMeshWords.clock(recorder.seconds))")
         // Four times a second when things are not to move.
@@ -155,10 +155,13 @@ struct YapChatVoiceRecorderView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(player.isPlaying ? "Pause" : "Play")
-            YapChatWaveform(
-                bars: note.waveform, progress: player.progress(of: Self.preview), filled: YapEditorialPalette.ink, rest: .secondary)
-                .frame(height: 26).accessibilityHidden(true)
-            Text(YapMeshWords.clock(note.duration)).font(.yap(13, mono: true, relativeTo: .footnote, limit: 1.4)).foregroundStyle(.secondary)
+            // How far it is, is the clock's: the player says only what plays.
+            YapChatPlayhead(clock: player.clock(of: Self.preview)) {
+                YapChatWaveform(
+                    bars: note.waveform, progress: player.progress(of: Self.preview), filled: YapEditorialPalette.ink, rest: .secondary)
+            }
+            .frame(height: 26).accessibilityHidden(true)
+            Text(YapMeshWords.clock(note.duration)).font(YapChatType.figures(13, relativeTo: .footnote, limit: 1.4)).foregroundStyle(.secondary)
         }
     }
 

@@ -68,13 +68,22 @@ final class ChatVoice: YapMeshMicrophone {
     }
 }
 
+/// How far the one that plays is. Ten times a second, so only the bar of that one listens to it: everything else of
+/// a player changes with a click.
+final class ChatPlayerClock: ObservableObject {
+    @Published var position: TimeInterval = 0
+}
+
 /// Plays a voice note or a clip, from memory. One at a time. On the main thread.
 final class ChatPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate, @unchecked Sendable {
     static let rates: [Float] = [1, 1.5, 2]
     @Published private(set) var current: Data?
     @Published private(set) var isPlaying = false
-    @Published private(set) var position: TimeInterval = 0
     @Published private(set) var rate: Float = 1
+    let time = ChatPlayerClock()
+    /// For what does not play: it stands still, and nothing that listens to it is drawn again.
+    private let still = ChatPlayerClock()
+    var position: TimeInterval { time.position }
     private let isLocked: () -> Bool
     private var player: AVAudioPlayer?
     private var duration: TimeInterval = 0
@@ -84,6 +93,9 @@ final class ChatPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate, @unch
     init(isLocked: @escaping () -> Bool) { self.isLocked = isLocked }
 
     func progress(of id: Data) -> Double { id == current && duration > 0 ? min(1, position / duration) : 0 }
+
+    /// The clock of this message: the one that runs while it plays.
+    func clock(of id: Data) -> ChatPlayerClock { current == id ? time : still }
 
     func toggle(_ id: Data, duration: TimeInterval, file: @escaping () async throws -> Data, failed: @escaping (String) -> Void) {
         guard !isLocked() else { return stop() }
@@ -122,7 +134,7 @@ final class ChatPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate, @unch
         clock = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             guard let self, let player = self.player else { return }
             guard !self.isLocked() else { return self.stop() }
-            self.position = min(self.duration, player.currentTime)
+            self.time.position = min(self.duration, player.currentTime)
         }
     }
 
@@ -135,7 +147,7 @@ final class ChatPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate, @unch
 
     func seek(_ id: Data, to fraction: Double) {
         guard id == current, let player else { return }
-        position = min(max(fraction, 0), 1) * duration
+        time.position = min(max(fraction, 0), 1) * duration
         player.currentTime = position
     }
 
@@ -150,7 +162,7 @@ final class ChatPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate, @unch
         player?.stop()
         player = nil
         isPlaying = false
-        position = 0
+        time.position = 0
         current = nil
     }
 
