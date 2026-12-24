@@ -39,12 +39,82 @@ public enum YapMeshDeliveryState: Equatable, Sendable {
 
     case waiting(on: Holder)
     case delivered(over: YapMeshTransportKind, at: Date)
+    case read(at: Date)
     case notSent(Reason)
+}
+
+/// Why there is only the place of a message left.
+public enum YapMeshRemoval: Int, Equatable, Sendable {
+    case deleted = 1
+    case takenBack = 2
+    case expired = 3
+    /// Whoever sent this place along did not have the words any more.
+    case missing = 4
+    /// Deleted by this person, for themselves.
+    case hidden = 5
+
+    /// Of two reasons the one that is told, whichever came first.
+    var weight: Int {
+        switch self {
+        case .hidden: return 5
+        case .takenBack: return 4
+        case .deleted: return 3
+        case .expired: return 2
+        case .missing: return 1
+        }
+    }
+}
+
+/// What somebody is doing in a chat at this moment.
+public enum YapMeshLive: UInt8, Equatable, Sendable {
+    case nothing = 0
+    case typing = 1
+    case recording = 2
+}
+
+/// An attachment as the screen has it.
+public struct YapMeshMedia: Equatable, Sendable, YapperSecret {
+    public enum Standing: Equatable, Sendable {
+        /// All of it can be opened here.
+        case here
+        /// On its way, or stopped on it: how much of it is here.
+        case coming(Double)
+        /// It is fetched once a device that has it is near.
+        case waiting
+        /// It is large, or was let go of to make room: only fetched when it is asked for.
+        case asks
+    }
+
+    public var attachment: YapMeshAttachment
+    public var caption: String
+    public var standing: Standing
+    /// That of the sender, or else the one that was made here.
+    public var transcript: YapMeshAttachment.Transcript?
+    /// Whether it was listened to on this device.
+    public var isPlayed: Bool
+}
+
+public struct YapMeshReaction: Equatable, Sendable, YapperSecret {
+    /// A Yapper ID.
+    public let author: String
+    public let isMine: Bool
+    public let emoji: String
+}
+
+/// The message that is answered, in a line.
+public struct YapMeshQuote: Equatable, Sendable, YapperSecret {
+    public let id: Data
+    public let isMine: Bool
+    /// Nil when it is not there any more.
+    public let body: YapMeshMessage.Body?
 }
 
 public struct YapMeshMessage: Identifiable, Equatable, Sendable, YapperSecret {
     public enum Body: Equatable, Sendable {
         case text(String)
+        case media(YapMeshMedia)
+        /// What it was, if it was not text.
+        case removed(YapMeshRemoval, YapMeshAttachment.Kind?)
         /// Something this Yap does not know, from a newer one.
         case unsupported
     }
@@ -59,16 +129,31 @@ public struct YapMeshMessage: Identifiable, Equatable, Sendable, YapperSecret {
     /// `t`: see `YapMeshClock`.
     public let time: UInt64
     public var body: Body
-    public var replyTo: Data?
+    public var quote: YapMeshQuote?
     /// Only of one's own.
     public var state: YapMeshDeliveryState?
+    public var editedAt: Date?
+    public var reactions: [YapMeshReaction] = []
+    public var isUnread = false
 
     public var date: Date { YapMeshClock.date(time) }
 }
 
-public struct YapMeshMessagePreview: Equatable, Sendable, YapperSecret {
-    public let isMine: Bool
-    public let text: String
+/// A message that has just come, for a notification.
+public struct YapMeshArrival: Equatable, Sendable, YapperSecret {
+    public let message: YapMeshMessage
+    /// The Yapper ID of the other person.
+    public let peer: String
+    public let title: String
+    public let isMuted: Bool
+}
+
+/// A device on the signed list of somebody.
+public struct YapMeshDevice: Identifiable, Equatable, Sendable, YapperSecret {
+    public let id: Data
+    public let kind: YapperDeviceKind
+    /// When this device last had a link to it.
+    public let lastLink: Date?
 }
 
 public struct YapMeshConversation: Identifiable, Equatable, Sendable, YapperSecret {
@@ -76,9 +161,13 @@ public struct YapMeshConversation: Identifiable, Equatable, Sendable, YapperSecr
     /// The Yapper ID of the other person.
     public let peer: String
     public var title: String
-    public var lastMessage: YapMeshMessagePreview?
+    public var card: YapperCard
+    public var lastMessage: YapMeshMessage?
     public var unreadCount: Int
     public var sortTime: UInt64
+    public var isPinned = false
+    public var isMuted = false
+    public var draft = ""
 }
 
 /// What the engine is doing. Holds no name and no key.
@@ -96,6 +185,9 @@ public struct YapMeshStatus: Equatable, Sendable {
     public var isOpen = false
     /// The Yapper IDs of those who have a device linked now, and one's own if it is another device.
     public var linked: Set<String> = []
+    public var linkedDevices: Set<Data> = []
+    /// What contacts are doing in their chat with this person now, by their Yapper ID.
+    public var live: [String: YapMeshLive] = [:]
     /// Contacts whose Yap has no version in common with this one.
     public var needsUpdate: Set<String> = []
     /// Contacts a device claimed to be of and is not.
@@ -105,16 +197,4 @@ public struct YapMeshStatus: Equatable, Sendable {
     public var isNetworkUnavailable = false
 
     public init() {}
-}
-
-/// Chats are not shown to anybody yet. Yap has to be started with `-YapMeshRehearsal YES`: nothing that is
-/// saved turns them on.
-public enum YapMeshRehearsal {
-    static let flag = "YapMeshRehearsal"
-
-    public static var isAsked: Bool { isAsked(in: UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)) }
-
-    static func isAsked(in arguments: [String: Any]) -> Bool {
-        (arguments[flag] as? NSString)?.boolValue ?? (arguments[flag] as? Bool) ?? false
-    }
 }

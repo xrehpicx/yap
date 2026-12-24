@@ -14,7 +14,10 @@ public protocol YapMeshFolderProviding: Sendable {
     func prepare() throws -> URL
     /// Whether there is a file, without making one.
     func exists() throws -> Bool
-    /// The file and all that SQLite put beside it.
+    /// The folder for the files of attachments, closed and kept out of backups like the one it is in. Nil
+    /// when there is none and it was not to be made.
+    func blobs(creating: Bool) throws -> URL?
+    /// The file and all that SQLite put beside it, and the files of attachments.
     func remove() throws
 }
 

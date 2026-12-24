@@ -68,7 +68,7 @@ extension YapAppModel {
     func setYapperLocked(_ locked: Bool) {
         yapperLock.say(locked)
         // Before the page lets go: nobody is written to or heard from while it does.
-        mesh?.setLocked(yapperLock.isLocked)
+        chats.setLocked(yapperLock.isLocked)
         let wasHolding = yapper.isHolding
         yapper.setLocked(locked)
         if wasHolding, !yapper.isLocked, !yapper.isHolding { openSettings(.yapperID) }

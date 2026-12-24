@@ -31,6 +31,11 @@ public final class YapMeshEngine: @unchecked Sendable {
     /// The longest message in which a device says who it is.
     private static let maxHello = 8_192
     private static let maxStrangers = 32
+    /// Whoever asks for more than this without taking it is not talked to any longer.
+    private static let maxQueued = 24 * 1_024 * 1_024
+    /// How often it is told that somebody is typing, and how long that holds.
+    private static let livePace: TimeInterval = 3
+    private static let liveTime: TimeInterval = 6
 
     /// All that there is while the store is open. Only touched on the queue, as is `Link`.
     private final class Session: @unchecked Sendable {
@@ -64,6 +69,20 @@ public final class YapMeshEngine: @unchecked Sendable {
         var token: Data
         let outbox: AsyncStream<Data>.Continuation
         var tasks: [Task<Void, Never>] = []
+        private let lock = NSLock()
+        private var queued = 0
+
+        /// Bytes that go into the channel, or have gone. How many are waiting then.
+        @discardableResult
+        func count(_ bytes: Int) -> Int {
+            lock.withLock {
+                queued += bytes
+                return queued
+            }
+        }
+
+        /// What this side has told last of what is done here, and when.
+        var told = (live: YapMeshLive.nothing, at: Date.distantPast)
 
         init(channel: YapMeshChannel, exchange: YapMeshExchange, cipher: YapMeshLinkCipher, dialler: Data, token: Data,
              outbox: AsyncStream<Data>.Continuation) {
@@ -76,6 +95,7 @@ public final class YapMeshEngine: @unchecked Sendable {
         }
 
         func end() {
+            exchange.finish()
             outbox.finish()
             channel.close()
             tasks.forEach { $0.cancel() }
@@ -127,6 +147,11 @@ public final class YapMeshEngine: @unchecked Sendable {
     private var isPumping = false
     private var changed: (@Sendable () -> Void)?
     private var statusChanged: (@Sendable (YapMeshStatus) -> Void)?
+    private var arrived: (@Sendable ([YapMeshArrival]) -> Void)?
+    private var expiry: DispatchWorkItem?
+    /// Counts what contacts are doing, so that an old one that runs out does not end a new one.
+    private var liveCount = 0
+    private var liveOf: [String: Int] = [:]
 
     /// - Parameters:
     ///   - people: reads the vault. Throws under Privacy Lock.
@@ -154,16 +179,24 @@ public final class YapMeshEngine: @unchecked Sendable {
         session?.store.close()
     }
 
-    /// `changed`: a chat is not as it was. Both come on a queue of the engine's.
-    public func observe(changed: @escaping @Sendable () -> Void, status: @escaping @Sendable (YapMeshStatus) -> Void) {
+    /// `changed`: a chat is not as it was. `arrived`: messages of others that are new, for a notification.
+    /// All of them come on a queue of the engine's.
+    public func observe(
+        changed: @escaping @Sendable () -> Void, status: @escaping @Sendable (YapMeshStatus) -> Void,
+        arrived: @escaping @Sendable ([YapMeshArrival]) -> Void = { _ in }
+    ) {
         queue.sync {
             self.changed = changed
+            self.arrived = arrived
             statusChanged = status
             status(self.status)
         }
     }
 
     // MARK: - Privacy Lock
+
+    /// First of all. What is being worked on is finished, and nothing of it is given to anybody.
+    public func shutGate() { gate.say(true) }
 
     /// Shuts the gate, and everything behind it before this returns.
     public func lock() {
@@ -229,6 +262,7 @@ public final class YapMeshEngine: @unchecked Sendable {
                 status.isOpen = true
                 status.trouble = nil
                 startTimer()
+                watchExpiry()
                 return new
             } catch {
                 store.close()
@@ -245,6 +279,8 @@ public final class YapMeshEngine: @unchecked Sendable {
         silence()
         timer?.cancel()
         timer = nil
+        expiry?.cancel()
+        expiry = nil
         if let session {
             // Never much: the log goes into the file by itself every 500 pages.
             session.store.checkpoint()
@@ -274,6 +310,8 @@ public final class YapMeshEngine: @unchecked Sendable {
         session?.links = [:]
         status.presence = .silent
         status.linked = []
+        status.linkedDevices = []
+        status.live = [:]
         status.isNetworkUnavailable = false
     }
 
@@ -563,10 +601,15 @@ public final class YapMeshEngine: @unchecked Sendable {
             channel: channel, exchange: try session.mailroom.begin(peer, over: channel.kind), cipher: try handshake.cipher(now: now()),
             dialler: dialler, token: peer.hello.token, outbox: outbox)
         session.links[peer.device] = link
-        status.linked = Set(session.links.values.map { YapperID.id(of: $0.exchange.identity) })
+        showLinks(session)
         link.tasks = [
             Task.detached(priority: .utility) { [weak self, weak link] in
-                do { for await message in stream { try await channel.send(message) } } catch {}
+                do {
+                    for await message in stream {
+                        try await channel.send(message)
+                        link?.count(-message.count)
+                    }
+                } catch {}
                 self?.queue.async { [weak self] in if let link { self?.end(link) } }
             },
             Task.detached(priority: .utility) { [weak self, weak link] in
@@ -595,14 +638,54 @@ public final class YapMeshEngine: @unchecked Sendable {
         link.end()
         guard let session, session.links[link.exchange.device] === link else { return }
         session.links[link.exchange.device] = nil
-        status.linked = Set(session.links.values.map { YapperID.id(of: $0.exchange.identity) })
+        showLinks(session)
         dialAll()
+        // A file that was on its way may be had from somebody else.
+        pumpSoon()
+    }
+
+    private func showLinks(_ session: Session) {
+        status.linked = Set(session.links.values.map { YapperID.id(of: $0.exchange.identity) })
+        status.linkedDevices = Set(session.links.keys)
+        status.live = status.live.filter { status.linked.contains($0.key) }
+    }
+
+    /// It holds for six seconds, unless it is told again.
+    private func show(_ live: YapMeshLive, _ identity: Data) {
+        let id = YapperID.id(of: identity)
+        status.live[id] = live == .nothing ? nil : live
+        liveCount += 1
+        let count = liveCount
+        liveOf[id] = count
+        guard live != .nothing else { return }
+        queue.asyncAfter(deadline: .now() + Self.liveTime) { [weak self] in
+            guard let self, self.liveOf[id] == count else { return }
+            self.status.live[id] = nil
+        }
+    }
+
+    private func tell(_ arrivals: [Data], _ session: Session) {
+        guard !arrivals.isEmpty, let arrived else { return }
+        let me = session.mailroom.keys.card.identityKey, muted = try? session.store.privates([.mute])
+        let told = arrivals.compactMap { id -> YapMeshArrival? in
+            guard let message = try? session.store.message(id, me: me), message.isUnread, let muted,
+                  let chat = try? session.store.chat(message.conversation) else { return nil }
+            return YapMeshArrival(
+                message: message, peer: YapperID.id(of: chat.peer), title: chat.card.name,
+                isMuted: muted.contains { $0.chat == message.conversation && $0.value.first == 1 })
+        }
+        if !told.isEmpty, !gate.isLocked { arrived(told) }
     }
 
     // MARK: - Over a link
 
     private func send(_ frame: YapMeshFrame, _ link: Link) {
-        do { for message in try link.cipher.seal(frame.data, now: now()) { link.outbox.yield(message) } } catch { end(link) }
+        do {
+            for message in try link.cipher.seal(frame.data, now: now()) {
+                guard link.count(message.count) <= Self.maxQueued else { return end(link) }
+                link.outbox.yield(message)
+            }
+        } catch { end(link) }
     }
 
     private func receive(_ message: Data, _ link: Link) {
@@ -615,6 +698,9 @@ public final class YapMeshEngine: @unchecked Sendable {
             // The lock may have come on while this was being opened. Nothing of it is said or shown then.
             guard !gate.isLocked else { return shut() }
             answer.frames.forEach { send($0, link) }
+            if let live = answer.live { show(live, link.exchange.identity) }
+            tell(answer.arrived, session)
+            if !answer.arrived.isEmpty { watchExpiry() }
             if case .bye = frame { return end(link) }
             if case .want = frame { pump(link, session) }
             guard answer.hasChanged else { return }
@@ -661,8 +747,26 @@ public final class YapMeshEngine: @unchecked Sendable {
         timer.resume()
     }
 
+    /// What runs out is taken out at that moment, on the sender's devices as on the others.
+    private func watchExpiry() {
+        expiry?.cancel()
+        expiry = nil
+        guard let session, !gate.isLocked, let next = try? session.mailroom.expire() else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.gate.isLocked else { return }
+            self.watchExpiry()
+            self.changed?()
+        }
+        expiry = work
+        queue.asyncAfter(deadline: .now() + min(max(next.timeIntervalSince(now()), 0.05), 3_600), execute: work)
+    }
+
     private func tick() {
         guard !gate.isLocked, let session else { return shut() }
+        if (try? session.mailroom.isAnythingOver) != false {
+            watchExpiry()
+            changed?()
+        }
         if abs(now().timeIntervalSince(lastTidy)) >= 3_600 {
             lastTidy = now()
             try? session.mailroom.tidy()
@@ -712,31 +816,138 @@ public final class YapMeshEngine: @unchecked Sendable {
         }
     }
 
-    /// Kept before this returns, and on its way when somebody is near. The id of the message.
-    @discardableResult
-    public func send(_ text: String, to contact: YapperCard) async throws -> Data {
+    /// Something that is kept before this returns, and on its way when somebody is near.
+    private func keep<T: Sendable>(_ body: @escaping (Session) throws -> T) async throws -> T {
         try await perform(isKept: true) { [weak self] session in
             guard let self else { throw YapMesh.Failure.closed }
-            let id = try session.mailroom.send(text, to: contact.identityKey)
+            let value = try body(session)
             self.pumpSoon()
             self.changed?()
-            return id
+            return value
         }
+    }
+
+    /// The id of the message.
+    @discardableResult
+    public func send(_ text: String, to contact: YapperCard, replyTo: Data? = nil) async throws -> Data {
+        try await keep { try $0.mailroom.send(text, to: contact.identityKey, replyTo: replyTo) }
+    }
+
+    /// The file is sealed first, and is only on the disk as it travels.
+    @discardableResult
+    public func send(_ outgoing: YapMeshOutgoing, to contact: YapperCard, replyTo: Data? = nil) async throws -> Data {
+        try await keep { [weak self] session in
+            guard outgoing.file.count <= YapMeshAttachment.maxBytes else { throw YapMesh.Failure.tooLarge }
+            let keys = session.mailroom.keys, id = YapMesh.randomBytes(16), key = YapMesh.randomBytes(YapMesh.keyBytes)
+            let sealed = try YapMeshBlob.seal(outgoing.file, id: id, key: key)
+            let attachment = YapMeshAttachment(
+                id: id, kind: outgoing.kind, mime: outgoing.mime, bytes: outgoing.file.count, digest: sealed.digest, key: key,
+                width: outgoing.width, height: outgoing.height, duration: outgoing.duration, thumbnail: outgoing.thumbnail,
+                waveform: outgoing.waveform, transcript: outgoing.transcript,
+                attribution: .init(
+                    owner: keys.card.identityKey, source: outgoing.source, time: outgoing.time, device: keys.certificate.kind,
+                    title: outgoing.title, start: outgoing.start, end: outgoing.end, voices: outgoing.voices, names: outgoing.names),
+                expires: outgoing.expires)
+            let message = try session.mailroom.send(
+                attachment, sealed.pieces, caption: outgoing.caption, to: contact.identityKey, replyTo: replyTo)
+            self?.watchExpiry()
+            return message
+        }
+    }
+
+    private static func chat(_ session: Session, _ contact: YapperCard) -> Data {
+        YapMesh.conversation(session.mailroom.keys.card.identityKey, contact.identityKey)
     }
 
     /// The last ones, the oldest first.
     public func messages(with contact: YapperCard, limit: Int = 60) async throws -> [YapMeshMessage] {
         try await perform { session in
-            try session.store.messages(
-                YapMesh.conversation(session.mailroom.keys.card.identityKey, contact.identityKey), limit: limit)
+            try session.mailroom.expire()
+            return try session.store.messages(Self.chat(session, contact), me: session.mailroom.keys.card.identityKey, limit: limit)
         }
     }
 
-    public func conversations() async throws -> [YapMeshConversation] { try await perform { try $0.store.conversations() } }
+    /// Only those with something in them that can still be opened.
+    public func media(with contact: YapperCard, limit: Int = 300) async throws -> [YapMeshMessage] {
+        try await perform { session in
+            try session.mailroom.expire()
+            return try session.store.messages(
+                Self.chat(session, contact), me: session.mailroom.keys.card.identityKey, limit: limit, onlyMedia: true)
+        }
+    }
+
+    public func conversations() async throws -> [YapMeshConversation] {
+        try await perform { session in
+            try session.mailroom.expire()
+            return try session.store.conversations(me: session.mailroom.keys.card.identityKey)
+        }
+    }
+
+    public func devices(of contact: YapperCard) async throws -> [YapMeshDevice] {
+        try await perform { try $0.store.deviceList(of: contact.identityKey) }
+    }
+
+    /// In memory. Whoever asked lets go of it when Privacy Lock goes on.
+    public func file(of message: Data) async throws -> Data { try await perform { try $0.mailroom.file(of: message) } }
+
+    /// Fetches a file that is not fetched by itself.
+    public func fetch(_ message: Data) async throws { try await keep { try $0.mailroom.want(message) } }
+    public func markPlayed(_ message: Data) async throws { try await keep { try $0.mailroom.markPlayed(message) } }
+
+    public func edit(_ message: Data, _ text: String) async throws { try await keep { try $0.mailroom.edit(message, text) } }
+    /// For everybody. Of something other than text it is Take Back.
+    public func delete(_ message: Data) async throws { try await keep { try $0.mailroom.delete(message) } }
+    /// Only on one's own devices.
+    public func hide(_ message: Data) async throws { try await keep { try $0.mailroom.hide(message) } }
+    /// Nil takes it back.
+    public func react(_ message: Data, _ emoji: String?) async throws { try await keep { try $0.mailroom.react(message, emoji) } }
+
+    /// The transcript of something of one's own goes to whoever has it. Any other stays here.
+    public func add(_ transcript: YapMeshAttachment.Transcript, to message: YapMeshMessage) async throws {
+        try await keep {
+            message.isMine ? try $0.mailroom.add(transcript, to: message.id) : try $0.mailroom.keep(transcript, of: message.id)
+        }
+    }
 
     public func markRead(_ contact: YapperCard) async throws {
-        try await perform { session in
-            try session.mailroom.markRead(YapMesh.conversation(session.mailroom.keys.card.identityKey, contact.identityKey))
+        try await keep { session in
+            let chat = Self.chat(session, contact)
+            if try session.store.chat(chat) != nil { try session.mailroom.markRead(chat) }
+        }
+    }
+
+    public func setPinned(_ chat: Data, _ isPinned: Bool) async throws { try await keep { try $0.mailroom.setPinned(chat, isPinned) } }
+    public func setMuted(_ chat: Data, _ isMuted: Bool) async throws { try await keep { try $0.mailroom.setMuted(chat, isMuted) } }
+    /// Everything in it, on one's own devices.
+    public func clear(_ chat: Data) async throws { try await keep { try $0.mailroom.clear(chat) } }
+
+    public func draft(for contact: YapperCard) async throws -> String {
+        try await perform { try $0.mailroom.draft(Self.chat($0, contact)) }
+    }
+
+    /// - Parameter isDone: the person has left the chat, and their other devices get it.
+    public func keepDraft(_ text: String, for contact: YapperCard, isDone: Bool = false) async throws {
+        try await perform(isKept: true) { [weak self] session in
+            let chat = Self.chat(session, contact)
+            if try session.mailroom.draft(chat) != text { try session.mailroom.keepDraft(text, in: chat) }
+            guard isDone else { return }
+            try session.mailroom.tellDraft(chat)
+            self?.pumpSoon()
+            self?.changed?()
+        }
+    }
+
+    /// Only over a link that is up, never kept and never carried.
+    public func tell(_ live: YapMeshLive, to contact: YapperCard) {
+        queue.async { [weak self] in
+            guard let self, let session = self.mayLink() else { return }
+            let now = self.now()
+            for link in session.links.values where link.exchange.identity == contact.identityKey {
+                guard link.told.live != live || abs(now.timeIntervalSince(link.told.at)) >= Self.livePace,
+                      live != .nothing || link.told.live != .nothing else { continue }
+                link.told = (live, now)
+                self.send(.live(live), link)
+            }
         }
     }
 

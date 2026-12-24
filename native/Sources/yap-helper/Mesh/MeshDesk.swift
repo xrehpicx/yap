@@ -1,47 +1,64 @@
 import Combine
 import Foundation
 
-/// Chats in the Mac app: the engine, held to the lock of People & Voices, to Ghost Mode and to who may see
-/// this Mac. Main thread. Nothing here is logged: who was near and who writes to whom is nobody's to know.
-///
-/// Sendable only so that the engine can hold it weakly and come back to the main thread with what it has.
-final class MeshDesk: ObservableObject, @unchecked Sendable {
-    @Published private(set) var status = YapMeshStatus()
+/// Chats in the Mac app: the engine, held to the lock of People & Voices, to Privacy Mute, to Ghost Mode and to
+/// who may see this Mac. Main thread. Nothing here is logged: who was near and who writes to whom is nobody's
+/// to know.
+final class MeshDesk: YapMeshChats, @unchecked Sendable {
+    /// There is a tab. Saved: see `YapMeshTab`.
+    @Published private(set) var isTabShown: Bool
     /// The person's own switch. Off until they turn it on.
-    @Published private(set) var isNearbyOn = false
-    /// Goes up with every change in a chat.
-    @Published private(set) var revision = 0
+    @Published private(set) var isNearbyOn: Bool
+    @Published private(set) var hasAnsweredNearby: Bool
+    @Published private(set) var isGhost = false
 
     private static let nearbyKey = "mesh.nearby"
+    private static let answeredKey = "mesh.nearby.answered"
 
     /// `UserDefaults` may be read from any thread, and does not say so.
     private struct Saved: @unchecked Sendable { let defaults: UserDefaults }
 
-    private let engine: YapMeshEngine
-    private let yapper: YapperModel
+    /// Privacy Mute, for any thread. On until somebody has said how it can be told.
+    private final class Mute: @unchecked Sendable {
+        private let lock = NSLock()
+        private var ask: (@Sendable () -> Bool)?
+        init(_ ask: (@Sendable () -> Bool)?) { self.ask = ask }
+        var isOn: Bool { lock.withLock { ask }?() ?? true }
+        func set(_ ask: @escaping @Sendable () -> Bool) { lock.withLock { self.ask = ask } }
+    }
+
+    let gate: PeoplePrivacyGate
+    let yapper: YapperModel
     private let defaults: UserDefaults
+    private let tab: YapMeshTab
+    private let mute: Mute
     /// The gate as it is, for the engine's own queue. Shut until it has been asked.
     private let isShut = PhoneSyncLiveFlag(true)
     /// What Ghost Mode has said last. On until it has said anything.
-    private let isGhost = PhoneSyncLiveFlag(true)
+    private let isGhostMode = PhoneSyncLiveFlag(true)
+    private var ghost: AnyObject?
+    /// Nothing of Chats is opened before somebody comes to the tab, or Nearby is on.
+    private var isAwake = false
     private var observations: Set<AnyCancellable> = []
 
-    /// Nil unless Yap was started with `-YapMeshRehearsal YES`. Then nothing of Chats runs.
-    static func rehearsal(gate: @autoclosure () -> PeoplePrivacyGate, yapper: @autoclosure () -> YapperModel) -> MeshDesk? {
-        guard YapMeshRehearsal.isAsked, !TestDataGuard.isRunningUnderXCTest else { return nil }
-        return MeshDesk(gate: gate(), yapper: yapper())
-    }
-
+    /// - Parameter isMuted: Privacy Mute, on any thread. Without it the desk is shut until `follow(mute:)`.
     init(
         gate: PeoplePrivacyGate, yapper: YapperModel, folder: YapMeshFolderProviding = MeshFolder(), secrets: YapperSecretStoring? = nil,
         transport: YapMeshTransport = YapMeshNetworkTransport(), defaults: UserDefaults = .standard,
-        ghostFile: URL = Paths.support.appendingPathComponent("ghost.json")
+        ghostFile: URL = Paths.support.appendingPathComponent("ghost.json"), isMuted: (@Sendable () -> Bool)? = nil
     ) {
+        self.gate = gate
         self.yapper = yapper
         self.defaults = defaults
-        let isShut = isShut, isGhost = isGhost, vault = yapper.vault, key = Self.nearbyKey, saved = Saved(defaults: defaults)
-        engine = YapMeshEngine(
-            gate: YapMeshGate { isShut.isOn }, folder: folder,
+        let mute = Mute(isMuted)
+        self.mute = mute
+        tab = YapMeshTab(defaults: defaults)
+        isTabShown = tab.isShown
+        isNearbyOn = defaults.bool(forKey: Self.nearbyKey)
+        hasAnsweredNearby = defaults.bool(forKey: Self.answeredKey)
+        let isShut = isShut, isGhost = isGhostMode, vault = yapper.vault, key = Self.nearbyKey, saved = Saved(defaults: defaults)
+        super.init(engine: YapMeshEngine(
+            gate: YapMeshGate { isShut.isOn || mute.isOn }, folder: folder,
             // A test must never read or change the Keychain of the user of this Mac.
             secrets: secrets ?? (TestDataGuard.isRunningUnderXCTest
                 ? YapperMemorySecrets() : YapperKeychain(service: YapMeshEngine.keychainService) as YapperSecretStoring),
@@ -51,18 +68,18 @@ final class MeshDesk: ObservableObject, @unchecked Sendable {
                 // Without the vault nobody knows whether this Mac may be seen.
                 let snapshot = try? vault.snapshot()
                 return YapMeshConditions(
-                    isPrivacyLocked: snapshot == nil ? nil : isShut.isOn, visibility: snapshot?.visibility ?? YapperVisibility(.ghost),
-                    isGhostModeOn: isGhost.isOn ? true : Self.savedGhostMode(ghostFile),
-                    isNearbyOn: saved.defaults.object(forKey: key) as? Bool)
-            })
-        isNearbyOn = defaults.bool(forKey: key)
-        engine.observe(
-            changed: { [weak self] in DispatchQueue.main.async { self?.revision += 1 } },
-            status: { [weak self] status in DispatchQueue.main.async { self?.status = status } })
-        gate.watch { [weak self] in self?.setShut($0) }
+                    isPrivacyLocked: snapshot == nil ? nil : isShut.isOn || mute.isOn,
+                    visibility: snapshot?.visibility ?? YapperVisibility(.ghost),
+                    isGhostModeOn: isGhost.isOn ? true : Self.savedGhostMode(ghostFile), isNearbyOn: saved.defaults.object(forKey: key) as? Bool)
+            }))
+        gate.watch { [weak self] shut in
+            self?.isShut.set(shut)
+            self?.settle()
+        }
+        isShut.set(gate.isShut)
         // The contacts, and who may see this Mac. Published before it is set, so a turn later.
-        yapper.$snapshot.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in self?.refresh() }.store(in: &observations)
-        setShut(gate.isShut)
+        yapper.$snapshot.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in self?.identityChanged() }.store(in: &observations)
+        if isNearbyOn { wake() }
     }
 
     /// Nil when something is saved and cannot be read.
@@ -74,44 +91,94 @@ final class MeshDesk: ObservableObject, @unchecked Sendable {
 
     // MARK: What it is held to
 
-    /// When this returns with the gate shut, nothing is seen, heard, open or in memory.
-    private func setShut(_ shut: Bool) {
-        isShut.set(shut)
-        if shut { engine.lock() } else { engine.unlock() }
+    var isMuted: Bool { mute.isOn }
+    var isLockedNow: Bool { isShut.isOn || mute.isOn }
+
+    func follow(mute ask: @escaping @Sendable () -> Bool) {
+        mute.set(ask)
+        settle()
     }
 
-    private func refresh() { if !isShut.isOn { engine.refresh() } }
+    /// Privacy Mute was asked for, or is over. With it on, nothing is left when this returns.
+    func privacyChanged() { settle() }
+
+    private func settle() {
+        let locked = isLockedNow
+        if locked { return setLocked(true) }
+        if isAwake, isLocked { setLocked(false) }
+    }
+
+    /// The tab was opened, or Nearby is on.
+    func wake() {
+        guard !isAwake else { return }
+        isAwake = true
+        settle()
+    }
+
+    private func identityChanged() {
+        guard !yapper.isLocked, yapper.hasLoaded, yapper.problem == nil else { return }
+        tab.learn(hasIdentity: yapper.snapshot.card != nil)
+        if isTabShown != tab.isShown { isTabShown = tab.isShown }
+        refresh()
+    }
+
+    private func refresh() {
+        let isGhost = isGhostMode.isOn || yapper.snapshot.visibility.mode(at: Date()) == .ghost
+        if self.isGhost != isGhost { self.isGhost = isGhost }
+        if isAwake, !isLockedNow { engine.refresh() }
+    }
 
     /// Ghost Mode, once it is there. Until then this Mac is one.
     @MainActor
-    func follow(_ ghost: GhostService) { ghost.$state.sink { [weak self] in self?.setGhost($0) }.store(in: &observations) }
+    func follow(_ ghost: GhostService) {
+        self.ghost = ghost
+        ghost.$state.sink { [weak self] in self?.setGhost($0) }.store(in: &observations)
+    }
 
     func setGhost(_ state: GhostState) {
-        isGhost.set(state.isOn(at: Date()))
+        isGhostMode.set(state.isOn(at: Date()))
         refresh()
+    }
+
+    /// Whichever of the two it is.
+    @MainActor
+    func turnOffGhost() {
+        if isGhostMode.isOn { (ghost as? GhostService)?.set(false) }
+        if yapper.snapshot.visibility.mode(at: Date()) == .ghost { yapper.attempt { try $0.setVisibility(.contactsOnly) } }
     }
 
     func setNearby(_ isOn: Bool) {
         defaults.set(isOn, forKey: Self.nearbyKey)
         isNearbyOn = isOn
+        answerNearby()
+        if isOn { wake() }
         refresh()
+    }
+
+    func answerNearby() {
+        guard !hasAnsweredNearby else { return }
+        defaults.set(true, forKey: Self.answeredKey)
+        hasAnsweredNearby = true
     }
 
     /// Yap is quitting.
     func stop() { engine.lock() }
 
-    // MARK: For the thread
+    // MARK: People
+
+    func contact(_ id: String) -> YapperContact? { yapper.snapshot.book.contact(id) }
+    func card(_ id: String) -> YapperCard? { contact(id)?.card ?? conversation(id)?.card }
 
     func messages(with contact: YapperCard) async throws -> [YapMeshMessage] {
         let messages = try await engine.messages(with: contact)
         // It was locked while they were on their way here.
-        guard !isShut.isOn else { throw YapMesh.Failure.locked }
+        guard !isLockedNow else { throw YapMesh.Failure.locked }
         return messages
     }
 
     func send(_ text: String, to contact: YapperCard) async throws { try await engine.send(text, to: contact) }
-    func markRead(_ contact: YapperCard) async { try? await engine.markRead(contact) }
-    func deleteAll() throws { try engine.erase() }
+
+    func eraseAll() { do { try engine.erase() } catch { problem = "They couldn’t be deleted. Try again." } }
 
     /// For tests.
     var holdings: YapMeshEngine.Holdings { engine.holdings }

@@ -57,8 +57,8 @@ final class YapLocalNotifier: NSObject, ObservableObject {
 
     /// Takes back the alerts posted since `date`: what they quote was not to be kept.
     func withdraw(since date: Date) {
-        center.getDeliveredNotifications { [center] delivered in
-            center.removeDeliveredNotifications(withIdentifiers: delivered.filter {
+        center.getDeliveredNotifications { delivered in
+            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: delivered.filter {
                 $0.date >= date && $0.request.content.threadIdentifier == "yap.ambient.alerts"
             }.map(\.request.identifier))
         }
@@ -91,6 +91,68 @@ final class YapLocalNotifier: NSObject, ObservableObject {
         }
     }
 
+    // MARK: Chats
+
+    /// What `YapMeshNotices` begins its threads and identifiers with.
+    private nonisolated static let chatPrefix = "yap.chat."
+    /// Privacy Lock, read afresh. Until Chats has said how, nothing of it is posted.
+    var isChatLocked: @Sendable () -> Bool = { true }
+    /// The thread of a notification that was tapped.
+    var onOpenChat: (String) -> Void = { _ in }
+    /// Those handed to iOS since Yap was started: what it has not shown yet, it does not tell of.
+    private var chatRequests: [String: String] = [:]
+
+    /// iOS answers in its own time, and a call to it can wait for as long as it likes: never on the main thread, or
+    /// Privacy Lock would wait with it. One after the other, so that nothing overtakes a withdrawal.
+    private nonisolated static let chatLane = DispatchQueue(label: "com.yap-dictate.ios.chat-notices", qos: .userInitiated)
+
+    func postChat(id: String, thread: String, title: String, body: String) {
+        guard permission == .allowed, thread.hasPrefix(Self.chatPrefix) else { return }
+        chatRequests[id] = thread
+        let isLocked = isChatLocked
+        Self.chatLane.async {
+            let content = UNMutableNotificationContent()
+            content.title = title
+            content.body = body
+            content.sound = .default
+            content.threadIdentifier = thread
+            let center = UNUserNotificationCenter.current(), request = UNNotificationRequest(identifier: id, content: content, trigger: nil)
+            // The last thing before it leaves Yap.
+            guard !isLocked() else { return }
+            center.add(request) { _ in
+                // The lock came on while iOS was taking it.
+                guard isLocked() else { return }
+                Self.chatLane.async {
+                    let center = UNUserNotificationCenter.current()
+                    center.removePendingNotificationRequests(withIdentifiers: [id])
+                    center.removeDeliveredNotifications(withIdentifiers: [id])
+                }
+            }
+        }
+    }
+
+    /// Those of one chat, or with nil of all of them.
+    func withdrawChats(thread: String?) {
+        let known = chatRequests.filter { thread == nil || $0.value == thread }.map(\.key), prefix = thread ?? Self.chatPrefix
+        known.forEach { chatRequests[$0] = nil }
+        Self.chatLane.async {
+            let center = UNUserNotificationCenter.current()
+            if !known.isEmpty {
+                center.removePendingNotificationRequests(withIdentifiers: known)
+                center.removeDeliveredNotifications(withIdentifiers: known)
+            }
+            // And those from before Yap was started this time.
+            center.getDeliveredNotifications { delivered in
+                let old = delivered.map(\.request).filter { $0.content.threadIdentifier.hasPrefix(prefix) }.map(\.identifier)
+                guard !old.isEmpty else { return }
+                Self.chatLane.async { UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: old) }
+            }
+        }
+    }
+
+    fileprivate func opened(_ thread: String) { if thread.hasPrefix(Self.chatPrefix) { onOpenChat(thread) } }
+    fileprivate func mayShow(_ thread: String) -> Bool { !thread.hasPrefix(Self.chatPrefix) || !isChatLocked() }
+
     private static func permission(for status: UNAuthorizationStatus) -> Permission {
         switch status {
         case .authorized, .provisional, .ephemeral:
@@ -111,6 +173,15 @@ extension YapLocalNotifier: UNUserNotificationCenterDelegate {
         _ center: UNUserNotificationCenter,
         willPresent notification: UNNotification
     ) async -> UNNotificationPresentationOptions {
-        [.banner, .list, .sound]
+        let thread = notification.request.content.threadIdentifier
+        return await MainActor.run { self.mayShow(thread) } ? [.banner, .list, .sound] : []
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse
+    ) async {
+        let thread = response.notification.request.content.threadIdentifier
+        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier else { return }
+        await MainActor.run { self.opened(thread) }
     }
 }

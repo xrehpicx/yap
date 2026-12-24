@@ -1259,7 +1259,8 @@ struct MeetingDetailView: View {
                             model.copyToClipboard(turn.text)
                             show("Copied")
                         },
-                        onRenameSpeaker: canRename ? { beginRenaming(turn.speaker) } : nil
+                        onRenameSpeaker: canRename ? { beginRenaming(turn.speaker) } : nil,
+                        inChat: { await $0.draft(meeting: entry, from: turn.id, to: turn.id) }
                     )
                     .id(turn.id)
                 }
@@ -2176,6 +2177,8 @@ struct MeetingTurnRow: View {
     var onCopy: (() -> Void)? = nil
     /// Gives the speaker of this turn a name: a tap on the name, where that can be done.
     var onRenameSpeaker: (() -> Void)? = nil
+    /// Makes this line ready for a chat.
+    var inChat: ((YapChatMediaService) async -> YapChatDraft?)? = nil
 
     @Environment(\.colorScheme) private var scheme
     @ObservedObject private var translation = YapOfflineTranslationService.shared
@@ -2240,6 +2243,7 @@ struct MeetingTurnRow: View {
                 }
             }
             ShareLink(item: "\(turn.speaker): \(turn.text)")
+            if let inChat { YapSendInChatButton(make: inChat) }
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(turn.speaker), \(stamp). \(turn.text)\(spokenSubtitle)")

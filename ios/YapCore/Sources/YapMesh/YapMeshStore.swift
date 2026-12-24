@@ -9,11 +9,12 @@ import YapCore
 /// Keychain: the protection of the file covers a locked iPhone, and not a Mac or a copy.
 final class YapMeshStore {
     /// `PRAGMA user_version`. A file with another one is not opened, and left as it is.
-    static let schemaVersion: Int64 = 1
+    static let schemaVersion: Int64 = 2
     static let service = "com.yap-dictate.mesh"
     static let keyAccount = "db"
 
     let db: YapMeshDatabase
+    let blobs: YapMeshBlobs
 
     // MARK: Opening
 
@@ -28,6 +29,7 @@ final class YapMeshStore {
             try secrets.save(new, Self.keyAccount)
             key = new
         }
+        blobs = YapMeshBlobs(folder: folder)
         db = try YapMeshDatabase(url: folder.prepare(), key: SymmetricKey(data: key!))
         do { try check(owner: owner, now: now) } catch {
             db.close()
@@ -37,8 +39,13 @@ final class YapMeshStore {
 
     private func check(owner: Data, now: Date) throws {
         let version = try db.int("PRAGMA user_version")
-        if version == 0 {
+        if version < Self.schemaVersion {
             try db.transaction {
+                // Version 1 was only ever made by a Yap that was started to rehearse Chats, and what it
+                // signed cannot be read any more.
+                for table in try db.all("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY rowid DESC", [], {
+                    $0.text(0)
+                }) { try db.execute("DROP TABLE \"\(table)\"") }
                 try db.execute(Self.schema)
                 try setMeta("owner", owner)
                 // Numbers begin here: seconds since 2020. A device that lost its chats and kept its keys
@@ -62,23 +69,44 @@ final class YapMeshStore {
     static let schema = """
         CREATE TABLE meta (key TEXT PRIMARY KEY, sealed BLOB NOT NULL);
         CREATE TABLE conversations (
-            id BLOB PRIMARY KEY, peer BLOB NOT NULL, card_sealed BLOB NOT NULL, last_sealed BLOB,
+            id BLOB PRIMARY KEY, peer BLOB NOT NULL, card_sealed BLOB NOT NULL, last BLOB,
             sort_t INTEGER NOT NULL DEFAULT 0, unread INTEGER NOT NULL DEFAULT 0);
         CREATE INDEX conversations_order ON conversations(sort_t DESC);
         CREATE TABLE ops (
             id BLOB PRIMARY KEY, conversation BLOB NOT NULL, author_device BLOB NOT NULL, seq INTEGER NOT NULL,
             hlc INTEGER NOT NULL, depth INTEGER NOT NULL, t INTEGER NOT NULL, kind INTEGER NOT NULL,
-            signed_sealed BLOB NOT NULL, certificate BLOB NOT NULL, head INTEGER NOT NULL, struck INTEGER NOT NULL);
+            signed_sealed BLOB NOT NULL, certificate BLOB NOT NULL, head INTEGER NOT NULL, struck INTEGER NOT NULL,
+            stripped INTEGER NOT NULL, target BLOB);
         CREATE UNIQUE INDEX ops_stream ON ops(conversation, author_device, seq);
         CREATE INDEX ops_order ON ops(conversation, t, depth, author_device, seq);
         CREATE INDEX ops_heads ON ops(conversation) WHERE head = 1;
+        CREATE INDEX ops_withheld ON ops(conversation) WHERE stripped = 2;
+        CREATE INDEX ops_target ON ops(target, kind) WHERE target IS NOT NULL;
         CREATE TABLE messages (
             id BLOB PRIMARY KEY, conversation BLOB NOT NULL, author BLOB NOT NULL, author_device BLOB NOT NULL,
             seq INTEGER NOT NULL, t INTEGER NOT NULL, depth INTEGER NOT NULL, mine INTEGER NOT NULL,
             kind INTEGER NOT NULL, body_sealed BLOB, reply_to BLOB, hidden INTEGER NOT NULL,
-            state INTEGER NOT NULL DEFAULT 0, state_over INTEGER, state_at INTEGER);
+            state INTEGER NOT NULL DEFAULT 0, state_over INTEGER, state_at INTEGER, unread INTEGER NOT NULL DEFAULT 0,
+            removed INTEGER NOT NULL DEFAULT 0, was INTEGER, edited_t INTEGER);
         CREATE INDEX messages_thread ON messages(conversation, t, depth, author_device, seq);
         CREATE INDEX messages_waiting ON messages(conversation) WHERE mine = 1 AND state = 0;
+        CREATE INDEX messages_unread ON messages(conversation) WHERE unread = 1;
+        CREATE TABLE attachments (
+            message BLOB PRIMARY KEY, conversation BLOB NOT NULL, mine INTEGER NOT NULL, kind INTEGER NOT NULL,
+            bytes INTEGER NOT NULL, pieces INTEGER NOT NULL, have INTEGER NOT NULL DEFAULT 0, wanted INTEGER NOT NULL DEFAULT 0,
+            expires INTEGER, transcript_sealed BLOB, transcript_t INTEGER NOT NULL DEFAULT 0, played INTEGER NOT NULL DEFAULT 0,
+            opened INTEGER NOT NULL);
+        CREATE INDEX attachments_expires ON attachments(expires) WHERE expires IS NOT NULL;
+        CREATE INDEX attachments_open ON attachments(message) WHERE have < pieces;
+        CREATE TABLE reactions (
+            message BLOB NOT NULL, identity BLOB NOT NULL, emoji_sealed BLOB NOT NULL, t INTEGER NOT NULL,
+            PRIMARY KEY (message, identity));
+        CREATE TABLE reaches (
+            kind INTEGER NOT NULL, conversation BLOB NOT NULL, identity BLOB NOT NULL, device BLOB NOT NULL, epoch INTEGER NOT NULL,
+            number INTEGER NOT NULL, PRIMARY KEY (kind, conversation, identity, device, epoch));
+        CREATE TABLE privates (
+            chat BLOB NOT NULL, key INTEGER NOT NULL, item BLOB NOT NULL, value_sealed BLOB NOT NULL, t INTEGER NOT NULL,
+            op BLOB NOT NULL, PRIMARY KEY (chat, key, item));
         CREATE TABLE devices (
             device BLOB PRIMARY KEY, identity BLOB NOT NULL, certificate BLOB NOT NULL, state INTEGER NOT NULL,
             since INTEGER NOT NULL, last_link INTEGER);
@@ -104,7 +132,7 @@ final class YapMeshStore {
         CREATE TABLE parked (
             op_id BLOB PRIMARY KEY, missing BLOB NOT NULL, content_sealed BLOB NOT NULL, added INTEGER NOT NULL);
         CREATE INDEX parked_missing ON parked(missing);
-        PRAGMA user_version = 1;
+        PRAGMA user_version = 2;
         """
 
     // MARK: Small things
@@ -309,66 +337,177 @@ final class YapMeshStore {
             """, [.blob(id), .blob(card.identityKey), db.seal(card.data, "conversations", id)])
     }
 
-    /// The last line of the list, worked out from the messages.
+    /// The last line of the list and how much is unread, worked out from the messages.
     func refresh(_ conversation: Data) throws {
         let last = try db.first(
             """
-            SELECT id, mine, kind, body_sealed, t FROM messages WHERE conversation = ?1 AND hidden = 0
-            ORDER BY t DESC, depth DESC, author_device DESC, seq DESC LIMIT 1
-            """, [.blob(conversation)]) { ($0.blob(0), $0.int(1), $0.int(2), $0.isNull(3) ? nil : $0.blob(3), $0.int(4)) }
-        var preview = YapMeshDatabase.Value.null
-        if let last {
-            var plain = Data([UInt8(last.1)])
-            if last.2 == Int64(YapMeshOpKind.text.rawValue), let sealed = last.3 {
-                let text = try YapMeshText(body: db.open(sealed, "messages", last.0)).text
-                plain += Data(text.prefix(120).utf8)
-            }
-            preview = try db.seal(plain, "last", conversation)
-        }
+            SELECT id, t FROM messages WHERE conversation = ?1 AND hidden = 0
+            ORDER BY t DESC, depth DESC, author_device DESC, seq DESC, id DESC LIMIT 1
+            """, [.blob(conversation)]) { ($0.blob(0), $0.int(1)) }
         try db.run(
-            "UPDATE conversations SET last_sealed = ?2, sort_t = ?3 WHERE id = ?1", [.blob(conversation), preview, .int(last?.4 ?? 0)])
+            """
+            UPDATE conversations SET last = ?2, sort_t = ?3,
+                unread = (SELECT COUNT(*) FROM messages WHERE conversation = ?1 AND unread = 1 AND hidden = 0) WHERE id = ?1
+            """, [.blob(conversation), last.map { .blob($0.0) } ?? .null, .int(last?.1 ?? 0)])
     }
 
-    func conversations() throws -> [YapMeshConversation] {
-        try db.all(
-            "SELECT id, peer, card_sealed, last_sealed, sort_t, unread FROM conversations ORDER BY sort_t DESC, id") { row in
-                (row.blob(0), row.blob(1), row.blob(2), row.isNull(3) ? nil : row.blob(3), row.number(4), Int(row.int(5)))
-            }.map { id, peer, card, last, time, unread in
-                let preview = try last.map { try db.open($0, "last", id) }
-                return YapMeshConversation(
-                    id: id, peer: YapperID.id(of: peer), title: try YapperCard(data: db.open(card, "conversations", id)).name,
-                    lastMessage: preview.map {
-                        YapMeshMessagePreview(isMine: $0.first == 1, text: String(decoding: $0.dropFirst(), as: UTF8.self))
-                    },
-                    unreadCount: unread, sortTime: time)
+    /// Those with something in them, the pinned ones first. `me` is whose chats these are.
+    func conversations(me: Data) throws -> [YapMeshConversation] {
+        var pinned: Set<Data> = [], muted: Set<Data> = [], drafts: [Data: String] = [:]
+        for (chat, key, value) in try privates([.pin, .mute, .draft]) {
+            switch key {
+            case .pin: if value.first == 1 { pinned.insert(chat) }
+            case .mute: if value.first == 1 { muted.insert(chat) }
+            default: if !value.isEmpty { drafts[chat] = String(decoding: value, as: UTF8.self) }
             }
+        }
+        return try db.all(
+            "SELECT id, peer, card_sealed, last, sort_t, unread FROM conversations WHERE last IS NOT NULL ORDER BY sort_t DESC, id") { row in
+                (row.blob(0), row.blob(1), row.blob(2), row.blob(3), row.number(4), Int(row.int(5)))
+            }.map { id, peer, card, last, time, unread in
+                let card = try YapperCard(data: db.open(card, "conversations", id))
+                return YapMeshConversation(
+                    id: id, peer: YapperID.id(of: peer), title: card.name, card: card, lastMessage: try message(last, me: me),
+                    unreadCount: unread, sortTime: time, isPinned: pinned.contains(id), isMuted: muted.contains(id), draft: drafts[id] ?? "")
+            }.sorted { $0.isPinned && !$1.isPinned }
+    }
+
+    // MARK: What is only for oneself
+
+    private static func place(_ chat: Data, _ key: YapMeshPrivate.Key, _ item: Data) -> Data { chat + [key.rawValue] + item }
+
+    func privates(_ keys: [YapMeshPrivate.Key]) throws -> [(chat: Data, key: YapMeshPrivate.Key, value: Data)] {
+        try db.all(
+            "SELECT chat, key, item, value_sealed FROM privates WHERE key IN (\(keys.map { String($0.rawValue) }.joined(separator: ",")))") {
+                ($0.blob(0), YapMeshPrivate.Key(rawValue: UInt8(clamping: $0.int(1))), $0.blob(2), $0.blob(3))
+            }.compactMap { chat, key, item, sealed in
+                guard let key else { return nil }
+                return (chat, key, try db.open(sealed, "privates", Self.place(chat, key, item)))
+            }
+    }
+
+    func value(_ chat: Data, _ key: YapMeshPrivate.Key, _ item: Data = YapMeshPrivate.nothing) throws -> (value: Data, time: UInt64, op: Data)? {
+        try db.first("SELECT value_sealed, t, op FROM privates WHERE chat = ?1 AND key = ?2 AND item = ?3", [.blob(chat), .int(Int64(key.rawValue)), .blob(item)]) {
+            ($0.blob(0), $0.number(1), $0.blob(2))
+        }.map { (try db.open($0.0, "privates", Self.place(chat, key, item)), $0.1, $0.2) }
+    }
+
+    func save(_ value: Data, _ chat: Data, _ key: YapMeshPrivate.Key, _ item: Data = YapMeshPrivate.nothing, time: UInt64, op: Data) throws {
+        try db.run(
+            "INSERT OR REPLACE INTO privates VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            [.blob(chat), .int(Int64(key.rawValue)), .blob(item), db.seal(value, "privates", Self.place(chat, key, item)), .number(time), .blob(op)])
+    }
+
+    // MARK: Messages
+
+    private static let columns = """
+        id, author, author_device, t, mine, kind, body_sealed, reply_to, state, state_over, state_at,
+        EXISTS (SELECT 1 FROM envelopes WHERE op = messages.id AND handed = 1), unread, removed, was, edited_t, conversation
+        """
+
+    private struct Raw {
+        var id, author, device: Data
+        var time: UInt64
+        var isMine: Bool
+        var kind: Int64
+        var sealed, replyTo: Data?
+        var state: YapMeshDeliveryState
+        var isUnread: Bool
+        var removed: YapMeshRemoval?
+        var was: YapMeshAttachment.Kind?
+        var editedAt: Date?
+        var conversation: Data
+
+        init(_ row: YapMeshDatabase.Row) {
+            id = row.blob(0)
+            author = row.blob(1)
+            device = row.blob(2)
+            time = row.number(3)
+            isMine = row.int(4) == 1
+            kind = row.int(5)
+            sealed = row.isNull(6) ? nil : row.blob(6)
+            replyTo = row.isNull(7) ? nil : row.blob(7)
+            switch row.int(8) {
+            case 1:
+                state = .delivered(over: YapMeshTransportKind(rawValue: Int(row.int(9))) ?? .lan, at: YapMesh.date(row.number(10)))
+            case 2: state = .notSent(.refused)
+            case 3: state = .read(at: YapMesh.date(row.number(10)))
+            default: state = .waiting(on: row.int(11) == 1 ? .ownDevice : .here)
+            }
+            isUnread = row.int(12) == 1
+            removed = YapMeshRemoval(rawValue: Int(row.int(13)))
+            was = row.isNull(14) ? nil : YapMeshAttachment.Kind(rawValue: UInt8(clamping: row.int(14)))
+            editedAt = row.isNull(15) ? nil : YapMeshClock.date(row.number(15))
+            conversation = row.blob(16)
+        }
+    }
+
+    private func body(_ raw: Raw) throws -> YapMeshMessage.Body {
+        if let removed = raw.removed { return .removed(removed, raw.was) }
+        guard let sealed = raw.sealed else { return .unsupported }
+        let plain = try db.open(sealed, "messages", raw.id)
+        switch raw.kind {
+        case Int64(YapMeshOpKind.text.rawValue): return .text(try YapMeshText(body: plain).text)
+        case Int64(YapMeshOpKind.media.rawValue):
+            guard let media = try? YapMeshMediaBody(body: plain), let standing = try standing(of: raw.id) else { return .unsupported }
+            return .media(YapMeshMedia(
+                attachment: media.attachment, caption: media.caption, standing: standing.standing,
+                transcript: standing.transcript ?? media.attachment.transcript, isPlayed: standing.isPlayed || raw.isMine))
+        default: return .unsupported
+        }
+    }
+
+    private func standing(of message: Data) throws -> (standing: YapMeshMedia.Standing, transcript: YapMeshAttachment.Transcript?, isPlayed: Bool)? {
+        try db.first(
+            "SELECT bytes, pieces, have, wanted, kind, transcript_sealed, played FROM attachments WHERE message = ?1", [.blob(message)]) { row in
+                (row.int(0), row.int(1), row.int(2), row.int(3), row.int(4), row.isNull(5) ? nil : row.blob(5), row.int(6) == 1)
+            }.map { bytes, pieces, have, wanted, kind, sealed, isPlayed in
+                let standing: YapMeshMedia.Standing
+                if have >= pieces { standing = .here } else if !YapMeshMailroom.isFetched(bytes: Int(bytes), kind: kind, wanted: wanted) {
+                    standing = .asks
+                } else { standing = have > 0 ? .coming(Double(have) / Double(pieces)) : .waiting }
+                return (standing, try sealed.map { try .init(data: db.open($0, "attachments", message)) }, isPlayed)
+            }
+    }
+
+    private func message(_ raw: Raw, me: Data) throws -> YapMeshMessage {
+        var message = YapMeshMessage(
+            id: raw.id, conversation: raw.conversation, author: YapperID.id(of: raw.author), authorDevice: raw.device, isMine: raw.isMine,
+            time: raw.time, body: try body(raw), quote: nil, state: raw.isMine ? raw.state : nil, editedAt: raw.editedAt,
+            reactions: [], isUnread: raw.isUnread)
+        if raw.removed == nil {
+            message.reactions = try db.all(
+                "SELECT identity, emoji_sealed FROM reactions WHERE message = ?1 ORDER BY t, identity", [.blob(raw.id)]) { ($0.blob(0), $0.blob(1)) }
+                .map { YapMeshReaction(
+                    author: YapperID.id(of: $0.0), isMine: $0.0 == me,
+                    emoji: String(decoding: try db.open($0.1, "reactions", raw.id + $0.0), as: UTF8.self)) }
+            if let reply = raw.replyTo {
+                let quoted = try db.first("SELECT \(Self.columns) FROM messages WHERE id = ?1 AND conversation = ?2 AND hidden = 0", [.blob(reply), .blob(raw.conversation)], Raw.init)
+                message.quote = YapMeshQuote(id: reply, isMine: quoted?.isMine == true, body: try quoted.map { try body($0) })
+            }
+        }
+        return message
+    }
+
+    func message(_ id: Data, me: Data) throws -> YapMeshMessage? {
+        try db.first("SELECT \(Self.columns) FROM messages WHERE id = ?1 AND hidden = 0", [.blob(id)], Raw.init).map { try message($0, me: me) }
     }
 
     /// The last `limit` of a chat, the oldest first.
-    func messages(_ conversation: Data, limit: Int) throws -> [YapMeshMessage] {
+    func messages(_ conversation: Data, me: Data, limit: Int, onlyMedia: Bool = false) throws -> [YapMeshMessage] {
         try db.all(
             """
-            SELECT id, author, author_device, t, mine, kind, body_sealed, reply_to, state, state_over, state_at,
-                EXISTS (SELECT 1 FROM envelopes WHERE op = messages.id AND handed = 1)
-            FROM messages WHERE conversation = ?1 AND hidden = 0
+            SELECT \(Self.columns) FROM messages WHERE conversation = ?1 AND hidden = 0
+                \(onlyMedia ? "AND kind = \(YapMeshOpKind.media.rawValue) AND removed = 0" : "")
             ORDER BY t DESC, depth DESC, author_device DESC, seq DESC, id DESC LIMIT ?2
-            """, [.blob(conversation), .int(Int64(limit))]) { row in
-                let id = row.blob(0), isMine = row.int(4) == 1
-                var body = YapMeshMessage.Body.unsupported
-                if row.int(5) == Int64(YapMeshOpKind.text.rawValue) {
-                    body = .text(try YapMeshText(body: db.open(row.blob(6), "messages", id)).text)
-                }
-                let state: YapMeshDeliveryState
-                switch row.int(8) {
-                case 1:
-                    state = .delivered(
-                        over: YapMeshTransportKind(rawValue: Int(row.int(9))) ?? .lan, at: YapMesh.date(row.number(10)))
-                case 2: state = .notSent(.refused)
-                default: state = .waiting(on: row.int(11) == 1 ? .ownDevice : .here)
-                }
-                return YapMeshMessage(
-                    id: id, conversation: conversation, author: YapperID.id(of: row.blob(1)), authorDevice: row.blob(2), isMine: isMine,
-                    time: row.number(3), body: body, replyTo: row.isNull(7) ? nil : row.blob(7), state: isMine ? state : nil)
-            }.reversed()
+            """, [.blob(conversation), .int(Int64(limit))], Raw.init).reversed().map { try message($0, me: me) }
+    }
+
+    /// Devices of somebody that are in use, and when each last had a link to this one.
+    func deviceList(of identity: Data) throws -> [YapMeshDevice] {
+        try db.all("SELECT device, certificate, last_link FROM devices WHERE identity = ?1 AND state = 1 ORDER BY last_link DESC, device", [.blob(identity)]) { row in
+            YapMeshDevice(
+                id: row.blob(0), kind: try YapperDeviceCert(data: row.blob(1)).kind, lastLink: row.isNull(2) ? nil : YapMesh.date(row.number(2)))
+        }
     }
 }

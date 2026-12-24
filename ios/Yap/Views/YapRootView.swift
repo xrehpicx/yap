@@ -4,8 +4,17 @@ struct YapRootView: View {
     @EnvironmentObject private var model: YapAppModel
     @State private var isShowingOnboarding = false
 
+    var body: some View { YapRootTabs(chats: model.chats, isShowingOnboarding: $isShowingOnboarding) }
+}
+
+private struct YapRootTabs: View {
+    @EnvironmentObject private var model: YapAppModel
+    /// Whether there is a Chats tab, and how many chats have something new.
+    @ObservedObject var chats: YapChatsModel
+    @Binding var isShowingOnboarding: Bool
+
     var body: some View {
-        // Four tabs, Meetings first: it is where Yap opens. Dictation is the second half of
+        // Four tabs, and Chats for somebody with a Yapper ID. Meetings first: it is where Yap opens. Dictation is the second half of
         // that tab, and the keyboard's page is in Settings, where its sandbox can
         // take the whole screen.
         TabView(selection: $model.selectedTab) {
@@ -24,6 +33,18 @@ struct YapRootView: View {
                     Label("Ambient", systemImage: "waveform")
                 }
                 .tag(YapTab.ambient)
+
+            // Saved, so the tabs do not move when Privacy Lock goes on.
+            if chats.isTabShown {
+                YapChatsTabView(chats: chats)
+                    .tint(YapTheme.control)
+                    .environment(\.yapIsTabShown, model.selectedTab == .chats)
+                    .tabItem {
+                        Label("Chats", systemImage: "bubble.left.and.bubble.right")
+                    }
+                    .badge(chats.unreadChats)
+                    .tag(YapTab.chats)
+            }
 
             VibesTabView()
                 .tint(YapTheme.control)
@@ -98,6 +119,8 @@ struct YapRootView: View {
         // "Keep this?", for a nod. Only with Nod to Keep on and AirPods in.
         .modifier(YapNodToKeepHost())
         .modifier(YapAskTheTapeHost())
+        // "Send in a Chat", from Ambient or a meeting.
+        .modifier(YapChatShareHost(chats: chats))
         // The search of everything, from the top of a tab or Command-K.
         .modifier(YapGlobalSearchHost())
     }

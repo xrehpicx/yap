@@ -17,19 +17,34 @@ struct MeshFolder: YapMeshFolderProviding {
     func prepare() throws -> URL {
         guard let folder = try folder(creating: true) else { throw PrivateFolder.Problem.badAddress }
         if try !folder.contains(Self.name) { try folder.write(Data(), to: Self.name) }
-        var values = URLResourceValues(), url = directory
+        return try Self.closed(directory).appendingPathComponent(Self.name)
+    }
+
+    /// Out of backups, and where it really is: nothing is to go through a link.
+    private static func closed(_ folder: URL) throws -> URL {
+        var values = URLResourceValues(), url = folder
         values.isExcludedFromBackup = true
         try url.setResourceValues(values)
-        // SQLite is not to go through a link.
-        guard let path = realpath(directory.path, nil) else { throw YapMesh.Failure.unreadable }
+        guard let path = realpath(folder.path, nil) else { throw YapMesh.Failure.unreadable }
         defer { free(path) }
-        return URL(fileURLWithPath: String(cString: path)).appendingPathComponent(Self.name)
+        return URL(fileURLWithPath: String(cString: path))
+    }
+
+    private var blobs: URL { directory.appendingPathComponent("Blobs", isDirectory: true) }
+
+    func blobs(creating: Bool) throws -> URL? {
+        guard !TestDataGuard.refusesToTouch(blobs) else { throw PrivateFolder.Problem.badAddress }
+        guard try PrivateFolder.open(blobs, creating: creating) != nil else { return nil }
+        return try Self.closed(blobs)
     }
 
     func exists() throws -> Bool { try folder(creating: false)?.contains(Self.name) ?? false }
 
     func remove() throws {
         guard let folder = try folder(creating: false) else { return }
+        if let files = try PrivateFolder.open(blobs, creating: false) {
+            for name in try FileManager.default.contentsOfDirectory(atPath: blobs.path) { try files.remove(name) }
+        }
         for suffix in ["", "-wal", "-shm", "-journal"] { try folder.remove(Self.name + suffix) }
     }
 }

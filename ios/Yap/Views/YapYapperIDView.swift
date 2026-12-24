@@ -29,6 +29,7 @@ struct YapYapperIDView: View {
                     messages
                     if let card = snapshot.card, let share = snapshot.share {
                         mine(card, share)
+                        chats
                         contacts
                         teams
                         visibility
@@ -142,6 +143,20 @@ struct YapYapperIDView: View {
         }
     }
 
+    // MARK: Chats
+
+    private var chats: some View {
+        Section {
+            Button {
+                model.chats.wake()
+                model.selectedTab = .chats
+            } label: { Label("Open Chats", systemImage: "bubble.left.and.bubble.right") }
+                .accessibilityIdentifier("yapper_open_chats")
+        } footer: {
+            Text("You can chat with your contacts now. Look for Chats below.")
+        }
+    }
+
     // MARK: People
 
     private var contacts: some View {
@@ -202,9 +217,7 @@ struct YapYapperIDView: View {
         } header: {
             Text("Nearby")
         } footer: {
-            Text(model.mesh == nil
-                ? "For when Yap can find people nearby. This iPhone doesn’t announce you to anybody yet. With Privacy Lock on you’re always a Ghost."
-                : "Who can tell that you’re near while Find Contacts Nearby is on in a chat. With Privacy Lock on you’re always a Ghost.")
+            Text("Who can tell that you’re near, once you turn on Nearby in Chats. As a Ghost nobody can, and messages wait. With Privacy Lock on you’re always a Ghost.")
         }
     }
 

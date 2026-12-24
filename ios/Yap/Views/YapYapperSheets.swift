@@ -456,11 +456,9 @@ struct YapYapperContactView: View {
                     YapYapperBadgeView(badge: contact.card.badge, size: 38)
                 }
             }
-            if let mesh = model.mesh {
-                Section {
-                    NavigationLink("Chat (Rehearsal)") { YapMeshRehearsalView(mesh: mesh, yapper: yapper, contactID: contact.id) }
-                        .accessibilityIdentifier("mesh_open")
-                }
+            Section {
+                Button { model.chats.show(contact.id) } label: { Label("Message", systemImage: "bubble.left") }
+                    .accessibilityIdentifier("yapper_message")
             }
             if let code = try? yapper.vault.safetyCode(with: contact) {
                 Section {

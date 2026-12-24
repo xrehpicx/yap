@@ -102,7 +102,7 @@ final class YapBuild9MeetingsAmbientTests: XCTestCase {
         let model = code(try source("Yap/Services/YapDictationBridge.swift"))
         let tabs = block(in: model, from: "enum YapTab: Int, Hashable, CaseIterable {")
         // The cases are in tab bar order, and Yap opens on the first.
-        XCTAssertTrue(tabs.contains("case meetings = 0\n    case ambient = 1\n    case vibes = 4\n    case settings = 3"))
+        XCTAssertTrue(tabs.contains("case meetings = 0\n    case ambient = 1\n    case chats = 5\n    case vibes = 4\n    case settings = 3"))
         XCTAssertTrue(model.contains("@Published var selectedTab: YapTab = .meetings"))
         XCTAssertFalse(tabs.contains("case dictate"))
         XCTAssertTrue(model.contains(
@@ -111,7 +111,7 @@ final class YapBuild9MeetingsAmbientTests: XCTestCase {
         XCTAssertTrue(model.contains("@Published var meetingsSegment: YapMeetingsSegment = .meetings"))
 
         let root = code(try source("Yap/Views/YapRootView.swift"))
-        let order = ["MeetingsTabView()", "AmbientTabView()", "VibesTabView()", "SettingsTabView()"]
+        let order = ["MeetingsTabView()", "AmbientTabView()", "YapChatsTabView(chats: chats)", "VibesTabView()", "SettingsTabView()"]
         let positions = try order.map { try XCTUnwrap(root.range(of: $0), $0).lowerBound }
         XCTAssertEqual(positions, positions.sorted())
         XCTAssertTrue(root.contains("Label(\"Meetings\", systemImage: \"person.2.wave.2\")"))

@@ -241,7 +241,12 @@ struct YapperContactPage: View {
             Spacer(minLength: 6)
             YapperBadgeView(badge: contact.card.badge, size: 36)
         }
-        if let mesh = store.mesh { MeshRehearsalView(mesh: mesh, yapper: yapper, contact: contact) }
+        Button {
+            store.selectedTab = .chats
+            store.mesh.wake()
+            store.chats.open(contact.id)
+        } label: { Label("Message", systemImage: "bubble.left") }
+            .buttonStyle(MatteButtonStyle())
         if let code = try? yapper.vault.safetyCode(with: contact) {
             PeopleCard {
                 VStack(alignment: .leading, spacing: 8) {
