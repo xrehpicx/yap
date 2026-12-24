@@ -213,6 +213,8 @@ final class YapGlobalSearchModel: ObservableObject {
 
     /// Something was deleted. When this returns it is not found any more, and not in the index.
     func forget(_ forgotten: YapSearchForgotten) {
+        // Only from here: a list that is shorter for a moment is no reason to unsay anything.
+        app?.chats.lyla.forget(forgotten)
         forget(forgotten, waits: true)
     }
 

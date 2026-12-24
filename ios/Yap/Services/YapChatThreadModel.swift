@@ -20,11 +20,13 @@ final class YapChatThreadModel: YapMeshThread, @unchecked Sendable {
     private var observations: Set<AnyCancellable> = []
     /// The note that went without its words.
     private var lastVoice: Task<Data?, Never>?
+    /// The same, to Lyla.
+    private var asked: Data?
     private static let notedKey = "yap.chats.waiting.noted"
 
-    init(contact: YapperCard, chats: YapChatsModel, app: YapAppModel) {
+    init(contact: YapperCard, chats: YapChatsModel, app: YapAppModel, lyla: YapLylaChat? = nil) {
         self.app = app
-        super.init(contact: contact, chats: chats)
+        super.init(contact: contact, chats: chats, lyla: lyla)
         let lock = app.yapperLock
         recorder = YapMeshVoiceRecorder(
             microphone: chats.voice, isLocked: { lock.isLocked }, send: { [weak self] in self?.send(note: $0) },
@@ -32,7 +34,7 @@ final class YapChatThreadModel: YapMeshThread, @unchecked Sendable {
         recorder.$phase.removeDuplicates().sink { [weak self] phase in
             guard let self else { return }
             self.objectWillChange.send()
-            self.chats?.engine.tell(phase == .held || phase == .locked ? .recording : .nothing, to: self.contact)
+            self.tell(phase == .held || phase == .locked ? .recording : .nothing)
             if phase == .held || phase == .locked { (self.chats as? YapChatsModel)?.player.stop() }
         }.store(in: &observations)
         recorder.$hint.compactMap { $0 }.sink { [weak self] in self?.show($0) }.store(in: &observations)
@@ -51,6 +53,7 @@ final class YapChatThreadModel: YapMeshThread, @unchecked Sendable {
         toast = nil
         showsWaitingNote = false
         lastVoice = nil
+        asked = nil
     }
 
     func show(_ words: String) {
@@ -85,6 +88,13 @@ final class YapChatThreadModel: YapMeshThread, @unchecked Sendable {
 
     private func send(note: YapMeshVoiceRecorder.Note) {
         guard let chats = chats as? YapChatsModel, !app.yapperLock.isLocked else { return }
+        if let lyla {
+            let answered = answering
+            answering = nil
+            YapHaptics.light()
+            asked = lyla.ask(note: note.audio, duration: note.duration, waveform: note.waveform, words: note.transcript?.text, answering: answered?.id)
+            return
+        }
         var outgoing = YapMeshOutgoing(
             kind: .voice, file: note.audio, mime: YapMeshVoiceCodec.mime, source: .microphone, time: Date().addingTimeInterval(-note.duration))
         outgoing.duration = note.duration
@@ -105,6 +115,7 @@ final class YapChatThreadModel: YapMeshThread, @unchecked Sendable {
 
     /// They were not ready when the note went.
     private func send(words: YapMeshAttachment.Transcript) {
+        if let lyla { return asked.map { lyla.heard(words.text, in: $0) } ?? () }
         guard let sent = lastVoice, let chats else { return }
         let engine = chats.engine, contact = contact
         Task {
@@ -137,7 +148,10 @@ final class YapChatThreadModel: YapMeshThread, @unchecked Sendable {
         switch media.standing {
         case .here:
             chats.player.toggle(
-                id, duration: media.attachment.duration, file: { try await engine.file(of: id) }, failed: { [weak self] in self?.show($0) })
+                id, duration: media.attachment.duration, file: { [lyla] in
+                    if let lyla { return try await lyla.voice(of: id) }
+                    return try await engine.file(of: id)
+                }, failed: { [weak self] in self?.show($0) })
             if !media.isPlayed { attempt { try await $0.markPlayed(id) } }
         case .asks: attempt { try await $0.fetch(id) }
         case .coming, .waiting: show("It comes when you’re near each other.")
@@ -152,7 +166,7 @@ final class YapChatThreadModel: YapMeshThread, @unchecked Sendable {
 
     func sendText() {
         send()
-        (chats as? YapChatsModel)?.askToNotify()
+        if lyla == nil { (chats as? YapChatsModel)?.askToNotify() }
     }
 
     func confirm(_ draft: YapChatDraft) {

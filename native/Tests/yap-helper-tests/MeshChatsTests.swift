@@ -44,10 +44,11 @@ final class MeshChatsTests: XCTestCase {
         gate.watch { [weak yapper] in yapper?.setLocked($0) }
         addTeardownBlock { defaults.removePersistentDomain(forName: name) }
         let desk = MeshDesk(
-            gate: gate, yapper: yapper, folder: MeshFolder(directory: folder()), secrets: YapperMemorySecrets(),
+            gate: gate, yapper: yapper, folder: MeshFolder(directory: folder()),
+            lylaFolder: MeshFolder(directory: folder()), secrets: YapperMemorySecrets(),
             transport: YapMeshLoopbackTransport(room: room), defaults: defaults, ghostFile: folder().appendingPathComponent("ghost.json"),
             isMuted: { mute.isOn })
-        XCTAssertFalse(desk.isTabShown, "nobody has looked yet")
+        XCTAssertFalse(desk.hasIdentity, "nobody has looked yet")
         yapper.setLocked(false)
         yapper.reload()
         desk.setGhost(GhostState())
@@ -79,10 +80,9 @@ final class MeshChatsTests: XCTestCase {
 
     func testTheTabIsThereOnceThereIsAYapperIDAndNothingIsOpenedBeforeSomebodyComes() async throws {
         let mac = try await mac()
-        await eventually("the tab") { mac.desk.isTabShown }
+        await eventually("chats with people") { mac.desk.hasIdentity }
         XCTAssertEqual(mac.desk.holdings, nothing)
-        XCTAssertEqual(AppStore.Tab.primary(hasChats: true).map(\.rawValue), ["Home", "Vibes", "Chats", "People", "History", "Settings"])
-        XCTAssertFalse(AppStore.Tab.primary(hasChats: false).contains(.chats))
+        XCTAssertEqual(AppStore.Tab.primary.map(\.rawValue), ["Home", "Vibes", "Chats", "People", "History", "Settings"])
         mac.chats.setShown(true)
         await eventually("open") { mac.desk.holdings.isOpen }
         XCTAssertFalse(mac.desk.holdings.isRunning, "and nobody is told that this Mac is here")
@@ -90,7 +90,7 @@ final class MeshChatsTests: XCTestCase {
         await eventually("linked") { !mac.desk.status.linked.isEmpty }
         // Under the lock the tab stays.
         mac.gate.setScreenLocked(true)
-        XCTAssertTrue(mac.desk.isTabShown)
+        XCTAssertTrue(mac.desk.hasIdentity)
     }
 
     func testPrivacyMuteTheVaultAndTheScreenLockEachEmptyItInTheSameTurn() async throws {
@@ -136,6 +136,62 @@ final class MeshChatsTests: XCTestCase {
             }
             await eventually("what waited") { mac.desk.conversations.first?.lastMessage?.body == .text("while shut") }
         }
+    }
+
+    /// Lyla is held to the same three locks, is there without a Yapper ID, and nothing said to her is on the mesh.
+    func testLylaIsAChatHeldToTheSameLocks() async throws {
+        let mac = try await mac(), lyla = mac.desk.lyla
+        let line = YapLylaSource(kind: .ambient, session: "s", item: "1", speaker: "Maya", text: "The van is booked for Friday.", at: Date())
+        lyla.means = YapLylaMeans(known: { ["Maya"] }, gather: { _ in ([line], [:]) }, writers: [])
+        mac.chats.setShown(true)
+        await eventually("read") { lyla.hasLoaded }
+        mac.chats.showLyla()
+        let thread = try XCTUnwrap(mac.chats.thread)
+        thread.draft = "What did Maya say about the van?"
+        thread.sendText()
+        await eventually("answered") { thread.messages.count == 2 }
+        XCTAssertEqual(lyla.turns.last?.sources, [line])
+        let theirs = try await mac.desk.engine.conversations()
+        XCTAssertEqual(theirs, [])
+        for way in 0..<3 {
+            switch way {
+            case 0:
+                mac.mute.set(true)
+                mac.desk.privacyChanged()
+            case 1: mac.gate.setVaultOn(true)
+            default: mac.gate.setScreenLocked(true)
+            }
+            XCTAssertEqual(lyla.turns, [], "way \(way)")
+            XCTAssertEqual(thread.messages, [])
+            XCTAssertNil(mac.chats.thread)
+            lyla.ask("Anything?")
+            XCTAssertEqual(lyla.turns, [])
+            switch way {
+            case 0:
+                mac.mute.set(false)
+                mac.desk.privacyChanged()
+            case 1: mac.gate.setVaultOn(false)
+            default: mac.gate.setScreenLocked(false)
+            }
+            await eventually("back") { lyla.turns.count == 2 }
+        }
+    }
+
+    func testWhatSheMayDoOnThisMacIsWhatWasApproved() throws {
+        let hook = try LylaTrigger(phrase: "morning focus", action: .app, value: "Calendar").hook(id: "focus")
+        var ran: [String] = []
+        let actions = LylaChatActions(commands: { [hook] }, run: { one, _ in ran.append(one.id) }, engine: { nil })
+        XCTAssertNotNil(actions.command("morning focus"))
+        XCTAssertNil(actions.command("what about the morning focus group"))
+        XCTAssertNotNil(actions.act("morning focus"))
+        XCTAssertEqual(ran, ["focus"])
+        XCTAssertEqual(actions.act("open Safari")?.text, "Turn on Lyla’s computer control in Settings and I can do that.")
+        // Anything with a consequence waits for a yes.
+        let gate = LylaControlEngine(mode: { .assist }, sessionUnlocked: { true }, snapshotProvider: { nil }, executor: { _, _, _ in
+            XCTFail("nothing is done here")
+            return .init(ok: false, message: "", usedBackgroundAX: false, dispatchMs: 0)
+        })
+        XCTAssertEqual(LylaChatActions(commands: { [] }, run: { _, _ in }, engine: { gate }).confirm(true).text, "That is no longer waiting. Ask again.")
     }
 
     func testWithoutKnowingPrivacyMuteItIsShut() async throws {
@@ -466,11 +522,50 @@ final class MeshChatsTests: XCTestCase {
                     directory.appendingPathComponent("yap-mesh-pack2-mac-\(showsInfo ? "info" : "thread")-\(width)-\(name).png"))
             }
         }
+        if ProcessInfo.processInfo.environment["YAP_MESH_PNGS"] != nil { try await lylaPictures(mac, store, directory) }
         mac.chats.open(nil)
         try await save(MainWindowView(store: store), CGSize(width: 620, height: 640), .aqua, directory.appendingPathComponent("yap-mesh-pack2-mac-list-620-light.png"))
         mac.gate.setScreenLocked(true)
         for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
             try await save(MainWindowView(store: store), CGSize(width: 900, height: 640), appearance, directory.appendingPathComponent("yap-mesh-pack2-mac-locked-900-\(name).png"))
+        }
+    }
+
+    /// Her chat, with an answer a model wrote, the lines alone when none did, and something that wants a yes.
+    private func lylaPictures(_ mac: Mac, _ store: AppStore, _ directory: URL) async throws {
+        let day = Calendar.current.startOfDay(for: Date()).addingTimeInterval(-86_400)
+        func line(_ item: String, _ speaker: String, _ text: String, _ hour: Double, _ kind: YapLylaSource.Kind = .ambient, _ title: String = "") -> YapLylaSource {
+            YapLylaSource(kind: kind, session: kind == .visual ? nil : "s-\(title)", item: item, title: title, speaker: speaker, text: text, at: day.addingTimeInterval(hour * 3_600))
+        }
+        let lines = [
+            line("1", "Maya Rao", "The lens hood arrived this morning and it fits the old mount.", 10.2),
+            line("2", "Maya Rao", "Let’s rent the van on Friday and drive up before the light goes.", 15.7, .meeting, "Shoot Planning"),
+            line("3", "", "Harbour timetable: last ferry 18:40", 12, .visual),
+        ]
+        let lyla = mac.desk.lyla
+        mac.chats.setShown(true)
+        await eventually("read") { lyla.hasLoaded }
+        lyla.means = YapLylaMeans(
+            known: { ["Maya Rao"] }, gather: { _ in (lines, [:]) },
+            writers: [.init(room: .computer) { prompt in
+                guard prompt.question.text.contains("Maya") else { return nil }
+                return (YapLylaDraft(sentences: [
+                    .init(text: "Maya said the lens hood fits the old mount.", lines: ["T1"]),
+                    .init(text: "She also wants to rent the van on Friday and drive up before the light goes.", lines: ["T2"]),
+                ]), nil)
+            }], act: { _ in .init("Run this Shortcut on your Mac?", asks: true) })
+        mac.chats.showLyla()
+        for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] where lyla.turns.isEmpty {
+            try await save(MainWindowView(store: store), CGSize(width: 900, height: 640), appearance, directory.appendingPathComponent("mac-lyla-empty-\(name).png"))
+        }
+        for text in ["What did Maya say yesterday?", "When is the last ferry?", "Run shortcut Packing List"] {
+            lyla.ask(text)
+            await eventually("answered") { !lyla.isAnswering }
+        }
+        for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
+            for width in [900, 620] {
+                try await save(MainWindowView(store: store), CGSize(width: width, height: 900), appearance, directory.appendingPathComponent("mac-lyla-thread-\(width)-\(name).png"))
+            }
         }
     }
 

@@ -83,6 +83,13 @@ public struct YapperCard: Equatable, Sendable {
         try self.init(data: writer.data + YapperID.sign(writer.data, with: key, for: "card"))
     }
 
+    /// A face in a list for what is no person: Lyla. There is no key in it and nobody signed it, so nothing that
+    /// checks a card takes it for one, and no contact can be mistaken for it.
+    public init(faceOf name: String, monogram: String, color: Int) {
+        (identityKey, discoveryKey, data) = (Data(), Data(), Data())
+        (revision, self.color, self.monogram, self.name, tagline) = (0, color, monogram, name, "")
+    }
+
     /// Throws unless the holder of the key in it signed exactly these bytes, and they are written the
     /// one way there is to write them.
     public init(data raw: Data) throws {

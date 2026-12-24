@@ -1,0 +1,261 @@
+import AppKit
+import Foundation
+import SwiftUI
+
+// The chat with Lyla on the Mac. What a question is about, what is looked at for it and what of an answer is
+// believed is the same code as on the iPhone (`YapMeshLyla…`). Here is what this Mac has: its index, its
+// language model, and the things she may do on it.
+
+// MARK: - What she looks through
+
+extension YapGlobalSearchIndex {
+    private static let mostLylaRows = 12_000
+
+    /// Whatever may hold the answer: everything of the time that is asked about, or what has one of the words or
+    /// names. The newest first. Nothing sealed, and nothing that is being forgotten.
+    func sources(for question: YapLylaQuestion) async -> [YapLylaSource]? {
+        var rule = "", values: [YapSearchDatabase.Value] = []
+        var spans: [ClosedRange<Double>]?
+        if let when = question.when {
+            spans = [when.range.lowerBound.timeIntervalSince1970...when.range.upperBound.timeIntervalSince1970.nextDown]
+        } else {
+            let names = question.people.compactMap { YapLylaText.words($0).first }
+            // A name narrows it down more than words do, and all of theirs is wanted.
+            let some = names.isEmpty ? question.terms.map { "\($0)*" } : names
+            let words = some + (question.title.map { YapLylaText.words($0) } ?? [])
+            guard !words.isEmpty else { return [] }
+            values = [.text(words.map { word in
+                let isStem = word.hasSuffix("*"), bare = (isStem ? String(word.dropLast()) : word).replacingOccurrences(of: "\"", with: "")
+                return "\"\(bare)\"\(isStem ? "*" : "")"
+            }.joined(separator: " OR "))]
+            rule = question.title == nil ? " AND i.rowid IN (SELECT rowid FROM search_fts WHERE search_fts MATCH ?)"
+                // The title is only on the meeting's own row.
+                : " AND i.session_id IN (SELECT session_id FROM search_items WHERE kind = 2 AND rowid IN (SELECT rowid FROM search_fts WHERE search_fts MATCH ?))"
+        }
+        // Something is sealed or deleted while it looks: once more, without it.
+        for _ in 0..<3 {
+            if let hits = await lylaHits(rule, values, spans, limit: Self.mostLylaRows) { return hits.compactMap(YapLylaSource.init) }
+            guard !Task.isCancelled else { return nil }
+        }
+        return nil
+    }
+}
+
+private extension YapLylaSource {
+    init?(_ hit: YapSearchHit) {
+        let kind: Kind
+        var text = hit.bodySnippet
+        switch hit.kind {
+        case .ambientTurn: kind = .ambient
+        case .meetingTurn: kind = .meeting
+        // The notes of a meeting.
+        case .sessionMeta: kind = hit.isAmbient ? .ambient : .meeting
+        case .bookmark: kind = .note
+        case .visual:
+            kind = .visual
+            text = [hit.title, text].filter { !$0.isEmpty }.joined(separator: ". ")
+        case .dictation, .person: return nil
+        }
+        guard !text.isEmpty else { return nil }
+        self.init(
+            kind: kind, session: hit.sessionID, item: hit.itemID, title: hit.kind.isTurn || kind == .note ? hit.context : hit.kind == .visual ? "" : hit.title,
+            speaker: hit.kind == .sessionMeta ? "" : hit.speaker, text: text, at: hit.date, offset: hit.offset)
+    }
+
+    /// The same place, for whatever opens what was searched for.
+    var hit: YapSearchHit {
+        let kind: YapSearchKind = switch self.kind {
+        case .ambient, .meeting: item == session ? .sessionMeta : self.kind == .ambient ? .ambientTurn : .meetingTurn
+        case .note: .bookmark
+        case .visual: .visual
+        }
+        return YapSearchHit(
+            uid: id, kind: kind, isAmbient: self.kind != .meeting, sessionID: session, itemID: item, dayKey: "", timestamp: at.timeIntervalSince1970,
+            offset: offset, speaker: speaker, title: title, subtitle: "", context: "", bodySnippet: text, titleSnippet: "", speakerSnippet: "")
+    }
+}
+
+// MARK: - What she does on this Mac
+
+/// What she does on this Mac: the commands somebody approved, and what her computer control allows.
+struct LylaChatActions {
+    /// Approved in Settings, and on.
+    var commands: () -> [EventHook]
+    var run: (EventHook, [EventHook]) -> Void
+    var engine: () -> LylaControlEngine?
+
+    /// One of them, by its phrase. One that is only for a certain voice is not for the keyboard.
+    func command(_ text: String) -> EventHook? {
+        let all = commands()
+        guard let match = LylaMatcher.match(text, rules: LylaTrigger.rules(all)), let hook = all.first(where: { $0.id == match.id }),
+              hook.lyla?.speaker == nil, hook.lyla?.action.isNarration == false else { return nil }
+        return hook
+    }
+
+    func act(_ text: String) -> YapLylaMeans.Deed? {
+        if let hook = command(text) {
+            run(hook, commands())
+            return .init("Okay. “\(hook.lyla?.phrase ?? text)” is running.")
+        }
+        guard let engine = engine() else { return .init("Turn on Lyla’s computer control in Settings and I can do that.") }
+        guard let actions = engine.router.route(text), !actions.isEmpty, !actions.contains(where: \.isControlMeta) else { return nil }
+        return deed(engine.executeRouted(actions).last)
+    }
+
+    func confirm(_ isYes: Bool) -> YapLylaMeans.Deed {
+        guard let engine = engine(), engine.hasPendingConfirmation else { return .init("That is no longer waiting. Ask again.") }
+        return deed(engine.executeRouted([isYes ? .confirmPending : .denyPending]).last)
+    }
+
+    private func deed(_ result: LylaControlStepResult?) -> YapLylaMeans.Deed {
+        guard let result else { return .init("Nothing was done.") }
+        return .init(result.requiresConfirmation ? result.confirmationReason ?? result.message : result.message, asks: result.requiresConfirmation)
+    }
+}
+
+extension AppStore {
+    /// "Ask Lyla" from anywhere: her chat, with the question asked.
+    func askLyla(_ question: String = "") {
+        let question = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        globalSearch.close()
+        selectedTab = .chats
+        guard !mesh.isLockedNow else { return }
+        chats.showLyla()
+        if !question.isEmpty { mesh.lyla.ask(question) }
+    }
+
+    /// Where a card of hers is from. False when it is not there any more, or was sealed since.
+    func open(_ source: YapLylaSource) -> Bool {
+        guard !mesh.isLockedNow else { return true }
+        if let id = source.session {
+            guard let session = meetingSessions.first(where: { $0.id == id }), !session.isEncrypted else { return false }
+        }
+        jump(to: source.hit)
+        return true
+    }
+}
+
+// MARK: - Her row and her cards
+
+/// Above everybody else. The row of every other chat.
+struct ChatLylaRow: View {
+    @ObservedObject var lyla: YapLylaChat
+    @ObservedObject var model: ChatsModel
+    @State private var isClearing = false
+
+    var body: some View {
+        Button { model.showLyla() } label: {
+            ChatRow(
+                chat: lyla.conversation, contact: nil, isNearby: false, isSelected: model.selected == YapLyla.id,
+                invitation: "Ask about anything you heard")
+        }
+        .buttonStyle(.plain)
+        .contextMenu { if !lyla.turns.isEmpty { Button("Clear Chat…") { isClearing = true } } }
+        .modifier(ChatLylaClearing(lyla: lyla, isAsking: $isClearing))
+    }
+}
+
+struct ChatLylaClearing: ViewModifier {
+    let lyla: YapLylaChat
+    @Binding var isAsking: Bool
+
+    func body(content: Content) -> some View {
+        content.confirmationDialog("Clear the chat with Lyla?", isPresented: $isAsking) {
+            Button("Clear Chat", role: .destructive) { lyla.clear() }
+        } message: { Text("What you asked and what she said is deleted. What she found stays where it is.") }
+    }
+}
+
+/// Before anything was asked.
+struct ChatLylaStart: View {
+    let lyla: YapLylaChat
+
+    var body: some View {
+        VStack(spacing: 8) {
+            ChatAvatar(card: YapLyla.card, size: 52)
+            Text("Lyla").font(.system(size: 15, weight: .semibold))
+            YapperHint("Ask about anything Yap heard, or that you saved or photographed. Every answer shows where it’s from.")
+                .multilineTextAlignment(.center).frame(maxWidth: 320)
+            ForEach(["What happened today?", "What did I promise this week?", "Summarize yesterday"], id: \.self) { text in
+                Button(text) { lyla.ask(text) }.buttonStyle(MatteButtonStyle())
+            }
+        }
+        .padding(.vertical, 40).frame(maxWidth: .infinity)
+    }
+}
+
+/// Under something Lyla says: the lines it is from, each a click away.
+struct ChatLylaSources: View {
+    let turn: YapLylaTurn
+    let lyla: YapLylaChat
+    let maxWidth: CGFloat
+    let open: (YapLylaSource) -> Void
+    @Environment(\.colorScheme) private var scheme
+    @State private var hovered: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(turn.sources) { source in
+                Button { open(source) } label: {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: symbol(source.kind)).font(.system(size: 11.5, weight: .medium)).foregroundStyle(.secondary).frame(width: 18, height: 16)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(source.text).font(.system(size: 12)).foregroundStyle(Palette.ink(scheme)).lineLimit(3).multilineTextAlignment(.leading)
+                            Text(meta(source)).font(.system(size: 10.5).monospacedDigit()).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 9).padding(.vertical, 7)
+                    .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(hovered == source.id ? Surface.wash(scheme) : Surface.stage(scheme)))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .onHover { hovered = $0 ? source.id : hovered == source.id ? nil : hovered }
+                .help("Show it where it’s from")
+                .accessibilityElement(children: .combine)
+            }
+            if turn.asks {
+                HStack {
+                    Button("Do It") { lyla.confirm(true) }.buttonStyle(MatteButtonStyle(prominent: true))
+                    Button("Don’t") { lyla.confirm(false) }.buttonStyle(QuietButtonStyle())
+                }
+            }
+            if let by = turn.by { Text("Written on \(by)").font(.system(size: 10.5)).foregroundStyle(.secondary).padding(.leading, 9) }
+        }
+        .frame(maxWidth: maxWidth, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.top, turn.sources.isEmpty && !turn.asks && turn.by == nil ? 0 : 5)
+    }
+
+    private func symbol(_ kind: YapLylaSource.Kind) -> String {
+        switch kind {
+        case .ambient: return "waveform"
+        case .meeting: return "person.2.wave.2"
+        case .note: return "bookmark"
+        case .visual: return "photo"
+        }
+    }
+
+    private func meta(_ source: YapLylaSource) -> String {
+        ["\(YapMeshWords.day(source.at)), \(YapMeshWords.time(source.at))", source.speaker, source.title].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+}
+
+/// Under a search field: the same words, asked of Lyla.
+struct AskLylaRow: View {
+    let question: String
+    let ask: () -> Void
+
+    var body: some View {
+        Button(action: ask) {
+            HStack(spacing: 8) {
+                ChatAvatar(card: YapLyla.card, size: 18)
+                Text("Ask Lyla “\(question)”").font(.system(size: 12.5)).lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .padding(.vertical, 3).contentShape(Rectangle())
+        }
+        .buttonStyle(QuietButtonStyle())
+        .accessibilityHint("Opens your chat with Lyla")
+    }
+}

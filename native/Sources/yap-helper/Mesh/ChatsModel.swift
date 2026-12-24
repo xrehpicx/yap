@@ -56,7 +56,13 @@ final class ChatsModel: ObservableObject {
         return words.isEmpty ? desk.conversations : desk.conversations.filter { name($0.peer).localizedCaseInsensitiveContains(words) }
     }
 
-    func name(_ id: String) -> String { desk.contact(id)?.name ?? desk.conversation(id)?.title ?? "" }
+    func name(_ id: String) -> String { id == YapLyla.id ? YapLyla.card.name : desk.contact(id)?.name ?? desk.conversation(id)?.title ?? "" }
+
+    func showLyla() {
+        desk.wake()
+        desk.lyla.open()
+        open(YapLyla.id)
+    }
 
     func open(_ id: String?) {
         guard id != selected, !desk.isLockedNow else { return }
@@ -64,7 +70,9 @@ final class ChatsModel: ObservableObject {
         thread?.recorder.cancel()
         thread?.stopChoosing()
         selected = id
-        thread = id.flatMap(desk.card).map { ChatThreadModel(contact: $0, chats: desk, voice: voice, player: player) }
+        thread = id.flatMap(desk.card).map { ChatThreadModel(
+            contact: $0, chats: desk, voice: voice, player: player, lyla: $0.yapperID == YapLyla.id ? desk.lyla : nil) }
+        if id == YapLyla.id { showsInfo = false }
         inFront = nil
         thread?.reload()
     }
@@ -83,7 +91,10 @@ final class ChatsModel: ObservableObject {
 
     func setShown(_ shown: Bool) {
         isShown = shown
-        if shown { desk.wake() } else {
+        if shown {
+            desk.wake()
+            desk.lyla.open()
+        } else {
             player.stop()
             thread?.recorder.cancel()
         }
@@ -92,7 +103,7 @@ final class ChatsModel: ObservableObject {
 
     /// Command-Down and Command-Up.
     func move(_ by: Int) {
-        let ids = shown.map(\.peer)
+        let ids = [YapLyla.id] + shown.map(\.peer)
         guard !ids.isEmpty else { return }
         let place = selected.flatMap { ids.firstIndex(of: $0) }.map { min(max($0 + by, 0), ids.count - 1) } ?? 0
         open(ids[place])
@@ -126,16 +137,18 @@ final class ChatThreadModel: YapMeshThread, @unchecked Sendable {
     private var toastEnd: DispatchWorkItem?
     private var observations: Set<AnyCancellable> = []
     private var lastVoice: Task<Data?, Never>?
+    /// The same, to Lyla.
+    private var asked: Data?
     /// Open while a photo is being chosen.
     private var panel: NSOpenPanel?
 
     /// The lock as it is now, and not as it was last told.
     var isLockedNow: Bool { (chats as? MeshDesk)?.isLockedNow ?? true }
 
-    init(contact: YapperCard, chats: MeshDesk, voice: ChatVoice, player: ChatPlayer) {
+    init(contact: YapperCard, chats: MeshDesk, voice: ChatVoice, player: ChatPlayer, lyla: YapLylaChat? = nil) {
         self.voice = voice
         self.player = player
-        super.init(contact: contact, chats: chats)
+        super.init(contact: contact, chats: chats, lyla: lyla)
         recorder = YapMeshVoiceRecorder(
             microphone: voice, isLocked: { [weak chats] in chats?.isLockedNow ?? true }, send: { [weak self] in self?.send(note: $0) },
             sendWords: { [weak self] in self?.send(words: $0) })
@@ -143,7 +156,7 @@ final class ChatThreadModel: YapMeshThread, @unchecked Sendable {
             guard let self else { return }
             self.objectWillChange.send()
             let isRecording = phase == .held || phase == .locked
-            self.chats?.engine.tell(isRecording ? .recording : .nothing, to: self.contact)
+            self.tell(isRecording ? .recording : .nothing)
             if isRecording { player?.stop() }
         }.store(in: &observations)
         recorder.$hint.compactMap { $0 }.sink { [weak self] in self?.show($0) }.store(in: &observations)
@@ -156,6 +169,7 @@ final class ChatThreadModel: YapMeshThread, @unchecked Sendable {
         sending = nil
         toast = nil
         lastVoice = nil
+        asked = nil
     }
 
     func show(_ words: String) {
@@ -171,7 +185,7 @@ final class ChatThreadModel: YapMeshThread, @unchecked Sendable {
     /// Nothing waits for the panel, so the lock can close it.
     @MainActor
     func choosePhoto() {
-        guard !isLockedNow, panel == nil else { return }
+        guard lyla == nil, !isLockedNow, panel == nil else { return }
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.image]
         self.panel = panel
@@ -194,13 +208,13 @@ final class ChatThreadModel: YapMeshThread, @unchecked Sendable {
 
     /// The one look at it before it goes. Nil when it was no picture.
     func preview(_ draft: ChatDraft?) {
-        guard !isLockedNow else { return }
+        guard lyla == nil, !isLockedNow else { return }
         if let draft { sending = draft } else { show("Only pictures can be sent.") }
     }
 
     func sendText() {
         send()
-        ChatNotifier.ask()
+        if lyla == nil { ChatNotifier.ask() }
     }
 
     func confirm(_ outgoing: YapMeshOutgoing) {
@@ -211,6 +225,12 @@ final class ChatThreadModel: YapMeshThread, @unchecked Sendable {
 
     private func send(note: YapMeshVoiceRecorder.Note) {
         guard let chats, !chats.isLocked else { return }
+        if let lyla {
+            let answered = answering
+            answering = nil
+            asked = lyla.ask(note: note.audio, duration: note.duration, waveform: note.waveform, words: note.transcript?.text, answering: answered?.id)
+            return
+        }
         var outgoing = YapMeshOutgoing(
             kind: .voice, file: note.audio, mime: YapMeshVoiceCodec.mime, source: .microphone, time: Date().addingTimeInterval(-note.duration))
         (outgoing.duration, outgoing.waveform, outgoing.transcript, outgoing.voices) = (note.duration, note.waveform, note.transcript, 1)
@@ -225,6 +245,7 @@ final class ChatThreadModel: YapMeshThread, @unchecked Sendable {
     }
 
     private func send(words: YapMeshAttachment.Transcript) {
+        if let lyla { return asked.map { lyla.heard(words.text, in: $0) } ?? () }
         guard let sent = lastVoice, let engine = chats?.engine else { return }
         let contact = contact
         Task {
@@ -251,7 +272,10 @@ final class ChatThreadModel: YapMeshThread, @unchecked Sendable {
         let id = message.id
         switch media.standing {
         case .here:
-            player.toggle(id, duration: media.attachment.duration, file: { try await engine.file(of: id) }, failed: { [weak self] in self?.show($0) })
+            player.toggle(id, duration: media.attachment.duration, file: { [lyla] in
+                if let lyla { return try await lyla.voice(of: id) }
+                return try await engine.file(of: id)
+            }, failed: { [weak self] in self?.show($0) })
             if !media.isPlayed { attempt { try await $0.markPlayed(id) } }
         case .asks: attempt { try await $0.fetch(id) }
         case .coming, .waiting: show("It comes when you’re near each other.")

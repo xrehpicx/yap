@@ -13,7 +13,23 @@ enum YapChatSamples {
     static let room = YapMeshLoopbackRoom()
     private static var maya: YapMeshEngine?
 
+    /// `-YapSampleLyla "What happened today?|And yesterday?"`: the sample conversations when there are none, and these
+    /// asked of Lyla one after the other, answered the way everything is answered.
+    private static func askLylaIfAsked(_ app: YapAppModel) {
+        guard let asks = UserDefaults.standard.string(forKey: "YapSampleLyla"), !hasAsked else { return }
+        hasAsked = true
+        if app.turns.isEmpty { app.seedSampleConversation() }
+        Task {
+            try? await Task.sleep(for: .seconds(1.5))
+            app.askLyla()
+            for text in asks.split(separator: "|") { app.askLyla(String(text)) }
+        }
+    }
+
+    private static var hasAsked = false
+
     static func addIfAsked(to app: YapAppModel, _ chats: YapChatsModel) {
+        askLylaIfAsked(app)
         guard isAsked, maya == nil else { return }
         Task { try? await add(app, chats) }
     }

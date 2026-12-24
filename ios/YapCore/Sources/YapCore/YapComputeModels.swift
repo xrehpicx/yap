@@ -48,6 +48,8 @@ public struct YapMacComputeCapabilities: Codable, Equatable, Sendable {
     /// The Mac says what session it is running and takes its controls (`/v1/remote/…`).
     /// `nil` from a Mac that does not say.
     public var supportsRemoteSession: Bool?
+    /// It answers `/v1/compute/chat`. `nil` from one that does not say.
+    public var supportsChat: Bool?
     /// What is answering. A Linux server says `linux-server`.
     public var kind: YapComputeNodeKind = .mac
 
@@ -109,6 +111,7 @@ public struct YapMacComputeCapabilities: Codable, Equatable, Sendable {
         supportsAudioFormats = (try? c.decodeIfPresent([String].self, forKey: .supportsAudioFormats)) ?? []
         busy = try? c.decodeIfPresent(Bool.self, forKey: .busy)
         supportsStreaming = try? c.decodeIfPresent(Bool.self, forKey: .supportsStreaming)
+        supportsChat = try? c.decodeIfPresent(Bool.self, forKey: .supportsChat)
         maxStreamDictationSeconds = try? c.decodeIfPresent(Int.self, forKey: .maxStreamDictationSeconds)
         supportsRemoteSession = try? c.decodeIfPresent(Bool.self, forKey: .supportsRemoteSession)
         kind = try YapComputeNodeKind.said(in: c, forKey: .kind)
@@ -1329,6 +1332,25 @@ public struct YapComputeMeetingTitleRequest: Codable, Equatable, Sendable {
     public init(transcript: String) {
         self.transcript = transcript
     }
+}
+
+/// Body of `POST /v1/compute/chat`, the same for a Mac and a server.
+public struct YapComputeChatRequest: Codable, Equatable, Sendable {
+    /// `role` and `content` each.
+    public var messages: [[String: String]]
+    public var maxTokens: Int
+    public var temperature: Double
+
+    public init(messages: [[String: String]], maxTokens: Int, temperature: Double = 0) {
+        self.messages = messages
+        self.maxTokens = maxTokens
+        self.temperature = temperature
+    }
+}
+
+/// `200 OK` body of `POST /v1/compute/chat`.
+public struct YapComputeChatResponse: Decodable, Equatable, Sendable {
+    public var content: String
 }
 
 /// `200 OK` body of `POST /v1/compute/meeting-title`.

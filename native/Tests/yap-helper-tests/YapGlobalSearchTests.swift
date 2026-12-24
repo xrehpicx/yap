@@ -64,6 +64,33 @@ final class YapGlobalSearchTests: XCTestCase {
         return folder
     }
 
+    // MARK: For Lyla
+
+    func testLylaFindsWhoAndWhenOnAnyDayAndNothingSealed() async throws {
+        try save(doc("a", [turn("1", "The van is booked for the shoot.", at: 60), turn("2", "I will bring the lens hood.", at: 90, by: "YOU")]))
+        try save(doc("b", [turn("1", "The van broke down.", at: 60)], on: "2026-12-14"))
+        try save(doc("m", [turn("1", "The van costs too much.", at: 30)], on: "2026-12-11", ambient: false, title: "Budget"))
+        index.waitForWrites()
+        let now = Date(timeIntervalSince1970: 1_797_260_400) // Monday 14 December 2026, 15:00 UTC
+        func ask(_ text: String) async -> [YapLylaSource] {
+            let question = YapLylaQuestion(text, known: ["Raj", "Maya"], now: now, calendar: Self.utc)
+            return YapLylaSearch.find(question, in: await index.sources(for: question) ?? [], limit: 20)
+        }
+        let all = await ask("What did Maya say about the van?")
+        XCTAssertEqual(all.map(\.text), ["The van is booked for the shoot.", "The van costs too much.", "The van broke down."])
+        XCTAssertEqual(all.map(\.kind), [.ambient, .meeting, .ambient])
+        XCTAssertEqual(all[1].title, "Budget")
+        let today = await ask("What did Maya say today?")
+        XCTAssertEqual(today.map(\.text), ["The van broke down."])
+        let titled = await ask("What about “Budget”?")
+        XCTAssertEqual(titled.map(\.session), ["m"])
+        let nobody = await ask("What did Zoe say about the van?")
+        XCTAssertEqual(nobody, [])
+        index.withhold(["b"])
+        let withheld = await ask("What did Maya say today?")
+        XCTAssertEqual(withheld, [])
+    }
+
     private func bodies(_ text: String, _ scope: YapSearchScope = .all) -> [String] {
         index.searchNow(text, scope: scope).flatMap(\.hits).map { YapSnippetHighlight.plain($0.bodySnippet) }
     }

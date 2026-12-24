@@ -141,7 +141,11 @@ open class YapMeshThread: ObservableObject, @unchecked Sendable {
 
     public let contact: YapperCard
     public private(set) weak var chats: YapMeshChats?
-    public var hasMore: Bool { messages.count >= limit }
+    /// This is the chat with Lyla: what is said in it stays with her on this device, and the engine never
+    /// hears of it.
+    public let lyla: YapLylaChat?
+    private var lylaChanges: AnyCancellable?
+    public var hasMore: Bool { lyla == nil && messages.count >= limit }
     public var lastLink: Date? { devices.compactMap(\.lastLink).max() }
     public var waitsOnOwnDevice: Bool { messages.last { $0.isMine }?.state == .waiting(on: .ownDevice) }
 
@@ -157,11 +161,17 @@ open class YapMeshThread: ObservableObject, @unchecked Sendable {
     private var saving: DispatchWorkItem?
     private var beforeEditing = ""
 
-    public init(contact: YapperCard, chats: YapMeshChats) {
+    public init(contact: YapperCard, chats: YapMeshChats, lyla: YapLylaChat? = nil) {
         self.contact = contact
         self.chats = chats
+        self.lyla = lyla
         chats.add(self)
+        // Told before it is so, and read a turn later.
+        lylaChanges = lyla?.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] in self?.reload() }
     }
+
+    /// Something is said to the other end while it is being typed or recorded. Lyla has no other end.
+    public func tell(_ live: YapMeshLive) { if lyla == nil { chats?.engine.tell(live, to: contact) } }
 
     /// Nothing that was read or typed stays in memory. What was typed is in the store by then.
     open func letGo() {
@@ -187,6 +197,12 @@ open class YapMeshThread: ObservableObject, @unchecked Sendable {
 
     public func reload() {
         guard let chats, !chats.isLocked else { return }
+        if let lyla {
+            guard !lyla.isLocked else { return }
+            problem = lyla.problem
+            if lyla.hasLoaded { show(lyla.messages, [], lyla.draft) }
+            return
+        }
         guard !isReloading else {
             isStale = true
             return
@@ -236,6 +252,7 @@ open class YapMeshThread: ObservableObject, @unchecked Sendable {
     public func setSeen(_ seen: Bool) {
         guard seen != isSeen else { return }
         isSeen = seen
+        lyla?.setSeen(seen)
         chats?.notices?.open = seen ? contact.yapperID : nil
         if seen {
             reload()
@@ -243,12 +260,12 @@ open class YapMeshThread: ObservableObject, @unchecked Sendable {
         } else {
             firstNew = nil
             keepDraft(isDone: true)
-            chats?.engine.tell(.nothing, to: contact)
+            tell(.nothing)
         }
     }
 
     private func markRead() {
-        guard isSeen, let chats, !chats.isLocked, messages.contains(where: \.isUnread) else { return }
+        guard lyla == nil, isSeen, let chats, !chats.isLocked, messages.contains(where: \.isUnread) else { return }
         if let id = messages.first?.conversation { chats.notices?.seen(id) }
         let engine = chats.engine, contact = contact
         Task { try? await engine.markRead(contact) }
@@ -262,7 +279,7 @@ open class YapMeshThread: ObservableObject, @unchecked Sendable {
         guard !isFilling, let chats, !chats.isLocked else { return }
         hasDraft = true
         problem = nil
-        chats.engine.tell(canSend ? .typing : .nothing, to: contact)
+        tell(canSend ? .typing : .nothing)
         guard editing == nil else { return }
         saving?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.keepDraft(isDone: false) }
@@ -274,6 +291,7 @@ open class YapMeshThread: ObservableObject, @unchecked Sendable {
         saving?.cancel()
         saving = nil
         guard let chats, !chats.isLocked, hasDraft else { return }
+        if let lyla { return lyla.keep(draft: draft) }
         let engine = chats.engine, contact = contact, text = editing == nil ? draft : beforeEditing
         Task { try? await engine.keepDraft(text, for: contact, isDone: isDone) }
     }
@@ -291,8 +309,9 @@ open class YapMeshThread: ObservableObject, @unchecked Sendable {
         beforeEditing = ""
         problem = nil
         keepDraft(isDone: false)
+        if let lyla { return lyla.ask(text, answering: answered?.id) }
         let engine = chats.engine
-        engine.tell(.nothing, to: contact)
+        tell(.nothing)
         Task { @MainActor [weak self] in
             do {
                 if let changed {
@@ -311,7 +330,7 @@ open class YapMeshThread: ObservableObject, @unchecked Sendable {
     }
 
     public func edit(_ message: YapMeshMessage) {
-        guard message.isMine, case .text(let text) = message.body else { return }
+        guard lyla == nil, message.isMine, case .text(let text) = message.body else { return }
         if editing == nil { beforeEditing = draft }
         editing = message
         answering = nil
@@ -338,7 +357,7 @@ open class YapMeshThread: ObservableObject, @unchecked Sendable {
     }
 
     public func attempt(_ body: @escaping (YapMeshEngine) async throws -> Void) {
-        guard let chats, !chats.isLocked else { return }
+        guard lyla == nil, let chats, !chats.isLocked else { return }
         let engine = chats.engine, turn = turn
         problem = nil
         Task { @MainActor [weak self] in
@@ -351,6 +370,7 @@ open class YapMeshThread: ObservableObject, @unchecked Sendable {
 
     /// The same one once more takes it back.
     public func react(_ message: YapMeshMessage, _ emoji: String) {
+        guard lyla == nil else { return }
         let isOn = message.reactions.contains { $0.isMine && $0.emoji == emoji }
         attempt { try await $0.react(message.id, isOn ? nil : emoji) }
     }

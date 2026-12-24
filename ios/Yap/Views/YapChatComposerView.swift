@@ -9,7 +9,8 @@ struct YapChatComposerView: View {
     let voice: YapChatVoiceService
     let player: YapChatPlayer
     let name: String
-    let attach: () -> Void
+    /// Nil where there is nothing to attach for: to Lyla.
+    let attach: (() -> Void)?
     @FocusState private var isWriting: Bool
 
     var body: some View {
@@ -41,15 +42,18 @@ struct YapChatComposerView: View {
 
     private var field: some View {
         HStack(alignment: .bottom, spacing: 0) {
-            Button(action: attach) { Image(systemName: "plus").font(.system(size: 18, weight: .medium)).yapChatTarget() }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Attach")
-                .accessibilityIdentifier("chat_attach")
-            TextField("Message", text: $thread.draft, axis: .vertical)
+            if let attach {
+                Button(action: attach) { Image(systemName: "plus").font(.system(size: 18, weight: .medium)).yapChatTarget() }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Attach")
+                    .accessibilityIdentifier("chat_attach")
+            }
+            TextField(thread.lyla == nil ? "Message" : "Ask Lyla", text: $thread.draft, axis: .vertical)
                 .lineLimit(1...6)
                 .font(.yap(17, relativeTo: .body, limit: 2.6))
                 .focused($isWriting)
                 .padding(.vertical, 11)
+                .padding(.leading, attach == nil ? 16 : 0)
                 .padding(.trailing, 14)
                 .onKeyPress(keys: [.return], phases: .down) { press in
                     // Shift-Return makes a line.

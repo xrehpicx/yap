@@ -144,7 +144,7 @@ public final class YapSemanticSearchModel: ObservableObject {
     }
 
     /// What both tabs have that means something like `query`, best first, without touching what they
-    /// show. For Ask the Tape. Nothing under Privacy Lock, also when it came on meanwhile.
+    /// show. For Lyla. Nothing under Privacy Lock, also when it came on meanwhile.
     public func lookUp(_ query: String) async -> [YapSemanticHit] {
         let query = Self.trimmed(query)
         var all: [YapSemanticHit] = []

@@ -182,7 +182,7 @@ struct YapSendInChatButton: View {
     @EnvironmentObject private var model: YapAppModel
 
     var body: some View {
-        if model.chats.isTabShown, !model.settings.privacyLockEnabled {
+        if model.chats.hasIdentity, !model.settings.privacyLockEnabled {
             Button { model.chats.share(make) } label: { Label("Send in a Chat", systemImage: "bubble.left.and.bubble.right") }
                 .accessibilityIdentifier("send_in_chat")
         }

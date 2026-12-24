@@ -14,6 +14,8 @@ enum PhoneSyncComputeRoute {
     static let polish = "/v1/compute/polish"
     /// A title for a meeting an iPhone recorded, from its transcript.
     static let meetingTitle = "/v1/compute/meeting-title"
+    /// A question to Lyla on an iPhone, with the lines it found for it: the same request a Linux server takes.
+    static let chat = "/v1/compute/chat"
     /// One piece of audio from an iPhone that is using this Mac as its recognizer while it records.
     static let streamChunk = "/v1/compute/stream/chunk"
     static let streamFinish = "/v1/compute/stream/finish"
@@ -22,7 +24,7 @@ enum PhoneSyncComputeRoute {
     /// The endpoints that take the recognizer or the LLM: answered at a waiting caller's
     /// priority, given longer to answer, and stopped when their caller goes away.
     static func isWork(_ path: String) -> Bool {
-        path == transcribe || path == polish || path == meetingTitle || path == streamChunk || path == streamFinish
+        path == transcribe || path == polish || path == meetingTitle || path == chat || path == streamChunk || path == streamFinish
     }
 }
 
@@ -97,6 +99,15 @@ struct PhoneSyncComputeCapabilities: Codable, Equatable, Sendable {
     /// This Mac answers `/v1/remote/status` and `/v1/remote/action`. Left out by a Mac from
     /// before it did.
     var supportsRemoteSession: Bool?
+    /// This Mac answers `/v1/compute/chat`: it has a language model on its disk. Left out by a Mac from before it did.
+    var supportsChat: Bool?
+    /// Whether Lyla does here what an iPhone asks of her now, and why not.
+    var lylaRemote: Lyla?
+
+    struct Lyla: Codable, Equatable, Sendable {
+        var available: Bool
+        var reason: String?
+    }
 
     init(enabled: Bool, macName: String, status: PhoneSyncComputeStatus, busy: Bool = false) {
         self.enabled = enabled
@@ -115,6 +126,7 @@ struct PhoneSyncComputeCapabilities: Codable, Equatable, Sendable {
         supportsStreaming = true
         maxStreamDictationSeconds = Int(PhoneSyncProtocol.maxStreamDictationSeconds)
         supportsRemoteSession = true
+        supportsChat = status.llmInstalled
     }
 
     /// Whether a transcription sent now would be taken.
@@ -139,6 +151,8 @@ struct PhoneSyncComputeCapabilities: Codable, Equatable, Sendable {
         try c.encode(supportsStreaming ?? false, forKey: .supportsStreaming)
         try c.encodeIfPresent(maxStreamDictationSeconds, forKey: .maxStreamDictationSeconds)
         try c.encode(supportsRemoteSession ?? false, forKey: .supportsRemoteSession)
+        try c.encode(supportsChat ?? false, forKey: .supportsChat)
+        try c.encodeIfPresent(lylaRemote, forKey: .lylaRemote)
     }
 }
 
@@ -259,6 +273,47 @@ struct PhoneSyncMeetingTitleResponse: Codable, Equatable, Sendable {
     }
 }
 
+/// `POST /v1/compute/chat` body.
+struct PhoneSyncChatRequest: Decodable, Equatable, Sendable {
+    struct Message: Decodable, Equatable, Sendable {
+        var role: String
+        var content: String
+    }
+
+    static let maxBodyBytes = 128 * 1024
+    static let maxTextBytes = 64 * 1024
+    static let maxMessages = 8
+    static let maxTokens = 1_024
+    static let timeout: TimeInterval = 35
+
+    var messages: [Message]
+    var maxTokens: Int?
+    var temperature: Double?
+
+    /// Nil when it is not one this Mac takes.
+    var job: PhoneSyncChatJob? {
+        guard !messages.isEmpty, messages.count <= Self.maxMessages, messages.last?.role == "user",
+              messages.allSatisfy({ ["system", "user", "assistant"].contains($0.role) }),
+              messages.reduce(0, { $0 + $1.content.utf8.count }) <= Self.maxTextBytes else { return nil }
+        return PhoneSyncChatJob(
+            messages: messages.map { ["role": $0.role, "content": $0.content] }, maxTokens: min(max(maxTokens ?? 512, 1), Self.maxTokens),
+            temperature: temperature.flatMap { $0.isFinite ? min(max($0, 0), 1) : nil } ?? 0)
+    }
+}
+
+struct PhoneSyncChatJob: Equatable, Sendable {
+    var messages: [[String: String]]
+    var maxTokens: Int
+    var temperature: Double
+}
+
+/// `POST /v1/compute/chat` reply.
+struct PhoneSyncChatResponse: Codable, Equatable, Sendable {
+    var content: String
+    var llmModel: String?
+    var ms: Int
+}
+
 /// What a compute endpoint says when it turns a request down. `code` is for the iPhone to act
 /// on (`busy` and `unavailable` mean try another Mac or work on the device), `error` to show.
 struct PhoneSyncComputeError: Codable, Equatable, Sendable {
@@ -366,6 +421,8 @@ struct PhoneSyncComputeHost {
     var meetingTitle: (PhoneSyncMeetingTitleJob) async throws -> PhoneSyncMeetingTitleOutput = { _ in
         throw PhoneSyncComputeFailure.unavailable
     }
+    /// What this Mac's language model writes to an iPhone's prompt. Throws `PhoneSyncComputeFailure.unavailable` without one.
+    var chat: (PhoneSyncChatJob) async throws -> (text: String, model: String?) = { _ in throw PhoneSyncComputeFailure.unavailable }
     /// An iPhone has begun a dictation this Mac will polish when it ends: starts the local LLM
     /// if it is cold. Best effort. Nobody waits for it, and it gives way to a dictation here.
     var prewarmPolish: () async -> Void = {}
@@ -384,6 +441,8 @@ final class PhoneSyncComputeJobs: @unchecked Sendable {
         case transcribe
         case polish
         case meetingTitle
+        /// A question to Lyla.
+        case chat
         /// A Quick Catch-Up asked for from an iPhone: the recognizer for audio not yet
         /// transcribed, then the LLM.
         case recap
@@ -995,6 +1054,22 @@ enum PhoneSyncComputePipeline {
             maxWaitSeconds: PhoneSyncProtocol.computeTitleWait, allowDownload: false, priority: llmPriority)
         try Task.checkCancellation()
         return PhoneSyncMeetingTitleOutput(title: title, llmModel: await llmLabel())
+    }
+
+    /// `POST /v1/compute/chat`, with the model that is on this Mac's disk. Never downloads one.
+    static func chat(_ job: PhoneSyncChatJob, keepServerWarm: Bool) async throws -> (text: String, model: String?) {
+        guard SpeechRewriter.isEngineAvailable, SpeechRewriter.isModelCachedOnDisk,
+              await MeetingTitleServerLease.shared.acquire(
+                  keepServerWarm: keepServerWarm, maxWaitSeconds: PhoneSyncProtocol.computeTitleWait, allowDownload: false)
+        else { throw PhoneSyncComputeFailure.unavailable }
+        let text = await SpeechRewriter.shared.complete(
+            messages: job.messages, maxTokens: job.maxTokens, temperature: job.temperature, timeoutSeconds: PhoneSyncChatRequest.timeout,
+            priority: llmPriority)
+        let model = await llmLabel()
+        await MeetingTitleServerLease.shared.release()
+        try Task.checkCancellation()
+        guard let text else { throw PhoneSyncComputeFailure.unavailable }
+        return (text, model)
     }
 
     /// Polishes text of any length: line by line, and a long line a few sentences at a time,

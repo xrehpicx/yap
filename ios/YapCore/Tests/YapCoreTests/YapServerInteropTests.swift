@@ -69,6 +69,22 @@ final class YapServerInteropTests: XCTestCase {
         let title = try await api.meetingTitle(
             server.endpoint, token: node.token, request: YapComputeMeetingTitleRequest(transcript: "A: build 42"), timeout: 20, connectTimeout: 20)
         XCTAssertEqual(try title.get().title, "Build 42 Release Plan")
+        // Lyla's question goes to the same model, by the same walk as a title.
+        XCTAssertEqual(capabilities.supportsChat, true)
+        var known = node
+        known.capabilities = capabilities
+        XCTAssertTrue(known.does(.lyla))
+        let ask = YapComputeChatRequest(messages: [["role": "user", "content": "T1 | build 42"]], maxTokens: 64)
+        let walk = YapComputeTextWalk(api: api)
+        let answer = await walk.run(
+            route: YapComputeRoute(macs: [known]), knownEndpoints: [known.id: server.endpoint], deadline: 20, maySend: { true }
+        ) { await api.chat($0, token: $1, request: ask, timeout: $2, connectTimeout: $3) }
+        XCTAssertEqual(answer.answer?.content.isEmpty, false)
+        XCTAssertEqual(answer.node?.macName, "Interop Rig")
+        let shut = await walk.run(
+            route: YapComputeRoute(macs: [known]), knownEndpoints: [known.id: server.endpoint], deadline: 20, maySend: { false }
+        ) { await api.chat($0, token: $1, request: ask, timeout: $2, connectTimeout: $3) }
+        XCTAssertNil(shut.answer, "nothing goes out under Privacy Lock")
     }
 
     func testStreamsADictation() async throws {

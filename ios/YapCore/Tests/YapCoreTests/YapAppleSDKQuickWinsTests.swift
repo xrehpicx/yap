@@ -3,7 +3,7 @@ import ImageIO
 import XCTest
 @testable import YapCore
 
-/// Nod to Keep, Keeper, Lift Sticker, Shelf Tags and Ask the Tape: what they decide, what Privacy
+/// Nod to Keep, Keeper, Lift Sticker, Shelf Tags: what they decide, what Privacy
 /// Lock leaves of them, and that none of their frameworks gets into an extension.
 ///
 /// The sensors, Vision and the language model are the app's and are not run here. How the app puts
@@ -503,71 +503,7 @@ final class YapAppleSDKQuickWinsTests: XCTestCase {
         XCTAssertEqual(YapMeetingLibrary.filtered([entry], query: "budget", tags: { _ in ["budget"] }).count, 1)
     }
 
-    // MARK: - Ask the Tape
-
-    private func tape() throws -> (documents: [YapTapeDocument], meeting: UUID, budget: YapTranscriptTurn) {
-        let id = UUID()
-        let budget = turn("I promise to send the budget numbers by Friday.", by: "Priya", at: 60, meeting: id)
-        let entry = try meetingEntry(
-            "Launch Review", turns: [turn("Let's begin.", meeting: id), budget, turn("The launch moves to 12 March.", by: "Maya", at: 120, meeting: id)],
-            id: id, notes: "Ask about the venue."
-        )
-        let walk = YapTapeDocument(episode: episode(turn("The bakery closes at six on Sundays.", at: -86_400)))
-        return ([walk, try XCTUnwrap(YapTapeDocument(meeting: entry))], id, budget)
-    }
-
-    func testAQuestionFindsTheTurnItIsAbout() throws {
-        let (documents, meeting, budget) = try tape()
-        let hits = YapTapeSearch.hits(for: "What did Priya promise about the budget?", in: documents, limit: 6)
-        XCTAssertEqual(hits.first?.passage.turnID, budget.id)
-        XCTAssertEqual(hits.first?.documentID, YapMeetingLibrary.localID(meeting))
-        XCTAssertEqual(hits.first?.title, "Launch Review")
-        XCTAssertTrue(YapTapeSearch.hits(for: "Where is my passport?", in: documents, limit: 6).isEmpty)
-        // Found by its meaning alone.
-        let close = YapSemanticHit(documentID: YapMeetingLibrary.localID(meeting), passageID: budget.id.uuidString, text: "", score: 0.6)
-        XCTAssertEqual(YapTapeSearch.hits(for: "money", in: documents, semantic: [close], limit: 6).map(\.passage.turnID), [budget.id])
-    }
-
-    func testATimeInTheQuestionHoldsTheSearchToIt() throws {
-        let (documents, _, _) = try tape()
-        let yesterday = try XCTUnwrap(YapTapeWhen.range(in: "What happened yesterday?", now: noon, calendar: utc))
-        let hits = YapTapeSearch.hits(for: "What happened yesterday?", in: documents, during: yesterday, limit: 6)
-        XCTAssertFalse(hits.isEmpty)
-        XCTAssertTrue(hits.allSatisfy { yesterday.contains($0.passage.at) })
-        XCTAssertNil(YapTapeWhen.range(in: "Who sends the budget by Friday?", now: noon, calendar: utc), "that is when it is due")
-        XCTAssertNotNil(YapTapeWhen.range(in: "What did we say on Friday?", now: noon, calendar: utc))
-    }
-
-    func testALockedMeetingIsNotOnTheTape() throws {
-        let id = UUID()
-        let entry = try meetingEntry("Secret", turns: [turn("The code word is heron.", meeting: id)], id: id, notes: "heron", isLocked: true)
-        let document = YapTapeDocument(meeting: entry)
-        XCTAssertTrue(document?.passages.isEmpty ?? true, "Privacy Lock leaves nothing in it to find")
-    }
-
-    func testWhatTheModelIsShownStaysWithinItsContext() {
-        var ledger = YapTapeLedger(calendar: utc)
-        let long = String(repeating: "and then we talked about the harbour ", count: 60)
-        for round in 0..<40 {
-            let hits = (0..<YapTapeLedger.snippetsPerSearch).map { index in
-                YapTapeSearch.hits(
-                    for: "harbour", in: [YapTapeDocument(episode: episode(turn(long, at: Double(round * 10 + index))))], limit: 1
-                )[0]
-            }
-            _ = ledger.handOver(hits)
-        }
-        XCTAssertLessThanOrEqual(ledger.tokensUsed, YapTapeLedger.tokenLimit)
-        XCTAssertLessThanOrEqual(YapModelBudget.tokens(in: ledger.lines), YapTapeLedger.tokenLimit)
-        XCTAssertGreaterThan(ledger.citations.count, 10)
-        let shown = ledger.citations.count
-        let hit = YapTapeSearch.hits(for: "harbour", in: [YapTapeDocument(episode: episode(turn(long, at: 9_999)))], limit: 1)
-        XCTAssertEqual(ledger.handOver(hit), "No more lines fit. Answer from the ones you have.")
-        XCTAssertEqual(ledger.citations.count, shown, "a line that was not shown cannot be cited")
-        // Everything together, with several hundred to spare for the instructions and the schema.
-        XCTAssertLessThan(
-            YapTapeLedger.tokenLimit + YapTapeLedger.questionTokens + YapTapeLedger.answerTokens + 1_200, YapModelBudget.contextSize
-        )
-    }
+    // MARK: - What Lyla leads to, and what the models are given
 
     func testClippingKeepsWithinItsTokensInAnyScript() {
         for text in [String(repeating: "word ", count: 500), String(repeating: "漢字", count: 500), String(repeating: "👩‍👩‍👧‍👦", count: 200), String(repeating: "x", count: 2_000)] {
@@ -576,145 +512,6 @@ final class YapAppleSDKQuickWinsTests: XCTestCase {
             XCTAssertTrue(cut.hasSuffix("…"))
         }
         XCTAssertEqual(YapModelBudget.clipped("short", toTokens: 70), "short")
-    }
-
-    private func ledger() throws -> (YapTapeLedger, YapTranscriptTurn) {
-        let (documents, _, budget) = try tape()
-        var ledger = YapTapeLedger(calendar: utc)
-        let lines = ledger.handOver(YapTapeSearch.hits(for: "budget launch March", in: documents, limit: 6))
-        XCTAssertTrue(lines.contains("T1 | "))
-        XCTAssertTrue(lines.contains("Priya in Launch Review"))
-        return (ledger, budget)
-    }
-
-    func testEverySentenceLeadsBackToATurn() throws {
-        let (ledger, budget) = try ledger()
-        let ref = try XCTUnwrap(ledger.citations.first { $0.turnID == budget.id }).ref
-        let answer = try XCTUnwrap(YapTapeAnswer(YapTapeDraft(sentences: [
-            .init(text: "Priya promised to send the budget numbers by Friday [\(ref)].", refs: [ref, ref]),
-        ]), ledger: ledger))
-        XCTAssertEqual(answer.sentences.map(\.text), ["Priya promised to send the budget numbers by Friday."])
-        XCTAssertEqual(answer.sentences[0].citations.map(\.turnID), [budget.id])
-        XCTAssertEqual(answer.sentences[0].citations[0].at, budget.timestamp)
-    }
-
-    func testACopiedLineSaysWhoseItIs() throws {
-        let (ledger, budget) = try ledger()
-        let ref = try XCTUnwrap(ledger.citations.first { $0.turnID == budget.id }).ref
-        let answer = YapTapeAnswer(YapTapeDraft(sentences: [.init(text: "I promise to send the budget numbers by Friday.", refs: [ref])]), ledger: ledger)
-        XCTAssertEqual(answer?.sentences.map(\.text), ["Priya: “I promise to send the budget numbers by Friday.”"])
-        let twice = YapTapeAnswer(YapTapeDraft(sentences: [
-            .init(text: "Priya sends the numbers by Friday.", refs: [ref]), .init(text: "I promise to send the budget numbers by Friday.", refs: [ref]),
-        ]), ledger: ledger)
-        XCTAssertEqual(twice?.sentences.map(\.text), ["Priya sends the numbers by Friday."], "it is under that one already")
-    }
-
-    func testTheModelMayLookOnlyAFewTimes() throws {
-        XCTAssertEqual(YapTapeLedger.searchLimit, 3)
-        var ledger = YapTapeLedger()
-        XCTAssertEqual(ledger.handOver([]), "Nothing found.")
-        XCTAssertEqual(ledger.searches, 1, "one that found nothing counts too")
-        let service = try source("Yap/Services/YapAskTheTapeService.swift")
-        XCTAssertTrue(service.contains("ledger.searches < YapTapeLedger.searchLimit else { return .spent }"))
-        XCTAssertTrue(YapTapeSearch.namesASubject("What about the budget?"))
-        XCTAssertFalse(YapTapeSearch.namesASubject("What happened yesterday?"))
-    }
-
-    /// Stands in for the model: which of the two ways it was asked, and with what.
-    private final class Model: @unchecked Sendable {
-        private(set) var searching: [String] = []
-        private(set) var plain: [String] = []
-        let end = YapTapeSearchEnd()
-        let draft = YapTapeDraft(sentences: [.init(text: "Priya sends it.", refs: ["T1"])])
-
-        /// - Parameter found: what each of its searches comes back with.
-        func answer(lines: [String?], found: [YapTapeLookup]?, minds: Bool = true) async -> YapTapeDraft? {
-            var lines = lines
-            let search = found.map { found in
-                { (some: String) async throws -> YapTapeDraft in
-                    self.searching.append(some)
-                    for next in found {
-                        do { _ = try self.end.lines(next) } catch { if minds { throw error } }
-                    }
-                    return self.draft
-                }
-            }
-            return await YapTapeWriting.draft(lines: { lines.removeFirst() }, end: end, searching: search) {
-                self.plain.append($0)
-                return self.draft
-            }
-        }
-    }
-
-    func testAModelThatLookedOftenEnoughAnswersFromWhatItHas() async {
-        let model = Model()
-        let draft = await model.answer(lines: ["T1", "T1 T2"], found: [.lines("T2"), .spent])
-        XCTAssertEqual(draft, model.draft)
-        XCTAssertEqual(model.searching, ["T1"])
-        XCTAssertEqual(model.plain, ["T1 T2"], "with every line it found")
-    }
-
-    func testAModelThatNeedsNoMoreIsAskedOnce() async {
-        let model = Model()
-        let draft = await model.answer(lines: ["T1"], found: [.lines("T2")])
-        XCTAssertEqual(draft, model.draft)
-        XCTAssertEqual(model.plain, [])
-        let plain = Model()
-        _ = await plain.answer(lines: ["T1"], found: nil)
-        XCTAssertEqual(plain.plain, ["T1"])
-    }
-
-    func testALockInTheMiddleOfASearchEndsItWithNoSecondModel() async {
-        let model = Model()
-        let draft = await model.answer(lines: ["T1", "T1"], found: [.lines("T2"), .stopped])
-        XCTAssertNil(draft)
-        XCTAssertEqual(model.plain, [], "that it was stopped is not that it looked often enough")
-
-        // Also when it had, and when the framework went on after the search threw.
-        let both = Model()
-        let late = await both.answer(lines: ["T1", "T1"], found: [.spent, .stopped], minds: false)
-        XCTAssertNil(late)
-        XCTAssertFalse(both.end.allowsAnother)
-        XCTAssertEqual(both.plain, [])
-    }
-
-    func testALockBeforeEitherModelIsAskedKeepsTheLinesFromIt() async {
-        let between = Model()
-        let draft = await between.answer(lines: ["T1", nil], found: [.spent])
-        XCTAssertNil(draft)
-        XCTAssertEqual(between.plain, [])
-        let before = Model()
-        let none = await before.answer(lines: [nil], found: [.spent])
-        XCTAssertNil(none)
-        XCTAssertEqual(before.searching + before.plain, [])
-    }
-
-    func testTheTapeDropsTheQuestionAsSoonAsItSeesTheLock() throws {
-        let service = try source("Yap/Services/YapAskTheTapeService.swift")
-        let look = try XCTUnwrap(service.components(separatedBy: "private func look(for query:").last?.components(separatedBy: "\n    }\n").first)
-        XCTAssertEqual(look.components(separatedBy: "guard isWanted(ticket)").count, 4, "at the start and after each wait")
-        XCTAssertEqual(look.components(separatedBy: "return .stopped").count, 4)
-        XCTAssertTrue(service.contains("String? { isWanted(ticket) ? ledger.lines : nil }"))
-        XCTAssertTrue(service.contains("guard mayRead else {\n            close()\n            return false"), "which cancels the model")
-        XCTAssertTrue(service.contains("private func close() {\n        clear()\n        draft = \"\"\n        isPresented = false"))
-    }
-
-    func testAMomentAcrossMidnightIsFoundOnTheDayItBegan() throws {
-        let midnight = utc.startOfDay(for: noon)
-        let turns = [-120.0, -30, 60].enumerated().map { index, offset in
-            YapTranscriptTurn(speaker: "Maya", text: "Something about the harbour, part \(index).", timestamp: midnight.addingTimeInterval(offset), source: .ambient)
-        }
-        var snapshot = YapAmbientTimelineSnapshot()
-        snapshot.update(days: YapAmbientTimeline.days(turns: turns, calendar: utc))
-        let episode = try XCTUnwrap(snapshot.days.flatMap(\.episodes).first)
-        XCTAssertEqual(episode.turns.count, 3, "one moment")
-        let began = YapVibesDates.dayKey(for: turns[0].timestamp, calendar: utc)
-        XCTAssertNotEqual(began, YapVibesDates.dayKey(for: turns[2].timestamp, calendar: utc))
-        let hit = try XCTUnwrap(YapTapeSearch.hits(for: "harbour", in: [YapTapeDocument(episode: episode)], limit: 1).first)
-        XCTAssertEqual(hit.passage.turnID, turns[2].id, "said after midnight")
-        XCTAssertEqual(snapshot.dayKey(ofItem: hit.documentID), began)
-        XCTAssertNil(snapshot.dayKey(ofItem: "gone"))
-        XCTAssertTrue(try source("Yap/Views/AmbientTabView.swift").contains("library.ambient.dayKey(ofItem: citation.documentID)\n"))
     }
 
     func testAMeetingIsNotPlayedOnceItIsLockedOrLeft() throws {
@@ -742,51 +539,7 @@ final class YapAppleSDKQuickWinsTests: XCTestCase {
         XCTAssertEqual(order, order.sorted(), "it stops once it has written them")
     }
 
-    func testCitationsAreReadHoweverTheyAreWritten() {
-        XCTAssertEqual(YapTapeAnswer.refs(in: "T3"), ["T3"])
-        XCTAssertEqual(YapTapeAnswer.refs(in: "[T3, t12]"), ["T3", "T12"])
-        XCTAssertEqual(YapTapeAnswer.refs(in: "line 3, AT3 and T"), [])
-    }
-
-    func testASentenceThatLeadsNowhereIsLeftOut() throws {
-        let (ledger, _) = try ledger()
-        func answer(_ sentences: YapTapeDraft.Sentence...) -> YapTapeAnswer? { YapTapeAnswer(YapTapeDraft(sentences: sentences), ledger: ledger) }
-        XCTAssertNil(answer(.init(text: "She will bring cake.", refs: [])), "no line")
-        XCTAssertNil(answer(.init(text: "She will bring cake.", refs: ["T99"])), "a line it was never shown")
-        XCTAssertNil(answer(.init(text: "[T1]", refs: ["T1"])), "nothing but a name")
-        XCTAssertNil(answer(.init(text: "The launch is on 19 April.", refs: ledger.citations.map(\.ref))), "a number nobody said")
-        XCTAssertNil(answer())
-        let launch = ledger.citations.first { $0.quote.contains("March") }
-        XCTAssertNotNil(answer(.init(text: "The launch moves to 12 March.", refs: [launch?.ref ?? ""])))
-    }
-
-    func testTheLockEmptiesTheConversationAndKeepsAnswersOut() throws {
-        var conversation = YapTapeConversation()
-        XCTAssertNil(conversation.ask("Anything?"), "locked until somebody says otherwise")
-        conversation.setLocked(false)
-        XCTAssertNil(conversation.ask("  ?! "))
-        let ticket = try XCTUnwrap(conversation.ask("What about the budget?"))
-        XCTAssertEqual(conversation.phase, .asking)
-        conversation.setLocked(true)
-        XCTAssertEqual(conversation.question, "")
-        XCTAssertEqual(conversation.phase, .idle)
-        XCTAssertFalse(conversation.settle(ticket, .notFound))
-        conversation.setLocked(false)
-        XCTAssertFalse(conversation.settle(ticket, .notFound), "nor once the lock is off again")
-        XCTAssertEqual(conversation.phase, .idle)
-    }
-
-    func testOnlyTheLastQuestionIsAnswered() throws {
-        var conversation = YapTapeConversation(isLocked: false)
-        let first = try XCTUnwrap(conversation.ask("One?"))
-        let second = try XCTUnwrap(conversation.ask("Two?"))
-        XCTAssertFalse(conversation.settle(first, .failed))
-        XCTAssertTrue(conversation.settle(second, .notFound))
-    }
-
     func testNothingThatWasSaidIsInADescription() throws {
-        let (ledger, _) = try ledger()
-        XCTAssertFalse("\(ledger.citations[0])".contains("budget"))
         XCTAssertFalse("\(try budgetMoment())".contains("budget"))
         XCTAssertFalse("\(YapShelfTags(topics: ["budget"], mood: nil, actions: [], source: .model))".contains("budget"))
     }
@@ -875,9 +628,9 @@ final class YapAppleSDKQuickWinsTests: XCTestCase {
     // MARK: - Where All of It May Be
 
     private let services = [
-        "YapHeadphoneMotionService", "YapPhotoKeeperService", "YapStickerCutoutService", "YapShelfTaggerService", "YapAskTheTapeService",
+        "YapHeadphoneMotionService", "YapPhotoKeeperService", "YapStickerCutoutService", "YapShelfTaggerService",
     ]
-    private let views = ["YapAskTheTapeView", "YapNodToKeepCard", "YapLiftedStickerSheet"]
+    private let views = ["YapNodToKeepCard", "YapLiftedStickerSheet"]
 
     func testTheNewFilesAreInTheAppAndInNoExtension() throws {
         let project = try source("Yap.xcodeproj/project.pbxproj")
@@ -939,7 +692,7 @@ final class YapAppleSDKQuickWinsTests: XCTestCase {
     }
 
     func testTheModelIsGuardedAndNothingGoesToTheNetwork() throws {
-        for file in ["YapShelfTaggerService", "YapAskTheTapeService"] {
+        for file in ["YapShelfTaggerService", "YapLylaService"] {
             let text = try source("Yap/Services/\(file).swift")
             XCTAssertTrue(text.contains("#if canImport(FoundationModels)\nimport FoundationModels\n#endif"), file)
             XCTAssertTrue(text.contains("if #available(iOS 26.0, *)"), file)

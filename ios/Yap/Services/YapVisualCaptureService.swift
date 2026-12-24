@@ -1364,6 +1364,7 @@ final class YapVisualCaptureService: ObservableObject {
         images.forget(filename: moment.imageFilename)
         readingIDs.remove(moment.id)
         reload()
+        app?.chats.lyla.forget(item: moment.id)
         app?.refreshCatchUp()
         yapLog(.app, "camera.deleted", ["kind": moment.kind.rawValue])
         return true

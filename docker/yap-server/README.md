@@ -3,8 +3,9 @@
 Your own Linux machine transcribes and polishes for your paired iPhone and Mac. It keeps nothing.
 
 `yap server` is a small gateway in front of model servers you run. Your devices talk to it over the same
-sealed link they use with a Mac. It answers the compute routes and no others: it has no place for
-history, notes, photos or meetings, and Yap never sends them there.
+sealed link they use with a Mac. It answers the compute routes and no others, and has no place to
+keep anything. When you ask Lyla something on your iPhone, the lines that fit the question go to its language
+model, which can include what was said around you. Your photos and your history are never sent there.
 
 ## With Docker
 

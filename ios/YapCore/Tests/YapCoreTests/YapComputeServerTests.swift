@@ -187,9 +187,9 @@ final class YapComputeServerTests: XCTestCase {
         for node in [mac, server] {
             XCTAssertTrue(allowed.allows(node, streaming: .dictation) && allowed.allows(node, for: .dictation))
             XCTAssertFalse(allowed.allows(node, streaming: .ambient) || allowed.allows(node, streaming: .meeting))
-            XCTAssertFalse(allowed.allows(node, for: .meetingTitle))
+            XCTAssertFalse(allowed.allows(node, for: .meetingTitle) || allowed.allows(node, for: .lyla))
             XCTAssertTrue(YapComputeStreamMode.allCases.allSatisfy { unlocked.allows(node, streaming: $0) })
-            XCTAssertTrue(unlocked.allows(node, for: .meetingTitle))
+            XCTAssertTrue(unlocked.allows(node, for: .meetingTitle) && unlocked.allows(node, for: .lyla))
             XCTAssertFalse(YapComputeLockGate.closed.allows(node, streaming: .dictation) || YapComputeLockGate.closed.allows(node, for: .dictation))
         }
     }

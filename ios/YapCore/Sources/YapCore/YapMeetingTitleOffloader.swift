@@ -56,65 +56,17 @@ public struct YapMeetingTitleOffloader: Sendable {
         deadline: TimeInterval = YapComputeTiming.meetingTitleDeadline,
         maySend: @Sendable () async -> Bool
     ) async -> YapMeetingTitleReport {
-        let startedAt = Date()
+        let api = api, body = YapComputeMeetingTitleRequest(transcript: transcript)
+        let walk = YapComputeTextWalk(api: api, reachTimeout: reachTimeout, busyRetryDelay: busyRetryDelay)
+        let found = await walk.run(
+            route: route, knownEndpoints: knownEndpoints, unreachable: unreachable, deadline: deadline, maySend: maySend
+        ) { await api.meetingTitle($0, token: $1, request: body, timeout: $2, connectTimeout: $3) }
         var report = YapMeetingTitleReport()
-        let api = api
-        let body = YapComputeMeetingTitleRequest(transcript: transcript)
-        func remaining() -> TimeInterval { deadline - Date().timeIntervalSince(startedAt) }
-        defer { report.ms = Int((Date().timeIntervalSince(startedAt) * 1000).rounded()) }
-
-        for mac in route.macs {
-            func failed(_ failure: YapComputeFailure, over transport: YapComputeTransport? = nil) {
-                report.attempts.append(YapComputeAttempt(macID: mac.id, failure: failure, transport: transport))
-            }
-            guard await maySend(), remaining() >= YapComputeTiming.minimumAttempt else { break }
-
-            var endpoint = knownEndpoints[mac.id]
-            if endpoint == nil, !unreachable.contains(mac.id) {
-                let candidates = mac.endpointCandidates()
-                let reach = min(YapProximity.budget(reachTimeout, reaching: candidates), remaining())
-                let found = await YapComputeOffloader.within(reach) {
-                    await api.firstReachable(candidates, timeout: reach)?.endpoint
-                }
-                endpoint = found ?? nil
-            }
-            guard let endpoint else {
-                failed(.unreachable)
-                continue
-            }
-            let transport = YapComputeTransport.classify(endpoint, mac: mac)
-            let token = mac.token
-            var answer: Result<YapComputeMeetingTitleResponse, YapComputeFailure> = .failure(.timeout)
-            for isRetry in [false, true] {
-                if isRetry {
-                    guard case .failure(.busy) = answer, remaining() > busyRetryDelay else { break }
-                    try? await Task.sleep(nanoseconds: UInt64(busyRetryDelay * 1_000_000_000))
-                }
-                guard await maySend(), !Task.isCancelled else { return report }
-                guard let time = YapComputeTiming.attemptBudget(remaining: remaining(), budget: deadline) else { break }
-                answer = await YapComputeOffloader.within(time) {
-                    await api.meetingTitle(
-                        endpoint, token: token, request: body, timeout: time,
-                        connectTimeout: YapProximity.connectTimeout(
-                            YapComputeTiming.connectTimeout, to: endpoint, timeout: time))
-                } ?? .failure(.timeout)
-            }
-            switch answer {
-            case .success(let response):
-                report.reachedEndpoints[mac.id] = endpoint
-                guard await maySend() else {
-                    failed(.privacyLocked, over: transport)
-                    return report
-                }
-                report.transport = transport
-                report.title = response.title
-                // One that had no title for it is not asked about by another Mac.
-                return report
-            case .failure(let failure):
-                if failure != .unreachable { report.reachedEndpoints[mac.id] = endpoint }
-                failed(failure, over: transport)
-            }
-        }
+        report.title = found.answer?.title
+        report.attempts = found.attempts
+        report.reachedEndpoints = found.reachedEndpoints
+        report.transport = found.transport
+        report.ms = found.ms
         return report
     }
 }

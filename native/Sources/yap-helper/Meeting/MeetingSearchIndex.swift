@@ -77,7 +77,13 @@ final class MeetingSearchIndex: @unchecked Sendable {
         index.upsertSession(record, body: record.searchIndexText.isEmpty ? record.previewText : record.searchIndexText)
     }
 
-    func remove(id: String) { remove(ids: [id]) }
+    /// Posted with the session's id when it was deleted, by hand or because it was kept long enough. Any thread.
+    static let didDelete = Notification.Name("yap.meetingSearch.didDelete")
+
+    func remove(id: String) {
+        remove(ids: [id])
+        NotificationCenter.default.post(name: Self.didDelete, object: id)
+    }
 
     /// Off the disk when this returns, and not found from the moment it is called.
     func remove(ids: Set<String>) {

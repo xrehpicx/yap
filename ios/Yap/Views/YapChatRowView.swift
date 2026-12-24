@@ -28,6 +28,8 @@ struct YapChatRowView: View {
     let contact: YapperContact?
     let isNearby: Bool
     var isSelected = false
+    /// Where nothing has been said yet.
+    var invitation = ""
     @Environment(\.dynamicTypeSize) private var typeSize
 
     private var name: String { contact?.name ?? chat.title }
@@ -82,7 +84,7 @@ struct YapChatRowView: View {
     }
 
     private var time: some View {
-        Text(YapMeshWords.row(YapMeshClock.date(chat.sortTime))).font(.yap(13, mono: true, relativeTo: .footnote, limit: 1.3))
+        Text(chat.sortTime == 0 ? "" : YapMeshWords.row(YapMeshClock.date(chat.sortTime))).font(.yap(13, mono: true, relativeTo: .footnote, limit: 1.3))
             .foregroundStyle(.secondary)
     }
 
@@ -97,7 +99,7 @@ struct YapChatRowView: View {
                     Text(isNamed(last) ? "You: \(line.text)" : line.text)
                 }
                 .foregroundStyle(.secondary)
-            }
+            } else if !invitation.isEmpty { Text(invitation).foregroundStyle(.secondary) }
         }
         .font(.yap(15, relativeTo: .subheadline, limit: 3))
     }
@@ -134,8 +136,8 @@ struct YapChatRowView: View {
             let line = YapMeshWords.line(last.body, isMine: last.isMine, name: name).text
             parts.append(isNamed(last) ? "You: \(line)" : line)
             if let state = last.state { parts.append(YapMeshWords.state(state).word) }
-        }
-        parts.append(YapMeshWords.row(YapMeshClock.date(chat.sortTime)))
+        } else if !invitation.isEmpty { parts.append(invitation) }
+        if chat.sortTime > 0 { parts.append(YapMeshWords.row(YapMeshClock.date(chat.sortTime))) }
         return parts.joined(separator: ". ")
     }
 }

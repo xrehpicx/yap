@@ -162,6 +162,8 @@ public enum YapComputeTiming {
     /// a Mac may have to load its language model first; but it is made as the meeting is
     /// saved, and of the half minute iOS gives Yap for that, some is left for this iPhone.
     public static let meetingTitleDeadline: TimeInterval = 18.0
+    /// How long the Macs and servers get between them for an answer of Lyla's. A cold model has to load first.
+    public static let lylaDeadline: TimeInterval = 40.0
     /// How long finding a Mac may take for a title.
     public static let meetingTitleReachTimeout: TimeInterval = 2.5
 
@@ -369,6 +371,15 @@ public struct YapMacComputeAPI: Sendable {
         )
     }
 
+    public static func chatRequest(token: String, body: YapComputeChatRequest) throws -> YapHTTPRequest {
+        YapHTTPRequest(
+            method: "POST",
+            path: "/v1/compute/chat",
+            headers: ["Authorization": "Bearer \(token)"],
+            body: try JSONEncoder().encode(body)
+        )
+    }
+
     /// What a status other than `2xx` means. `nil` for an answer worth reading.
     public static func failure(for response: YapHTTPResponse) -> YapComputeFailure? {
         guard !(200..<300).contains(response.status) else { return nil }
@@ -495,6 +506,15 @@ public struct YapMacComputeAPI: Sendable {
             return .failure(.badResponse)
         }
         return await send(http, to: endpoint, timeout: timeout, connectTimeout: connectTimeout, as: YapComputeMeetingTitleResponse.self)
+    }
+
+    /// `POST /v1/compute/chat`: Lyla's question with the lines found for it in, what the language model of a Mac
+    /// or a server writes out. Neither keeps any of it.
+    public func chat(
+        _ endpoint: YapSyncEndpoint, token: String, request: YapComputeChatRequest, timeout: TimeInterval, connectTimeout: TimeInterval
+    ) async -> Result<YapComputeChatResponse, YapComputeFailure> {
+        guard let http = try? Self.chatRequest(token: token, body: request) else { return .failure(.badResponse) }
+        return await send(http, to: endpoint, timeout: timeout, connectTimeout: connectTimeout, as: YapComputeChatResponse.self)
     }
 
     /// Asks every address at once whether the Mac is there (`GET /v1/ping`) and returns the

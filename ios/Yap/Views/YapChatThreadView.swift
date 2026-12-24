@@ -34,6 +34,7 @@ struct YapChatThreadView: View {
     @State private var details: YapMeshMessage?
     @State private var viewing: YapMeshMessage?
     @State private var isAttaching = false
+    @State private var isClearing = false
     @AppStorage("yap.chats.unverified.small") private var isNoteSmall = false
 
     private static let end = "end"
@@ -56,7 +57,7 @@ struct YapChatThreadView: View {
             }
             .onChange(of: isOnScreen && isTabShown && !isCovered && scenePhase == .active, initial: true) { _, isSeen in thread.setSeen(isSeen) }
             .onChange(of: isLocked) { _, isLocked in
-                if isLocked { (asking, details, viewing, isAttaching, flashing) = (nil, nil, nil, false, nil) }
+                if isLocked { (asking, details, viewing, isAttaching, isClearing, flashing) = (nil, nil, nil, false, false, nil) }
             }
     }
 
@@ -68,9 +69,11 @@ struct YapChatThreadView: View {
                         if thread.hasMore {
                             Button("Earlier Messages") { thread.loadOlder() }.buttonStyle(YapQuietActionStyle()).frame(minHeight: 44)
                         }
-                        if thread.hasLoaded, thread.messages.isEmpty { empty }
+                        if thread.hasLoaded, thread.messages.isEmpty {
+                            if let lyla = thread.lyla { YapChatLylaStart(lyla: lyla) } else { empty }
+                        }
                         ForEach(YapMeshRow.rows(thread.messages, firstNew: thread.firstNew)) { row($0, place.size, scroller) }
-                        if let live = chats.status.live[id] { typing(live) }
+                        if let live = chats.status.live[id] ?? (thread.lyla?.isAnswering == true ? .typing : nil) { typing(live) }
                         Color.clear.frame(height: 1).id(Self.end).onAppear { arrivedAtEnd() }.onDisappear { isAtEnd = false }
                     }
                     .padding(.horizontal, 12)
@@ -139,6 +142,11 @@ struct YapChatThreadView: View {
             .accessibilityIdentifier("chat_new_line")
         case .message(let message, let isFirst, let isLast):
             bubble(message, isFirst, isLast, size, scroller).padding(.top, isFirst ? 8 : 2)
+            if let lyla = thread.lyla, !message.isMine, let turn = lyla.turn(message.id) {
+                YapChatLylaSources(
+                    turn: turn, lyla: lyla, maxWidth: typeSize.isAccessibilitySize ? size.width - 40 : YapChatMetrics.bubble(size) + 24,
+                    onGone: { thread.show("That isn’t there any more.") })
+            }
             if message.id == thread.messages.last?.id, thread.showsWaitingNote {
                 Text("Yap has no server. Messages travel when your devices are near each other, or by way of your Mac.")
                     .font(.yap(13, relativeTo: .footnote, limit: 2.6)).foregroundStyle(.secondary)
@@ -160,7 +168,7 @@ struct YapChatThreadView: View {
                 thread: thread, chats: chats, player: player, onOpen: { viewing = $0 }, onQuote: { show($0, scroller) })
                 .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: YapChatMetrics.radius, style: .continuous))
                 .contextMenu { menu(message) }
-                .onTapGesture(count: 2) { if !isGone { thread.react(message, "❤️") } }
+                .onTapGesture(count: 2) { if !isGone, thread.lyla == nil { thread.react(message, "❤️") } }
         }
         .modifier(YapChatSpoken(message: message, name: name, thread: thread, player: player, onOpen: { viewing = $0 }))
         .accessibilityActions { spokenActions(message) }
@@ -173,7 +181,10 @@ struct YapChatThreadView: View {
     // MARK: What can be done
 
     @ViewBuilder private func menu(_ message: YapMeshMessage) -> some View {
-        if !isRemoved(message), !thread.recorder.isRecording {
+        if thread.lyla != nil {
+            Button("Reply", systemImage: "arrowshape.turn.up.left") { thread.answering = message }
+            if isText(message) { Button("Copy", systemImage: "doc.on.doc") { thread.copy(message) } }
+        } else if !isRemoved(message), !thread.recorder.isRecording {
             ControlGroup {
                 ForEach(YapChatEmoji.all, id: \.emoji) { one in
                     Button { thread.react(message, one.emoji) } label: {
@@ -191,7 +202,7 @@ struct YapChatThreadView: View {
     }
 
     @ViewBuilder private func removal(_ message: YapMeshMessage) -> some View {
-        if message.isMine, case .media = message.body {
+        if thread.lyla == nil, message.isMine, case .media = message.body {
             Button("Take Back…", systemImage: "arrow.uturn.backward", role: .destructive) { asking = .takeBack(message) }
         }
         Button("Delete…", systemImage: "trash", role: .destructive) { asking = .delete(message) }
@@ -199,7 +210,10 @@ struct YapChatThreadView: View {
 
     /// All of it without a swipe, a double tap or a hold.
     @ViewBuilder private func spokenActions(_ message: YapMeshMessage) -> some View {
-        if !isRemoved(message) {
+        if thread.lyla != nil {
+            Button("Reply") { thread.answering = message }
+            if isText(message) { Button("Copy") { thread.copy(message) } }
+        } else if !isRemoved(message) {
             Button("Reply") { thread.answering = message }
             ForEach(YapChatEmoji.all, id: \.emoji) { one in Button("React with \(one.name)") { thread.react(message, one.emoji) } }
             if isText(message) { Button("Copy") { thread.copy(message) } }
@@ -216,7 +230,9 @@ struct YapChatThreadView: View {
 
     @ViewBuilder private func answers(_ asked: Asking) -> some View {
         let id = asked.message.id
-        if case .takeBack = asked {
+        if let lyla = thread.lyla {
+            Button("Delete", role: .destructive) { lyla.delete(id) }
+        } else if case .takeBack = asked {
             Button("Take Back", role: .destructive) { thread.attempt { try await $0.delete(id) } }
         } else {
             Button("Delete for Me", role: .destructive) { thread.attempt { try await $0.hide(id) } }
@@ -229,32 +245,56 @@ struct YapChatThreadView: View {
     // MARK: Around the messages
 
     @ToolbarContentBuilder private var bar: some ToolbarContent {
-        ToolbarItem(placement: .principal) {
-            Button { model.chatsNavigation.path.append(.info(id)) } label: {
+        if let lyla = thread.lyla {
+            ToolbarItem(placement: .principal) {
                 VStack(spacing: 0) {
-                    HStack(spacing: 4) {
-                        Text(name).font(.yap(16, .semibold, relativeTo: .headline, limit: 1.25)).foregroundStyle(YapEditorialPalette.ink).lineLimit(1)
-                        if contact?.trust == .verifiedInPerson {
-                            Image(systemName: "checkmark.seal").font(.system(size: 12)).foregroundStyle(.secondary)
-                        } else if contact?.trust == .addedViaLink, isNoteSmall {
-                            Image(systemName: "seal").font(.system(size: 12)).foregroundStyle(YapEditorialPalette.ochre)
-                        }
-                    }
-                    HStack(spacing: 4) {
-                        if standing.isNear { Circle().fill(YapEditorialPalette.accent).frame(width: 6, height: 6) }
-                        Text(standing.text).font(.yap(12, relativeTo: .caption1, limit: 1.25)).foregroundStyle(.secondary).lineLimit(1)
-                    }
+                    Text(name).font(.yap(16, .semibold, relativeTo: .headline, limit: 1.25)).foregroundStyle(YapEditorialPalette.ink)
+                    // Where her answers are written when that is not here. Everything else stays on this iPhone.
+                    Text(chats.lyla.computer.map { "With \($0)" } ?? "On this iPhone")
+                        .font(.yap(12, relativeTo: .caption1, limit: 1.25)).foregroundStyle(.secondary).lineLimit(1)
                 }
                 .padding(.horizontal, 14)
                 .frame(minHeight: 44)
-                .yapChatGlass(in: Capsule())
+                .yapChatGlass(in: Capsule(), isInteractive: false)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("chat_title")
             }
-            .buttonStyle(.plain)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("\(name), \(standing.text)")
-            .accessibilityHint("Shows Chat Info")
-            .accessibilityAddTraits(.isButton)
-            .accessibilityIdentifier("chat_title")
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Button("Clear Chat…", systemImage: "trash", role: .destructive) { isClearing = true }.disabled(thread.messages.isEmpty)
+                } label: { Image(systemName: "ellipsis") }
+                    .accessibilityLabel("More")
+                    .accessibilityIdentifier("chat_lyla_more")
+                    .modifier(YapChatLylaClearing(lyla: lyla, isAsking: $isClearing))
+            }
+        } else {
+            ToolbarItem(placement: .principal) {
+                Button { model.chatsNavigation.path.append(.info(id)) } label: {
+                    VStack(spacing: 0) {
+                        HStack(spacing: 4) {
+                            Text(name).font(.yap(16, .semibold, relativeTo: .headline, limit: 1.25)).foregroundStyle(YapEditorialPalette.ink).lineLimit(1)
+                            if contact?.trust == .verifiedInPerson {
+                                Image(systemName: "checkmark.seal").font(.system(size: 12)).foregroundStyle(.secondary)
+                            } else if contact?.trust == .addedViaLink, isNoteSmall {
+                                Image(systemName: "seal").font(.system(size: 12)).foregroundStyle(YapEditorialPalette.ochre)
+                            }
+                        }
+                        HStack(spacing: 4) {
+                            if standing.isNear { Circle().fill(YapEditorialPalette.accent).frame(width: 6, height: 6) }
+                            Text(standing.text).font(.yap(12, relativeTo: .caption1, limit: 1.25)).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .frame(minHeight: 44)
+                    .yapChatGlass(in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("\(name), \(standing.text)")
+                .accessibilityHint("Shows Chat Info")
+                .accessibilityAddTraits(.isButton)
+                .accessibilityIdentifier("chat_title")
+            }
         }
     }
 
@@ -265,7 +305,7 @@ struct YapChatThreadView: View {
     }
 
     @ViewBuilder private var note: some View {
-        if chats.status.wrongIdentity.contains(id) {
+        if thread.lyla != nil { EmptyView() } else if chats.status.wrongIdentity.contains(id) {
             line("This isn’t the \(name) you added. Nothing was sent. Ask them in person.") { EmptyView() }
         } else if chats.status.needsUpdate.contains(id) {
             line("\(name)’s Yap is another version. Update Yap to keep chatting.") { EmptyView() }
@@ -344,11 +384,12 @@ struct YapChatThreadView: View {
                 .accessibilityLabel(cameMeanwhile > 0 ? "\(cameMeanwhile) new messages" : "To the latest message")
             }
             if let problem = thread.problem { YapPeopleProblem(text: problem).padding(.horizontal, 16) }
-            if contact == nil {
+            if contact == nil, thread.lyla == nil {
                 Text("\(name) isn’t in your contacts any more.").font(.yap(14, relativeTo: .subheadline, limit: 2.4)).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, minHeight: 52).background(YapEditorialPalette.canvas)
             } else {
-                YapChatComposerView(thread: thread, recorder: thread.recorder, voice: chats.voice, player: player, name: name) { isAttaching = true }
+                YapChatComposerView(thread: thread, recorder: thread.recorder, voice: chats.voice, player: player, name: name,
+                    attach: thread.lyla == nil ? { isAttaching = true } : nil)
             }
         }
         .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: thread.toast)

@@ -39,12 +39,12 @@ struct ChatComposerView: View {
 
     private var field: some View {
         HStack(alignment: .bottom, spacing: 4) {
-            Menu {
+            if thread.lyla == nil { Menu {
                 Button("Photo…") { thread.choosePhoto() }
                 Button("Moment or Meeting Clip…") { if !thread.isLockedNow { isPicking = true } }
             } label: { Image(systemName: "plus").font(.system(size: 13, weight: .medium)) }
-            .menuStyle(.borderlessButton).menuIndicator(.hidden).tint(Palette.ink(scheme)).frame(width: 26, height: 30).accessibilityLabel("Attach")
-            TextField("Message", text: $thread.draft, axis: .vertical).lineLimit(1...6).textFieldStyle(.plain).font(.system(size: 13))
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).tint(Palette.ink(scheme)).frame(width: 26, height: 30).accessibilityLabel("Attach") }
+            TextField(thread.lyla == nil ? "Message" : "Ask Lyla", text: $thread.draft, axis: .vertical).lineLimit(1...6).textFieldStyle(.plain).font(.system(size: 13))
                 .focused($isWriting).padding(.vertical, 7)
                 .onKeyPress(keys: [.return], phases: .down) { press in
                     guard !press.modifiers.contains(.shift) else { return .ignored }
@@ -57,7 +57,7 @@ struct ChatComposerView: View {
                     return .handled
                 }
         }
-        .padding(.leading, 6).padding(.trailing, 10)
+        .padding(.leading, thread.lyla == nil ? 6 : 12).padding(.trailing, 10)
         .chatGlass(in: RoundedRectangle(cornerRadius: 15, style: .continuous))
     }
 
