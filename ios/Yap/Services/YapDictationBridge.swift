@@ -318,7 +318,7 @@ final class YapAppModel: ObservableObject {
 
     // Marked Moments (Ambient & Meetings)
     @Published private(set) var bookmarks: [YapMomentBookmark] = []
-    /// When nothing was recorded, and why, for the timelines (`YapTimelineGapHairlineView`).
+    /// When nothing was recorded, and why, for the timelines (`YapAmbientInterlude`).
     @Published private(set) var timelineGaps: [YapTimelineGapSpan] = []
     /// Sound-alikes learned on the Mac and synced here, without the forgotten ones.
     @Published private(set) var learnedCorrections: [YapLearnedCorrection] = []
@@ -2231,6 +2231,17 @@ final class YapAppModel: ObservableObject {
     func copyToClipboard(_ text: String) {
         UIPasteboard.general.string = text
         YapHaptics.light()
+    }
+
+    /// Copy, of something Privacy Lock hides. A menu that was opened before the lock came on is still
+    /// there after it, so the saved settings are read again. Returns whether it was copied.
+    func copyUnlessLocked(_ text: String) -> Bool {
+        guard !isPrivacyLockOnOrUnknown else {
+            YapVisualCaptureService.shared.refreshPrivacyLock()
+            return false
+        }
+        copyToClipboard(text)
+        return true
     }
 
     /// A finished dictation, copied without anybody pressing Copy. It stays on this iPhone:

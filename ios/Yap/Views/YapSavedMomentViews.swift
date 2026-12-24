@@ -110,7 +110,7 @@ private struct YapSavedThumbnail: View {
     private var path: String? { card.thumbnailPath ?? (card.isPicture ? card.mediaPath : nil) }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         YapEditorialPalette.stage
             .overlay {
                 if let path, let image = picture?.path == path ? picture?.image : YapSavedPictureLoader.shared.ready(path) {
@@ -139,46 +139,56 @@ private struct YapSavedThumbnail: View {
 
 // MARK: - In the Timeline
 
-/// What a row of the rail says of a shared item. Only for a card that is not redacted.
+/// What the card of a shared item says. Only for one that is not redacted.
 struct YapSavedMomentRowContent: View {
     let card: YapShareTimelineCard
 
-    /// The picture, or the first words of a text. The rest of the row says what it is.
-    private var line: String? {
-        card.name ?? card.quote ?? card.text ?? (card.isPicture ? nil : card.host)
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    /// What it is called, or its first words, or what it is.
+    private var title: String {
+        card.name ?? card.quote ?? card.text ?? (card.isPicture ? nil : card.host) ?? card.mediaKind.displayLabel
     }
 
+    private var hasPicture: Bool { card.isPicture && (card.thumbnailPath != nil || card.mediaPath != nil) }
+
+    /// Something that was written, and nothing that names it.
+    private var isWords: Bool { card.mediaKind == .text && card.name == nil }
+
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            if card.isPicture, card.thumbnailPath != nil || card.mediaPath != nil {
-                YapSavedThumbnail(card: card, width: 132, height: 99)
-            }
+        let isLarge = typeSize.isAccessibilitySize
+        let layout = isLarge ? AnyLayout(VStackLayout(alignment: .leading, spacing: 10)) : AnyLayout(HStackLayout(alignment: .top, spacing: 12))
+        layout {
             VStack(alignment: .leading, spacing: 4) {
-                VibeFlowLayout(spacing: 6, lineSpacing: 4) {
-                    YapEditorialTag(title: card.mediaKind.displayLabel, systemImage: card.mediaKind.symbolName)
-                    if let host = card.host {
-                        YapEditorialTag(title: host)
-                    }
-                }
-                if let line {
-                    Text(line)
-                        .font(.yap(15, card.mediaKind == .text ? .regular : .medium, relativeTo: .subheadline))
-                        .foregroundStyle(YapEditorialPalette.ink)
-                        .lineLimit(card.mediaKind == .text ? 3 : 2)
-                        .multilineTextAlignment(.leading)
-                }
+                Text(title)
+                    .font(isWords ? YapJournalType.reading : YapJournalType.headline)
+                    .tracking(isWords ? 0 : -0.2)
+                    .foregroundStyle(YapEditorialPalette.ink)
+                    .lineLimit(isLarge ? nil : card.mediaKind == .text ? 3 : 2)
                 if let note = card.note {
                     Text(note)
-                        .font(.yap(13, relativeTo: .footnote))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
+                        .font(YapJournalType.excerpt)
+                        .foregroundStyle(YapEditorialPalette.ink2)
+                        .lineLimit(isLarge ? 4 : 2)
                 }
                 if let words = card.spokenRationale {
-                    YapSpokenRationaleChip(words: words, lineLimit: 2)
+                    Text("“\(words)”")
+                        .font(YapJournalType.excerpt)
+                        .foregroundStyle(YapEditorialPalette.ink2)
+                        .lineLimit(isLarge ? 4 : 2)
+                        .accessibilityLabel("Said as it was saved: \(words)")
+                        .accessibilityIdentifier("saved_rationale")
                 }
+                Text([card.host, "Saved \(card.savedAt.formatted(date: .omitted, time: .shortened))"].compactMap { $0 }.joined(separator: " · "))
+                    .font(YapJournalType.meta)
+                    .foregroundStyle(YapEditorialPalette.ink2)
+                    .padding(.top, 4)
             }
+            .multilineTextAlignment(.leading)
             .frame(maxWidth: .infinity, alignment: .leading)
+            if hasPicture {
+                YapSavedThumbnail(card: card, width: 72, height: 72)
+            }
         }
     }
 }
@@ -397,8 +407,7 @@ struct YapSavedMomentDetailView: View {
         }
         if let copy = card.copyText {
             Button(isCopied ? "Copied" : (card.text == nil ? "Copy Link" : "Copy Text"), systemImage: isCopied ? "checkmark" : "doc.on.doc") {
-                model.copyToClipboard(copy)
-                isCopied = true
+                if model.copyUnlessLocked(copy) { isCopied = true }
             }
             .buttonStyle(YapMatteButtonStyle())
         }

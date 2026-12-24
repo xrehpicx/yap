@@ -26,6 +26,22 @@ extension Font {
     }
 }
 
+/// The type of the Ambient timeline: one voice, nothing under 12 pt, and large enough for the largest
+/// text sizes, which `Font.yap` alone stops well short of.
+enum YapJournalType {
+    static var dayStrong: Font { .yap(28, .bold, relativeTo: .title1, limit: 1.5) }
+    static var dayLight: Font { .yap(28, relativeTo: .title1, limit: 1.5) }
+    static var summary: Font { .yap(15, relativeTo: .subheadline, limit: 2) }
+    static var summaryStrong: Font { .yap(15, .medium, relativeTo: .subheadline, limit: 2) }
+    static var headline: Font { .yap(17, .semibold, relativeTo: .headline, limit: 2.4) }
+    static var reading: Font { .yap(16, relativeTo: .callout, limit: 2.4) }
+    static var excerpt: Font { .yap(15, relativeTo: .subheadline, limit: 2.4) }
+    static var meta: Font { .yap(13, relativeTo: .footnote, limit: 2).monospacedDigit() }
+    static var notice: Font { .yap(13, .medium, relativeTo: .footnote, limit: 2) }
+    static var speaker: Font { .yap(13, .semibold, relativeTo: .footnote, limit: 2) }
+    static var whisper: Font { .yap(12, relativeTo: .caption1, limit: 2).monospacedDigit() }
+}
+
 // MARK: - Palette
 
 enum YapEditorialPalette {
@@ -49,6 +65,12 @@ enum YapEditorialPalette {
     /// `#121212` on paper, near white on charcoal.
     static let ink = dynamic(light: UIColor(red: 0.071, green: 0.071, blue: 0.071, alpha: 1),
                              dark: UIColor(white: 0.96, alpha: 1))
+    /// Everything written under or beside `ink`. The system's secondary is 3.3:1 on paper; this is 6.7:1.
+    static let ink2 = dynamic(light: UIColor(red: 0.071, green: 0.071, blue: 0.071, alpha: 0.7),
+                              dark: UIColor(white: 0.96, alpha: 0.7))
+    /// The ochre for words. On paper `ochre` itself is for glyphs and rings only.
+    static let ochreInk = dynamic(light: UIColor(red: 0.498, green: 0.353, blue: 0.122, alpha: 1),
+                                  dark: UIColor(red: 0.847, green: 0.690, blue: 0.416, alpha: 1))
     /// The quiet ochre of something left open: a thing to do, a question nobody answered.
     static let ochre = dynamic(light: UIColor(red: 0.604, green: 0.443, blue: 0.188, alpha: 1),
                                dark: UIColor(red: 0.847, green: 0.690, blue: 0.416, alpha: 1))
@@ -136,7 +158,59 @@ struct YapEditorialCard: ViewModifier {
     }
 }
 
+/// A card of the Ambient timeline: 20 pt corners and a soft shadow on paper, its own tone alone on
+/// charcoal. It has an edge only for whoever asked for more contrast.
+struct AmbientJournalCard: ViewModifier {
+    static let radius: CGFloat = 20
+    /// The day's color, over an opened moment.
+    var wash: Color? = nil
+
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: Self.radius, style: .continuous)
+        content
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .clipShape(shape)
+            .background {
+                shape.fill(YapEditorialPalette.card)
+                    .shadow(color: .black.opacity(scheme == .dark ? 0 : 0.05), radius: 8, y: 2)
+                if let wash { shape.fill(wash.opacity(scheme == .dark ? 0.08 : 0.05)) }
+            }
+            .overlay {
+                if contrast == .increased { shape.strokeBorder(YapEditorialPalette.hairline, lineWidth: 1) }
+            }
+            .contentShape(.contextMenuPreview, shape)
+    }
+}
+
+/// Glass under a control that floats over the page, and the regular material before there was any.
+private struct YapFloatingGlass: ViewModifier {
+    func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            content.glassEffect(.regular, in: .capsule)
+        } else {
+            material(content)
+        }
+        #else
+        material(content)
+        #endif
+    }
+
+    private func material(_ content: Content) -> some View {
+        content
+            .background(.regularMaterial, in: Capsule())
+            .overlay { Capsule().strokeBorder(YapEditorialPalette.hairline, lineWidth: 0.5) }
+    }
+}
+
 extension View {
+    func ambientJournalCard(wash: Color? = nil) -> some View {
+        modifier(AmbientJournalCard(wash: wash))
+    }
+
     func yapEditorialCanvas() -> some View {
         modifier(YapEditorialCanvas())
     }
@@ -650,6 +724,8 @@ struct YapCoverCrownBackdrop: View {
     /// Comes up out of the canvas instead of starting at full strength: for a page where
     /// something else ends above it, and not the navigation bar.
     var risesFromCanvas = false
+    /// How strong it is, where more than a title is written over it.
+    var strength: Double? = nil
 
     @Environment(\.colorScheme) private var scheme
 
@@ -660,7 +736,7 @@ struct YapCoverCrownBackdrop: View {
     var body: some View {
         let triad = YapCuratedCovers.triad(forID: seed, title: title)
         // Never so strong that the title over it is hard to read, in either appearance.
-        let strength = scheme == .dark ? 0.52 : 0.30
+        let strength = self.strength ?? (scheme == .dark ? 0.52 : 0.30)
         ZStack {
             if hasCover {
                 ZStack {
@@ -785,6 +861,7 @@ struct YapEditorialMoodRibbon: View {
 struct YapMoodLegend: View {
     let moods: [YapVibeMood]
     var tint: YapEditorialMoodRibbon.Tint = .paper
+    var ink: Color = .secondary
 
     @Environment(\.colorScheme) private var scheme
 
@@ -797,7 +874,7 @@ struct YapMoodLegend: View {
                         .frame(width: 6, height: 6)
                     Text(mood.label)
                         .font(.yap(12, relativeTo: .caption1))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(ink)
                 }
             }
         }
@@ -991,8 +1068,7 @@ struct YapEditorialToast: View {
             .font(.yap(13, .medium, relativeTo: .footnote))
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
-            .background(.regularMaterial, in: Capsule())
-            .overlay { Capsule().strokeBorder(YapEditorialPalette.hairline, lineWidth: 0.5) }
+            .modifier(YapFloatingGlass())
             .transition(.move(edge: .top).combined(with: .opacity))
     }
 }

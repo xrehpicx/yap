@@ -18,15 +18,14 @@ private struct AmbientLinkRequest: Equatable {
 ///   Console      what is going on and the newest of it, on the housing chosen in Settings
 ///                (`YapAmbientDeckView`)
 ///   Notes        why the microphone could not be taken, and the Mac the audio goes to
-///   Journal      the day, as a timeline:
-///     Crown      the day's cover washed across the top of it
-///     Day        the sleeve with the date, the day's count, and a step to the day before
-///                and after
-///     A paired Mac's session, only while one is running
-///     Filter     All · Bookmarked · Visuals
-///     Scrubber   the day from left to right: moments, meetings, and now
-///     Rail       moments, photos and meetings down a hairline, quiet stretches between
-///                them, and why nothing was recorded where Yap knows ("On a call · 12 min")
+///   Journal      the day, as a page:
+///     Crown      the day's cover washed faintly behind its date
+///     Date       which day it is, what is in it, and its cover. A tap opens the month
+///     Week       a swipe looks at other weeks, a tap picks a day (`AmbientWeekStrip`)
+///     A paired Mac's session, only while one is running, and which filter is on, if one is
+///     Ribbon     a long day from left to right (`AmbientDayScrubber`)
+///     Cards      moments, photos taken together, meetings and what was shared. A silence is the
+///                space between them, and a line when it was an hour or there is a reason for it
 ///   Search       from the navigation bar: the field and what to look in, pinned at the top, and
 ///                under them what was found on every day, in place of the console and the journal
 ///   Dock         pinned over the tab bar: Mark, Camera, Listen, Catch-Up, Meeting
@@ -36,12 +35,15 @@ private struct AmbientLinkRequest: Equatable {
 struct AmbientTabView: View {
     @EnvironmentObject private var model: YapAppModel
     @EnvironmentObject private var library: YapEditorialLibraryModel
-    /// Photos taken in Yap. They sit on the rail between the moments.
+    /// Photos taken in Yap. They sit between the moments.
     @ObservedObject private var visual = YapVisualCaptureService.shared
     @ObservedObject private var photoImport = YapLibraryImporter.shared
     @ObservedObject private var search = YapAppModel.shared.search
     /// What is typed in the search field, and what was found on every day.
     @ObservedObject private var timelineSearch = YapAppModel.shared.search.timeline
+
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var filter: YapAmbientFilter = .all
     @State private var expanded: Set<String> = []
@@ -51,13 +53,14 @@ struct AmbientTabView: View {
     #if DEBUG
     @State private var isConfirmingSample = false
     #endif
-    /// The photo the Visual Notes widget was tapped on, or one tapped on the rail.
+    /// The photo the Visual Notes widget was tapped on, or one tapped in the day.
     @State private var openedPhoto: OpenedPhoto?
     /// A link, a text, a picture or a PDF that was shared into Yap.
     @State private var openedSaved: OpenedSaved?
     @State private var isPickingPhotos = false
     /// Every photo there is, on a page of its own.
     @State private var isShowingAllPhotos = false
+    @State private var isShowingMonth = false
     @StateObject private var selection = YapMomentSelection()
     @State private var toast: String?
     /// The line a search led to, while it is marked.
@@ -214,28 +217,46 @@ struct AmbientTabView: View {
         )
     }
 
-    /// Shows the photo a widget's link named. One that has been deleted since the widget
-    /// was drawn, or none, brings the timeline to its newest photo.
+    /// Shows the photo a widget's link named, with the page under it on the group it is in. One that has
+    /// been deleted since the widget was drawn, or none, brings the timeline to its newest photo.
     private func open(photo id: UUID?, scroller: ScrollViewProxy) {
+        // Read again from the saved settings: a link may come before a lock saved elsewhere is seen here.
+        // Not asked of the search, which opens a moment after Yap does and would lose a widget's link.
+        guard !visual.isLockedNow() else {
+            openedPhoto = nil
+            return visual.refreshPrivacyLock()
+        }
         if let moment = visual.moment(id) {
             openedPhoto = OpenedPhoto(id: moment.id)
+            land(on: moment, isUnderViewer: true, scroller: scroller)
             return
         }
         openedPhoto = nil
         if let newest = visual.moments.first {
-            // The day it was taken on, with nothing filtered away from it.
-            endSearch()
-            filter = .all
-            let day = YapVibesDates.dayKey(for: newest.capturedAt, calendar: .current)
-            select(day: day)
-            landedDay = day
-            Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(120))
-                withAnimation {
-                    scroller.scrollTo(YapAmbientTimelineItem.visual(newest).id, anchor: .top)
-                }
-            }
+            land(on: newest, isUnderViewer: false, scroller: scroller)
         }
+    }
+
+    /// The day a photo was taken on, with nothing filtered away from it, at the block the photo is in.
+    private func land(on moment: YapVisualMoment, isUnderViewer: Bool, scroller: ScrollViewProxy) {
+        guard !visual.isLockedNow() else { return visual.refreshPrivacyLock() }
+        endSearch()
+        filter = .all
+        let day = YapVibesDates.dayKey(for: moment.capturedAt, calendar: .current)
+        select(day: day)
+        landedDay = day
+        revealing = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled, !visual.isLockedNow() else { return }
+            let place = block(of: YapAmbientTimelineItem.visual(moment).id, on: day)
+            withAnimation(isUnderViewer ? nil : .default) { scroller.scrollTo(place, anchor: .top) }
+        }
+    }
+
+    /// Where the page is scrolled to for an item. A photo in a group is no row of its own, and a page sent
+    /// to one stays where it is, without a word.
+    private func block(of item: String, on day: String) -> String {
+        library.ambient.blockID(ofItem: item, on: day) ?? item
     }
 
     private func select(day key: String) {
@@ -278,33 +299,38 @@ struct AmbientTabView: View {
                     captureNotes
 
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        AmbientDayHeader(
-                            dayKey: dayKey,
-                            todayKey: todayKey,
-                            day: day,
-                            vibesDay: vibesDay,
-                            isPrivacyLocked: isPrivacyLocked,
-                            earlier: library.ambient.day(before: dayKey, today: todayKey),
-                            later: library.ambient.day(after: dayKey, today: todayKey),
-                            onSelect: { key in
-                                withAnimation(.snappy(duration: 0.22)) {
-                                    select(day: key)
-                                    expanded = []
-                                }
-                            },
-                            onOpenVibes: vibesDay == nil ? nil : { model.ambientNavigation.path.append(.day(dayKey)) }
-                        )
-                        .padding(.top, 14)
-                        // The day's cover, washed across the top of its timeline. It rises out of
+                        VStack(alignment: .leading, spacing: 12) {
+                            AmbientDayHeader(
+                                dayKey: dayKey,
+                                todayKey: todayKey,
+                                day: day,
+                                vibesDay: isPrivacyLocked ? nil : vibesDay,
+                                isPrivacyLocked: isPrivacyLocked,
+                                earlier: library.ambient.day(before: dayKey, today: todayKey),
+                                later: library.ambient.day(after: dayKey, today: todayKey),
+                                onSelect: turn(to:),
+                                onOpenMonth: openMonth,
+                                onOpenVibes: isPrivacyLocked || vibesDay == nil ? nil : { openVibes(dayKey) }
+                            )
+                            AmbientWeekStrip(
+                                timeline: library.ambient, selected: dayKey, today: todayKey, vibesDays: model.vibes.snapshot.days,
+                                isPrivacyLocked: isPrivacyLocked, onSelect: turn(to:)
+                            )
+                            // Seven of them are as wide as the cards under them, with the numbers in line.
+                            .padding(.horizontal, -4)
+                        }
+                        .padding(.top, 12)
+                        // The day's cover, washed faintly behind the date and the week. It rises out of
                         // the canvas under the deck, and has no edge of its own against it.
                         .background(alignment: .top) {
                             YapCoverCrownBackdrop(
                                 seed: dayKey,
-                                reference: vibesDay?.artwork,
-                                palette: vibesDay?.displayPalette,
-                                localCoverFilename: vibesDay?.localCoverFilename,
-                                height: 300,
-                                risesFromCanvas: true
+                                reference: isPrivacyLocked ? nil : vibesDay?.artwork,
+                                palette: isPrivacyLocked ? nil : vibesDay?.displayPalette,
+                                localCoverFilename: isPrivacyLocked ? nil : vibesDay?.localCoverFilename,
+                                height: 220,
+                                risesFromCanvas: true,
+                                strength: scheme == .dark ? 0.22 : 0.18
                             )
                             .padding(.horizontal, -YapEditorialPalette.margin - 8)
                             .allowsHitTesting(false)
@@ -313,38 +339,38 @@ struct AmbientTabView: View {
 
                         // Not for the Mac that is on the deck already. A tap puts it there.
                         if let remote = model.remoteMacSession, remote.macID != model.ambientDeckDevice.macID {
-                            YapRemoteMacSessionCard(session: remote)
+                            YapRemoteMacSessionCard(session: remote).compact()
                                 .contentShape(Rectangle())
                                 .onTapGesture { showOnDeck(remote.macID, scroller: scroller) }
-                                .accessibilityAction(named: "Show on Deck") { showOnDeck(remote.macID, scroller: scroller) }
-                                .padding(.top, 14)
+                                .accessibilityAction { showOnDeck(remote.macID, scroller: scroller) }
+                                .accessibilityHint("Shows it on the deck")
+                                .padding(.top, 12)
                         }
 
-                        filterBar(day)
-                            .padding(.top, 10)
+                        if filter != .all, !isPrivacyLocked {
+                            filterLine(day)
+                        }
 
-                        let isLive = dayKey == todayKey && model.isAmbientListening
-                        // One or two things are a glance down the rail. It takes a few for the
-                        // strip to say more than they do.
-                        if isLive || day.items.filter({ !$0.isQuiet }).count >= 3 {
+                        // A few things are a glance down the page: it takes more for a map of them to help.
+                        let hasRibbon = !isPrivacyLocked && filter == .all
+                            && day.items.lazy.filter({ !$0.isQuiet }).count >= AmbientDayScrubber.worthwhile
+                        if hasRibbon {
                             AmbientDayScrubber(
                                 dayKey: dayKey,
                                 items: day.items,
-                                isLive: isLive,
+                                isLive: dayKey == todayKey && model.isAmbientListening && !model.isAmbientPaused,
                                 accent: scrubberAccent(vibesDay)
                             ) { id in
-                                withAnimation(.snappy(duration: 0.3)) {
-                                    filter = .all
-                                    scroller.scrollTo(id, anchor: .top)
+                                withAnimation(.snappy(duration: 0.28)) {
+                                    scroller.scrollTo(block(of: id, on: dayKey), anchor: .top)
                                 }
                             }
-                            .frame(height: AmbientDayScrubber.height)
-                            .padding(.top, 8)
+                            .padding(.top, 6)
                         }
 
-                        if isPrivacyLocked, day.hasWords {
-                            lockBanner
-                                .padding(.top, 14)
+                        if isPrivacyLocked {
+                            lockPanel
+                                .padding(.top, 16)
                         }
 
                         let isWall = filter == .visuals && !isPrivacyLocked
@@ -354,17 +380,22 @@ struct AmbientTabView: View {
                             YapMomentDayGrid(moments: wall, selection: selection) { openedPhoto = OpenedPhoto(id: $0.id) }
                                 .yapFollowsViewer { scroller.scrollTo("grid-\($0)", anchor: .top) }
                         }
+                        // Nothing private gets as far as a row under the lock, and a row would refuse it.
                         // The pictures shared into Yap follow the ones taken in it.
-                        let rows = library.ambient.rows(on: dayKey, filter: filter).filter { !isWall || !$0.isTakenInYap }
+                        let blocks = isPrivacyLocked
+                            ? library.ambient.blocks(on: dayKey).filter(\.isShownUnderPrivacyLock)
+                            : library.ambient.blocks(on: dayKey, filter: filter).filter { !isWall || !$0.isTakenInYap }
                         // A day with nothing but gaps is still an empty one. They say why, under it.
-                        if wall.isEmpty, rows.allSatisfy(\.isAside), filter != .activity || rows.isEmpty {
+                        if !isPrivacyLocked, wall.isEmpty, blocks.allSatisfy(\.isAside), filter != .activity || blocks.isEmpty {
                             emptyState(day)
                         }
-                        if !rows.isEmpty {
-                            rail(rows, on: dayKey, palette: vibesDay?.displayPalette)
-                                .padding(.top, 12)
+                        if !blocks.isEmpty {
+                            journal(blocks, on: dayKey, palette: vibesDay?.displayPalette)
+                                .padding(.top, hasRibbon || (filter != .all && !isPrivacyLocked) ? 4 : 16)
                                 .yapFollowsViewer { id in
-                                    if let moment = visual.moment(id) { scroller.scrollTo(YapAmbientTimelineItem.visual(moment).id, anchor: .top) }
+                                    if let moment = visual.moment(id) {
+                                        scroller.scrollTo(block(of: YapAmbientTimelineItem.visual(moment).id, on: dayKey), anchor: .top)
+                                    }
                                 }
                         }
                         if isWall, !visual.moments.isEmpty {
@@ -415,8 +446,17 @@ struct AmbientTabView: View {
             if !isSearching, !isSearchLocked {
                 ToolbarItem(placement: .topBarTrailing) { searchButton(scroller: scroller) }
             }
-            ToolbarItem(placement: .topBarTrailing) {
-                importButton
+            if !isPrivacyLocked, !isSearching {
+                ToolbarItem(placement: .topBarTrailing) {
+                    AmbientViewMenu(
+                        filter: $filter,
+                        bookmarked: day.bookmarkedCount,
+                        visuals: day.visualCount,
+                        // Only when Trace has something to show, and so never under Privacy Lock.
+                        activity: showsActivity ? library.ambient.activityCount(on: dayKey) : nil,
+                        offersSubtitles: hasTimeline && !isSearchLocked && YapAppleOfflineTranslator.isSupported
+                    )
+                }
             }
             ToolbarItem(placement: .topBarTrailing) {
                 moreMenu
@@ -427,12 +467,17 @@ struct AmbientTabView: View {
         .onChange(of: isSearchLocked) { _, locked in
             if locked { endSearch() }
             if locked { selection.end() }
+            if locked { filter = .all }
+            if locked { isShowingMonth = false }
         }
         .onChange(of: filter) { _, _ in selection.end() }
         .onChange(of: dayKey) { _, _ in selection.end() }
         // Its tab goes with the last of it, as it does with the lock.
         .onChange(of: showsActivity) { _, shows in
             if !shows, filter == .activity { filter = .all }
+        }
+        .sheet(isPresented: $isShowingMonth) {
+            AmbientMonthSheet(timeline: library.ambient, selected: dayKey, today: todayKey, onSelect: turn(to:))
         }
         .sheet(isPresented: $model.isShowingCatchUpSheet) {
             QuickCatchUpSheetView()
@@ -441,13 +486,33 @@ struct AmbientTabView: View {
         }
     }
 
-    /// The moments on the scrubber are the day's own accent when the day has a cover, and
+    private func turn(to day: String) {
+        // A lock that was saved elsewhere takes the private days away before one of them is picked.
+        if visual.isLockedNow() { visual.refreshPrivacyLock() }
+        // One day fades into the other. Nothing slides.
+        withAnimation(.easeInOut(duration: 0.2)) {
+            select(day: day)
+            landedDay = nil
+            expanded = []
+        }
+    }
+
+    /// Read again from the saved settings: the lock may have come on since the date was drawn.
+    private func openMonth() {
+        guard !visual.isLockedNow() else { return visual.refreshPrivacyLock() }
+        isShowingMonth = true
+    }
+
+    /// What Vibes has of the day is private too.
+    private func openVibes(_ day: String) {
+        guard !visual.isLockedNow() else { return visual.refreshPrivacyLock() }
+        model.ambientNavigation.path.append(.day(day))
+    }
+
+    /// The moments on the ribbon are the day's own accent when the day has a cover, and
     /// the caret orange when it has none.
     private func scrubberAccent(_ day: YapVibesDay?) -> Color {
-        guard let day, day.artwork != nil || day.localCoverFilename != nil, let palette = day.palette else {
-            return YapEditorialPalette.accent
-        }
-        return palette.accent.color
+        day?.coverAccent ?? YapEditorialPalette.accent
     }
 
     /// Turns the deck to a paired Mac and brings it back into view.
@@ -529,15 +594,15 @@ struct AmbientTabView: View {
                 }
                 if let message = model.ambientStatusMessage {
                     Label(message, systemImage: "exclamationmark.triangle")
-                        .font(.yap(13, relativeTo: .footnote))
+                        .font(YapJournalType.notice)
                         .foregroundStyle(YapTheme.danger)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("ambient_status_message")
                 }
                 if let streamingLine {
                     Text(streamingLine)
-                        .font(.yap(12, relativeTo: .caption1))
-                        .foregroundStyle(.secondary)
+                        .font(YapJournalType.notice)
+                        .foregroundStyle(YapEditorialPalette.ink2)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -623,59 +688,35 @@ struct AmbientTabView: View {
 
     // MARK: - Filter
 
-    /// "All   Bookmarked 3   Visuals 2" over a rule the chosen word sits on, and at the end of it
-    /// Subtitles, which have nothing to translate with Privacy Lock on.
-    private func filterBar(_ day: YapAmbientDay) -> some View {
-        HStack(spacing: 20) {
-            // Four of them do not fit on a small iPhone.
-            ScrollViewReader { tabs in
-                ScrollView(.horizontal) {
-                    filterTabs(day)
-                }
-                .scrollIndicators(.never)
-                .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-                .onChange(of: filter) { _, chosen in
-                    withAnimation(.snappy(duration: 0.2)) { tabs.scrollTo(chosen) }
-                }
-            }
-            if hasTimeline, !isSearchLocked, YapAppleOfflineTranslator.isSupported {
-                YapSubtitleToggle()
-                    // The glyph, not its 36 pt, is what lines up with the page's margin.
-                    .padding(.trailing, -8)
-                    .frame(minHeight: 44)
-            }
-        }
-        .overlay(alignment: .bottom) { YapHairline() }
-    }
-
-    /// Only when Trace has something to show, and so never under Privacy Lock.
     private var showsActivity: Bool { library.ambient.hasTrace }
 
-    private func filterTabs(_ day: YapAmbientDay) -> some View {
-        HStack(spacing: 20) {
-            AmbientFilterTab(title: "All", selected: filter == .all) {
-                withAnimation(.snappy(duration: 0.2)) { filter = .all }
-            }
-            .accessibilityIdentifier("ambient_filter_all")
-            .id(YapAmbientFilter.all)
-            AmbientFilterTab(title: "Bookmarked", count: day.bookmarkedCount, selected: filter == .bookmarked) {
-                withAnimation(.snappy(duration: 0.2)) { filter = .bookmarked }
-            }
-            .accessibilityIdentifier("ambient_filter_bookmarked")
-            AmbientFilterTab(title: "Visuals", count: day.visualCount, selected: filter == .visuals) {
-                withAnimation(.snappy(duration: 0.2)) { filter = .visuals }
-            }
-            .accessibilityIdentifier("ambient_filter_visuals")
-            if showsActivity {
-                AmbientFilterTab(
-                    title: "Activity", count: library.ambient.activityCount(on: day.key), selected: filter == .activity
-                ) {
-                    withAnimation(.snappy(duration: 0.2)) { filter = .activity }
-                }
-                .accessibilityIdentifier("ambient_filter_activity")
-                .id(YapAmbientFilter.activity)
-            }
+    /// `Bookmarked · 3`, and the way out of it. Without this a filtered day looks like an empty one.
+    private func filterLine(_ day: YapAmbientDay) -> some View {
+        let count = switch filter {
+        case .all: 0
+        case .bookmarked: day.bookmarkedCount
+        case .visuals: day.visualCount
+        case .activity: library.ambient.activityCount(on: day.key)
         }
+        return HStack(spacing: 12) {
+            Text(count > 0 ? "\(filter.rawValue) · \(count)" : filter.rawValue)
+                .foregroundStyle(YapEditorialPalette.ink)
+                .accessibilityIdentifier("ambient_filter_line")
+            Spacer(minLength: 0)
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) { filter = .all }
+            } label: {
+                Text("Show All")
+                    .foregroundStyle(YapEditorialPalette.ink2)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("ambient_filter_show_all")
+        }
+        .font(.yap(15, .medium, relativeTo: .subheadline, limit: 2).monospacedDigit())
+        .frame(minHeight: 44)
+        .padding(.top, 6)
     }
 
     /// How many are selected, and the way in and out of selecting.
@@ -685,13 +726,15 @@ struct AmbientTabView: View {
                 .font(.yap(14, .semibold, relativeTo: .subheadline))
                 .foregroundStyle(YapEditorialPalette.ink)
             Spacer(minLength: 0)
-            Button(selection.isActive ? "Cancel" : "Select") {
+            Button {
                 selection.isActive ? selection.end() : selection.begin()
+            } label: {
+                Text(selection.isActive ? "Cancel" : "Select")
+                    .font(.yap(14, .medium, relativeTo: .subheadline))
+                    .foregroundStyle(YapEditorialPalette.ink)
+                    .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
+                    .contentShape(Rectangle())
             }
-            .font(.yap(14, .medium, relativeTo: .subheadline))
-            .foregroundStyle(YapEditorialPalette.ink)
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
             .buttonStyle(.plain)
             .accessibilityIdentifier("ambient_visual_select")
         }
@@ -699,79 +742,71 @@ struct AmbientTabView: View {
 
     // MARK: - Privacy Lock
 
-    /// Said once, over the rail, with the way out of it. The rows under it only say that they
-    /// are locked.
-    private var lockBanner: some View {
-        HStack(spacing: 10) {
+    /// All there is of a day under the lock, but for its meetings: that it is locked, and the way out. It
+    /// is the same on a day with nothing in it, and says nothing of how much there is or when it was.
+    private var lockPanel: some View {
+        VStack(spacing: 10) {
             Image(systemName: "lock.fill")
-                .font(.yap(13, .semibold, relativeTo: .footnote, limit: 1.2))
-                .foregroundStyle(.secondary)
+                .font(.yap(22, .semibold, relativeTo: .title2, limit: 1.5))
+                .foregroundStyle(YapEditorialPalette.ink2)
                 .accessibilityHidden(true)
             Text("Hidden by Privacy Lock")
-                .font(.yap(14, .medium, relativeTo: .subheadline))
+                .font(YapJournalType.headline)
                 .foregroundStyle(YapEditorialPalette.ink)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .multilineTextAlignment(.center)
             YapAmbientUnlockMenu {
-                HStack(spacing: 4) {
+                HStack(spacing: 5) {
                     Text("Unlock")
                     Image(systemName: "chevron.up.chevron.down").imageScale(.small)
                 }
-                .font(.yap(13, .medium, relativeTo: .footnote, limit: 1.25))
+                .font(.yap(15, .medium, relativeTo: .subheadline, limit: 2))
                 .foregroundStyle(YapEditorialPalette.ink)
+                .padding(.horizontal, 16)
                 .frame(minHeight: 44)
-                .contentShape(Rectangle())
+                .background(YapEditorialPalette.control, in: Capsule())
+                .contentShape(Capsule())
             }
+            .padding(.top, 4)
         }
-        .padding(.horizontal, 12)
-        .background(YapEditorialPalette.stage, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 28)
+        .ambientJournalCard()
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("ambient_lock_banner")
     }
 
-    // MARK: - Rail
+    // MARK: - Journal
 
-    private func rail(_ rows: [YapAmbientTimelineRow], on day: String, palette: YapVibesPalette?) -> some View {
+    private func journal(_ blocks: [YapAmbientJournalBlock], on day: String, palette: YapVibesPalette?) -> some View {
         LazyVStack(alignment: .leading, spacing: 0) {
-            ForEach(rows) { row in
-                // One view a row whichever kind it is, so the lazy stack can count its rows
-                // without building them.
+            ForEach(blocks) { block in
+                // One view a block whichever kind it is, so the lazy stack can count them without
+                // building them.
                 VStack(alignment: .leading, spacing: 0) {
-                    switch row {
-                    case .item(let item):
-                        railRow(item, context: library.ambient.context(of: item.id, on: day), palette: palette)
-                    case .gap(let gap): AmbientRailGapRow(gap: gap)
-                    case .trace(let row): AmbientTraceRowView(row: row)
-                    }
+                    row(block, context: block.item.flatMap { library.ambient.context(of: $0.id, on: day) }, palette: palette)
                 }
-                .id(row.id)
+                .id(block.id)
             }
-        }
-        // The rail itself: one hairline down the whole day, behind every row's mark.
-        .background(alignment: .topLeading) {
-            Rectangle()
-                .fill(YapEditorialPalette.hairline)
-                .frame(width: 0.5)
-                .padding(.leading, AmbientRailMetrics.railX)
-                .accessibilityHidden(true)
         }
         .environment(\.yapFoundTurn, foundTurn)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("ambient_rail")
     }
 
-    private func railRow(_ item: YapAmbientTimelineItem, context: String?, palette: YapVibesPalette?) -> some View {
+    private func row(_ block: YapAmbientJournalBlock, context: String?, palette: YapVibesPalette?) -> some View {
         AmbientRailRow(
-            item: item,
-            isExpanded: expanded.contains(item.id),
+            block: block,
+            isExpanded: expanded.contains(block.id),
             isPrivacyLocked: isPrivacyLocked,
             wash: palette?.dominant.color,
             context: context,
             onToggle: {
-                withAnimation(.snappy(duration: 0.24)) {
-                    if expanded.contains(item.id) {
-                        expanded.remove(item.id)
+                withAnimation(reduceMotion ? .easeInOut(duration: 0.2) : .snappy(duration: 0.28)) {
+                    if expanded.contains(block.id) {
+                        expanded.remove(block.id)
                     } else {
-                        expanded.insert(item.id)
+                        expanded.insert(block.id)
                     }
                 }
             },
@@ -865,7 +900,7 @@ struct AmbientTabView: View {
         revealing = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(120))
             guard !Task.isCancelled, canShowFound else { return }
-            withAnimation { scroller.scrollTo(itemID, anchor: .top) }
+            withAnimation { scroller.scrollTo(block(of: itemID, on: day), anchor: .top) }
         }
     }
 
@@ -885,7 +920,8 @@ struct AmbientTabView: View {
             // A line that is said early in its day is shown from the date down. SwiftUI goes back to where
             // it was sent last when the page changes, so it is not sent to the moment on the way there.
             let isLine = reveal.turnID != nil
-            scroller.scrollTo(isLine ? Self.timelineAnchor : reveal.itemID ?? Self.timelineAnchor, anchor: .top)
+            let place = reveal.itemID.map { block(of: $0, on: reveal.day) }
+            scroller.scrollTo(isLine ? Self.timelineAnchor : place ?? Self.timelineAnchor, anchor: .top)
             switch reveal.opening {
             case .photo(let id)?: openedPhoto = OpenedPhoto(id: id)
             case .saved(let id)?: openedSaved = OpenedSaved(id: id)
@@ -897,8 +933,8 @@ struct AmbientTabView: View {
             // In the middle, but only from below it: from above, the console would come down with it.
             if foundTurnY.map({ $0 > (pageHeight - dockHeight) / 2 }) ?? true {
                 // Far down the day its moment is not laid out yet, and the line is not there to go to.
-                if foundTurnY == nil, let item = reveal.itemID {
-                    scroller.scrollTo(item, anchor: .top)
+                if foundTurnY == nil, let place {
+                    scroller.scrollTo(place, anchor: .top)
                     try? await Task.sleep(for: .milliseconds(100))
                     guard !Task.isCancelled, canShowFound else { return }
                 }
@@ -926,28 +962,28 @@ struct AmbientTabView: View {
         VStack(spacing: 8) {
             if filter == .activity {
                 Text("No Activity")
-                    .font(.yap(16, .semibold, relativeTo: .headline))
+                    .font(YapJournalType.headline)
                 Text("Nothing was noted on this day.")
-                    .font(.yap(14, relativeTo: .subheadline))
-                    .foregroundStyle(.secondary)
+                    .font(YapJournalType.excerpt)
+                    .foregroundStyle(YapEditorialPalette.ink2)
             } else if !day.isEmpty {
                 // The day has something; the filter shows none of it.
                 Text(filter == .bookmarked ? "No Bookmarks" : "No Photos")
-                    .font(.yap(16, .semibold, relativeTo: .headline))
+                    .font(YapJournalType.headline)
                 Text(filter == .bookmarked
                     ? "Tap Mark while Yap is listening, or Bookmark on a moment."
                     : "Snap a whiteboard or a slide and it sits here in the day.")
-                    .font(.yap(14, relativeTo: .subheadline))
-                    .foregroundStyle(.secondary)
+                    .font(YapJournalType.excerpt)
+                    .foregroundStyle(YapEditorialPalette.ink2)
                     .multilineTextAlignment(.center)
             } else if dayKey == todayKey {
                 Text(isCapturePaused ? "Paused" : isCapturing ? "Listening" : "Nothing Saved Yet Today")
-                    .font(.yap(17, .semibold, relativeTo: .headline))
+                    .font(YapJournalType.headline)
                 Text(isCapturePaused ? "Nothing is recorded while paused." : isCapturing
                     ? "What's said shows up here, a moment at a time."
                     : "Tap Listen and leave the iPhone out. Yap keeps what is said as moments you can come back to.")
-                    .font(.yap(14, relativeTo: .subheadline))
-                    .foregroundStyle(.secondary)
+                    .font(YapJournalType.excerpt)
+                    .foregroundStyle(YapEditorialPalette.ink2)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
                 #if DEBUG
@@ -962,15 +998,15 @@ struct AmbientTabView: View {
                 #endif
             } else {
                 Text("Nothing Saved")
-                    .font(.yap(17, .semibold, relativeTo: .headline))
+                    .font(YapJournalType.headline)
                 Text("Nothing was heard or photographed on this day.")
-                    .font(.yap(14, relativeTo: .subheadline))
-                    .foregroundStyle(.secondary)
+                    .font(YapJournalType.excerpt)
+                    .foregroundStyle(YapEditorialPalette.ink2)
             }
         }
         .frame(maxWidth: .infinity)
         .padding(.horizontal, 20)
-        .padding(.top, 48)
+        .padding(.top, 40)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("ambient_empty_state")
     }
@@ -981,10 +1017,9 @@ struct AmbientTabView: View {
         Button {
             isPickingPhotos = true
         } label: {
-            Image(systemName: "photo.badge.plus")
+            Label("Import Photos", systemImage: "photo.badge.plus")
         }
         .disabled(photoImport.isImporting)
-        .accessibilityLabel("Import Photos")
         .accessibilityHint("Adds photos from your library to Ambient")
         .accessibilityIdentifier("ambient_import_photos")
     }
@@ -1004,6 +1039,7 @@ struct AmbientTabView: View {
 
     private var moreMenu: some View {
         Menu {
+            Section { importButton }
             if captureState != .meeting {
                 // Ambient Listening, if on, carries on underneath: nothing is interrupted.
                 Button {
@@ -1117,8 +1153,8 @@ struct AmbientTabView: View {
 
 // MARK: - Day Header
 
-/// The sleeve with the date: the day's cover, which day it is and what is in it, and at the
-/// end, side by side, a step to the day before and to the day after.
+/// **Monday** Dec 21, what is in the day, and its cover at the end. A tap on the date opens the month.
+/// To VoiceOver it is one heading, and swiping up or down on it goes to the day after or before.
 private struct AmbientDayHeader: View {
     let dayKey: String
     let todayKey: String
@@ -1128,150 +1164,156 @@ private struct AmbientDayHeader: View {
     let earlier: String?
     let later: String?
     let onSelect: (String) -> Void
-    /// The day's page in Vibes, when Vibes has the day.
+    let onOpenMonth: () -> Void
+    /// The day's page in Vibes, when Vibes has the day. Never under Privacy Lock.
     let onOpenVibes: (() -> Void)?
 
+    @Environment(\.dynamicTypeSize) private var typeSize
+
     var body: some View {
-        HStack(spacing: 0) {
-            Button {
-                onOpenVibes?()
-            } label: {
-                HStack(spacing: 12) {
-                    YapEditorialCoverSleeve(
-                        seed: dayKey,
-                        reference: vibesDay?.artwork,
-                        palette: vibesDay?.displayPalette,
-                        localCoverFilename: vibesDay?.localCoverFilename,
-                        style: .ambientSmall,
-                        glyph: vibesDay?.glyph ?? "waveform",
-                        isLocked: vibesDay?.hidesCover == true
-                    )
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 5) {
-                            Text(title)
-                                .font(.yap(20, .bold, relativeTo: .title3, limit: 1.3))
-                                .tracking(-0.4)
-                                .foregroundStyle(YapEditorialPalette.ink)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.7)
-                            if onOpenVibes != nil {
-                                Image(systemName: "chevron.right")
-                                    .font(.yap(11, .semibold, relativeTo: .caption2, limit: 1.2))
-                                    .foregroundStyle(.tertiary)
-                            }
+        HStack(alignment: .top, spacing: 12) {
+            Button(action: onOpenMonth) {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        title
+                            .tracking(-0.5)
+                            .foregroundStyle(YapEditorialPalette.ink)
+                            .lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
+                            .minimumScaleFactor(0.75)
+                        if !isPrivacyLocked {
+                            Image(systemName: "chevron.down")
+                                .font(.yap(13, .semibold, relativeTo: .footnote, limit: 1.4))
+                                .foregroundStyle(.tertiary)
                         }
-                        Text(stats)
-                            .font(.yap(12, relativeTo: .caption1).monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
                     }
-                    Spacer(minLength: 0)
+                    summary
+                        .lineLimit(typeSize.isAccessibilitySize ? 4 : 2)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            // Not disabled without a page to open: that would gray the date out.
-            .allowsHitTesting(onOpenVibes != nil)
+            // Not disabled under the lock: that would gray the date out.
+            .allowsHitTesting(!isPrivacyLocked)
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel("\(title). \(stats)")
-            .accessibilityHint(onOpenVibes == nil ? "" : "Shows this day in Vibes")
+            .accessibilityLabel("\(strong) \(light). \(spokenSummary)")
+            .accessibilityHint(isPrivacyLocked ? "" : "Shows the month")
             .accessibilityAddTraits(.isHeader)
+            .accessibilityAction { if !isPrivacyLocked { onOpenMonth() } }
+            .accessibilityAdjustableAction { direction in
+                if let next = direction == .increment ? later : earlier { onSelect(next) }
+            }
             .accessibilityIdentifier("ambient_day_header")
 
-            step("chevron.left", to: earlier, label: "Previous Day")
-            step("chevron.right", to: later, label: "Next Day")
+            // With nowhere to go it is a picture, and no button to VoiceOver either.
+            if let onOpenVibes {
+                Button(action: onOpenVibes) { cover.contentShape(Rectangle()) }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Show Day in Vibes")
+                    .accessibilityIdentifier("ambient_day_vibes")
+            } else {
+                cover.accessibilityHidden(true)
+            }
         }
-        // The last chevron, not its 44 pt, is what lines up with the page's margin.
-        .padding(.trailing, -14)
-        .padding(.top, 6)
     }
 
-    /// "Today · Dec 20".
-    private var title: String {
+    private var cover: some View {
+        YapEditorialCoverSleeve(
+            seed: dayKey,
+            reference: vibesDay?.artwork,
+            palette: vibesDay?.displayPalette,
+            localCoverFilename: vibesDay?.localCoverFilename,
+            style: .ambientSmall,
+            glyph: vibesDay?.glyph ?? "waveform",
+            isLocked: vibesDay?.hidesCover == true || isPrivacyLocked
+        )
+    }
+
+    private var title: Text {
+        Text("\(Text(strong).font(YapJournalType.dayStrong)) \(Text(light))").font(YapJournalType.dayLight)
+    }
+
+    private var date: Date { YapVibesDates.date(fromDayKey: dayKey, calendar: .current) ?? Date() }
+
+    /// **Today**, **Yesterday** or the weekday.
+    private var strong: String {
         let label = YapMeetingLibrary.dayLabel(dayKey)
-        guard label == "Today" || label == "Yesterday",
-              let date = YapVibesDates.date(fromDayKey: dayKey, calendar: .current) else { return label }
-        return "\(label) · \(date.formatted(.dateTime.month(.abbreviated).day()))"
+        return label == "Today" || label == "Yesterday" ? label : date.formatted(.dateTime.weekday(.wide))
     }
 
-    private var stats: String {
-        if isPrivacyLocked, day.hasWords { return "Locked" }
-        let line = day.statsLine
+    /// `Dec 21`, with the year when it is another one.
+    private var light: String {
+        dayKey.prefix(4) == todayKey.prefix(4)
+            ? date.formatted(.dateTime.month(.abbreviated).day()) : date.formatted(.dateTime.month(.abbreviated).day().year())
+    }
+
+    private var summary: Text {
+        let parts = isPrivacyLocked ? [] : day.journalSummary
+        guard !parts.isEmpty else {
+            return Text(spokenSummary).font(YapJournalType.summary).foregroundStyle(YapEditorialPalette.ink2)
+        }
+        return parts.reduce(Text(verbatim: "")) { line, part in
+            Text("\(line)\(Text(verbatim: part.text).font(part.isStrong ? YapJournalType.summaryStrong : YapJournalType.summary).foregroundStyle(part.isStrong ? YapEditorialPalette.ink : YapEditorialPalette.ink2))")
+        }
+    }
+
+    private var spokenSummary: String {
+        if isPrivacyLocked { return "Hidden by Privacy Lock" }
+        let line = day.journalSummaryText
         if !line.isEmpty { return line }
         return dayKey == todayKey ? "Nothing saved yet" : "Nothing saved"
     }
-
-    private func step(_ symbol: String, to key: String?, label: String) -> some View {
-        Button {
-            if let key {
-                YapHaptics.light()
-                onSelect(key)
-            }
-        } label: {
-            Image(systemName: symbol)
-                .font(.yap(15, .semibold, relativeTo: .subheadline, limit: 1.2))
-                .foregroundStyle(key == nil ? Color.secondary.opacity(0.3) : Color.secondary)
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(key == nil)
-        .accessibilityLabel(label)
-        .accessibilityIdentifier(symbol == "chevron.left" ? "ambient_day_previous" : "ambient_day_next")
-    }
 }
 
-private extension YapAmbientTimelineRow {
-    /// A photo or a clip of Yap's own, which the wall of them has.
-    var isTakenInYap: Bool {
-        if case .item(.visual) = self { return true }
-        return false
-    }
-}
+// MARK: - View Menu
 
-private extension YapAmbientDay {
-    /// There is something on it that Privacy Lock hides. A meeting's row it does not.
-    var hasWords: Bool {
-        momentCount > 0 || visualCount > 0 || savedCount > 0
-    }
-}
+/// What of the day is shown, and whether its words have subtitles. A view of its own, so that the
+/// translations do not have the page drawn again.
+private struct AmbientViewMenu: View {
+    @Binding var filter: YapAmbientFilter
+    let bookmarked: Int
+    let visuals: Int
+    /// `nil` when Trace has nothing on any day.
+    let activity: Int?
+    let offersSubtitles: Bool
 
-// MARK: - Filter Tab
-
-/// A filter in plain words, 44 pt tall to a thumb. The chosen one is ink with a 1.5 pt rule
-/// under it.
-private struct AmbientFilterTab: View {
-    let title: String
-    var count: Int? = nil
-    let selected: Bool
-    let action: () -> Void
+    @ObservedObject private var translation = YapOfflineTranslationService.shared
 
     var body: some View {
-        Button(action: action) {
-            HStack(spacing: 4) {
-                Text(title)
-                    .font(.yap(14, selected ? .semibold : .medium, relativeTo: .subheadline, limit: 1.25))
-                if let count {
-                    Text("\(count)")
-                        .font(.yap(12, mono: true, relativeTo: .caption1, limit: 1.25))
-                        .opacity(0.75)
+        Menu {
+            Picker("Show", selection: $filter) {
+                Text("All").tag(YapAmbientFilter.all)
+                Text(title("Bookmarked", bookmarked)).tag(YapAmbientFilter.bookmarked)
+                Text(title("Visuals", visuals)).tag(YapAmbientFilter.visuals)
+                if let activity { Text(title("Activity", activity)).tag(YapAmbientFilter.activity) }
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+            if offersSubtitles {
+                Section {
+                    Toggle(isOn: $translation.subtitles.isEnabled) {
+                        Label("Subtitles", systemImage: "captions.bubble")
+                    }
+                    // The menu's own check mark. The app's switch style is no use in a menu.
+                    .toggleStyle(.automatic)
+                    .accessibilityIdentifier("subtitles_toggle")
+                    Picker("Subtitles In", selection: $translation.subtitles.target) {
+                        YapTranslationLanguageChoices()
+                    }
+                    .pickerStyle(.menu)
                 }
             }
-            .lineLimit(1)
-            .foregroundStyle(selected ? YapEditorialPalette.ink : Color.secondary)
-            .frame(minHeight: 44)
-            .overlay(alignment: .bottom) {
-                Rectangle()
-                    .fill(selected ? YapEditorialPalette.ink : Color.clear)
-                    .frame(height: 1.5)
-            }
-            .contentShape(Rectangle())
+        } label: {
+            Image(systemName: "line.3.horizontal.decrease")
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(count.map { "\(title), \($0)" } ?? title)
-        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityLabel("View")
+        .accessibilityValue(filter.rawValue)
+        .accessibilityIdentifier("ambient_view_menu")
     }
+
+    private func title(_ name: String, _ count: Int) -> String { count > 0 ? "\(name), \(count)" : name }
 }
 
 #if DEBUG

@@ -77,6 +77,19 @@ struct YapAmbientDeckData {
         phase.isLive && mac == nil
     }
 
+    /// Whether the pane has something to say that is not on the page under it already. In standby the
+    /// newest line and photo are the first cards of the day; Ghost Mode says under the deck why it is
+    /// paused. Any other reason stays on the pane.
+    var showsPane: Bool {
+        guard mac == nil else { return true }
+        switch phase {
+        case .standby: return false
+        case .listening: return isLocked || !lines.isEmpty
+        case .paused: return !(isGhostPaused && lines.isEmpty)
+        case .meeting: return true
+        }
+    }
+
     /// `Listening`, `Standby`.
     var statusWord: String {
         if let mac { return mac.state.label }
@@ -166,7 +179,7 @@ struct YapAmbientDeckData {
         self.visual = newest
         isVisualSynced = newest?.isSyncedToMac ?? false
         isPaired = model.sync.isPaired
-        marksToday = model.bookmarks.filter {
+        marksToday = isLocked ? 0 : model.bookmarks.filter {
             YapVibesDates.dayKey(for: $0.timestamp, calendar: calendar) == today
         }.count
         catchUpCount = isLocked ? 0 : model.catchUpSummary.bullets.count
@@ -435,8 +448,8 @@ struct YapAmbientDeckActions {
 // MARK: - Console
 
 /// The head of the Ambient tab: a line that says what is going on, and a pane with the newest
-/// of what was heard. It is as tall as what it has to say, so the day starts on the same
-/// screen.
+/// of what was heard, while there is any. It is as tall as what it has to say, so the day starts on the
+/// same screen.
 struct YapAmbientDeckView: View {
     let onOpenVisual: (YapVisualMoment) -> Void
     let onToast: (String) -> Void
@@ -456,7 +469,10 @@ struct YapAmbientDeckView: View {
         VStack(spacing: 0) {
             VStack(spacing: 8) {
                 YapAmbientStatusRow(deck: deck, data: data, actions: actions)
-                YapAmbientPane(deck: deck, data: data, actions: actions)
+                if data.showsPane {
+                    YapAmbientPane(deck: deck, data: data, actions: actions)
+                        .transition(.opacity)
+                }
             }
             .padding(.horizontal, 14)
             .padding(.top, 6)
@@ -481,6 +497,7 @@ struct YapAmbientDeckView: View {
         .animation(.easeInOut(duration: 0.2), value: isShown)
         .animation(.snappy(duration: 0.22), value: data.phase)
         .animation(.snappy(duration: 0.22), value: data.isLocked)
+        .animation(.snappy(duration: 0.22), value: data.showsPane)
         .animation(.snappy(duration: 0.22), value: data.mac?.state)
         .animation(.snappy(duration: 0.22), value: model.ambientDeckDevice)
         .accessibilityElement(children: .contain)
@@ -589,8 +606,6 @@ private struct YapAmbientPane: View {
                     locked
                 }
             }
-        } else if data.phase == .standby {
-            screen(height: Self.short) { standby }
         } else {
             screen(height: Self.tall) { conversation }
         }
@@ -620,30 +635,6 @@ private struct YapAmbientPane: View {
     }
 
     // MARK: What is on it
-
-    /// The last thing heard today, dimmed: it is over.
-    private var standby: some View {
-        HStack(alignment: .center, spacing: 10) {
-            if let line = data.lines.last {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    YapAmbientSpeakerName(name: line.speaker, color: deck.voice(line.tint))
-                    Text(line.text)
-                        .font(.yap(14, relativeTo: .subheadline, limit: 1.25))
-                        .foregroundStyle(deck.ink)
-                        .lineLimit(2)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .opacity(0.74)
-                .accessibilityElement(children: .combine)
-            } else {
-                quiet(data.placeholder)
-            }
-            thumbnail
-        }
-        .padding(.leading, 13)
-        .padding(.trailing, data.visual == nil ? 13 : 7)
-        .frame(maxHeight: .infinity)
-    }
 
     /// The newest turns with the level under them, or why there are no new ones.
     private var conversation: some View {
@@ -1193,20 +1184,5 @@ private struct YapAmbientDeckClock<Content: View>: View {
         TimelineView(YapDeckTick.second) { context in
             content(data.clock(at: context.date, meetingElapsed: model.meetingElapsed(at: context.date)))
         }
-    }
-}
-
-/// Who said the newest line, in front of it on its strip. A long name gives way to the words.
-private struct YapAmbientSpeakerName: View {
-    let name: String
-    let color: Color
-
-    var body: some View {
-        ViewThatFits(in: .horizontal) {
-            YapDeckLegend(name, size: 13.5, color: color, weight: .semibold)
-            Text(name).font(.deckUI(13.5, .semibold)).foregroundStyle(color).lineLimit(1)
-        }
-        .frame(maxWidth: 84, alignment: .leading)
-        .fixedSize(horizontal: true, vertical: false)
     }
 }

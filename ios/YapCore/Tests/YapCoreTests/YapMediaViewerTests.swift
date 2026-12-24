@@ -551,7 +551,7 @@ final class YapMediaViewerTests: XCTestCase {
             in: try block(service, "func refreshPrivacyLock(enabled: Bool? = nil) {")
         )
         let forgets = try block(service, "func forgetAll() {")
-        for cache in ["thumbs.removeAllObjects()", "pages.removeAllObjects()", "purges += 1"] { XCTAssertTrue(forgets.contains(cache), cache) }
+        for cache in ["thumbs.removeAllObjects()", "pages.removeAllObjects()", "journal.removeAllObjects()", "purges += 1"] { XCTAssertTrue(forgets.contains(cache), cache) }
         for (opening, guarded) in [
             ("func delete(_ moment: YapVisualMoment) -> Bool {", "guard !isLockedNow() else { return false }"),
             ("func deleteSoon(_ moments: [YapVisualMoment]) -> Bool {", "guard !isLockedNow() else { return false }"),

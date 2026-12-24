@@ -12,8 +12,9 @@ import YapSemantics
 final class YapEditorialLibraryModel: ObservableObject {
     /// Meetings and moments, newest first, each with the cover it shows.
     @Published private(set) var entries: [YapMeetingLibraryEntry] = []
-    /// The Ambient timeline, its rows ready to draw. It has no gaps under Privacy Lock.
-    @Published private(set) var ambient = YapAmbientTimelineSnapshot()
+    /// The Ambient timeline, its rows ready to draw. It has no gaps under Privacy Lock, and no days but
+    /// today and the ones with a meeting. Locked until it has heard that the lock is off.
+    @Published private(set) var ambient = YapAmbientTimelineSnapshot(isPrivacyLocked: true)
     /// What was shared into Yap, by its id, as the timeline shows it: under Privacy Lock the kind
     /// and the time, and nothing else.
     @Published private(set) var savedCards: [UUID: YapShareTimelineCard] = [:]
@@ -96,6 +97,12 @@ final class YapEditorialLibraryModel: ObservableObject {
         // it is on.
         let savedLock = privacyLock.combineLatest(YapVisualCaptureService.shared.$isPrivacyLocked.removeDuplicates())
             .map { (app: $0, saved: $1) }
+        savedLock.sink { [weak self] locks in
+            guard let self else { return }
+            var next = self.ambient
+            if next.update(isPrivacyLocked: locks.app || locks.saved) { self.ambient = next }
+        }
+        .store(in: &subscriptions)
         Publishers.CombineLatest4(app.$turns, app.$bookmarks, YapVisualCaptureService.shared.$moments, app.$meetings)
             .combineLatest(recording, savedLock, YapShareInboxCoordinator.shared.$shelf)
             .sink { [weak self] sources, recording, locks, shelf in

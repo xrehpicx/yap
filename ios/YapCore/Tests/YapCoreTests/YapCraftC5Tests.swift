@@ -922,13 +922,12 @@ final class YapCraftC5Tests: XCTestCase {
 
     func testTheAmbientTabGetsItsGapsFromTheLockedSource() throws {
         let tab = try source("Yap/Views/AmbientTabView.swift")
-        XCTAssertTrue(tab.contains("library.ambient.rows(on: dayKey, filter: filter)"))
-        XCTAssertTrue(tab.contains("AmbientRailGapRow(gap: gap)"))
+        XCTAssertTrue(tab.contains("library.ambient.blocks(on: dayKey, filter: filter)"))
         XCTAssertFalse(tab.contains("model.timelineGaps"), "those are there with Privacy Lock on as well")
         let library = try source("Yap/Services/YapEditorialLibraryModel.swift")
         XCTAssertTrue(library.contains("app.$timelineGaps.combineLatest(privacyLock)"))
         XCTAssertTrue(library.contains("YapAmbientTimeline.gapsByDay($0, isPrivacyLocked: $1)"))
-        XCTAssertTrue(try source("Yap/Views/AmbientTimelineRows.swift").contains("YapTimelineGapHairlineView(gap: gap)"))
+        XCTAssertTrue(try source("Yap/Views/AmbientTimelineRows.swift").contains("AmbientInterludeView("))
     }
 
     // MARK: - Rows Worked Out Ahead

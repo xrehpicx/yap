@@ -241,6 +241,11 @@ struct YapRemoteMacSessionCard: View {
 
     @EnvironmentObject private var model: YapAppModel
 
+    /// One line of it, for the Ambient timeline: the deck has the controls, a tap away.
+    func compact() -> some View {
+        YapRemoteMacSessionRow(session: session)
+    }
+
     var body: some View {
         RemoteMacSessionBanner(
             session: session,
@@ -256,6 +261,78 @@ struct YapRemoteMacSessionCard: View {
         .padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .yapEditorialCard()
+    }
+}
+
+/// `● MacBook Pro   Listening   24:58 ›`. It never has the Mac's words, so there is nothing on it for
+/// Privacy Lock to hide.
+private struct YapRemoteMacSessionRow: View {
+    let session: YapRemoteMacSession
+
+    @EnvironmentObject private var model: YapAppModel
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    /// It was swiped off the Lock Screen, and this is the way back.
+    private var canShowLiveActivity: Bool {
+        model.canControlRemoteMac && model.remoteMacMirrorState == .dismissed
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            YapPulsingDot(color: session.isMeeting ? YapTheme.recording : YapTheme.accent, isActive: !session.status.isPaused)
+            if typeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 2) {
+                    name
+                    HStack(spacing: 10) { state }
+                }
+                Spacer(minLength: 0)
+            } else {
+                name.layoutPriority(1)
+                Spacer(minLength: 0)
+                state
+            }
+            Image(systemName: "chevron.right")
+                .font(.yap(12, .semibold, relativeTo: .caption1, limit: 1.4))
+                .foregroundStyle(.tertiary)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .frame(minHeight: 52)
+        .ambientJournalCard()
+        .contextMenu {
+            if canShowLiveActivity {
+                Button("Show Live Activity", systemImage: "platter.filled.top.iphone") { model.showRemoteMacLiveActivity() }
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityActions {
+            if canShowLiveActivity {
+                Button("Show Live Activity") { model.showRemoteMacLiveActivity() }
+            }
+        }
+        .accessibilityIdentifier("ambient_remote_mac_row")
+    }
+
+    private var name: some View {
+        Text(session.macName)
+            .font(.yap(15, .semibold, relativeTo: .subheadline, limit: 2))
+            .foregroundStyle(YapEditorialPalette.ink)
+            .lineLimit(1)
+    }
+
+    @ViewBuilder
+    private var state: some View {
+        Text(session.isStale ? "Reconnecting…" : session.activityLabel)
+            .font(YapJournalType.meta)
+            .foregroundStyle(YapEditorialPalette.ink2)
+            .lineLimit(1)
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            Text(YapElapsedFormat.clock(session.elapsed(at: context.date)))
+                .font(YapJournalType.meta)
+                .foregroundStyle(YapEditorialPalette.ink2)
+                .fixedSize()
+        }
     }
 }
 

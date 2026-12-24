@@ -69,13 +69,15 @@ struct YapGhostPill: View {
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: isAnnouncing ? "eye.slash.fill" : "eye.slash")
+                        .foregroundStyle(isAnnouncing ? YapEditorialPalette.accent : YapEditorialPalette.ink)
                         .accessibilityHidden(true)
                     Text(label)
                         .lineLimit(1)
                         .minimumScaleFactor(0.75)
                 }
                 .font(.yap(13, .medium, relativeTo: .footnote, limit: 1.4))
-                .foregroundStyle(isAnnouncing ? YapEditorialPalette.accent : YapEditorialPalette.ink)
+                // The words are not orange: on paper that is too faint to read.
+                .foregroundStyle(YapEditorialPalette.ink)
                 .padding(.horizontal, 12)
                 .frame(minHeight: 30)
                 .background(Capsule().strokeBorder(YapEditorialPalette.hairline))

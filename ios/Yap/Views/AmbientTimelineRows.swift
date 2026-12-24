@@ -1,7 +1,7 @@
 import SwiftUI
 import YapCore
 
-// The Ambient timeline's pieces: the day scrubber, and the rows that hang on the rail.
+// The Ambient timeline's pieces: the day ribbon, and the cards a day is made of.
 
 private struct YapFoundTurnKey: EnvironmentKey {
     static let defaultValue: UUID? = nil
@@ -27,21 +27,15 @@ struct YapFoundTurnPlaceKey: PreferenceKey {
     }
 }
 
-/// Where things sit across a row of the rail: the time, the hairline, then what happened.
-enum AmbientRailMetrics {
-    /// The time gutter: "10:14a" in the monospaced face.
-    static let gutter: CGFloat = 44
-    /// The hairline's x, measured from the row's leading edge.
-    static let railX: CGFloat = 52
-    /// Where a row's content starts.
-    static let contentX: CGFloat = 64
+private extension Date {
+    /// `8:05 AM`, as the iPhone is set to write it.
+    var journalTime: String { formatted(date: .omitted, time: .shortened) }
 }
 
-// MARK: - Day Scrubber
+// MARK: - Day Ribbon
 
-/// The day from left to right. Quiet is a dotted line, because nothing was saved in it; a
-/// moment is a solid capsule, a meeting a muted one, a thing left open an ochre tick, and
-/// while Yap is listening a pill marks now. Tapping a capsule brings its row up.
+/// A long day from left to right, between its first hour and its last: moments in the day's color,
+/// meetings in ink, photos as dots. A tap brings up the nearest of them.
 struct AmbientDayScrubber: View {
     let dayKey: String
     let items: [YapAmbientTimelineItem]
@@ -49,182 +43,127 @@ struct AmbientDayScrubber: View {
     var accent: Color = YapEditorialPalette.accent
     let onSelect: (String) -> Void
 
-    /// How tall the strip is: the pill that marks now, the line, and the hours under it.
-    static let height: CGFloat = 56
-    private static let baselineY: CGFloat = 28
-    private static let markHeight: CGFloat = 6
-    /// A capsule is `markHeight` tall and is hit over this much.
-    private static let hitHeight: CGFloat = 44
+    /// A day with fewer things in it is two swipes long, and needs no map.
+    static let worthwhile = 8
+    static let height: CGFloat = 44
+    private static let trackHeight: CGFloat = 4
 
     private var range: ClosedRange<Date> {
         let calendar = Calendar.current
-        let dayStart = YapVibesDates.date(fromDayKey: dayKey, calendar: calendar).map(calendar.startOfDay)
-            ?? calendar.startOfDay(for: Date())
-        let dayEnd = dayStart.addingTimeInterval(86_400)
         let real = items.filter { !$0.isQuiet }
-        let eight = dayStart.addingTimeInterval(8 * 3600)
-        var lower = min(real.map(\.start).min() ?? eight, eight)
-        lower = max(dayStart, calendar.dateInterval(of: .hour, for: lower)?.start ?? lower)
-        var upperBase = real.map(\.end).max() ?? dayStart.addingTimeInterval(18 * 3600)
-        if calendar.isDateInToday(dayStart) {
-            upperBase = max(upperBase, Date())
-        } else {
-            upperBase = max(upperBase, dayStart.addingTimeInterval(18 * 3600))
-        }
-        var upper = min(calendar.dateInterval(of: .hour, for: upperBase)?.end ?? upperBase, dayEnd)
-        if upper.timeIntervalSince(lower) < 3 * 3600 {
-            upper = min(dayEnd, lower.addingTimeInterval(3 * 3600))
-        }
+        let first = real.map(\.start).min() ?? Date()
+        let last = max(first, real.map(\.end).max() ?? first)
+        let lower = calendar.dateInterval(of: .hour, for: first)?.start ?? first
+        // What went on after midnight is at the end of its day.
+        let midnight = calendar.dateInterval(of: .day, for: first)?.end ?? last
+        let upper = min(midnight, isLive ? max(last, Date()) : calendar.dateInterval(of: .hour, for: last)?.end ?? last)
         return lower...max(upper, lower.addingTimeInterval(3600))
     }
 
     var body: some View {
+        let range = range
+        HStack(spacing: 10) {
+            label(range.lowerBound.formatted(.dateTime.hour()))
+            track(range)
+            if isLive {
+                HStack(spacing: 4) {
+                    Circle().fill(YapEditorialPalette.accent).frame(width: 6, height: 6)
+                    label("Now")
+                }
+            } else {
+                label(range.upperBound.formatted(.dateTime.hour()))
+            }
+        }
+        .frame(height: Self.height)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("The day at a glance")
+        .accessibilityIdentifier("ambient_day_scrubber")
+    }
+
+    private func label(_ text: String) -> some View {
+        Text(text)
+            .font(.yap(12, relativeTo: .caption1, limit: 1.4).monospacedDigit())
+            .foregroundStyle(YapEditorialPalette.ink2)
+            .fixedSize()
+            .accessibilityHidden(true)
+    }
+
+    private func track(_ range: ClosedRange<Date>) -> some View {
         GeometryReader { proxy in
-            let range = range
             let span = max(1, range.upperBound.timeIntervalSince(range.lowerBound))
             let width = proxy.size.width
             let x: (Date) -> CGFloat = { date in
                 CGFloat(min(max(0, date.timeIntervalSince(range.lowerBound) / span), 1)) * width
             }
-            let hours = Self.hours(in: range)
-            // No more labels than fit without touching.
-            let step = max(1, Int((Double(hours.count) * 34 / Double(max(1, width))).rounded(.up)))
-
             ZStack(alignment: .topLeading) {
-                Path { path in
-                    path.move(to: CGPoint(x: 0.5, y: Self.baselineY))
-                    path.addLine(to: CGPoint(x: max(0.5, width - 0.5), y: Self.baselineY))
-                }
-                .stroke(
-                    YapEditorialPalette.ink.opacity(0.28),
-                    style: StrokeStyle(lineWidth: 1, lineCap: .round, dash: [1, 4])
-                )
-
-                ForEach(Array(hours.enumerated()), id: \.offset) { index, hour in
-                    let major = index % step == 0
-                    Rectangle()
-                        .fill(YapEditorialPalette.hairline)
-                        .frame(width: 0.5, height: major ? 5 : 3)
-                        .offset(x: x(hour), y: Self.baselineY + 5)
-                    if major {
-                        Text(YapEditorialFormat.hourLabel(hour))
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(.tertiary)
-                            .fixedSize()
-                            .offset(x: min(max(0, x(hour) - 7), width - 22), y: Self.baselineY + 12)
-                    }
-                }
-
-                // Not by the items' own ids: those are the rows' on the rail, and a page that scrolls to
-                // one would find its mark here first, and stay where it is.
+                Capsule()
+                    .fill(YapEditorialPalette.ink.opacity(0.1))
+                    .frame(height: Self.trackHeight)
+                    .offset(y: (Self.height - Self.trackHeight) / 2)
+                // Not by the items' own ids: those are the cards', and a page that scrolls to one would
+                // find its mark here first, and stay where it is.
                 ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                     mark(item, x: x)
                 }
-
-                if isLive {
-                    TimelineView(.everyMinute) { context in
-                        nowPill(at: x(context.date), width: width)
-                    }
-                }
             }
+            .contentShape(Rectangle())
+            // The marks are too thin for a finger: wherever it lands, the nearest is meant.
+            .gesture(SpatialTapGesture().onEnded { tap in
+                let at = range.lowerBound.addingTimeInterval(Double(tap.location.x / max(1, width)) * span)
+                if let nearest = items.lazy.filter({ !$0.isQuiet }).min(by: { Self.distance($0, at) < Self.distance($1, at) }) {
+                    onSelect(nearest.id)
+                }
+            })
         }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("The day at a glance")
-        .accessibilityIdentifier("ambient_day_scrubber")
+    }
+
+    private static func distance(_ item: YapAmbientTimelineItem, _ date: Date) -> TimeInterval {
+        max(0, item.start.timeIntervalSince(date), date.timeIntervalSince(item.end))
     }
 
     @ViewBuilder
     private func mark(_ item: YapAmbientTimelineItem, x: (Date) -> CGFloat) -> some View {
         switch item {
         case .episode(let episode):
-            let from = x(episode.start)
-            let width = max(Self.markHeight, x(episode.end) - from)
-            Button {
-                onSelect(item.id)
-            } label: {
-                Capsule(style: .continuous)
-                    .fill(accent)
-                    .frame(width: width, height: Self.markHeight)
-                    .frame(width: max(24, width + 8), height: Self.hitHeight)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .offset(x: from - (max(24, width + 8) - width) / 2, y: Self.baselineY - Self.hitHeight / 2)
-            .accessibilityLabel("Moment at \(episode.start.formatted(date: .omitted, time: .shortened)), \(VibeFormat.duration(episode.durationSeconds))")
-            .accessibilityHint("Shows it in the timeline")
-            if !episode.openLoops.isEmpty {
-                // Something left open in it: a tick above the line.
-                Rectangle()
-                    .fill(YapEditorialPalette.ochre)
-                    .frame(width: 1.5, height: 5)
-                    .offset(x: from + width / 2, y: Self.baselineY - 10)
-                    .accessibilityHidden(true)
-            }
+            stretch(item, x: x, color: accent)
+                .accessibilityLabel("Moment at \(episode.start.journalTime), \(VibeFormat.duration(episode.durationSeconds))")
         case .meeting(let meeting):
-            let from = x(meeting.start)
-            let width = max(Self.markHeight, x(meeting.end) - from)
-            Button {
-                onSelect(item.id)
-            } label: {
-                Capsule(style: .continuous)
-                    .fill(YapEditorialPalette.ink.opacity(0.42))
-                    .frame(width: width, height: Self.markHeight)
-                    .frame(width: max(24, width + 8), height: Self.hitHeight)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .offset(x: from - (max(24, width + 8) - width) / 2, y: Self.baselineY - Self.hitHeight / 2)
-            .accessibilityLabel("Meeting \(meeting.title) at \(meeting.start.formatted(date: .omitted, time: .shortened))")
-            .accessibilityHint("Shows it in the timeline")
-        case .visual(let moment):
+            stretch(item, x: x, color: YapEditorialPalette.ink.opacity(0.45))
+                .accessibilityLabel("Meeting \(meeting.title) at \(meeting.start.journalTime)")
+        case .visual, .saved:
             Circle()
-                .strokeBorder(YapEditorialPalette.ink.opacity(0.5), lineWidth: 1)
-                .frame(width: Self.markHeight, height: Self.markHeight)
-                .offset(x: x(moment.capturedAt) - Self.markHeight / 2, y: Self.baselineY - 11)
-                .accessibilityHidden(true)
-        case .saved(let card):
-            // A square, where a photo taken in Yap is a circle.
-            RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                .strokeBorder(YapEditorialPalette.ink.opacity(0.5), lineWidth: 1)
-                .frame(width: Self.markHeight, height: Self.markHeight)
-                .offset(x: x(card.savedAt) - Self.markHeight / 2, y: Self.baselineY - 11)
+                .fill(YapEditorialPalette.ink.opacity(0.7))
+                .frame(width: Self.trackHeight, height: Self.trackHeight)
+                .offset(x: x(item.start) - Self.trackHeight / 2, y: (Self.height - Self.trackHeight) / 2)
                 .accessibilityHidden(true)
         case .bookmark, .quiet:
             EmptyView()
         }
     }
 
-    private func nowPill(at position: CGFloat, width: CGFloat) -> some View {
-        Text("Now")
-            .font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(YapEditorialPalette.accentInk)
-            .padding(.horizontal, 6)
-            .frame(height: 16)
-            .background(YapEditorialPalette.accent, in: Capsule())
-            .fixedSize()
-            .offset(x: min(max(0, position - 16), max(0, width - 34)), y: Self.baselineY - 26)
-            .accessibilityHidden(true)
-    }
-
-    private static func hours(in range: ClosedRange<Date>) -> [Date] {
-        var out: [Date] = []
-        var cursor = range.lowerBound
-        while cursor <= range.upperBound, out.count < 26 {
-            out.append(cursor)
-            cursor = cursor.addingTimeInterval(3600)
-        }
-        return out
+    private func stretch(_ item: YapAmbientTimelineItem, x: (Date) -> CGFloat, color: Color) -> some View {
+        let from = x(item.start)
+        return Capsule()
+            .fill(color)
+            .frame(width: max(Self.trackHeight, x(item.end) - from), height: Self.trackHeight)
+            .frame(height: Self.height)
+            .offset(x: from)
+            .accessibilityElement()
+            .accessibilityAddTraits(.isButton)
+            .accessibilityHint("Shows it in the timeline")
+            .accessibilityAction { onSelect(item.id) }
     }
 }
 
-// MARK: - Rail Row
+// MARK: - Block
 
-/// One thing on the rail: when it was, its mark on the hairline, and what it is.
+/// One block of the day. The page passes nothing private under Privacy Lock, and this refuses it all
+/// the same: of what it is given then, only a meeting is drawn.
 struct AmbientRailRow: View {
-    let item: YapAmbientTimelineItem
+    let block: YapAmbientJournalBlock
     let isExpanded: Bool
     let isPrivacyLocked: Bool
-    /// The day's color, for the wash behind an opened moment.
+    /// The day's color, for the wash over an opened moment.
     var wash: Color?
     /// `While at Office · Xcode · MediaViewer.swift`, when Trace knows. Never under Privacy Lock.
     var context: String?
@@ -235,296 +174,399 @@ struct AmbientRailRow: View {
     let onToast: (String) -> Void
 
     @EnvironmentObject private var model: YapAppModel
-    @ObservedObject private var visual = YapVisualCaptureService.shared
-    @Environment(\.colorScheme) private var scheme
-    @State private var deleteFailed = false
 
     var body: some View {
+        switch block {
+        case .interlude(let interlude):
+            if !isPrivacyLocked {
+                AmbientInterludeView(interlude: interlude)
+                    .accessibilityIdentifier(interlude.isQuiet ? "ambient_quiet_row" : "ambient_gap_row")
+                    .padding(.top, 4)
+                    .padding(.bottom, 14)
+            }
+        case .trace(let row):
+            if !isPrivacyLocked { AmbientTraceRowView(row: row) }
+        case .photos(let moments) where moments.count > 1:
+            if !isPrivacyLocked { photos(moments) }
+        case .moment, .photos, .meeting, .saved, .mark:
+            if let item = block.item { card(item) }
+        }
+    }
+
+    @ViewBuilder
+    private func card(_ item: YapAmbientTimelineItem) -> some View {
         switch item {
         case .episode(let episode):
             if isPrivacyLocked {
-                frame(time: episode.start, mark: { lockMark }) {
-                    lockedLine("Moment", detail: YapEditorialFormat.compactDuration(episode.durationSeconds))
-                }
-                .accessibilityElement(children: .combine)
-                .accessibilityIdentifier("ambient_episode_locked")
+                EmptyView()
             } else {
-                episodeRow(episode)
+                AmbientMomentCard(
+                    episode: episode, isExpanded: isExpanded, wash: wash, context: context, onToggle: onToggle, onToast: onToast
+                )
+                .padding(.bottom, 10)
             }
         case .visual(let moment):
             if isPrivacyLocked {
-                frame(time: moment.capturedAt, mark: { lockMark }) {
-                    lockedLine(moment.kind.displayLabel, detail: nil)
-                }
-                .accessibilityElement(children: .combine)
+                EmptyView()
             } else {
                 visualRow(moment)
             }
         case .saved(let card):
             if isPrivacyLocked || card.isRedacted {
-                frame(time: card.savedAt, mark: { lockMark }) {
-                    lockedLine(card.mediaKind.displayLabel, detail: nil)
-                }
-                .accessibilityElement(children: .combine)
-                .accessibilityIdentifier("ambient_saved_locked")
+                EmptyView()
             } else {
                 savedRow(card)
             }
         case .meeting(let meeting):
-            meetingRow(meeting)
+            AmbientMeetingCard(meeting: meeting, isPrivacyLocked: isPrivacyLocked) { onOpenMeeting(meeting) }
+                .padding(.bottom, 10)
         case .bookmark(let bookmark):
-            bookmarkRow(bookmark)
-        case .quiet(let gap):
-            quietRow(gap)
-        }
-    }
-
-    /// The time in the gutter, the mark centered on the rail, the content beside it.
-    private func frame<Mark: View, Content: View>(
-        time: Date?,
-        @ViewBuilder mark: () -> Mark,
-        @ViewBuilder content: () -> Content
-    ) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 0) {
-            Text(time.map { YapEditorialFormat.railTime($0) } ?? "")
-                .font(.yap(11, mono: true, relativeTo: .caption2, limit: 1.2))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-                .frame(width: AmbientRailMetrics.gutter, alignment: .trailing)
-            mark()
-                .frame(width: (AmbientRailMetrics.railX - AmbientRailMetrics.gutter) * 2)
-                .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 4 }
-                .accessibilityHidden(true)
-            content()
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.leading, AmbientRailMetrics.contentX - AmbientRailMetrics.railX * 2 + AmbientRailMetrics.gutter)
-        }
-        .padding(.vertical, 11)
-    }
-
-    /// A dot that hides the hairline behind it, so the rail reads as passing through.
-    private func dot(_ color: Color, size: CGFloat = 7, hollow: Bool = false) -> some View {
-        ZStack {
-            Circle().fill(YapEditorialPalette.canvas).frame(width: size + 6, height: size + 6)
-            if hollow {
-                Circle().strokeBorder(color, lineWidth: 1.5).frame(width: size, height: size)
+            if isPrivacyLocked {
+                EmptyView()
             } else {
-                Circle().fill(color).frame(width: size, height: size)
+                bookmarkRow(bookmark)
+            }
+        // In an interlude, when it is worth saying.
+        case .quiet:
+            EmptyView()
+        }
+    }
+
+    private func visualRow(_ moment: YapVisualMoment) -> some View { photos([moment]) }
+
+    private func photos(_ moments: [YapVisualMoment]) -> some View {
+        AmbientPhotosCard(moments: moments, onOpen: onOpenPhoto, onToast: onToast)
+            .padding(.bottom, 10)
+    }
+
+    // MARK: Shared
+
+    /// A photo, a link, a text or a PDF from another app (`YapSavedMomentDetailView`).
+    private func savedRow(_ card: YapShareTimelineCard) -> some View {
+        Button {
+            onOpenSaved(card)
+        } label: {
+            YapSavedMomentRowContent(card: card)
+                .padding(16)
+                .ambientJournalCard()
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("Shows what was shared")
+        .accessibilityIdentifier("ambient_saved_row")
+        .contextMenu {
+            if let url = card.url {
+                Link(destination: url) {
+                    Label("Open Link", systemImage: "arrow.up.right")
+                }
+            }
+            if let text = card.copyText {
+                Button {
+                    if model.copyUnlessLocked(text) { onToast("Copied") }
+                } label: {
+                    Label("Copy", systemImage: "doc.on.doc")
+                }
+            }
+            Button(role: .destructive) {
+                if !YapShareInboxCoordinator.shared.delete(card.id) { onToast("Couldn't delete. Try again.") }
+            } label: {
+                Label("Delete", systemImage: "trash")
             }
         }
+        .padding(.bottom, 10)
     }
 
-    private var lockMark: some View {
-        ZStack {
-            Circle().fill(YapEditorialPalette.canvas).frame(width: 16, height: 16)
-            Image(systemName: "lock.fill")
-                .font(.system(size: 8, weight: .semibold))
-                .foregroundStyle(.secondary)
+    // MARK: Mark
+
+    /// A mark with nothing said around it.
+    private func bookmarkRow(_ bookmark: YapMomentBookmark) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: "bookmark.fill")
+                .foregroundStyle(YapEditorialPalette.ochre)
+                .accessibilityHidden(true)
+            Text("Marked at \(bookmark.timestamp.journalTime)")
+                .foregroundStyle(YapEditorialPalette.ink2)
         }
+        .font(YapJournalType.meta)
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("ambient_bookmark_row")
+        .contextMenu {
+            Button(role: .destructive) {
+                model.deleteBookmark(bookmark)
+            } label: {
+                Label("Remove Bookmark", systemImage: "bookmark.slash")
+            }
+        }
+        .padding(.bottom, 10)
     }
+}
 
-    /// "Locked moment · 4m", after its time in the gutter. What locked it is said once, over
-    /// the rail.
-    private func lockedLine(_ what: String, detail: String?) -> some View {
-        Text(["Locked \(what.lowercased())", detail].compactMap { $0 }.joined(separator: " · "))
-            .font(.yap(14, relativeTo: .subheadline).monospacedDigit())
-            .foregroundStyle(.secondary)
-            .lineLimit(1)
-    }
+// MARK: - Meeting
 
-    // MARK: Moment
+/// A meeting is recorded, read and played on pages of its own. This leads to it.
+private struct AmbientMeetingCard: View {
+    let meeting: YapAmbientMeetingMarker
+    let isPrivacyLocked: Bool
+    let onOpen: () -> Void
 
-    private func episodeRow(_ episode: YapAmbientEpisode) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Button(action: onToggle) {
-                frame(time: episode.start, mark: {
-                    dot(episode.dominantMood.map { YapEditorialPalette.paperMood($0, scheme) } ?? Color.secondary)
-                }) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(episode.headline)
-                            .font(.yap(16, .semibold, relativeTo: .callout))
-                            .tracking(-0.2)
-                            .foregroundStyle(YapEditorialPalette.ink)
-                            .lineLimit(isExpanded ? 4 : 2)
-                            .multilineTextAlignment(.leading)
-                            // Clear of the bookmark, which is a button of its own.
-                            .padding(.trailing, 30)
-                        if !isExpanded, !episode.preview.isEmpty {
-                            Text(episode.preview)
-                                .font(.yap(15, relativeTo: .subheadline))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
-                                .multilineTextAlignment(.leading)
-                        }
-                        metaLine(episode)
-                        if let context {
-                            Text(context)
-                                .font(.yap(12, relativeTo: .caption1))
-                                .foregroundStyle(.tertiary)
-                                .lineLimit(isExpanded ? 2 : 1)
-                                .truncationMode(.middle)
-                                .accessibilityIdentifier("ambient_trace_context")
-                        }
-                        ForEach(Array(episode.openLoops.prefix(isExpanded ? 3 : 1).enumerated()), id: \.offset) { _, loop in
-                            openLoop(loop)
+    @EnvironmentObject private var library: YapEditorialLibraryModel
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Button(action: onOpen) {
+                HStack(spacing: 12) {
+                    if !isPrivacyLocked, !typeSize.isAccessibilitySize {
+                        if let entry = library.entry(meeting.id) {
+                            YapEditorialCoverSleeve(meeting: entry, style: .crispThumb)
+                        } else {
+                            YapEditorialCoverSleeve(seed: meeting.id, title: meeting.title, glyph: "person.2.fill")
                         }
                     }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(meeting.title)
+                            .font(YapJournalType.headline)
+                            .tracking(-0.2)
+                            .foregroundStyle(YapEditorialPalette.ink)
+                            .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
+                        HStack(spacing: 6) {
+                            if meeting.isRecording { YapPulsingDot(size: 6) }
+                            Text(meeting.isRecording
+                                ? "Recording now"
+                                : "Meeting · \(YapEditorialFormat.duration(meeting.durationSeconds)) · \(meeting.start.journalTime)")
+                                .font(YapJournalType.meta)
+                                .foregroundStyle(YapEditorialPalette.ink2)
+                        }
+                    }
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    Image(systemName: "chevron.right")
+                        .font(.yap(12, .semibold, relativeTo: .caption1, limit: 1.4))
+                        .foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
                 }
+                .padding(16)
+                .ambientJournalCard()
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityHint(isExpanded ? "Closes the moment" : "Opens the moment")
-            .accessibilityAddTraits(isExpanded ? .isSelected : [])
-            .accessibilityIdentifier("ambient_episode_row")
-            .contextMenu { episodeMenu(episode) }
-            .overlay(alignment: .topTrailing) { bookmarkToggle(episode) }
-
-            if isExpanded {
-                AmbientMomentDrawer(episode: episode, wash: wash, onToast: onToast)
-                    .padding(.bottom, 12)
-                    .transition(.opacity)
-            }
+            .accessibilityHint("Opens the meeting")
+            .accessibilityIdentifier("ambient_meeting_open")
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("ambient_meeting_row")
     }
+}
 
-    /// Whose voices, as dots of their colors, and how long: `●●● 4m · 3 speakers · Maya, You`.
-    private func metaLine(_ episode: YapAmbientEpisode) -> some View {
-        let tints = YapSpeakerPalette.tints(for: episode.speakers)
-        return HStack(spacing: 6) {
-            HStack(spacing: 3) {
-                ForEach(Array(episode.speakers.prefix(3).enumerated()), id: \.offset) { _, speaker in
-                    Circle()
-                        .fill(YapSpeakerPalette.tint(for: speaker, in: tints).fillColor)
-                        .frame(width: 6, height: 6)
+// MARK: - Photos
+
+/// Photos and clips taken close together: the pictures as wide as the page, and under them what there
+/// is to say. Their shapes are fixed (`YapPhotoCollage`).
+private struct AmbientPhotosCard: View {
+    /// Oldest first, never empty.
+    let moments: [YapVisualMoment]
+    let onOpen: (YapVisualMoment) -> Void
+    let onToast: (String) -> Void
+
+    @EnvironmentObject private var model: YapAppModel
+    @ObservedObject private var visual = YapVisualCaptureService.shared
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            AmbientMediaFrame(aspect: YapPhotoCollage.aspect(count: moments.count)) {
+                GeometryReader { proxy in
+                    let tiles = YapPhotoCollage.tiles(count: moments.count, in: proxy.size)
+                    ZStack(alignment: .topLeading) {
+                        ForEach(Array(zip(moments, tiles).enumerated()), id: \.element.0.id) { index, tile in
+                            AmbientPhotoTile(
+                                moment: tile.0, size: tile.1.size, position: (index + 1, moments.count),
+                                hidden: index == tiles.count - 1 ? Array(moments.dropFirst(tiles.count)) : [],
+                                onOpen: onOpen, onToast: onToast
+                            )
+                            .offset(x: tile.1.minX, y: tile.1.minY)
+                        }
+                    }
                 }
             }
-            .accessibilityHidden(true)
-            Text(episode.metaLine)
-                .font(.yap(12, relativeTo: .caption1).monospacedDigit())
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+            .clipShape(RoundedRectangle(cornerRadius: AmbientJournalCard.radius - 4, style: .continuous))
+            .padding(4)
+            words
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
+                .padding(.bottom, 12)
         }
+        .ambientJournalCard()
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("ambient_photos")
     }
 
-    private func openLoop(_ loop: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Circle()
-                .strokeBorder(YapEditorialPalette.ochre, lineWidth: 1.5)
-                .frame(width: 9, height: 9)
-                .alignmentGuide(.firstTextBaseline) { $0[.bottom] - 0.5 }
-                .accessibilityHidden(true)
-            Text(loop)
-                .font(.yap(13, .medium, relativeTo: .footnote))
-                .foregroundStyle(YapEditorialPalette.ochre)
-                .lineLimit(isExpanded ? 3 : 1)
-                .multilineTextAlignment(.leading)
+    private var words: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if let caption {
+                Text(caption)
+                    .font(YapJournalType.excerpt)
+                    .lineSpacing(2)
+                    .foregroundStyle(YapEditorialPalette.ink)
+                    .lineLimit(typeSize.isAccessibilitySize ? 5 : 2)
+                    .accessibilityIdentifier("ambient_visual_caption")
+            } else if let text {
+                Text(text)
+                    .font(YapJournalType.excerpt)
+                    .foregroundStyle(YapEditorialPalette.ink2)
+                    .lineLimit(typeSize.isAccessibilitySize ? 3 : 1)
+                    .accessibilityIdentifier("ambient_visual_ocr")
+            } else if moments.count == 1, visual.readingIDs.contains(moments[0].id) {
+                Text("Reading text…")
+                    .font(YapJournalType.excerpt)
+                    .foregroundStyle(YapEditorialPalette.ink2)
+            }
+            VibeFlowLayout(spacing: 5, lineSpacing: 2) {
+                Text(time)
+                if let kind { Text("· \(kind)") }
+                if let status = moments.lazy.compactMap({ $0.syncStatus(isPaired: model.sync.isPaired) }).first {
+                    Text("· \(status)")
+                        .accessibilityIdentifier("ambient_visual_sync")
+                }
+                if hasCover {
+                    HStack(spacing: 4) {
+                        Text("·")
+                        Image(systemName: model.settings.useRealPhotoDayCovers ? "sparkles" : "eye.slash").imageScale(.small)
+                        Text(YapPhotoCoverCopy.mark(useRealPhotoDayCovers: model.settings.useRealPhotoDayCovers))
+                    }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(YapPhotoCoverCopy.markAccessibilityLabel(useRealPhotoDayCovers: model.settings.useRealPhotoDayCovers))
+                    .accessibilityIdentifier("visual_cover_mark")
+                }
+            }
+            .font(YapJournalType.meta)
+            .foregroundStyle(YapEditorialPalette.ink2)
         }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("Open: \(loop)")
+        .multilineTextAlignment(.leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    /// Bookmarked or not, and the way to change it, without opening the moment.
-    private func bookmarkToggle(_ episode: YapAmbientEpisode) -> some View {
-        let isBookmarked = !episode.bookmarks.isEmpty
-        return Button {
-            model.toggleBookmark(on: episode)
+    /// Of a group only when one photo has one: two would not say which is whose.
+    private var caption: String? {
+        let captions = moments.filter { !$0.isLocked }.compactMap(\.trimmedCaption)
+        return captions.count == 1 ? captions[0] : nil
+    }
+
+    /// The first line of a whiteboard or a slide.
+    private var text: String? {
+        guard moments.count == 1, !moments[0].isLocked, moments[0].kind.isMeetingMaterial else { return nil }
+        return moments[0].trimmedOCRText.map { YapVisualOCRText.preview($0, lines: 1) }
+    }
+
+    private var time: String {
+        guard let first = moments.first?.capturedAt, let last = moments.last?.capturedAt else { return "" }
+        guard first < last, first.journalTime != last.journalTime else { return first.journalTime }
+        return (first..<last).formatted(date: .omitted, time: .shortened)
+    }
+
+    /// Only when it says more than the picture does, and is true of all of them.
+    private var kind: String? {
+        guard let kind = moments.first?.kind, kind.isMeetingMaterial, moments.allSatisfy({ $0.kind == kind && !$0.isLocked }) else { return nil }
+        return kind.displayLabel
+    }
+
+    private var hasCover: Bool {
+        moments.contains { $0.useAsDayCover && ($0.kind != .dayCover || !model.settings.useRealPhotoDayCovers) }
+    }
+}
+
+/// As wide as the page and as high as `aspect` makes it, up to what still leaves some of the page to be
+/// seen on an iPad.
+private struct AmbientMediaFrame: Layout {
+    let aspect: Double
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.replacingUnspecifiedDimensions(by: CGSize(width: 350, height: 0)).width
+        guard width.isFinite else { return CGSize(width: 350, height: 350 / aspect) }
+        return CGSize(width: width, height: min(width / aspect, 480))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        for view in subviews { view.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size)) }
+    }
+}
+
+/// One photo of a group: a button of its own, with its own menu, that the viewer grows out of.
+private struct AmbientPhotoTile: View {
+    let moment: YapVisualMoment
+    let size: CGSize
+    /// Which it is, and of how many.
+    let position: (Int, Int)
+    /// The ones there is no room for. They grow out of this one and go back into it.
+    let hidden: [YapVisualMoment]
+    let onOpen: (YapVisualMoment) -> Void
+    let onToast: (String) -> Void
+
+    @EnvironmentObject private var model: YapAppModel
+    @ObservedObject private var visual = YapVisualCaptureService.shared
+    @State private var deleteFailed = false
+
+    var body: some View {
+        Button {
+            onOpen(moment)
         } label: {
-            Image(systemName: isBookmarked ? "bookmark.fill" : "bookmark")
-                .font(.yap(15, .medium, relativeTo: .subheadline, limit: 1.2))
-                .foregroundStyle(isBookmarked ? AnyShapeStyle(YapEditorialPalette.ochre) : AnyShapeStyle(.tertiary))
-                .frame(width: 44, height: 44)
+            YapDeckVisualThumb(moment: moment, width: size.width, height: size.height, radius: 0, showsDuration: false, isJournal: true)
+                .overlay(alignment: .bottomTrailing) {
+                    if hidden.isEmpty, !moment.isLocked, let video = moment.video { duration(video) }
+                }
+                .overlay {
+                    if !hidden.isEmpty {
+                        Color.black.opacity(0.45)
+                        Text("+\(hidden.count)")
+                            .font(.yap(22, .semibold, relativeTo: .title2, limit: 1.6))
+                            .foregroundStyle(.white)
+                    }
+                }
+                .yapMediaZoomSource(moment.id, group: "ambient", cornerRadius: position.1 == 1 ? AmbientJournalCard.radius - 4 : 0)
+                .background {
+                    ForEach(hidden) { Color.clear.yapMediaZoomSource($0.id, group: "ambient", cornerRadius: 0) }
+                }
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        // The glyph, not its 44 pt, is what lines up with the page's margin.
-        .padding(.trailing, -14)
-        .accessibilityLabel("Bookmark")
-        .accessibilityValue(isBookmarked ? "On" : "Off")
-        .accessibilityAddTraits(isBookmarked ? .isSelected : [])
-        .accessibilityIdentifier("ambient_row_bookmark")
+        .accessibilityLabel(label)
+        .accessibilityHint(moment.isVideo ? "Shows the clip" : "Shows the photo")
+        .accessibilityIdentifier("ambient_visual_row")
+        .contextMenu { menu }
+        .yapDeleteFailure($deleteFailed) { visual.delete(moment) }
+    }
+
+    private func duration(_ video: YapVisualVideo) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: video.hasAudio ? "play.fill" : "speaker.slash.fill").font(.system(size: 9, weight: .bold))
+            Text(video.durationLabel).font(.system(size: 12, weight: .semibold).monospacedDigit())
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(Color.black.opacity(0.6), in: Capsule())
+        .padding(8)
+    }
+
+    /// "Photo 2 of 5, 8:07 AM, *caption*".
+    private var label: String {
+        var parts = [position.1 > 1 ? "\(moment.displayLabel) \(position.0) of \(position.1)" : moment.displayLabel, moment.capturedAt.journalTime]
+        if moment.isLocked {
+            parts.append("Locked")
+        } else {
+            if let video = moment.video { parts.append(video.durationLabel) }
+            if let caption = moment.trimmedCaption { parts.append(caption) }
+        }
+        if !hidden.isEmpty { parts.append("\(hidden.count) more") }
+        return parts.joined(separator: ", ")
     }
 
     @ViewBuilder
-    private func episodeMenu(_ episode: YapAmbientEpisode) -> some View {
-        Button {
-            model.toggleBookmark(on: episode)
-        } label: {
-            Label(
-                episode.bookmarks.isEmpty ? "Bookmark" : "Remove Bookmark",
-                systemImage: episode.bookmarks.isEmpty ? "bookmark" : "bookmark.slash"
-            )
-        }
-        Button {
-            model.copyToClipboard(episode.shareableText)
-            onToast("Copied")
-        } label: {
-            Label("Copy", systemImage: "doc.on.doc")
-        }
-        ShareLink(item: episode.shareableText)
-        Button(role: .destructive) {
-            model.deleteTurns(episode.turns)
-        } label: {
-            Label("Delete Moment", systemImage: "trash")
-        }
-    }
-
-    // MARK: Photo
-
-    private func visualRow(_ moment: YapVisualMoment) -> some View {
-        Button {
-            onOpenPhoto(moment)
-        } label: {
-            frame(time: moment.capturedAt, mark: {
-                dot(YapEditorialPalette.ink.opacity(0.55), size: 7, hollow: true)
-            }) {
-                HStack(alignment: .top, spacing: 10) {
-                    // A clip says on its picture how long it is.
-                    YapDeckVisualThumb(moment: moment, width: 132, height: 99, radius: 9)
-                        .yapMediaZoomSource(moment.id, group: "ambient", cornerRadius: 9)
-                    VStack(alignment: .leading, spacing: 4) {
-                        VibeFlowLayout(spacing: 6, lineSpacing: 4) {
-                            YapEditorialTag(title: moment.kind.displayLabel, systemImage: moment.kind.symbolName)
-                            if moment.useAsDayCover, moment.kind != .dayCover || !model.settings.useRealPhotoDayCovers {
-                                YapVibesCoverMark(isShownInVibes: model.settings.useRealPhotoDayCovers)
-                            }
-                        }
-                        if let caption = moment.trimmedCaption {
-                            Text(caption)
-                                .font(.yap(15, relativeTo: .subheadline))
-                                .foregroundStyle(YapEditorialPalette.ink)
-                                .lineLimit(2)
-                                .multilineTextAlignment(.leading)
-                                .accessibilityIdentifier("ambient_visual_caption")
-                        }
-                        if let text = moment.trimmedOCRText {
-                            Text(YapVisualOCRText.preview(text))
-                                .font(.yap(13, relativeTo: .footnote))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
-                                .multilineTextAlignment(.leading)
-                                .accessibilityIdentifier("ambient_visual_ocr")
-                        } else if visual.readingIDs.contains(moment.id) {
-                            Text("Reading text…")
-                                .font(.yap(13, relativeTo: .footnote))
-                                .foregroundStyle(.secondary)
-                        }
-                        if let status = moment.syncStatus(isPaired: model.sync.isPaired) {
-                            Text(status)
-                                .font(.yap(12, relativeTo: .caption1))
-                                .foregroundStyle(.tertiary)
-                                .accessibilityIdentifier("ambient_visual_sync")
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityHint("Shows the photo")
-        .accessibilityIdentifier("ambient_visual_row")
-        .contextMenu {
+    private var menu: some View {
+        // A day's cover is a picture, and not one behind a lock.
+        if !moment.isLocked, !moment.isVideo {
             Button {
                 YapHaptics.light()
                 visual.setDayCover(moment, !moment.useAsDayCover)
@@ -540,287 +582,292 @@ struct AmbientRailRow: View {
                 }
             }
             .accessibilityIdentifier("ambient_visual_cover_action")
-            if let text = [moment.trimmedCaption, moment.trimmedOCRText].compactMap({ $0 }).joined(separator: "\n\n").nilIfEmpty {
-                Button {
-                    model.copyToClipboard(text)
-                    onToast("Copied")
-                } label: {
-                    Label("Copy Text", systemImage: "doc.on.doc")
-                }
-            }
-            Button(role: .destructive) {
-                deleteFailed = !visual.delete(moment)
-            } label: {
-                Label("Delete", systemImage: "trash")
-            }
         }
-        .yapDeleteFailure($deleteFailed) { visual.delete(moment) }
-    }
-
-    // MARK: Shared
-
-    /// A photo, a link, a text or a PDF from another app (`YapSavedMomentDetailView`).
-    private func savedRow(_ card: YapShareTimelineCard) -> some View {
-        Button {
-            onOpenSaved(card)
-        } label: {
-            frame(time: card.savedAt, mark: {
-                dot(YapEditorialPalette.ink.opacity(0.55), size: 7, hollow: true)
-            }) {
-                YapSavedMomentRowContent(card: card)
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityHint("Shows what was shared")
-        .accessibilityIdentifier("ambient_saved_row")
-        .contextMenu {
-            if let url = card.url {
-                Link(destination: url) {
-                    Label("Open Link", systemImage: "arrow.up.right")
-                }
-            }
-            if let text = card.copyText {
-                Button {
-                    model.copyToClipboard(text)
-                    onToast("Copied")
-                } label: {
-                    Label("Copy", systemImage: "doc.on.doc")
-                }
-            }
-            Button(role: .destructive) {
-                if !YapShareInboxCoordinator.shared.delete(card.id) { onToast("Couldn't delete. Try again.") }
-            } label: {
-                Label("Delete", systemImage: "trash")
-            }
-        }
-    }
-
-    // MARK: Meeting
-
-    /// The whole row leads to the meeting.
-    private func meetingRow(_ meeting: YapAmbientMeetingMarker) -> some View {
-        VStack(spacing: 0) {
+        let text = moment.isLocked ? "" : [moment.trimmedCaption, moment.trimmedOCRText].compactMap { $0 }.joined(separator: "\n\n")
+        if !text.isEmpty {
             Button {
-                onOpenMeeting(meeting)
+                if model.copyUnlessLocked(text) { onToast("Copied") }
             } label: {
-                frame(time: meeting.start, mark: {
-                    // A bar, not a dot: this stretch of the day was a meeting.
-                    RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                        .fill(meeting.isRecording ? YapEditorialPalette.accent : YapEditorialPalette.ink.opacity(0.7))
-                        .frame(width: 3, height: 14)
-                        .background(YapEditorialPalette.canvas.frame(width: 9, height: 20))
-                }) {
-                    HStack(spacing: 8) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("\(meeting.isRecording ? "Recording meeting" : "Recorded in meeting") · \(meeting.title)")
-                                .font(.yap(15, .medium, relativeTo: .subheadline))
-                                .foregroundStyle(YapEditorialPalette.ink)
-                                .lineLimit(2)
-                                .multilineTextAlignment(.leading)
-                            HStack(spacing: 6) {
-                                if meeting.isRecording {
-                                    YapPulsingDot(size: 6)
-                                }
-                                Text(meeting.isRecording ? "Live now" : YapEditorialFormat.clock(meeting.durationSeconds))
-                                    .font(.yap(12, relativeTo: .caption1).monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        Image(systemName: "chevron.right")
-                            .font(.yap(12, .semibold, relativeTo: .caption1, limit: 1.2))
-                            .foregroundStyle(.tertiary)
-                            .accessibilityHidden(true)
-                    }
-                }
-                .contentShape(Rectangle())
+                Label("Copy Text", systemImage: "doc.on.doc")
+            }
+        }
+        Button(role: .destructive) {
+            deleteFailed = !visual.delete(moment)
+        } label: {
+            Label("Delete", systemImage: "trash")
+        }
+    }
+}
+
+// MARK: - Moment
+
+/// What was said in one stretch. Closed, its headline and who was there; a tap on it opens the
+/// transcript in the same card, and what can be done with it at the foot.
+struct AmbientMomentCard: View {
+    let episode: YapAmbientEpisode
+    let isExpanded: Bool
+    var wash: Color?
+    var context: String?
+    let onToggle: () -> Void
+    let onToast: (String) -> Void
+
+    @EnvironmentObject private var model: YapAppModel
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    private var isMarked: Bool { !episode.bookmarks.isEmpty }
+    private var isLarge: Bool { typeSize.isAccessibilitySize }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button(action: onToggle) {
+                header
+                    .padding(16)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityHint("Opens the meeting")
-            .accessibilityIdentifier("ambient_meeting_open")
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(label)
+            .accessibilityValue(isMarked ? "Bookmarked" : "")
+            .accessibilityHint(isExpanded ? "Closes the moment" : "Opens the moment")
+            .accessibilityAddTraits(isExpanded ? [.isButton, .isSelected] : .isButton)
+            .accessibilityAction(.default, onToggle)
+            .accessibilityAction(named: isMarked ? "Remove Bookmark" : "Bookmark") { model.toggleBookmark(on: episode) }
+            .accessibilityIdentifier("ambient_episode_row")
+            .contextMenu { menu }
+            .overlay(alignment: isLarge ? .topLeading : .topTrailing) {
+                if isMarked { removeMark.padding(16) }
+            }
+
+            if isExpanded {
+                AmbientMomentTranscript(episode: episode, context: context, onToast: onToast)
+                    .padding(.horizontal, 16)
+                    .transition(.opacity)
+            }
         }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("ambient_meeting_row")
+        .ambientJournalCard(wash: isExpanded ? wash : nil)
     }
 
-    // MARK: Mark & Quiet
+    // MARK: Closed
 
-    private func bookmarkRow(_ bookmark: YapMomentBookmark) -> some View {
-        frame(time: bookmark.timestamp, mark: {
-            ZStack {
-                Circle().fill(YapEditorialPalette.canvas).frame(width: 16, height: 16)
-                Image(systemName: "bookmark.fill")
-                    .font(.system(size: 9))
-                    .foregroundStyle(YapEditorialPalette.ochre)
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if isLarge {
+                time.padding(.bottom, 4)
+                headline
+            } else {
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    headline
+                    time
+                }
             }
-        }) {
-            Text("Marked at \(bookmark.offsetLabel)")
-                .font(.yap(14, .medium, relativeTo: .subheadline).monospacedDigit())
-                .foregroundStyle(.secondary)
+            if !isExpanded, !episode.preview.isEmpty {
+                Text(episode.preview)
+                    .font(YapJournalType.excerpt)
+                    .lineSpacing(2)
+                    .foregroundStyle(YapEditorialPalette.ink2)
+                    .lineLimit(isLarge ? 4 : 2)
+                    .padding(.top, 4)
+            }
+            Text(episode.journalMeta)
+                .font(YapJournalType.meta)
+                .foregroundStyle(YapEditorialPalette.ink2)
+                .lineLimit(isLarge ? nil : 1)
+                .padding(.top, 8)
+            if let loop = episode.openLoops.first {
+                openLoop(loop).padding(.top, 6)
+            }
         }
-        .contentShape(Rectangle())
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("ambient_bookmark_row")
-        .contextMenu {
-            Button(role: .destructive) {
-                model.deleteBookmark(bookmark)
+        .multilineTextAlignment(.leading)
+    }
+
+    private var headline: some View {
+        Text(episode.headline)
+            .font(YapJournalType.headline)
+            .tracking(-0.2)
+            .foregroundStyle(YapEditorialPalette.ink)
+            .lineLimit(isExpanded || isLarge ? nil : 3)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// The time, and before it room for the mark when there is one: the mark is a button of its own, and
+    /// lies over this one (`removeMark`).
+    private var time: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            if isMarked { markGlyph.hidden() }
+            Text(episode.start.journalTime)
+                .font(YapJournalType.meta)
+                .foregroundStyle(YapEditorialPalette.ink2)
+                .fixedSize()
+        }
+    }
+
+    private var markGlyph: some View {
+        Image(systemName: "bookmark.fill")
+            .font(YapJournalType.meta)
+            .foregroundStyle(YapEditorialPalette.ochre)
+    }
+
+    /// In the very place `time` keeps for it. Its 44 pt reach past what is seen of it.
+    private var removeMark: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Button {
+                YapHaptics.light()
+                model.toggleBookmark(on: episode)
             } label: {
-                Label("Remove Bookmark", systemImage: "bookmark.slash")
+                markGlyph
+                    .padding(16)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .padding(-16)
+            .accessibilityLabel("Remove Bookmark")
+            .accessibilityIdentifier("ambient_row_bookmark")
+            if !isLarge {
+                Text(episode.start.journalTime)
+                    .font(YapJournalType.meta)
+                    .fixedSize()
+                    .hidden()
             }
         }
+        // The headline's first line is taller than the time's.
+        .padding(.top, isLarge ? 0 : headlineDrop)
     }
 
-    private func quietRow(_ gap: YapAmbientQuietGap) -> some View {
-        AmbientRailBreak(time: gap.start) {
-            AmbientQuietRule(label: gap.label)
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(VibeFormat.duration(gap.durationSeconds)) quiet, nothing saved")
-        .accessibilityIdentifier("ambient_quiet_row")
+    /// How far under the top of the headline the time begins: both stand on one baseline.
+    private var headlineDrop: CGFloat {
+        let headline = UIFont.systemFont(ofSize: UIFontMetrics(forTextStyle: .headline).scaledValue(for: 17), weight: .semibold)
+        let meta = UIFont.systemFont(ofSize: UIFontMetrics(forTextStyle: .footnote).scaledValue(for: 13))
+        return max(0, headline.ascender - meta.ascender)
     }
-}
 
-// MARK: - Breaks in the Rail
-
-/// A stretch with nothing in it, set into the rail where it began: its time in the gutter,
-/// and what it was on a rule across the rest.
-struct AmbientRailBreak<Rule: View>: View {
-    let time: Date
-    @ViewBuilder var rule: Rule
-
-    var body: some View {
-        HStack(spacing: 0) {
-            Text(YapEditorialFormat.railTime(time))
-                .font(.yap(11, mono: true, relativeTo: .caption2, limit: 1.2))
-                .foregroundStyle(.tertiary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-                .frame(width: AmbientRailMetrics.gutter, alignment: .trailing)
-            rule
-                .padding(.leading, AmbientRailMetrics.contentX - AmbientRailMetrics.gutter)
+    private func openLoop(_ loop: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Circle()
+                .strokeBorder(YapEditorialPalette.ochre, lineWidth: 1.5)
+                .frame(width: 9, height: 9)
+                .alignmentGuide(.firstTextBaseline) { $0[.bottom] - 0.5 }
+            Text(loop)
+                .font(YapJournalType.notice)
+                .foregroundStyle(YapEditorialPalette.ochreInk)
+                .lineLimit(isLarge ? 3 : 1)
         }
     }
-}
 
-/// `──── 42m quiet · nothing saved ────`, drawn as `YapTimelineGapHairlineView` draws a gap
-/// that Yap knows the reason for.
-struct AmbientQuietRule: View {
-    let label: String
+    private var label: String {
+        var parts = [episode.start.journalTime, episode.headline]
+        if !isExpanded, !episode.preview.isEmpty { parts.append(episode.preview) }
+        parts.append(episode.journalMeta)
+        if let loop = episode.openLoops.first { parts.append("Open: \(loop)") }
+        return parts.joined(separator: ". ")
+    }
 
-    var body: some View {
-        HStack(spacing: 10) {
-            hairline
-            Text(label)
-                .font(.yap(11, relativeTo: .caption2, limit: 1.4).monospacedDigit())
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-                .layoutPriority(1)
-            hairline
+    @ViewBuilder
+    private var menu: some View {
+        Button {
+            model.toggleBookmark(on: episode)
+        } label: {
+            Label(isMarked ? "Remove Bookmark" : "Bookmark", systemImage: isMarked ? "bookmark.slash" : "bookmark")
         }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 6)
-    }
-
-    private var hairline: some View {
-        Rectangle()
-            .fill(YapEditorialPalette.hairline)
-            .frame(minWidth: 12)
-            .frame(height: 0.5)
-    }
-}
-
-/// Why nothing was recorded for a while, set into the rail where it began.
-struct AmbientRailGapRow: View {
-    let gap: YapTimelineGapSpan
-
-    var body: some View {
-        AmbientRailBreak(time: gap.startDate) {
-            YapTimelineGapHairlineView(gap: gap)
+        Button {
+            if model.copyUnlessLocked(episode.shareableText) { onToast("Copied") }
+        } label: {
+            Label("Copy", systemImage: "doc.on.doc")
         }
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("ambient_gap_row")
+        ShareLink(item: episode.shareableText)
+        Button(role: .destructive) {
+            model.deleteTurns(episode.turns)
+        } label: {
+            Label("Delete Moment", systemImage: "trash")
+        }
     }
 }
 
-private extension String {
-    var nilIfEmpty: String? {
-        isEmpty ? nil : self
-    }
-}
+// MARK: - Transcript
 
-// MARK: - Moment Drawer
-
-/// A moment opened where it sits on the rail, from margin to margin: its mood from start to
-/// end along the top edge, every turn with who said it and when, and at the foot, where the
-/// reading ends, what can be done with it.
-struct AmbientMomentDrawer: View {
+/// An opened moment: its mood from start to end, what everybody said under their names, and at the
+/// foot, where the reading ends, what can be done with it.
+private struct AmbientMomentTranscript: View {
     let episode: YapAmbientEpisode
-    var wash: Color?
+    var context: String?
     let onToast: (String) -> Void
 
     @EnvironmentObject private var model: YapAppModel
     @Environment(\.colorScheme) private var scheme
-    @ObservedObject private var tagger = YapShelfTaggerService.shared
     @Environment(\.yapFoundTurn) private var foundTurn
+    @ObservedObject private var tagger = YapShelfTaggerService.shared
+    @State private var showsAll = false
+
+    /// An hour and a half of talk is not laid out before somebody wants to read it.
+    private static let firstRuns = 12
 
     var body: some View {
         let tints = YapSpeakerPalette.tints(for: episode.speakers)
         let topics = tagger.shelf.tags(for: episode.id)?.topics ?? []
         let bands = YapMoodRibbon.bands(turns: episode.turns, start: episode.start, end: episode.end)
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let runs = YapAmbientJournal.speakerRuns(of: episode.turns)
+        // A line that was searched for may be past the first ones.
+        let isWhole = showsAll || runs.count <= Self.firstRuns || holdsFoundTurn
         VStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(episode.turns.enumerated()), id: \.element.id) { index, turn in
-                if index > 0 {
-                    YapHairline(faint: true)
-                }
-                turnRow(turn, tint: YapSpeakerPalette.tint(for: turn.speaker, in: tints))
-            }
-            if !bands.isEmpty {
-                YapMoodLegend(moods: bands.compactMap(\.mood))
-                    .padding(.top, 4)
-                    .padding(.bottom, 10)
-            }
-            if !topics.isEmpty {
-                VibeFlowLayout(spacing: 6, lineSpacing: 6) {
-                    ForEach(topics, id: \.self) { YapEditorialTag(title: $0) }
-                }
-                .padding(.top, 4)
-                .padding(.bottom, 10)
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel("About \(topics.joined(separator: ", "))")
-                .accessibilityIdentifier("ambient_moment_tags")
-            }
-            YapHairline()
-            actions
-        }
-        .padding(.horizontal, 12)
-        .padding(.top, 6)
-        .background {
-            // Opaque under its tint: the rail runs behind the card, and is not seen through it.
-            shape.fill(YapEditorialPalette.canvas)
-            shape.fill(YapEditorialPalette.stage)
-            if let wash {
-                shape.fill(wash.opacity(scheme == .dark ? 0.12 : 0.07))
-            }
-        }
-        .overlay(alignment: .top) {
             if !bands.isEmpty {
                 YapEditorialMoodRibbon(bands: bands, height: 3, tint: .paper)
+                    .padding(.bottom, 12)
+            }
+            if let context {
+                Text(context)
+                    .font(YapJournalType.meta)
+                    .foregroundStyle(YapEditorialPalette.ink2)
+                    .padding(.bottom, 12)
+                    .accessibilityIdentifier("ambient_trace_context")
+            }
+            VStack(alignment: .leading, spacing: 16) {
+                ForEach(isWhole ? runs : Array(runs.prefix(Self.firstRuns))) { run in
+                    speakerRun(run, tint: YapSpeakerPalette.tint(for: run.speaker, in: tints))
+                }
+            }
+            if !isWhole {
+                Button {
+                    showsAll = true
+                } label: {
+                    Text("Show All \(episode.turns.count) Turns")
+                        .font(YapJournalType.speaker)
+                        .foregroundStyle(YapEditorialPalette.ink)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 8)
+                .accessibilityIdentifier("ambient_show_all_turns")
+            }
+            if !bands.isEmpty {
+                YapMoodLegend(moods: bands.compactMap(\.mood), ink: YapEditorialPalette.ink2)
+                    .padding(.top, 16)
+            }
+            YapHairline().padding(.top, 14)
+            actions
+            if !topics.isEmpty {
+                Text(topics.joined(separator: " · "))
+                    .font(YapJournalType.meta)
+                    .foregroundStyle(YapEditorialPalette.ink2)
+                    .padding(.bottom, 14)
+                    .accessibilityLabel("About \(topics.joined(separator: ", "))")
+                    .accessibilityIdentifier("ambient_moment_tags")
             }
         }
-        .clipShape(shape)
-        .overlay { shape.strokeBorder(YapEditorialPalette.faintHairline, lineWidth: 0.5) }
+        // Still whole once the line is no longer marked.
+        .onChange(of: foundTurn) { _, _ in if holdsFoundTurn { showsAll = true } }
+        .onAppear { if holdsFoundTurn { showsAll = true } }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("ambient_moment_drawer")
+    }
+
+    private var holdsFoundTurn: Bool {
+        foundTurn.map { found in episode.turns.contains { $0.id == found } } ?? false
     }
 
     private var actions: some View {
         HStack(spacing: 0) {
             Button {
-                model.copyToClipboard(episode.shareableText)
-                onToast("Copied")
+                if model.copyUnlessLocked(episode.shareableText) { onToast("Copied") }
             } label: {
                 action("Copy", "doc.on.doc")
             }
@@ -850,40 +897,58 @@ struct AmbientMomentDrawer: View {
             .frame(maxWidth: .infinity, minHeight: 44)
     }
 
-    private func turnRow(_ turn: YapTranscriptTurn, tint: YapSpeakerTint) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Circle()
-                    .fill(tint.fillColor)
-                    .frame(width: 6, height: 6)
-                    .alignmentGuide(.firstTextBaseline) { $0[.bottom] + 3 }
-                    .accessibilityHidden(true)
-                Text(turn.speaker)
-                    .font(.yap(13, .semibold, relativeTo: .footnote))
-                    .foregroundStyle(tint.textColor(scheme))
-                Text(YapEditorialFormat.railTime(turn.timestamp))
-                    .font(.yap(11, mono: true, relativeTo: .caption2, limit: 1.25))
-                    .foregroundStyle(.tertiary)
-                Spacer(minLength: 0)
+    // MARK: Turns
+
+    private func speakerRun(_ run: YapAmbientSpeakerRun, tint: YapSpeakerTint) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            // Somebody who has gone on for ten turns is only a new paragraph, until there is a time to say.
+            if !run.goesOn || run.time != nil {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(run.speaker)
+                        .font(YapJournalType.speaker)
+                        .foregroundStyle(nameColor(tint))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if let time = run.time {
+                        Text(time.journalTime)
+                            .font(YapJournalType.whisper)
+                            .foregroundStyle(YapEditorialPalette.ink2)
+                            .fixedSize()
+                    }
+                }
+                .padding(.bottom, -3)
+                .accessibilityElement(children: .combine)
             }
+            ForEach(run.turns) { turnRow($0) }
+        }
+    }
+
+    /// Orange is too faint for words on paper, "You" included.
+    private func nameColor(_ tint: YapSpeakerTint) -> Color {
+        tint == YapSpeakerPalette.you && scheme == .light ? Color(hex: 0xB23A0C) : tint.textColor(scheme)
+    }
+
+    private func turnRow(_ turn: YapTranscriptTurn) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
             Text(turn.text)
-                .font(.yap(16, relativeTo: .callout))
-                .lineSpacing(2.5)
+                .font(YapJournalType.reading)
+                .lineSpacing(3)
                 .foregroundStyle(YapEditorialPalette.ink)
                 .fixedSize(horizontal: false, vertical: true)
-                .yapSubtitle(for: turn)
-            if turn.moodTag != nil || !turn.soundTags.isEmpty {
-                YapTurnPills(turn: turn)
-                    .padding(.top, 1)
+                .yapSubtitle(for: turn, ink: YapEditorialPalette.ink2)
+            if !turn.soundTags.isEmpty {
+                Text(turn.soundTags.map(\.displayLabel).joined(separator: ", "))
+                    .font(YapJournalType.whisper)
+                    .foregroundStyle(YapEditorialPalette.ink2)
+                    .accessibilityIdentifier("ambient_turn_sounds")
             }
         }
-        .padding(.vertical, 9)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background {
             // The line that was searched for, for a moment.
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .fill(YapEditorialPalette.accent.opacity(foundTurn == turn.id ? 0.16 : 0))
-                .padding(.horizontal, -6)
-                .padding(.vertical, 2)
+                .padding(.horizontal, -8)
+                .padding(.vertical, -3)
         }
         .background {
             if foundTurn == turn.id {
@@ -896,11 +961,11 @@ struct AmbientMomentDrawer: View {
         .id(turn.id)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
+        .accessibilityValue(mood(of: turn))
         .accessibilityIdentifier("ambient_turn_row")
         .contextMenu {
             Button {
-                model.copyToClipboard(turn.text)
-                onToast("Copied")
+                if model.copyUnlessLocked(turn.text) { onToast("Copied") }
             } label: {
                 Label("Copy", systemImage: "doc.on.doc")
             }
@@ -912,33 +977,10 @@ struct AmbientMomentDrawer: View {
             }
         }
     }
-}
 
-// MARK: - Mood & Sound Pills
-
-/// The mood read off a turn and the sounds heard with it, as small capsules under the
-/// text. Deliberately quiet: a soft fill, secondary text, no color.
-struct YapTurnPills: View {
-    let turn: YapTranscriptTurn
-
-    var body: some View {
-        VibeFlowLayout(spacing: 6, lineSpacing: 6) {
-            if let mood = turn.moodTag {
-                YapEditorialTag(title: mood.displayLabel, systemImage: mood.symbolName)
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel(moodAccessibilityLabel(mood))
-                    .accessibilityIdentifier("ambient_mood_pill")
-            }
-            ForEach(turn.soundTags) { tag in
-                YapEditorialTag(title: tag.displayLabel, systemImage: tag.symbolName)
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel(tag.isAcoustic ? "Sound: \(tag.displayLabel)" : tag.displayLabel)
-                    .accessibilityIdentifier(tag.isAcoustic ? "ambient_sound_pill" : "ambient_tag_pill")
-            }
-        }
-    }
-
-    private func moodAccessibilityLabel(_ mood: YapMoodTag) -> String {
+    /// The ribbon shows it to whoever can see the ribbon.
+    private func mood(of turn: YapTranscriptTurn) -> String {
+        guard let mood = turn.moodTag else { return "" }
         guard let confidence = turn.moodConfidence else { return "Mood: \(mood.displayLabel)" }
         return "Mood: \(mood.displayLabel), \(Int((confidence * 100).rounded())) percent sure"
     }

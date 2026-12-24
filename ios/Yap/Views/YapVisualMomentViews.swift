@@ -39,9 +39,10 @@ struct YapDecodedPicture {
         moment.drawnLook(YapLookSwitches.shared.rules)
     }
 
-    /// Changes whenever another picture is to be drawn.
-    static func key(of moment: YapVisualMoment, _ rules: YapLookRules) -> String {
-        "\(moment.imageFilename)|\(moment.drawnLook(rules)?.drawingKey ?? "")"
+    /// Changes whenever another picture is to be drawn, or the same one with other pixels: a photo that
+    /// gets a larger place in its group is decoded again for it.
+    static func key(of moment: YapVisualMoment, maxPixel: Int, _ rules: YapLookRules) -> String {
+        "\(moment.imageFilename)@\(maxPixel)|\(moment.drawnLook(rules)?.drawingKey ?? "")"
     }
 
     func shows(_ moment: YapVisualMoment) -> Bool {
@@ -83,13 +84,16 @@ struct YapVisualThumbnail: View {
     @State private var picture: YapDecodedPicture?
     @ObservedObject private var looks = YapLookSwitches.shared
 
-    init(moment: YapVisualMoment, side: CGFloat = 64, cornerRadius: CGFloat = 12, width: CGFloat? = nil, showsDuration: Bool = true) {
+    /// `detail`: how many times the pixels of its size, for a square cut out of a long photo.
+    init(
+        moment: YapVisualMoment, side: CGFloat = 64, cornerRadius: CGFloat = 12, width: CGFloat? = nil, showsDuration: Bool = true, detail: CGFloat = 1
+    ) {
         self.moment = moment
         self.side = side
         self.cornerRadius = cornerRadius
         self.width = width
         self.showsDuration = showsDuration
-        maxPixel = YapThumbnailBucket.pixels(points: max(side, width ?? 0), scale: UITraitCollection.current.displayScale)
+        maxPixel = YapThumbnailBucket.pixels(points: max(side, width ?? 0) * detail, scale: UITraitCollection.current.displayScale)
         _picture = State(initialValue: .ready(for: moment, maxPixel: maxPixel))
     }
 
@@ -126,7 +130,7 @@ struct YapVisualThumbnail: View {
             }
         }
         .accessibilityHidden(true)
-        .task(id: YapDecodedPicture.key(of: moment, looks.rules)) {
+        .task(id: YapDecodedPicture.key(of: moment, maxPixel: maxPixel, looks.rules)) {
             let loaded = await YapDecodedPicture.load(for: moment, maxPixel: maxPixel)
             guard !Task.isCancelled else { return }
             picture = loaded
