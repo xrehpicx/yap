@@ -1964,7 +1964,8 @@ public final class YapNetworkTransport: YapSyncTransport {
             parameters: Self.parameters(for: endpoint),
             payload: payload,
             timeout: timeout,
-            connectTimeout: connectTimeout
+            connectTimeout: connectTimeout,
+            timer: YapExchangeTimer.current
         )
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
@@ -1988,11 +1989,15 @@ public final class YapNetworkTransport: YapSyncTransport {
         private var lastWaitingReason: String?
         /// The connection came up and the request was handed to it.
         private var didSend = false
+        /// Told how long each step took, when somebody wants to know.
+        private let timer: YapExchangeTimer?
+        private var stepStartedAt = DispatchTime.now()
 
         init(
             target: NWEndpoint, parameters: NWParameters, payload: Data,
-            timeout: TimeInterval, connectTimeout: TimeInterval
+            timeout: TimeInterval, connectTimeout: TimeInterval, timer: YapExchangeTimer?
         ) {
+            self.timer = timer
             self.connection = NWConnection(to: target, using: parameters)
             self.payload = payload
             self.timeout = timeout
@@ -2012,6 +2017,7 @@ public final class YapNetworkTransport: YapSyncTransport {
             connection.stateUpdateHandler = { [weak self] state in
                 self?.handle(state)
             }
+            stepStartedAt = .now()
             connection.start(queue: queue)
             queue.asyncAfter(deadline: .now() + timeout) { [weak self] in
                 self?.timeOut()
@@ -2041,15 +2047,24 @@ public final class YapNetworkTransport: YapSyncTransport {
             queue.async { self.complete(result) }
         }
 
+        /// Milliseconds since the last step.
+        private func step() -> Int {
+            let now = DispatchTime.now()
+            defer { stepStartedAt = now }
+            return Int((now.uptimeNanoseconds - stepStartedAt.uptimeNanoseconds) / 1_000_000)
+        }
+
         private func handle(_ state: NWConnection.State) {
             switch state {
             case .ready:
                 didSend = true
+                timer?.noteConnected(ms: step())
                 connection.send(content: payload, completion: .contentProcessed { [weak self] error in
                     guard let self else { return }
                     if let error {
                         self.complete(.failure(YapPeerSyncError.unreachable(error.localizedDescription)))
                     } else {
+                        self.timer?.noteUploaded(ms: self.step())
                         self.receive()
                     }
                 })

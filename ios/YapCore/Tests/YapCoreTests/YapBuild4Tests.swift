@@ -209,22 +209,186 @@ final class YapBuild4Tests: XCTestCase {
         )
     }
 
-    func testSameTextBeforeTheCursorStandsInForAMissingIdentifier() {
-        let text = "Sounds good, see you at"
-        // The keyboard came back in a new process and iOS handed out a new identifier.
-        let anchor = YapDocumentAnchor(documentID: documentA, contextBeforeInput: text, traits: plain, at: asked)
-        let returned = YapDocumentAnchor(documentID: documentB, contextBeforeInput: text, traits: plain, at: asked)
-        XCTAssertEqual(
-            YapPendingDeliveryLogic.decide(anchor: anchor, current: returned, completedAt: asked, now: asked),
-            .insert
-        )
+    func testTheLogSaysWhatWasMissingWhenAFieldCannotBeTold() {
+        func field(_ id: UUID?, _ text: String?) -> YapDocumentAnchor {
+            YapDocumentAnchor(documentID: id, contextBeforeInput: text, traits: plain, at: asked)
+        }
+        let long = "Sounds good, see you at"
+        let branch = YapPendingDeliveryLogic.unverifiableBranch
+        XCTAssertEqual(branch(nil, field(documentA, long)), "no_anchor")
+        XCTAssertEqual(branch(field(documentA, long), nil), "no_current")
+        XCTAssertEqual(branch(field(nil, "Hi"), field(nil, "Hi")), "both_unnamed_context_short")
+        XCTAssertEqual(branch(field(nil, long), field(documentA, "Else")), "anchor_unnamed_context_differs")
+        XCTAssertEqual(branch(field(documentA, long), field(nil, "Else")), "current_unnamed_context_differs")
+    }
 
-        // No identifier at all, same text.
-        let unnamed = YapDocumentAnchor(documentID: nil, contextBeforeInput: text, traits: plain, at: asked)
-        XCTAssertEqual(
-            YapPendingDeliveryLogic.decide(anchor: unnamed, current: unnamed, completedAt: asked, now: asked),
-            .insert
-        )
+    // MARK: - Waiting for the Text
+
+    func testTheKeyboardWaitsWhileYapSaysThatItIsAtWork() {
+        let request = UUID()
+        func verdict(_ waited: Double, quietFor: Double? = nil, audio: Double = 90, of other: UUID? = nil) -> YapFinishWatch.Verdict {
+            let now = asked.addingTimeInterval(waited)
+            let progress = quietFor.map {
+                YapKeyboardProgress(
+                    requestId: other ?? request, stage: .mac, audioSeconds: audio, stampedAt: now.addingTimeInterval(-$0))
+            }
+            return YapFinishWatch.verdict(request: request, askedAt: asked, progress: progress, now: now)
+        }
+        // A Yap that says nothing gets the twelve seconds it always had. One look before that is
+        // enough: whatever it says after this one is not old by then.
+        XCTAssertEqual(verdict(0), .wait(8))
+        XCTAssertEqual(verdict(8), .wait(4))
+        XCTAssertEqual(verdict(11), .wait(1))
+        XCTAssertEqual(verdict(12), .gone)
+        // One that says that it is at work is waited for past them.
+        XCTAssertEqual(verdict(3, quietFor: 1), .wait(7), "until that word is too old")
+        XCTAssertEqual(verdict(9, quietFor: 1), .wait(3))
+        XCTAssertEqual(verdict(12, quietFor: 1), .wait(2))
+        XCTAssertEqual(verdict(24, quietFor: 1.9), .wait(1), "no longer than there is left")
+        XCTAssertEqual(verdict(25, quietFor: 1), .tooLong)
+        // It has gone quiet, or it speaks of another dictation, or the clock was set back.
+        XCTAssertEqual(verdict(14, quietFor: 8), .gone)
+        XCTAssertEqual(verdict(14, quietFor: 7), .wait(1))
+        XCTAssertEqual(verdict(14, quietFor: 1, of: UUID()), .gone)
+        XCTAssertEqual(verdict(14, quietFor: -5), .gone)
+        // Neither of those two is a word about this one, so they do not cut the twelve short.
+        XCTAssertEqual(verdict(9, quietFor: 9, of: UUID()), .wait(3))
+        XCTAssertEqual(verdict(9, quietFor: -5), .wait(3))
+        // As long as it takes, and never for ever.
+        XCTAssertEqual(YapFinishWatch.limit(audioSeconds: 5), 16.5)
+        XCTAssertEqual(YapFinishWatch.limit(audioSeconds: 600), 28)
+        XCTAssertEqual(verdict(27, quietFor: 1, audio: 600), .wait(1))
+        XCTAssertEqual(verdict(28, quietFor: 0, audio: 600), .tooLong)
+        // Longer than a Mac may take, so this iPhone's own words still make it.
+        XCTAssertGreaterThan(YapFinishWatch.limit(audioSeconds: 0), YapComputeTiming.keyboardDeadline(audioSeconds: 600))
+        XCTAssertGreaterThanOrEqual(YapFinishWatch.staleAfter, 3 * YapBridgeTiming.progressInterval)
+    }
+
+    /// Yap said one thing, a second after it was asked, and was gone. The keyboard sleeps for as
+    /// long as it is told to and looks again.
+    func testAYapThatStopsTalkingIsGivenUpAfterEightSecondsAndNotTwelve() {
+        func givesUp(lastWordAt: Double?) -> Double {
+            let request = UUID()
+            var waited = YapFinishWatch.firstLook
+            for _ in 0..<50 {
+                let progress = lastWordAt.flatMap { said in
+                    said > waited ? nil : YapKeyboardProgress(
+                        requestId: request, stage: .mac, audioSeconds: 90, stampedAt: asked.addingTimeInterval(said))
+                }
+                let verdict = YapFinishWatch.verdict(
+                    request: request, askedAt: asked, progress: progress, now: asked.addingTimeInterval(waited))
+                guard case .wait(let pause) = verdict else {
+                    XCTAssertEqual(verdict, .gone)
+                    return waited
+                }
+                waited += pause
+            }
+            XCTFail("it never gave up")
+            return waited
+        }
+        XCTAssertEqual(givesUp(lastWordAt: 1), 9)
+        XCTAssertEqual(givesUp(lastWordAt: 0), 8)
+        XCTAssertEqual(givesUp(lastWordAt: 3), 11)
+        XCTAssertEqual(givesUp(lastWordAt: 7), 15)
+        XCTAssertEqual(givesUp(lastWordAt: nil), 12, "not a word")
+    }
+
+    func testProgressIsInTheSharedStoreAndHoldsNothingThatWasSaid() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("yap-progress-\(UUID().uuidString)")
+        let suite = "yap.progress.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: folder)
+        }
+        let store = YapSharedStore(customContainerURL: folder, customDefaults: defaults, enableDarwinNotifications: false)
+        XCTAssertNil(store.loadKeyboardProgress())
+        let progress = YapKeyboardProgress(requestId: UUID(), stage: .formatting, audioSeconds: 41.5, stampedAt: asked)
+        store.saveKeyboardProgress(progress)
+        XCTAssertEqual(store.loadKeyboardProgress(), progress)
+        XCTAssertNil(defaults.data(forKey: "yap.shared.keyboardProgress.v1"), "one small file, and nothing beside it")
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(progress)) as? [String: Any])
+        XCTAssertEqual(Set(json.keys), ["requestId", "stage", "audioSeconds", "stampedAt"])
+        store.clearKeyboardProgress()
+        XCTAssertNil(store.loadKeyboardProgress())
+    }
+
+    func testTextThatCameTooLateIsOfferedAndOnlyGoesInWhereNothingChanged() throws {
+        let field = YapDocumentAnchor(documentID: documentA, contextBeforeInput: "See you at", traits: plain, at: asked)
+        var request = YapKeyboardPendingRequest(startedAt: asked, anchor: field)
+        XCTAssertFalse(YapLateDelivery.isAwaited(request, now: asked), "still waited for")
+        request.gaveUpAt = asked.addingTimeInterval(12).timeIntervalSince1970
+        let done = asked.addingTimeInterval(13)
+        XCTAssertTrue(YapLateDelivery.isAwaited(request, now: done))
+        XCTAssertTrue(YapLateDelivery.isAwaited(request, now: asked.addingTimeInterval(132)))
+        XCTAssertFalse(YapLateDelivery.isAwaited(request, now: asked.addingTimeInterval(133)))
+        XCTAssertTrue(YapLateDelivery.isOffered(request, completedAt: done, now: done.addingTimeInterval(120)))
+        XCTAssertFalse(YapLateDelivery.isOffered(request, completedAt: done, now: done.addingTimeInterval(121)))
+
+        func goesIn(_ current: YapDocumentAnchor?, locked: Bool = false, after wait: Double = 1) -> Bool {
+            YapLateDelivery.insertsByItself(
+                request, current: current, completedAt: done, isPrivacyLocked: locked, now: done.addingTimeInterval(wait))
+        }
+        XCTAssertTrue(goesIn(field))
+        XCTAssertFalse(goesIn(field, locked: true))
+        XCTAssertFalse(goesIn(nil))
+        XCTAssertFalse(goesIn(field, after: 61), "it has been ready for too long")
+        // Written by hand meanwhile, or another field, or a password's.
+        XCTAssertFalse(goesIn(YapDocumentAnchor(documentID: documentA, contextBeforeInput: "See you at 7", traits: plain)))
+        XCTAssertFalse(goesIn(YapDocumentAnchor(documentID: documentB, contextBeforeInput: "See you at", traits: plain)))
+        XCTAssertFalse(goesIn(YapDocumentAnchor(documentID: documentA, contextBeforeInput: "See you at")))
+        // Not named by iOS, now or when it was asked for, or both: long as the same words are.
+        let long = "Sounds good, see you at"
+        func named(_ id: UUID?) -> YapDocumentAnchor {
+            YapDocumentAnchor(documentID: id, contextBeforeInput: long, traits: plain, at: asked)
+        }
+        for (then, now) in [(nil, nil), (documentA, nil), (nil, documentA)] as [(UUID?, UUID?)] {
+            request.anchor = named(then)
+            XCTAssertFalse(goesIn(named(now)))
+        }
+        request.anchor = named(documentA)
+        XCTAssertTrue(goesIn(named(documentA)))
+        request.dropAnchor(.fieldChanged)
+        XCTAssertFalse(goesIn(field), "the cursor has been somewhere else")
+        request.dropAnchor(.inkLeft)
+        XCTAssertEqual(request.anchorLoss, .fieldChanged, "the first reason stands")
+
+        // A request an older keyboard saved has neither.
+        let old = try JSONDecoder().decode(
+            YapKeyboardPendingRequest.self,
+            from: Data(#"{"id":"\#(UUID().uuidString)","startedAt":1,"trigger":"tap"}"#.utf8))
+        XCTAssertNil(old.gaveUpAt)
+        XCTAssertNil(old.anchorLoss)
+    }
+
+    func testSameTextStandsInForAMissingIdentifierOnlyWhileTheKeyboardStayed() {
+        let text = "Sounds good, see you at"
+        func field(_ id: UUID?, _ text: String) -> YapDocumentAnchor {
+            YapDocumentAnchor(documentID: id, contextBeforeInput: text, traits: plain, at: asked)
+        }
+        func decide(_ anchor: YapDocumentAnchor, _ current: YapDocumentAnchor, stayed: Bool) -> YapPendingDeliveryDecision {
+            YapPendingDeliveryLogic.decide(
+                anchor: anchor, current: current, completedAt: asked, isUninterrupted: stayed, now: asked)
+        }
+        // Another document is another document, whatever is written in it.
+        for stayed in [true, false] {
+            XCTAssertEqual(decide(field(documentA, text), field(documentB, text), stayed: stayed), .askFirst(.documentChanged))
+        }
+
+        // No identifier on one side or on both, same text. Once the keyboard was away, that may be
+        // the same draft in another app.
+        for (then, now) in [(nil, nil), (documentA, nil), (nil, documentA)] as [(UUID?, UUID?)] {
+            XCTAssertEqual(decide(field(then, text), field(now, text), stayed: true), .insert)
+            XCTAssertEqual(decide(field(then, text), field(now, text), stayed: false), .askFirst(.unverifiable))
+            XCTAssertEqual(
+                YapPendingDeliveryLogic.decide(
+                    anchor: field(then, text), current: field(now, text), completedAt: asked, now: asked),
+                .askFirst(.unverifiable), "nobody said that it stayed")
+        }
+
+        // The same document with other words in front of the cursor: only without a trip.
+        XCTAssertEqual(decide(field(documentA, text), field(documentA, "Dear"), stayed: true), .insert)
+        XCTAssertEqual(decide(field(documentA, text), field(documentA, "Dear"), stayed: false), .askFirst(.unverifiable))
 
         // A couple of characters prove nothing.
         let short = YapDocumentAnchor(documentID: nil, contextBeforeInput: "Hi", traits: plain, at: asked)

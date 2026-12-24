@@ -115,7 +115,8 @@ public enum YapMacParityFailure: Error, Equatable, Sendable {
         case .unreachable: self = .offline
         case .unauthorized: self = .unauthorized
         case .unsupported: self = .updateMac
-        case .badResponse: self = .badResponse
+        // Only a dictation stream ends for this.
+        case .badResponse, .tooLong: self = .badResponse
         case .server(let status):
             self = [400, 413, 415, 422].contains(status) ? .invalidRequest : .server(status)
         }

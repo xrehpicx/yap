@@ -40,6 +40,9 @@ public enum YapComputeFailure: Error, Equatable, Sendable {
     case unsupported
     case badResponse
     case server(Int)
+    /// The dictation is longer than this Mac takes as a stream. Nothing is wrong with the Mac: it
+    /// may still have the recording whole.
+    case tooLong
 
     /// What the diagnostic log shows.
     public var logValue: String {
@@ -53,6 +56,7 @@ public enum YapComputeFailure: Error, Equatable, Sendable {
         case .unsupported: return "unsupported"
         case .badResponse: return "bad_response"
         case .server(let status): return "http_\(status)"
+        case .tooLong: return "too_long"
         }
     }
 
@@ -66,7 +70,7 @@ public enum YapComputeFailure: Error, Equatable, Sendable {
         case .unreachable: return "Offline"
         case .unauthorized: return "Pair again"
         case .unsupported: return "Update Yap on this Mac"
-        case .badResponse, .server: return "Not available"
+        case .badResponse, .server, .tooLong: return "Not available"
         }
     }
 
@@ -162,6 +166,44 @@ public enum YapComputeTiming {
         inBackground ? backgroundDeadline : foregroundDeadline
     }
 
+    /// The same for a dictation of `audioSeconds` made on Yap Keyboard. Yap is kept awake by its
+    /// microphone there and not by an intent, and this iPhone does not wait for the end of it to
+    /// begin reading (`hedgeDelay`), so a long one gets the time it takes.
+    public static func keyboardDeadline(audioSeconds: Double) -> TimeInterval {
+        min(9.0, 5.0 + 0.04 * max(0, audioSeconds))
+    }
+
+    /// Which of the three it is. Inside an App Intent nothing else counts.
+    public static func deadline(
+        insideIntent: Bool, forKeyboard: Bool, inBackground: Bool, audioSeconds: Double
+    ) -> TimeInterval {
+        if insideIntent { return backgroundDeadline }
+        if forKeyboard { return keyboardDeadline(audioSeconds: audioSeconds) }
+        return deadline(inBackground: inBackground)
+    }
+
+    /// A Mac that has not answered a keyboard dictation by now is still waited for, but no longer
+    /// alone: this iPhone starts to read it as well, and the first to have the text gives it.
+    public static let hedgeDelay: TimeInterval = 3.0
+
+    /// This iPhone's own polish is left out once a Mac took this long and came to nothing: the
+    /// user has waited enough. One that refused at once, or is known to be away, costs nothing
+    /// and changes nothing. Longer than `reachTimeout`, which is all that a Mac that is not there
+    /// takes.
+    public static let missThatSkipsPolish: TimeInterval = 1.5
+
+    /// Where the Macs are is asked again this often while the user talks, so that it is known
+    /// (`knownRouteLifetime`) when a long note is stopped.
+    public static let routeRefreshInterval: TimeInterval = 45
+
+    /// What a Mac holds of one dictation stream when it does not say. Those from before it did
+    /// all hold this much.
+    public static let oldestStreamLimit: TimeInterval = 60
+
+    /// What of an attempt's time goes on getting a whole recording to a Mac, as far as a Mac is
+    /// told how long this iPhone waits.
+    static let uploadAllowance: TimeInterval = 0.5
+
     /// How long the next Mac may take, with `remaining` left of the shared deadline: its
     /// own `budget` or what is left, whichever is less. `nil` when too little is left to
     /// ask it at all.
@@ -179,6 +221,107 @@ public enum YapComputeTiming {
     public static func budget(audioSeconds: Double) -> TimeInterval {
         min(maximumBudget, computeBudget + max(0, audioSeconds - 15) * 0.2)
     }
+}
+
+// MARK: - Two Readers
+
+/// One recording, read by a paired Mac and, if that takes a while, by this iPhone as well.
+public enum YapHedgedRead {
+    public enum Winner<Primary: Sendable, Backup: Sendable>: Sendable {
+        case primary(Primary)
+        case backup(Backup)
+        /// Neither had anything, or whoever asked was cancelled.
+        case neither
+
+        public var isPrimary: Bool {
+            if case .primary = self { return true }
+            return false
+        }
+    }
+
+    private enum Event<Primary: Sendable, Backup: Sendable>: Sendable {
+        case primary(Primary?)
+        case backup(Backup?)
+        case delayPassed
+    }
+
+    /// Runs `primary`, and `backup` once `delay` has passed without an answer, or as soon as
+    /// `primary` comes to nothing (`nil`). With no `delay` only the latter. The first answer is
+    /// returned, once; the other is cancelled, and whatever it still says goes nowhere.
+    ///
+    /// `backup` is begun at most once. One that comes to nothing leaves `primary` its time.
+    public static func run<Primary: Sendable, Backup: Sendable>(
+        hedgeAfter delay: TimeInterval?,
+        primary: @escaping @Sendable () async -> Primary?,
+        backup: @escaping @Sendable () async -> Backup?
+    ) async -> Winner<Primary, Backup> {
+        let (events, feed) = AsyncStream.makeStream(of: Event<Primary, Backup>.self)
+        let first = Task { _ = feed.yield(.primary(await primary())) }
+        var second: Task<Void, Never>?
+        let timer = delay.map { delay in
+            Task {
+                try? await Task.sleep(nanoseconds: UInt64(max(0, delay) * 1_000_000_000))
+                if !Task.isCancelled { feed.yield(.delayPassed) }
+            }
+        }
+        defer {
+            first.cancel()
+            second?.cancel()
+            timer?.cancel()
+            feed.finish()
+        }
+        func startBackup() {
+            guard second == nil else { return }
+            second = Task { _ = feed.yield(.backup(await backup())) }
+        }
+        var primaryMissed = false, backupMissed = false
+        // Ends by itself when the caller is cancelled.
+        for await event in events {
+            switch event {
+            case .primary(let answer?):
+                return .primary(answer)
+            case .backup(let answer?):
+                return .backup(answer)
+            case .delayPassed:
+                startBackup()
+            case .primary(nil):
+                if backupMissed { return .neither }
+                primaryMissed = true
+                startBackup()
+            case .backup(nil):
+                if primaryMissed { return .neither }
+                backupMissed = true
+            }
+        }
+        return .neither
+    }
+}
+
+// MARK: - Where the Time Went
+
+/// How long one request took to connect and to be handed to the network. Set around a request
+/// (`$current`), and filled in by whatever carries it. Times and nothing else.
+public final class YapExchangeTimer: @unchecked Sendable {
+    @TaskLocal public static var current: YapExchangeTimer?
+
+    private let lock = NSLock()
+    private var connect: Int?
+    private var upload: Int?
+
+    public init() {}
+
+    /// A request that needed more than one connection adds them up.
+    public func noteConnected(ms: Int) {
+        lock.withLock { connect = (connect ?? 0) + max(0, ms) }
+    }
+
+    /// The network took all of the request. The Mac has it a moment later.
+    public func noteUploaded(ms: Int) {
+        lock.withLock { upload = (upload ?? 0) + max(0, ms) }
+    }
+
+    public var connectMs: Int? { lock.withLock { connect } }
+    public var uploadMs: Int? { lock.withLock { upload } }
 }
 
 // MARK: - Requests
@@ -627,6 +770,10 @@ public struct YapComputeOffloadReport: Equatable, Sendable {
     /// The time all of the Macs had between them ran out: the request in flight was
     /// cancelled, and any Mac not asked yet was never asked.
     public var deadlineReached: Bool
+    /// Packing the audio, and how long the last request took to connect and to be sent.
+    public var encodeMs: Int?
+    public var connectMs: Int?
+    public var uploadMs: Int?
 
     public init(
         outcome: YapComputeOffloadOutcome,
@@ -679,7 +826,15 @@ public struct YapComputeOffloadReport: Equatable, Sendable {
             "audio_s": (audioSeconds * 10).rounded() / 10,
             "tried": attempts.count + (outcome.result == nil ? 0 : 1),
             "fallback": outcome == .runOnDevice,
-            "deadline": deadlineReached
+            "deadline": deadlineReached,
+            "encode_ms": encodeMs,
+            "connect_ms": connectMs,
+            "upload_ms": uploadMs,
+            "mac_decode_ms": outcome.result?.timings?.decode,
+            "mac_asr_ms": outcome.result?.timings?.asr,
+            "mac_neural_ms": outcome.result?.timings?.neural,
+            "mac_polish_ms": outcome.result?.timings?.polish,
+            "mac_total_ms": outcome.result?.timings?.total
         ]
     }
 }
@@ -790,6 +945,8 @@ public struct YapComputeOffloader: Sendable {
 
             // The audio, in a format this Mac reads. Packed once and kept for the next Mac.
             var format = route.audioFormat.wireFormat(audioSeconds: audioSeconds, capabilities: mac.capabilities)
+            let encodeStartedAt = Date()
+            let isPacked = encoded[format] != nil
             if encoded[format] == nil {
                 let wanted = format
                 encoded[format] = await Self.within(remaining()) { await encode(wanted) } ?? nil
@@ -800,6 +957,7 @@ public struct YapComputeOffloader: Sendable {
                     encoded[format] = await Self.within(remaining()) { await encode(.pcm16k) } ?? nil
                 }
             }
+            if !isPacked { report.encodeMs = (report.encodeMs ?? 0) + elapsed(since: encodeStartedAt) }
             guard let audio = encoded[format], !audio.isEmpty else {
                 report.attempts.append(YapComputeAttempt(macID: mac.id, failure: .badResponse, transport: transport))
                 continue
@@ -828,9 +986,11 @@ public struct YapComputeOffloader: Sendable {
                 format: format,
                 audio: audio,
                 settings: settings,
-                style: style
+                style: style,
+                budgetMs: Int((max(0, time - YapComputeTiming.uploadAllowance) * 1000).rounded())
             )
             let token = mac.token
+            let timer = YapExchangeTimer()
             // One that answered just now is there. One from when the user began to talk, found by
             // its Bonjour name, may have peer-to-peer Wi-Fi to bring up again. It comes out of
             // this Mac's own time.
@@ -840,14 +1000,18 @@ public struct YapComputeOffloader: Sendable {
             // whether or not it kept to it: the connection is closed, and nothing waits on
             // a Mac that has gone quiet.
             let answered = await Self.within(time) {
-                await api.transcribe(
-                    endpoint,
-                    token: token,
-                    request: request,
-                    timeout: time,
-                    connectTimeout: connect
-                )
+                await YapExchangeTimer.$current.withValue(timer) {
+                    await api.transcribe(
+                        endpoint,
+                        token: token,
+                        request: request,
+                        timeout: time,
+                        connectTimeout: connect
+                    )
+                }
             }
+            report.connectMs = timer.connectMs
+            report.uploadMs = timer.uploadMs
             let answer = answered ?? .failure(.timeout)
             switch answer {
             case .success(let response):

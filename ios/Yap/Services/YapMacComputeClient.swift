@@ -9,12 +9,18 @@ struct YapPairedMacComputeHook {
     var isWanted: @MainActor () -> Bool
     /// The user has started talking: find the Mac now, so nothing is spent on it later.
     var prewarm: @MainActor () -> Void
+    /// The user is still talking: find it again, before what was found is too old to go by.
+    var refreshRoutes: @MainActor () -> Void = {}
     /// The captured audio, 16 kHz mono, and how long all of the Macs get between them.
     /// Returns what became of offering it to a Mac, by that deadline at the latest.
     var run: @MainActor ([Float], TimeInterval) async -> YapComputeOffloadOutcome
     /// The dictation in progress was started from the Action Button or the Dynamic Island:
     /// it finishes inside an App Intent's few seconds, wherever Yap happens to be.
     var finishesInsideIntent: @MainActor () -> Bool = { false }
+    /// Yap Keyboard waits for the text of the dictation in progress.
+    var isForKeyboard: @MainActor () -> Bool = { false }
+    /// "Fall back to this iPhone if offline", for a recording that is offered in one piece.
+    var fallsBackToDevice: @MainActor () -> Bool = { true }
 
     // Thin-Client Streaming (Settings → Compute & Streaming)
 
@@ -99,7 +105,10 @@ final class YapMacComputeClient: @unchecked Sendable {
     }
 
     /// Looks for the Macs of a route while the user is still talking. Returns at once.
-    func prewarm(_ macs: [YapPairedMac]) {
+    ///
+    /// - Parameter isRefresh: where they are is known, and only to be confirmed. One that does
+    ///   not answer this once is still taken to be there, until that is too old.
+    func prewarm(_ macs: [YapPairedMac], isRefresh: Bool = false) {
         guard !macs.isEmpty else { return }
         let api = api
         lock.lock()
@@ -111,8 +120,9 @@ final class YapMacComputeClient: @unchecked Sendable {
                         let candidates = mac.endpointCandidates()
                         let reached = await api.firstReachable(
                             candidates, timeout: YapProximity.budget(Self.warmUpTimeout, reaching: candidates))
-                        guard !Task.isCancelled else { return }
-                        self?.remember(mac.id, endpoint: reached?.endpoint)
+                        guard !Task.isCancelled, let self else { return }
+                        if isRefresh, reached == nil, self.knownRoutes().endpoints[mac.id] != nil { return }
+                        self.remember(mac.id, endpoint: reached?.endpoint)
                     }
                 }
             }
@@ -205,6 +215,12 @@ final class YapMacComputeClient: @unchecked Sendable {
             }
         )
 
+        // This iPhone had read it first, or it was thrown away: what the Macs were stopped at
+        // says nothing about them.
+        guard !Task.isCancelled else {
+            yapLog(.sync, "compute.offload_called_off", ["ms": report.ms, "audio_s": audioSeconds])
+            return report
+        }
         for (macID, endpoint) in report.reachedEndpoints {
             remember(macID, endpoint: endpoint)
         }

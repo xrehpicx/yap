@@ -180,11 +180,51 @@ public actor YapThinClientStream {
         case cancelled
     }
 
+    /// Where the time between Stop and the Mac's answer went. Counts and milliseconds.
+    public struct FinishReport: Equatable, Sendable {
+        /// Pieces that had not gone out when the user stopped, and how much audio that was.
+        public var queuedPieces = 0
+        public var queuedSeconds: Double = 0
+        /// The requests they went out in.
+        public var sentPieces = 0
+        /// Until the Mac had all of the audio, and the last request of it alone.
+        public var drainMs = 0
+        public var lastPieceMs = 0
+        /// From asking for the text to having it.
+        public var finishMs: Int?
+        public var connectMs: Int?
+        public var uploadMs: Int?
+        /// The Mac's own account.
+        public var mac: YapComputeTimings?
+
+        public init() {}
+
+        /// What of `finishMs` was not the Mac working: the way there and back.
+        public var returnMs: Int? {
+            guard let finishMs, let total = mac?.total else { return nil }
+            return max(0, finishMs - total)
+        }
+
+        public var logFields: KeyValuePairs<String, Any?> {
+            [
+                "queued": queuedPieces, "queued_s": (queuedSeconds * 10).rounded() / 10, "sent": sentPieces,
+                "drain_ms": drainMs, "last_piece_ms": lastPieceMs, "finish_ms": finishMs, "connect_ms": connectMs,
+                "upload_ms": uploadMs, "mac_wait_ms": mac?.wait, "mac_asr_ms": mac?.asr,
+                "mac_neural_ms": mac?.neural, "mac_polish_ms": mac?.polish, "mac_total_ms": mac?.total,
+                "return_ms": returnMs
+            ]
+        }
+    }
+
     public nonisolated let sessionId: String
     public nonisolated let mode: YapComputeStreamMode
     public nonisolated let macID: UUID
 
     private let transport: Transport
+    /// The most of a dictation the Mac holds, in samples. A longer one is not streamed.
+    private let maxSamples: Int
+    /// Filled in as a stopped dictation goes over.
+    public private(set) var finishReport = FinishReport()
     private var chunker: YapAudioStreamChunker
     private var waiting: [YapComputeStreamChunkRequest] = []
     private var sender: Task<Void, Never>?
@@ -204,13 +244,18 @@ public actor YapThinClientStream {
     /// some piece is not known, unless `finish` says it.
     private var everyPieceAnswered = true
 
+    /// - Parameter maxDictationSeconds: what the Mac says it holds of one dictation
+    ///   (`YapMacComputeCapabilities.streamDictationLimit`).
     public init(
         macID: UUID,
         mode: YapComputeStreamMode = .dictation,
         sessionId: String = UUID().uuidString,
         configuration: YapAudioStreamChunker.Configuration? = nil,
+        maxDictationSeconds: TimeInterval = YapComputeTiming.oldestStreamLimit,
         transport: Transport
     ) {
+        let rate = (configuration ?? .standard(for: mode)).sampleRate
+        self.maxSamples = mode.gathers ? Int(max(0, maxDictationSeconds) * Double(rate)) : .max
         self.macID = macID
         self.mode = mode
         self.sessionId = sessionId
@@ -260,6 +305,8 @@ public actor YapThinClientStream {
     public func append(_ samples: [Float], isSpeech: Bool = true) {
         let chunks = chunker.append(samples, isSpeech: isSpeech)
         guard state == .streaming, !chunks.isEmpty else { return }
+        // The Mac would refuse what does not fit, and could not finish without it.
+        guard chunker.totalSampleCount <= maxSamples else { return fail(.tooLong) }
         waiting.append(contentsOf: chunks)
         startSending()
     }
@@ -281,8 +328,10 @@ public actor YapThinClientStream {
     private func sendWaiting() async {
         while state == .streaming || state == .finishing, !waiting.isEmpty {
             let chunk = waiting.removeFirst()
+            let startedAt = ContinuousClock.now
             do {
                 let answer = try await transport.sendChunk(chunk)
+                finishReport.lastPieceMs = Self.milliseconds(since: startedAt)
                 // Cancelled or failed while this piece was on its way: its answer is not wanted.
                 guard state == .streaming || state == .finishing else { break }
                 // Another stream's words are not this one's.
@@ -351,11 +400,27 @@ public actor YapThinClientStream {
 
     // MARK: Ending It
 
-    /// The user stopped. The audio that did not fill a piece is sent, the pieces still
-    /// waiting are waited for, and the Mac is asked for its text.
+    private static func milliseconds(since start: ContinuousClock.Instant) -> Int {
+        Int((start.duration(to: .now) / .milliseconds(1)).rounded())
+    }
+
+    /// The user stopped. What has not gone out yet is sent, and the Mac is asked for its text.
+    ///
+    /// Of a dictation that goes in as few requests as it fits in, and the Mac is told not to look
+    /// at it before it has all of it: nobody is watching the words come in any more.
     ///
     /// Whatever goes wrong on the way, the answer is `.fallBack` with all of the audio.
-    public func finish(applyPolish: Bool = true, language: String? = nil) async -> Outcome {
+    ///
+    /// - Parameters:
+    ///   - rest: the end of the recording, which was not fed in yet.
+    ///   - deadline: how long the caller waits, from now. The Mac is told what is left of it by
+    ///     the time it has everything.
+    public func finish(
+        appending rest: [Float] = [], applyPolish: Bool = true, language: String? = nil,
+        within deadline: TimeInterval? = nil
+    ) async -> Outcome {
+        let startedAt = ContinuousClock.now
+        let restPieces = chunker.append(rest)
         switch state {
         case .cancelled:
             return .cancelled
@@ -367,11 +432,20 @@ public actor YapThinClientStream {
             break
         }
         state = .finishing
-        if let last = chunker.finish() {
-            waiting.append(last)
-            startSending()
+        let left = waiting + restPieces + [chunker.finish()].compactMap { $0 }
+        guard chunker.totalSampleCount <= maxSamples else {
+            fail(.tooLong)
+            return .fallBack(samples: chunker.fallbackSamples, failure: .tooLong)
         }
+        waiting = mode.gathers ? YapAudioStreamChunker.merged(left) : left
+        finishReport.queuedPieces = left.count
+        finishReport.queuedSeconds = left.reduce(0) {
+            $0 + Double($1.audioBase64.utf8.count) * 3 / 8 / Double(max(1, $1.sampleRate))
+        }
+        finishReport.sentPieces = waiting.count
+        if !waiting.isEmpty { startSending() }
         await drain()
+        finishReport.drainMs = Self.milliseconds(since: startedAt)
         if case .failed(let failure) = state {
             return .fallBack(samples: chunker.fallbackSamples, failure: failure)
         }
@@ -382,15 +456,24 @@ public actor YapThinClientStream {
             return .fallBack(samples: chunker.fallbackSamples, failure: .badResponse)
         }
         do {
+            let budgetMs = deadline.map { max(1, Int($0 * 1000) - Self.milliseconds(since: startedAt)) }
             let request = YapComputeStreamFinishRequest(
-                sessionId: sessionId, mode: mode, applyPolish: applyPolish, language: language)
-            let finisher = Task { [transport] in try await transport.finish(request) }
+                sessionId: sessionId, mode: mode, applyPolish: applyPolish, language: language, budgetMs: budgetMs)
+            let askedAt = ContinuousClock.now
+            let timer = YapExchangeTimer()
+            let finisher = Task { [transport] in
+                try await YapExchangeTimer.$current.withValue(timer) { try await transport.finish(request) }
+            }
             self.finisher = finisher
             let answer = try await withTaskCancellationHandler {
                 try await finisher.value
             } onCancel: {
                 finisher.cancel()
             }
+            finishReport.finishMs = Self.milliseconds(since: askedAt)
+            finishReport.connectMs = timer.connectMs
+            finishReport.uploadMs = timer.uploadMs
+            finishReport.mac = answer.timingsMs
             guard state == .finishing else { return .cancelled }
             guard answer.sessionId.isEmpty || answer.sessionId == sessionId else { throw YapComputeFailure.badResponse }
             // A piece whose words are missing or under another number, and nothing in `finish` to
@@ -474,7 +557,8 @@ public extension YapThinClientStream.Outcome {
 }
 
 public extension YapThinClientStream.Transport {
-    /// The stream's three requests against `mac`, over `api`.
+    /// The stream's three requests against `mac`, over `api`. `finishTimeout` is for a `finish`
+    /// that does not say how long it may take.
     static func remoteMac(
         _ mac: YapPairedMac,
         api: YapRemoteMacAPI,
@@ -482,7 +566,10 @@ public extension YapThinClientStream.Transport {
     ) -> YapThinClientStream.Transport {
         YapThinClientStream.Transport(
             sendChunk: { try await api.sendStreamChunk($0, to: mac) },
-            finish: { try await api.finishStream($0, on: mac, timeout: finishTimeout) },
+            finish: {
+                try await api.finishStream(
+                    $0, on: mac, timeout: $0.budgetMs.map { TimeInterval($0) / 1000 } ?? finishTimeout)
+            },
             cancel: { await api.cancelStream(sessionId: $0, on: mac) }
         )
     }

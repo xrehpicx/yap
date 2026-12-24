@@ -843,21 +843,21 @@ final class YapBuild7IntegrationTests: XCTestCase {
         // Whatever recorded it (record first or live), the audio is offered to a Mac before
         // any model runs here, and the on-device end is what happens when none takes it.
         let stop = try XCTUnwrap(speech.range(of: "func stopDictation(reason: YapCaptureStopReason = .user) {"))
-        let onDevice = try XCTUnwrap(speech.range(of: "private func finishOnDevice("))
+        let onDevice = try XCTUnwrap(speech.range(of: "private func readOnDevice("))
         let stopping = speech[stop.upperBound..<onDevice.lowerBound]
         XCTAssertTrue(stopping.contains("offerToPairedMac(id: id, samples: mode == .idle ? [] : samples) {"))
-        XCTAssertTrue(stopping.contains("self.finishOnDevice(id: id, mode: mode, samples: samples, dictation: dictation)"))
+        XCTAssertTrue(stopping.contains("await self.readOnDevice(id: id, mode: mode, samples: samples, dictation: dictation)"))
         // What was recorded is counted before the Mac is asked, so the saved length is the
         // recording's and not the recording plus the Mac's time.
         let counted = try XCTUnwrap(stopping.range(of: "capturedSamples: samples.count"))
         let offered = try XCTUnwrap(stopping.range(of: "offerToPairedMac(id: id, samples: mode == .idle"))
         XCTAssertTrue(counted.lowerBound < offered.lowerBound)
         // Short of time: in the background, or inside the intent.
-        XCTAssertTrue(speech.contains(
-            "let isShortOfTime = UIApplication.shared.applicationState != .active || compute.finishesInsideIntent()"
-        ))
-        XCTAssertTrue(speech.contains("let deadline = YapComputeTiming.deadline(inBackground: isShortOfTime)"))
-        XCTAssertTrue(speech.contains("case .runOnDevice:\n                onDevice()"))
+        XCTAssertTrue(speech.contains("insideIntent: compute.finishesInsideIntent(),"))
+        XCTAssertTrue(speech.contains("inBackground: UIApplication.shared.applicationState != .active,"))
+        XCTAssertTrue(speech.contains("case .runOnDevice:\n            return nil"))
+        // Yap Keyboard's alone is read by both, and only where this iPhone may read it at all.
+        XCTAssertTrue(speech.contains("hedgeAfter: isForKeyboard && fallsBack ? YapComputeTiming.hedgeDelay : nil,"))
 
         let bridge = try appSource("Yap/Services/YapDictationBridge.swift")
         // The Dynamic Island's dictation is one that finishes inside its intent.

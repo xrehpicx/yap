@@ -55,6 +55,7 @@ struct YapApp: App {
                 model.notes.flush()
             }
             if phase == .background {
+                model.sceneDidEnterBackground()
                 model.sync.pauseBrowsing()
                 // The last moment before the phone may be locked: tell the locked camera
                 // what to open on, and which meeting its photos belong to.

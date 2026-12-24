@@ -646,7 +646,7 @@ final class YapWholeWordsWiringTests: XCTestCase {
 
     func testOnlyTheUserEndingADictationHoldsItOpen() throws {
         let speech = try source("Yap/Services/YapSpeechService.swift")
-        let stop = try slice(speech, from: "func stopDictation(reason:", to: "private func finishOnDevice(")
+        let stop = try slice(speech, from: "func stopDictation(reason:", to: "private func readOnDevice(")
         XCTAssertTrue(stop.contains("guard reason == .user, box.holdOpenForLastWord("))
         // The cutoff is the first thing that happens, ahead of the log and every callback.
         let body = try XCTUnwrap(stop.range(of: "{\n")).upperBound

@@ -1273,6 +1273,8 @@ final class YapSyncManager: ObservableObject {
             next.updatePairedMac(id: primary.id) { mac in
                 var merged = capabilities
                 merged.supportsStreaming = capabilities.supportsStreaming ?? mac.capabilities?.supportsStreaming
+                merged.maxStreamDictationSeconds = capabilities.maxStreamDictationSeconds
+                    ?? mac.capabilities?.maxStreamDictationSeconds
                 merged.supportsRemoteSession = capabilities.supportsRemoteSession ?? mac.capabilities?.supportsRemoteSession
                 mac.capabilities = merged
             }
@@ -1914,6 +1916,9 @@ extension YapSyncManager {
         let stream = YapThinClientStream(
             macID: macID,
             mode: mode,
+            // What that Mac said it holds, when it was last asked. A minute from an older one.
+            maxDictationSeconds: (computeProbes[macID]?.capabilities ?? mac.capabilities)?.streamDictationLimit
+                ?? YapComputeTiming.oldestStreamLimit,
             transport: .remoteMac(mac, api: api)
         )
         yapLog(.sync, "stream.open", ["mode": mode.rawValue, "skips_load": plan.skipsEagerLocalModelLoad])
@@ -1960,9 +1965,11 @@ extension YapSyncManager {
                 self?.prewarmCompute()
                 self?.refreshThinClientReadiness()
             },
+            refreshRoutes: { [weak self] in self?.prewarmCompute(isRefresh: true) },
             run: { [weak self] samples, deadline in
                 await self?.offloadDictation(samples16k: samples, deadline: deadline) ?? .runOnDevice
             },
+            fallsBackToDevice: { [weak self] in self?.computeRoute.fallsBackToDevice ?? true },
             openStream: { [weak self] mode in self?.openThinClientStream(mode: mode) },
             streamTargetName: { [weak self] in self?.thinClientStreamTargetName },
             streamEnded: { [weak self] macID, failure in
@@ -1973,10 +1980,10 @@ extension YapSyncManager {
     }
 
     /// Finds the Macs a dictation would go to while the user is still talking.
-    func prewarmCompute() {
+    func prewarmCompute(isRefresh: Bool = false) {
         let route = computeRoute
         guard route.usesMac else { return }
-        compute.prewarm(route.macs)
+        compute.prewarm(route.macs, isRefresh: isRefresh)
     }
 
     /// Offers a finished dictation's audio to the paired Macs, in priority order.
@@ -1998,6 +2005,8 @@ extension YapSyncManager {
             deadline: deadline
         )
         isOffloadingDictation = false
+        // Called off from this side: nothing was learned about any Mac.
+        guard !Task.isCancelled else { return report.outcome }
         // The screen's idea of each Mac follows what just happened.
         var probes = computeProbes
         let now = Date()

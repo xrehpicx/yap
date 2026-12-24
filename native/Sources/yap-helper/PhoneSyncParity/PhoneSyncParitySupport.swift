@@ -298,7 +298,7 @@ struct PhoneSyncParityWorker: Sendable {
         }
         if let refusal = policy.refusal(await state()) { throw declined(refusal.rawValue, refusal.response) }
         // The kinds only name what is in the slot, and an LLM pass is the closest there is.
-        guard let id = jobs.begin(.polish) else { throw declined("busy", PhoneSyncParityError.busy.response) }
+        guard let id = await jobs.beginPastPreview(.polish) else { throw declined("busy", PhoneSyncParityError.busy.response) }
 
         let reply = Reply<Output>()
         let task = Task.detached(priority: .userInitiated) { [jobs, state, policy] in

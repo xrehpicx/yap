@@ -620,13 +620,18 @@ public struct YapComputeStreamFinishRequest: Codable, Equatable, Sendable {
     public var applyPolish: Bool
     /// A BCP 47 tag, when the user chose a language. `nil`: the Mac decides.
     public var language: String?
+    /// How long this iPhone still waits. A Mac that knows it leaves out a polish that would come
+    /// too late.
+    public var budgetMs: Int?
 
     public init(
         sessionId: String,
         mode: YapComputeStreamMode = .dictation,
         applyPolish: Bool = true,
-        language: String? = nil
+        language: String? = nil,
+        budgetMs: Int? = nil
     ) {
+        self.budgetMs = budgetMs
         self.sessionId = sessionId
         self.mode = mode
         self.applyPolish = applyPolish
@@ -647,14 +652,18 @@ public struct YapComputeStreamFinishResponse: Codable, Equatable, Sendable {
     /// The model that had the last word.
     public var modelUsed: String?
     public var elapsedMs: Int?
+    /// Where the Mac's time went. `nil` from one that does not say.
+    public var timingsMs: YapComputeTimings?
 
     public init(
         sessionId: String,
         rawText: String,
         polishedText: String? = nil,
         modelUsed: String? = nil,
-        elapsedMs: Int? = nil
+        elapsedMs: Int? = nil,
+        timingsMs: YapComputeTimings? = nil
     ) {
+        self.timingsMs = timingsMs
         self.sessionId = sessionId
         self.rawText = rawText
         self.polishedText = polishedText
@@ -686,6 +695,7 @@ public struct YapComputeStreamFinishResponse: Codable, Equatable, Sendable {
         polishedText = polished
         modelUsed = try? c.decodeIfPresent(String.self, forKey: .modelUsed)
         elapsedMs = YapComputeStreamWire.wholeMilliseconds(c, .elapsedMs)
+        timingsMs = try? c.decodeIfPresent(YapComputeTimings.self, forKey: .timingsMs)
     }
 
     /// The Mac polished, and something came of it.

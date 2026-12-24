@@ -42,6 +42,11 @@ enum PhoneSyncProtocol {
     static let maxMeetingTitleBodyBytes = 128 * 1024
     /// How long a compute request waits for this Mac to stop dictating before it hears `busy`.
     static let computeBusyWait: TimeInterval = 0.5
+    /// How long the end of a dictation stream waits for the compute slot. The preview it has just
+    /// called off lets go once the recognizer is through its few seconds of audio, and a take
+    /// somebody is waiting for is not worth losing over that. A dictation on this Mac is still
+    /// waited for no longer than `computeBusyWait`.
+    static let streamFinishWait: TimeInterval = 2
     /// How long a compute request waits for the local LLM to warm up.
     static let computePolishWait: TimeInterval = 4
     /// The same for a meeting's title. Nobody is watching for it, and a wait too short for a cold
@@ -58,8 +63,11 @@ enum PhoneSyncProtocol {
     static let maxStreamChunkBodyBytes = 2 * 1024 * 1024
     /// How many streams this Mac holds at once, for every paired iPhone together.
     static let maxStreamSessions = 2
-    /// The most audio a dictation stream holds until it is finished.
-    static let maxStreamDictationSeconds: TimeInterval = 60
+    /// The most audio a dictation stream holds until it is finished: as much as an iPhone keeps of
+    /// one, and as much as one transcription takes. 38.4 MB of samples, for each of
+    /// `maxStreamSessions`. Told to iPhones in `/v1/compute/capabilities`; one that hears nothing
+    /// about it takes it to be the 60 seconds it once was.
+    static let maxStreamDictationSeconds: TimeInterval = 600
     /// The most audio one piece of a stream may be once decoded. An Ambient or meeting stream
     /// holds no more than this at any moment: a piece is recognized and dropped.
     static let maxStreamChunkSeconds: TimeInterval = 30
@@ -67,6 +75,8 @@ enum PhoneSyncProtocol {
     static let streamIdleTimeout: TimeInterval = 45
     /// How much new audio a dictation stream gathers before its preview is recognized again.
     static let streamPreviewSeconds: TimeInterval = 0.5
+    /// The most audio one preview reads, however long the take is.
+    static let streamPreviewWindowSeconds: TimeInterval = 15
     static let maxStreamSessionIDLength = 64
 }
 
@@ -2812,7 +2822,8 @@ final class PhoneSyncEngine: @unchecked Sendable {
     /// This Mac is dictating, or an iPhone's job holds the recognizer or the LLM: a compute
     /// request sent now would hear `busy`.
     private func computeIsBusy() async -> Bool {
-        if computeJobs.isBusy { return true }
+        // A preview makes way for anything, so it keeps nobody out.
+        if let running = computeJobs.current, running != .preview { return true }
         return await MainActor.run { host.compute.isInteractiveDictationActive() }
     }
 
@@ -2830,15 +2841,23 @@ final class PhoneSyncEngine: @unchecked Sendable {
     /// before this Mac is asked whether it is dictating: a dictation that starts in between
     /// finds the job in the slot and stops it, rather than finding nothing and missing it.
     /// `wait` zero asks once: the slot is taken if it is free this instant, or not at all.
-    func admitCompute(_ kind: PhoneSyncComputeJobs.Kind, wait: TimeInterval? = nil) async -> UUID? {
-        let deadline = Date().addingTimeInterval(max(0, wait ?? host.compute.busyWait))
+    /// `slotWait` is a longer wait for the slot alone, never for a dictation on this Mac. A
+    /// preview in the slot is called off for any other kind of job.
+    func admitCompute(
+        _ kind: PhoneSyncComputeJobs.Kind, wait: TimeInterval? = nil, slotWait: TimeInterval = 0
+    ) async -> UUID? {
+        let started = Date()
+        let patience = max(0, wait ?? host.compute.busyWait)
         while true {
+            if kind != .preview { computeJobs.cancelPreview() }
+            var limit = max(patience, slotWait)
             if let id = computeJobs.begin(kind) {
                 let dictating = await MainActor.run { host.compute.isInteractiveDictationActive() }
                 if !dictating, !computeJobs.isStopped(id) { return id }
                 computeJobs.end(id)
+                limit = patience
             }
-            guard Date() < deadline, !Task.isCancelled else { return nil }
+            guard Date().timeIntervalSince(started) < limit, !Task.isCancelled else { return nil }
             try? await Task.sleep(for: .milliseconds(25), tolerance: .milliseconds(5))
         }
     }
@@ -3001,6 +3020,7 @@ final class PhoneSyncEngine: @unchecked Sendable {
 
         let compute = host.compute
         let options = body.options
+        let answerBy = PhoneSyncComputePipeline.answerBy(budgetMs: body.budgetMs, from: started)
         let upload = ComputeAudio(body.audioBase64)
         body.audioBase64 = ""
         let outcome = await runCompute(id) { checkpoint async throws -> Transcribed in
@@ -3019,7 +3039,8 @@ final class PhoneSyncEngine: @unchecked Sendable {
             // before the recognizer, and let the pipeline ask before each step after it.
             try await checkpoint()
             let output = try await compute.transcribe(
-                PhoneSyncTranscribeJob(samples: samples, options: options, checkpoint: checkpoint))
+                PhoneSyncTranscribeJob(
+                    samples: samples, options: options, answerBy: answerBy, checkpoint: checkpoint))
             return Transcribed(
                 output: output, audioSeconds: Double(samples.count) / PhoneSyncAudioDecoder.sampleRate,
                 decodeMs: decodeMs)

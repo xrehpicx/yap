@@ -537,6 +537,15 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
         PhoneSyncStreamStore.Key(deviceId: device.lowercased(), sessionId: session)
     }
 
+    /// The preview of `session` has been made, and the slot let go of.
+    private func previewed(
+        _ rig: Rig, _ partial: String, session: String = "S-1", file: StaticString = #filePath, line: UInt = #line
+    ) async throws {
+        try await waitFor("the preview “\(partial)”", file: file, line: line) {
+            rig.engine.streams.state(of: self.key(session))?.partialText == partial && rig.engine.computeJobs.isIdle
+        }
+    }
+
     // MARK: Server helpers
 
     private func startServer(
@@ -1948,7 +1957,8 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
             XCTAssertNotNil(json[key], key)
         }
         XCTAssertEqual(json["supportsAudioFormats"] as? [String], ["m4a", "wav", "pcm16k"])
-        XCTAssertEqual(json.count, 15)
+        XCTAssertEqual(json["maxStreamDictationSeconds"] as? Int, 600)
+        XCTAssertEqual(json.count, 16)
 
         // `/v1/sync` carries the same object.
         let synced = try object(await rig.engine.respond(
@@ -1972,6 +1982,7 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
                 #"{"enabled":true,"macName":"Old Mac","macModel":"Apple M2","asrModel":"Parakeet v3","asrReady":true,"formatterReady":true,"repairReady":true,"llmModel":null,"llmRunning":false,"llmInstalled":false,"llmEnabled":false,"supportsAudioFormats":["m4a","wav","pcm16k"],"busy":false}"#
                     .utf8))
         XCTAssertNil(old.supportsStreaming)
+        XCTAssertNil(old.maxStreamDictationSeconds)
         XCTAssertNil(old.supportsRemoteSession)
         XCTAssertTrue(old.available)
         // And this Mac's reply decodes as the same type an iPhone uses.
@@ -1994,7 +2005,7 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
         let session = UUID().uuidString
         rig.compute.with { $0.script = ["um ship", "um ship it on", "um ship it on thursday"] }
 
-        // The first piece: a second of audio, added, and looked at since this Mac is idle.
+        // The first piece: a second of audio, added and answered at once.
         let one = pcm(seconds: 1)
         let first = try await chunk(rig, token: token, session: session, seq: 0, audio: one, isSpeech: true)
         XCTAssertEqual(first.status, 200, text(first))
@@ -2002,17 +2013,21 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
         XCTAssertEqual(Set(firstJSON.keys), ["sessionId", "seq", "partialText", "acceptedBytes", "bufferedSeconds"])
         XCTAssertEqual(firstJSON["sessionId"] as? String, session)
         XCTAssertEqual(firstJSON["seq"] as? Int, 0)
-        XCTAssertEqual(firstJSON["partialText"] as? String, "um ship")
+        XCTAssertEqual(firstJSON["partialText"] as? String, "", "a preview is not waited for")
         XCTAssertEqual(firstJSON["acceptedBytes"] as? Int, one.count)
         XCTAssertEqual(firstJSON["bufferedSeconds"] as? Double, 1)
         XCTAssertEqual(rig.engine.streams.count, 1)
         XCTAssertEqual(rig.engine.streams.bufferedSamples, 16_000)
+        // It is looked at afterwards, since this Mac is idle.
+        try await previewed(rig, "um ship", session: session)
 
-        // The second: the preview reads the whole take so far, with the recognizer alone.
+        // The second: its answer has what was read by then. The preview reads the take so far,
+        // with the recognizer alone.
         let second = try object(try await chunk(rig, token: token, session: session, seq: 1, seconds: 1.5))
         XCTAssertEqual(second["seq"] as? Int, 1)
-        XCTAssertEqual(second["partialText"] as? String, "um ship it on")
+        XCTAssertEqual(second["partialText"] as? String, "um ship")
         XCTAssertEqual(second["bufferedSeconds"] as? Double, 2.5)
+        try await previewed(rig, "um ship it on", session: session)
         let previews = rig.compute.with { $0.jobs }
         XCTAssertEqual(previews.map(\.samples.count), [16_000, 40_000])
         XCTAssertTrue(previews.allSatisfy { $0.options.recognizeOnly && !$0.options.wantsPolish }, "no LLM for a preview")
@@ -2036,7 +2051,15 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
         let json = try object(finished)
         XCTAssertEqual(
             Set(json.keys),
-            ["sessionId", "rawText", "polishedText", "modelUsed", "elapsedMs", "audioSeconds", "polishApplied"])
+            [
+                "sessionId", "rawText", "polishedText", "modelUsed", "elapsedMs", "audioSeconds", "polishApplied",
+                "timingsMs",
+            ])
+        let timings = try XCTUnwrap(json["timingsMs"] as? [String: Int])
+        XCTAssertEqual(Set(timings.keys), ["wait", "asr", "neural", "polish", "total"])
+        XCTAssertEqual(timings["asr"], 40)
+        XCTAssertEqual(timings["neural"], 9)
+        XCTAssertEqual(timings["polish"], 120)
         XCTAssertEqual(json["sessionId"] as? String, session)
         XCTAssertEqual(json["rawText"] as? String, "um ship it on thursday")
         XCTAssertEqual(json["polishedText"] as? String, "Ship it on Thursday.")
@@ -2092,6 +2115,132 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
         XCTAssertEqual(rig.engine.streams.count, 1, "refused, so the stream is still there to finish")
         try await equal(try await finish(rig, token: token, session: "LANG", ["language": "en"]).status, 200)
         XCTAssertEqual(rig.engine.streams.count, 0)
+    }
+
+    func testAPieceIsAnsweredWithoutWaitingForItsPreview() async throws {
+        let rig = makeRig()
+        let token = try await pair(rig)
+        rig.compute.with { $0.delay = 5 }
+        let asked = Date()
+        for seq in 0..<5 { try await equal(try await chunk(rig, token: token, seq: seq).status, 200) }
+        XCTAssertLessThan(Date().timeIntervalSince(asked), 3, "the preview alone takes five seconds")
+        try await waitFor("the preview is running") { rig.compute.with { $0.jobs.count } == 1 }
+        XCTAssertEqual(rig.compute.with { $0.jobs.count }, 1, "one at a time")
+        // A preview keeps nobody out, so this Mac does not say that it is busy.
+        let capabilities = try object(await rig.engine.respond(
+            to: try request("GET", PhoneSyncComputeRoute.capabilities, token: token), connection: connection))
+        XCTAssertEqual(capabilities["busy"] as? Bool, false)
+        // Nor does any other work wait for it to end.
+        let id = await rig.engine.admitCompute(.polish, wait: 2)
+        rig.engine.computeJobs.end(try XCTUnwrap(id))
+        XCTAssertEqual(rig.compute.with { $0.cancellations }, 1)
+        _ = try await cancel(rig, token: token)
+    }
+
+    func testAPreviewIsCalledOffForTheFinishThatFollowsIt() async throws {
+        // The rig's own patience is 80 ms, and the recognizer cannot be cut short: the preview
+        // lets go of it well after that, and the take is still finished.
+        let rig = makeRig()
+        let token = try await pair(rig)
+        XCTAssertEqual(PhoneSyncProtocol.streamFinishWait, 2)
+        rig.compute.with { $0.stubborn = 0.7 }
+        try await equal(try await chunk(rig, token: token, seq: 0).status, 200)
+        try await waitFor("the preview is with the recognizer") { rig.compute.with { $0.jobs.count } == 1 }
+        // What an iPhone sends once Stop was pressed: nothing is looked at for it.
+        try await equal(try await chunk(rig, token: token, seq: 1, seconds: 3, isSpeech: false).status, 200)
+        let finished = try await finish(rig, token: token)
+        XCTAssertEqual(finished.status, 200, text(finished))
+        let jobs = rig.compute.with { $0.jobs }
+        XCTAssertEqual(jobs.map(\.samples.count), [16_000, 64_000], "the preview, and the take")
+        XCTAssertEqual(jobs.map(\.options.recognizeOnly), [true, false])
+        let waited = try XCTUnwrap((try object(finished)["timingsMs"] as? [String: Int])?["wait"])
+        XCTAssertGreaterThan(waited, 100, "it says how long the preview held it up")
+        XCTAssertTrue(rig.engine.computeJobs.isIdle)
+
+        // One that never lets go is not waited for much longer than that.
+        rig.compute.with { $0.stubborn = 6 }
+        try await equal(try await chunk(rig, token: token, session: "STUCK", seq: 0).status, 200)
+        try await waitFor("the preview is with the recognizer") { rig.compute.with { $0.jobs.count } == 3 }
+        let asked = Date()
+        let declined = try await finish(rig, token: token, session: "STUCK")
+        XCTAssertEqual(try code(declined), "busy")
+        let took = Date().timeIntervalSince(asked)
+        XCTAssertGreaterThan(took, 1.8)
+        XCTAssertLessThan(took, 4)
+        XCTAssertEqual(rig.engine.streams.bufferedSamples, 0)
+    }
+
+    func testAStreamOfMoreThanAMinuteIsPreviewedInWindowsAndFinishedWhole() async throws {
+        let rig = makeRig()
+        let token = try await pair(rig)
+        rig.compute.with { $0.script = (1...40).map { "w\($0)" } }
+        // A minute and a half, as an iPhone sends it while the user talks.
+        for seq in 0..<9 {
+            try await equal(try await chunk(rig, token: token, seq: seq, seconds: 10).status, 200, "\(seq)")
+            try await waitFor("piece \(seq) was looked at") {
+                rig.engine.computeJobs.isIdle && rig.compute.with { $0.jobs.count } > seq
+            }
+        }
+        let previews = rig.compute.with { $0.jobs }
+        XCTAssertTrue(previews.allSatisfy { $0.samples.count <= 15 * 16_000 }, "never more than the window")
+        XCTAssertTrue(previews.allSatisfy { $0.options.recognizeOnly })
+        // The iPhone shows the take so far, and not only what the last window said.
+        let partial = try XCTUnwrap(rig.engine.streams.state(of: key())?.partialText)
+        XCTAssertGreaterThanOrEqual(partial.split(separator: " ").count, 5, partial)
+
+        rig.compute.with { $0.script = [] }
+        let finished = try object(try await finish(rig, token: token))
+        XCTAssertEqual(finished["audioSeconds"] as? Double, 90)
+        XCTAssertEqual(finished["rawText"] as? String, "um ship it on thursday")
+        XCTAssertEqual(rig.compute.with { $0.jobs.last?.samples.count }, 90 * 16_000, "all of it, once")
+    }
+
+    func testAPreviewWindowEndsWhereItIsQuiet() throws {
+        let store = PhoneSyncStreamStore()
+        let name = key("LONG")
+        guard case .stream(let ticket) = store.open(name, mode: .dictation) else { return XCTFail("not opened") }
+        var samples = [Float](repeating: 0.4, count: 20 * 16_000)
+        // A pause at 13 seconds.
+        for index in (13 * 16_000)..<(13 * 16_000 + 3_200) { samples[index] = 0 }
+        guard case .added(_, true, true) = store.append(name, token: ticket.token, seq: 0, samples: samples) else {
+            return XCTFail("not added")
+        }
+        let first = try XCTUnwrap(store.beginPreview(name, token: ticket.token))
+        XCTAssertTrue(first.isFull)
+        XCTAssertEqual(Double(first.end) / 16_000, 13.1, accuracy: 0.1)
+        XCTAssertEqual(first.samples.count, first.end)
+        store.endPreview(name, token: ticket.token, window: first, text: "one two")
+        let rest = try XCTUnwrap(store.beginPreview(name, token: ticket.token))
+        XCTAssertFalse(rest.isFull)
+        XCTAssertEqual(rest.samples.count, samples.count - first.end, "from where the last one ended")
+        store.endPreview(name, token: ticket.token, window: rest, text: "three")
+        XCTAssertEqual(store.state(of: name)?.partialText, "one two three")
+
+        // Read again with a little more in it: what was settled stays, the rest is replaced.
+        _ = store.append(name, token: ticket.token, seq: 1, samples: [Float](repeating: 0.4, count: 16_000))
+        let more = try XCTUnwrap(store.beginPreview(name, token: ticket.token))
+        XCTAssertEqual(more.samples.count, rest.samples.count + 16_000)
+        store.endPreview(name, token: ticket.token, window: more, text: "three four")
+        XCTAssertEqual(store.state(of: name)?.partialText, "one two three four")
+
+        // What is only sent on after Stop is not looked at.
+        guard case .added(_, false, false) = store.append(
+            name, token: ticket.token, seq: 2, samples: samples, isSpeech: false)
+        else { return XCTFail("looked at") }
+        XCTAssertNil(store.beginPreview(name, token: ticket.token))
+    }
+
+    func testAFinishSaysHowLongTheIPhoneStillWaits() async throws {
+        let rig = makeRig()
+        let token = try await pair(rig)
+        _ = try await chunk(rig, token: token, seq: 0, isSpeech: false)
+        let asked = Date()
+        try await equal(try await finish(rig, token: token, ["budgetMs": 6_500]).status, 200)
+        let answerBy = try XCTUnwrap(rig.compute.with { $0.jobs.last }?.answerBy)
+        XCTAssertEqual(answerBy.timeIntervalSince(asked), 6.5, accuracy: 0.5)
+        _ = try await chunk(rig, token: token, session: "OLD", seq: 0, isSpeech: false)
+        try await equal(try await finish(rig, token: token, session: "OLD").status, 200)
+        XCTAssertNil(rig.compute.with { $0.jobs.last }?.answerBy, "an iPhone from before it said so")
     }
 
     // MARK: The local LLM, ahead of a take and after it
@@ -2215,7 +2364,8 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
         rig.compute.with { $0.script = ["one", "one two"] }
 
         let first = try object(try await chunk(rig, token: token, seq: 4))
-        XCTAssertEqual(first["partialText"] as? String, "one")
+        XCTAssertEqual(first["partialText"] as? String, "")
+        try await previewed(rig, "one")
         XCTAssertNil(first["duplicate"], "left out unless it is one")
         // The reply was lost and the iPhone sends the piece again: acknowledged as it was, and
         // not added twice, decoded twice or looked at twice.
@@ -2240,7 +2390,8 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
         // The count only goes up. A gap is fine; an older number is a piece already taken.
         let next = try object(try await chunk(rig, token: token, seq: 9))
         XCTAssertEqual(next["bufferedSeconds"] as? Double, 2)
-        XCTAssertEqual(next["partialText"] as? String, "one two")
+        XCTAssertEqual(next["partialText"] as? String, "one")
+        try await previewed(rig, "one two")
         for old in [0, 3, 4, 8, 9] {
             let stale = try object(try await chunk(rig, token: token, seq: old))
             XCTAssertEqual(stale["duplicate"] as? Bool, true, "\(old)")
@@ -2313,13 +2464,10 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
         try await waitFor("the recognizer was really stopped") { rig.compute.with { $0.cancellations } == 1 }
         XCTAssertEqual(rig.engine.streams.count, 0)
 
-        // Cancelled while its preview runs: the piece went with the rest of the stream.
-        async let previewing = chunk(rig, token: token, session: "DICT", seq: 0)
+        // Cancelled while its preview runs: that is stopped, and the audio is gone.
+        try await equal(try await chunk(rig, token: token, session: "DICT", seq: 0).status, 200)
         try await waitFor("the preview is running") { rig.compute.with { $0.jobs.count } == 2 }
         _ = try await cancel(rig, token: token, session: "DICT")
-        let lost = try await previewing
-        XCTAssertEqual(lost.status, 409)
-        XCTAssertEqual(try code(lost), "cancelled")
         XCTAssertEqual(rig.engine.streams.count, 0)
         XCTAssertEqual(rig.engine.streams.bufferedSamples, 0)
         try await waitFor("the slot came back") { rig.engine.computeJobs.isIdle }
@@ -2501,7 +2649,8 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
         let other = try await pair(rig, deviceId: "IPHONE-2", name: "Maya’s iPhone")
         XCTAssertEqual(PhoneSyncProtocol.maxStreamSessions, 2)
         XCTAssertEqual(PhoneSyncProtocol.streamIdleTimeout, 45)
-        XCTAssertEqual(PhoneSyncProtocol.maxStreamDictationSeconds, 60)
+        XCTAssertEqual(PhoneSyncProtocol.maxStreamDictationSeconds, 600)
+        XCTAssertEqual(PhoneSyncProtocol.maxStreamDictationSeconds, PhoneSyncProtocol.maxComputeAudioSeconds)
         XCTAssertEqual(PhoneSyncProtocol.maxStreamChunkBodyBytes, 2 * 1024 * 1024)
         XCTAssertLessThanOrEqual(
             PhoneSyncProtocol.maxStreamChunkBodyBytes, PhoneSyncProtocol.maxBodyBytes,
@@ -2538,28 +2687,29 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
         try await waitFor("its place came back") { rig.engine.streams.count == 1 }
         rig.compute.with { $0.delay = 0 }
 
-        // A dictation holds a minute and no more. What does not fit is refused whole; what is
+        // A dictation holds ten minutes and no more. What does not fit is refused whole; what is
         // there stays, to be finished.
         _ = try await cancel(rig, token: token, session: "A")
-        for seq in 0..<2 {
-            try await equal(try await chunk(rig, token: token, session: "MINUTE", seq: seq, seconds: 29, isSpeech: false).status, 200)
+        let halfMinute = pcm(seconds: 29.9)
+        for seq in 0..<20 {
+            try await equal(
+                try await chunk(rig, token: token, session: "TEN", seq: seq, audio: halfMinute, isSpeech: false).status, 200)
         }
-        let over = try await chunk(rig, token: token, session: "MINUTE", seq: 2, seconds: 2.5, isSpeech: false)
+        let over = try await chunk(rig, token: token, session: "TEN", seq: 20, seconds: 2.5, isSpeech: false)
         XCTAssertEqual(over.status, 400)
         XCTAssertEqual(
             try object(over) as? [String: String],
-            ["error": "A dictation stream holds at most 60 seconds", "code": "audio_too_long"])
-        XCTAssertEqual(rig.engine.streams.state(of: key("MINUTE"))?.bufferedSamples, 58 * 16_000)
-        XCTAssertEqual(rig.engine.streams.state(of: key("MINUTE"))?.lastSeq, 1, "the refused piece was not counted")
-        let fits = try object(try await chunk(rig, token: token, session: "MINUTE", seq: 2, seconds: 2, isSpeech: false))
-        XCTAssertEqual(fits["bufferedSeconds"] as? Double, 60)
-        try await equal(try code(try await chunk(rig, token: token, session: "MINUTE", seq: 3, seconds: 0.5, isSpeech: false)), "audio_too_long")
-        XCTAssertEqual(rig.engine.streams.bufferedSamples, 60 * 16_000)
-        // So everything iPhones can have this Mac hold is two minutes of audio: under 8 MB.
+            ["error": "A dictation stream holds at most 600 seconds", "code": "audio_too_long"])
+        XCTAssertEqual(rig.engine.streams.state(of: key("TEN"))?.bufferedSamples, 598 * 16_000)
+        XCTAssertEqual(rig.engine.streams.state(of: key("TEN"))?.lastSeq, 19, "the refused piece was not counted")
+        let fits = try object(try await chunk(rig, token: token, session: "TEN", seq: 20, seconds: 2, isSpeech: false))
+        XCTAssertEqual(fits["bufferedSeconds"] as? Double, 600)
+        try await equal(try code(try await chunk(rig, token: token, session: "TEN", seq: 21, seconds: 0.5, isSpeech: false)), "audio_too_long")
+        XCTAssertEqual(rig.engine.streams.bufferedSamples, 600 * 16_000)
+        // So one stream is never more than 38.4 MB here, and there are never more than two.
         XCTAssertLessThanOrEqual(
-            PhoneSyncProtocol.maxStreamSessions * Int(PhoneSyncProtocol.maxStreamDictationSeconds) * 16_000
-                * MemoryLayout<Float>.size, 8 * 1024 * 1024)
-        _ = try await cancel(rig, token: token, session: "MINUTE")
+            Int(PhoneSyncProtocol.maxStreamDictationSeconds) * 16_000 * MemoryLayout<Float>.size, 38_400_000)
+        _ = try await cancel(rig, token: token, session: "TEN")
         XCTAssertEqual(rig.engine.streams.count, 0)
 
         // Time. Two streams, and their iPhones walk away.
@@ -2641,13 +2791,20 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
         XCTAssertEqual(store.append(a, token: ticket.token, seq: 2, samples: [0.1]), .tooLong, "two seconds is all it holds")
         XCTAssertEqual(store.bufferedSamples, 32_000)
 
-        // A preview reads a copy of its own, and only the newest preview is kept.
-        let copy = try XCTUnwrap(store.previewAudio(a, token: ticket.token))
-        XCTAssertEqual(copy.count, 32_000)
-        XCTAssertNil(store.previewAudio(a, token: refused.token))
-        XCTAssertTrue(store.setPartial(a, token: ticket.token, text: "newer", coveredSamples: 32_000))
-        XCTAssertFalse(store.setPartial(a, token: ticket.token, text: "older", coveredSamples: 16_000))
+        // A preview reads a copy of its own, one at a time, and one that came to nothing changes
+        // nothing.
+        XCTAssertNil(store.beginPreview(a, token: refused.token))
+        let window = try XCTUnwrap(store.beginPreview(a, token: ticket.token))
+        XCTAssertEqual(window.samples.count, 32_000)
+        XCTAssertFalse(window.isFull)
+        XCTAssertNil(store.beginPreview(a, token: ticket.token), "one is under way")
+        XCTAssertTrue(store.endPreview(a, token: ticket.token, window: window, text: nil))
+        XCTAssertEqual(store.state(of: a)?.partialText, "")
+        let again = try XCTUnwrap(store.beginPreview(a, token: ticket.token), "still unread")
+        XCTAssertFalse(store.endPreview(a, token: refused.token, window: again, text: "stray"))
+        XCTAssertTrue(store.endPreview(a, token: ticket.token, window: again, text: "newer"))
         XCTAssertEqual(store.state(of: a)?.partialText, "newer")
+        XCTAssertNil(store.beginPreview(a, token: ticket.token), "nothing new was said")
 
         // Another kind of stream under the same name is not the same stream.
         guard case .wrongMode = store.open(a, mode: .ambient) else { return XCTFail("mode not checked") }
@@ -2774,13 +2931,11 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
         try await waitFor("the slot came back") { rig.engine.computeJobs.isIdle }
         XCTAssertEqual(rig.engine.streams.count, 0, "its first piece was refused, so there is no stream")
 
-        // While a preview is running: the piece is still added, and answered at once without one.
-        async let previewing = chunk(rig, token: token, session: "DICT", seq: 0)
+        // While a preview is running: the piece was answered before it, and the preview is stopped.
+        let added = try await chunk(rig, token: token, session: "DICT", seq: 0)
         try await waitFor("the preview is running") { rig.compute.with { $0.jobs.count } == 2 }
-        began = Date()
+        XCTAssertEqual(rig.engine.computeJobs.current, .preview)
         rig.engine.interactiveDictationBegan()
-        let added = try await previewing
-        XCTAssertLessThan(Date().timeIntervalSince(began), 2)
         XCTAssertEqual(added.status, 200)
         XCTAssertEqual(try object(added)["partialText"] as? String, "")
         XCTAssertEqual(try object(added)["bufferedSeconds"] as? Double, 1)
@@ -3227,13 +3382,15 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
         let first = try await http(
             "POST", "/v1/compute/stream/chunk", port: port, token: token, json: chunkBody(session: session, seq: 0))
         XCTAssertEqual(first.status, 200)
-        XCTAssertEqual(first.json["partialText"] as? String, "um ship")
+        XCTAssertEqual(first.json["partialText"] as? String, "")
+        try await previewed(rig, "um ship", session: session)
         let second = try await http(
             "POST", "/v1/compute/stream/chunk", port: port, token: token,
             json: chunkBody(session: session, seq: 1, audio: wav(seconds: 1, sampleRate: 48_000), format: "wav", sampleRate: 48_000))
         XCTAssertEqual(second.status, 200)
-        XCTAssertEqual(second.json["partialText"] as? String, "um ship it")
+        XCTAssertEqual(second.json["partialText"] as? String, "um ship")
         XCTAssertEqual(second.json["bufferedSeconds"] as? Double ?? 0, 2, accuracy: 0.05)
+        try await previewed(rig, "um ship it", session: session)
         let resent = try await http(
             "POST", "/v1/compute/stream/chunk", port: port, token: token, json: chunkBody(session: session, seq: 1))
         XCTAssertEqual(resent.json["duplicate"] as? Bool, true)
@@ -3359,6 +3516,7 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
         XCTAssertEqual(
             PhoneSyncStream.chunkLogLine(mode: .meeting, audioSeconds: 4, words: 9, ms: 88),
             "phone sync: stream meeting piece 4.0s audio → 9 words in 88ms")
+        XCTAssertTrue(has(#"stream dictation stages wait=\d+ms asr=40ms neural=9ms polish=120ms total=\d+ms$"#), log)
     }
 
     // MARK: - 12. Refused from the headers alone, whatever was announced
@@ -3826,19 +3984,18 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
             state.delay = 5
             state.cancellations = 0
         }
-        async let previewing = chunk(rig, token: token, session: "LIVE", seq: 0, isSpeech: true)
+        let previewed = try await chunk(rig, token: token, session: "LIVE", seq: 0, isSpeech: true)
         try await waitFor("the preview is with the recognizer") { rig.compute.with { $0.jobs.count } == 1 }
-        XCTAssertEqual(rig.engine.computeJobs.current, .transcribe)
+        XCTAssertEqual(rig.engine.computeJobs.current, .preview)
         rig.compute.with { $0.dictating = true }
         var began = Date()
         let during = try await chunk(rig, token: token, session: "LIVE", seq: 1, isSpeech: true)
         XCTAssertEqual(during.status, 503)
         XCTAssertEqual(try object(during) as? [String: String], busy)
-        let previewed = try await previewing
-        XCTAssertLessThan(Date().timeIntervalSince(began), 2, "stopped at once, not five seconds later")
         XCTAssertEqual(previewed.status, 200, "it was added before the dictation began")
         XCTAssertEqual(try object(previewed)["partialText"] as? String, "", "and looked at no further")
         try await waitFor("the recognizer was given back") { rig.engine.computeJobs.isIdle }
+        XCTAssertLessThan(Date().timeIntervalSince(began), 2, "stopped at once, not five seconds later")
         XCTAssertEqual(rig.compute.with { $0.cancellations }, 1, "the preview was really stopped")
         XCTAssertEqual(rig.engine.streams.state(of: key("LIVE"))?.bufferedSamples, 16_000, "the refused piece added nothing")
 
@@ -4235,12 +4392,13 @@ final class PhoneSyncRemoteAndStreamTests: XCTestCase {
     func testFinishSaysWhetherPolishRanTheWayTheIPhoneReadsIt() async throws {
         let rig = makeRig()
         let token = try await pair(rig)
-        let keys: Set<String> = ["sessionId", "rawText", "polishedText", "modelUsed", "elapsedMs", "audioSeconds", "polishApplied"]
+        let always: Set<String> = ["sessionId", "rawText", "polishedText", "modelUsed", "elapsedMs", "audioSeconds", "polishApplied"]
         func take(_ session: String, _ extra: [String: Any] = [:], seconds: Double = 1) async throws -> PhoneSyncHTTPResponse {
             try await equal(try await chunk(rig, token: token, session: session, seq: 0, seconds: seconds, isSpeech: false).status, 200)
             let done = try await finish(rig, token: token, session: session, extra)
             XCTAssertEqual(done.status, 200, text(done))
-            XCTAssertEqual(Set(try object(done).keys), keys, "every key is there, as a value or as null")
+            let keys = Set(try object(done).keys)
+            XCTAssertEqual(keys.subtracting(["timingsMs"]), always, "every key is there, as a value or as null")
             return done
         }
 

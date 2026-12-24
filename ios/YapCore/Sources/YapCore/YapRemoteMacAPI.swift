@@ -27,6 +27,10 @@ public enum YapRemoteMacTiming {
     public static let actionTimeout: TimeInterval = 6.0
     /// One piece of audio. A Mac slower than this is not keeping up with speech.
     public static let chunkTimeout: TimeInterval = 4.0
+    /// The same for a piece of `audioSeconds`: one that was put together after Stop is larger.
+    public static func chunkTimeout(audioSeconds: Double) -> TimeInterval {
+        chunkTimeout + max(0, audioSeconds - 2) * 0.2
+    }
     /// Dropping a stream is a courtesy to the Mac; nothing waits on it for long.
     public static let cancelTimeout: TimeInterval = 2.0
 
@@ -184,7 +188,10 @@ public struct YapRemoteMacAPI: Sendable {
         guard let http = try? Self.streamChunkRequest(token: mac.token, body: request) else {
             throw YapComputeFailure.badResponse
         }
-        let response = try await exchange(http, with: mac, timeout: YapRemoteMacTiming.chunkTimeout)
+        // Three bytes of audio are four characters, and a sample is two bytes.
+        let seconds = Double(request.audioBase64.utf8.count) * 3 / 8 / Double(max(1, request.sampleRate))
+        let response = try await exchange(
+            http, with: mac, timeout: YapRemoteMacTiming.chunkTimeout(audioSeconds: seconds))
         return try Self.answer(YapComputeStreamChunkResponse.self, in: response)
     }
 
@@ -742,7 +749,7 @@ public enum YapRemoteMacSessionSelector {
     public static func isPassing(_ failure: YapComputeFailure) -> Bool {
         switch failure {
         case .unreachable, .timeout, .busy: return true
-        case .disabled, .unavailable, .unauthorized, .unsupported, .badResponse, .server: return false
+        case .disabled, .unavailable, .unauthorized, .unsupported, .badResponse, .server, .tooLong: return false
         }
     }
 
@@ -981,6 +988,40 @@ public struct YapAudioStreamChunker: Sendable {
     /// `nil` when the audio ended exactly on a piece.
     public mutating func finish() -> YapComputeStreamChunkRequest? {
         pending.isEmpty ? nil : cut()
+    }
+
+    /// The most audio one piece holds once pieces are put together. A Mac takes 30 seconds and
+    /// 2 MB in one; this is 1.1 MB.
+    public static let mergedChunkSeconds: Double = 25
+
+    /// `pieces`, in as few requests as they fit in. For a dictation that has been stopped:
+    /// nobody is watching its words any more, so they say that nothing was spoken in them, and
+    /// a Mac adds them without looking at the take so far. `finish` has it read all of it.
+    ///
+    /// Each goes by the first number that is in it. A Mac takes a gap, and nothing twice.
+    public static func merged(
+        _ pieces: [YapComputeStreamChunkRequest], maxSeconds: Double = mergedChunkSeconds
+    ) -> [YapComputeStreamChunkRequest] {
+        var merged: [YapComputeStreamChunkRequest] = []
+        var audio = Data()
+        var first: YapComputeStreamChunkRequest?
+        func close() {
+            guard var piece = first else { return }
+            piece.audioBase64 = audio.base64EncodedString()
+            piece.isSpeech = false
+            merged.append(piece)
+            audio = Data()
+            first = nil
+        }
+        for piece in pieces {
+            // Yap packed it a moment ago, so it is always there.
+            let more = piece.audio ?? Data()
+            if Double(audio.count + more.count) > maxSeconds * Double(piece.sampleRate) * 2 { close() }
+            if first == nil { first = piece }
+            audio.append(more)
+        }
+        close()
+        return merged
     }
 
     private mutating func cut() -> YapComputeStreamChunkRequest {
