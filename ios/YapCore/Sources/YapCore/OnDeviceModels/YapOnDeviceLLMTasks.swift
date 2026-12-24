@@ -426,7 +426,7 @@ enum YapOnDeviceText {
     /// Text that goes between `<name>` and `</name>` in a prompt. A tag of ours inside it
     /// would end it early, so it is taken out.
     static func fenced(_ text: String, as name: String) -> String {
-        "<\(name)>\n\(replacing(#"</?(?:draft|heard|transcript|item)>"#, in: text))\n</\(name)>"
+        "<\(name)>\n\(replacing(#"</?(?:draft|heard|message|transcript|item)>"#, in: text))\n</\(name)>"
     }
 
     static func refuses(_ text: String) -> Bool {
@@ -448,10 +448,21 @@ public enum YapDraftTransform: Equatable, Sendable, YapPrivateContent {
     /// An answer to what was just heard, with the draft (which may be empty) as a hint of
     /// what to say.
     case replyFromHeard(context: String)
+    /// The draft is fragments: what to say, and not yet how.
+    case expandBeats
+    /// An answer to a message that was copied, as sure and as warm as asked, with the draft
+    /// (which may be empty) as a hint.
+    case reply(message: String, stance: YapReplyStance)
 
-    var isReply: Bool {
-        if case .replyFromHeard = self { return true }
-        return false
+    var isReply: Bool { answered != nil }
+
+    /// What an answer is to.
+    var answered: String? {
+        switch self {
+        case .replyFromHeard(let context): return context
+        case .reply(let message, _): return message
+        case .shorter, .warmer, .direct, .bullets, .expandBeats: return nil
+        }
     }
 }
 
@@ -486,6 +497,7 @@ public enum YapDraftTasks {
         guard draft.count <= maxDraftCharacters else { return .failure(.tooLong) }
         let task: String
         var heard: String?
+        var message: String?
         switch transform {
         case .shorter: task = "Rewrite the draft to be shorter. Keep the point and every fact."
         case .warmer: task = "Rewrite the draft to sound warmer and friendlier. Do not add facts or promises."
@@ -501,8 +513,20 @@ public enum YapDraftTasks {
             task = "Write a short reply, from the user, to what was just heard. "
                 + (draft.isEmpty ? "" : "The draft says what the user wants to answer. ")
                 + "Do not make up facts, dates or promises."
+        case .expandBeats:
+            task = "The draft is a few fragments. Write them out as one complete message, in the user's own voice. "
+                + "Say everything they say and nothing they do not."
+        case .reply(let text, let stance):
+            // What was copied is what Privacy Lock is there to hide, too.
+            guard !privacyLockEnabled else { return .failure(.privacyLocked) }
+            let text = YapOnDeviceText.trimmed(text)
+            guard !text.isEmpty else { return .failure(.nothingToDo) }
+            message = String(text.suffix(maxHeardCharacters))
+            task = "Write a reply, from the user, to the message. " + wording(of: stance)
+                + (draft.isEmpty ? "" : " The draft says what the user wants to answer.")
+                + " Do not make up facts, dates or promises."
         }
-        guard heard != nil || !draft.isEmpty else { return .failure(.nothingToDo) }
+        guard heard != nil || message != nil || !draft.isEmpty else { return .failure(.nothingToDo) }
 
         let instructions = task
             + " Keep the draft's language, names, numbers, links and meaning."
@@ -510,13 +534,28 @@ public enum YapDraftTasks {
             + " Answer with the finished text only: no introduction, no quotation marks, no comments."
         var parts: [String] = []
         if let heard { parts.append(YapOnDeviceText.fenced(heard, as: "heard")) }
+        if let message { parts.append(YapOnDeviceText.fenced(message, as: "message")) }
         if !draft.isEmpty { parts.append(YapOnDeviceText.fenced(draft, as: "draft")) }
         let words = YapOnDeviceText.words(draft).count
         return .success(YapOnDevicePrompt(
             instructions: instructions,
             prompt: parts.joined(separator: "\n\n"),
-            maxTokens: transform.isReply ? 220 : max(64, words * 3 + 32)
+            maxTokens: transform.isReply ? 220 : max(64, words * (transform == .expandBeats ? 6 : 3) + 32)
         ))
+    }
+
+    private static func wording(of stance: YapReplyStance) -> String {
+        let answer: String
+        switch stance.agreement {
+        case ..<(-1.0 / 3): answer = "The answer is no."
+        case ...(1.0 / 3): answer = "Neither agree nor refuse."
+        default: answer = "The answer is yes."
+        }
+        switch stance.warmth {
+        case ..<(-1.0 / 3): return answer + " Be brief: one short sentence."
+        case ...(1.0 / 3): return answer
+        default: return answer + " Be warm and friendly."
+        }
     }
 
     /// The model's answer without what models put around one: "Here is a shorter version:",
@@ -565,9 +604,9 @@ public enum YapDraftTasks {
         guard !text.isEmpty else { return .failure(.empty) }
 
         var source = draft
-        if case .replyFromHeard(let context) = transform { source += "\n" + context }
+        if let answered = transform.answered { source += "\n" + answered }
         if YapOnDeviceText.refuses(text), !YapOnDeviceText.refuses(draft) { return .failure(.refused) }
-        let tag = #"</?(?:draft|heard|transcript|item)>|the text between the tags"#
+        let tag = #"</?(?:draft|heard|message|transcript|item)>|the text between the tags"#
         if YapOnDeviceText.contains(tag, in: text), !YapOnDeviceText.contains(tag, in: source) { return .failure(.promptEcho) }
 
         let before = YapOnDeviceText.words(draft).count
@@ -581,7 +620,8 @@ public enum YapDraftTasks {
         case .warmer: limits = (words * 0.6, words * 1.8 + 12)
         case .direct: limits = (words * 0.2, words * 1.1 + 2)
         case .bullets: limits = (words * 0.3, words * 1.2 + 4)
-        case .replyFromHeard: limits = (1, Double(maxReplyWords))
+        case .expandBeats: limits = (words * 0.7, words * 4 + 16)
+        case .replyFromHeard, .reply: limits = (1, Double(maxReplyWords))
         }
         if Double(after) < limits.least { return .failure(.tooShort) }
         if Double(after) > limits.most { return .failure(.tooLong) }
@@ -600,6 +640,8 @@ public enum YapDraftTasks {
         switch transform {
         case .bullets: share = 0.6
         case .shorter: share = 0.5
+        // The words between the fragments are new. The fragments are not.
+        case .expandBeats: share = 0.3
         case .direct: share = 0.4
         // Warmth is words that were not there.
         default: share = 0.25

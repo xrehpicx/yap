@@ -91,12 +91,14 @@ public struct YapFieldProfile: Codable, Equatable, Sendable {
     public var meetingNotes: Bool?
     /// `true` where the user asked Yap not to learn.
     public var pausesLearning: Bool?
+    /// Silent & Fast Typing, all of it, as it is to be.
+    public var silent: YapSilentTypingConfig?
 
     public init(
         autoCapitalization: Bool? = nil, periodShortcut: Bool? = nil, autoCorrection: Bool? = nil,
         smartPunctuation: Bool? = nil, alphaLayout: YapKeyboardAlphaLayout? = nil, extraRows: [YapExtraKeyRow]? = nil,
         tone: YapToneDialSetting? = nil, blend: Double? = nil, landing: YapLandingStyle? = nil,
-        meetingNotes: Bool? = nil, pausesLearning: Bool? = nil
+        meetingNotes: Bool? = nil, pausesLearning: Bool? = nil, silent: YapSilentTypingConfig? = nil
     ) {
         self.autoCapitalization = autoCapitalization
         self.periodShortcut = periodShortcut
@@ -109,11 +111,12 @@ public struct YapFieldProfile: Codable, Equatable, Sendable {
         self.landing = landing
         self.meetingNotes = meetingNotes
         self.pausesLearning = pausesLearning
+        self.silent = silent
     }
 
     private enum CodingKeys: String, CodingKey {
         case autoCapitalization, periodShortcut, autoCorrection, smartPunctuation, alphaLayout, extraRows
-        case tone, blend, landing, meetingNotes, pausesLearning
+        case tone, blend, landing, meetingNotes, pausesLearning, silent
     }
 
     public init(from decoder: Decoder) throws {
@@ -124,7 +127,8 @@ public struct YapFieldProfile: Codable, Equatable, Sendable {
             alphaLayout: c.value(.alphaLayout, or: nil),
             extraRows: c.contains(.extraRows) ? c.list(.extraRows, or: []) : nil,
             tone: c.value(.tone, or: nil), blend: c.number(.blend, in: 0...1), landing: c.value(.landing, or: nil),
-            meetingNotes: c.value(.meetingNotes, or: nil), pausesLearning: c.value(.pausesLearning, or: nil)
+            meetingNotes: c.value(.meetingNotes, or: nil), pausesLearning: c.value(.pausesLearning, or: nil),
+            silent: c.value(.silent, or: nil)
         )
     }
 
@@ -143,7 +147,8 @@ public struct YapFieldProfile: Codable, Equatable, Sendable {
             blend: other.blend ?? blend,
             landing: other.landing ?? landing,
             meetingNotes: other.meetingNotes ?? meetingNotes,
-            pausesLearning: other.pausesLearning ?? pausesLearning
+            pausesLearning: other.pausesLearning ?? pausesLearning,
+            silent: other.silent ?? silent
         )
     }
 }
@@ -428,6 +433,7 @@ public struct YapResolvedFieldProfile: Equatable, Sendable {
         if let value = profile.tone { preferences.customization.fusion.tone = value }
         if let value = profile.blend { preferences.customization.fusion.blend = value }
         if let value = profile.landing { preferences.customization.fusion.landing = value }
+        if let value = profile.silent { preferences.customization.silent = value }
         if isTakingMeetingNotes, preferences.customization.layout.rightOfSpace == nil {
             preferences.customization.layout.rightOfSpace = .timestamp
         }

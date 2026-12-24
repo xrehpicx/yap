@@ -45,6 +45,7 @@ public extension YapKeyboardProfileOverride {
         } else if darkroomEnabled == false {
             preferences.customization.fields.darkroom.isEnabled = false
         }
+        preferences.customization.silent = applied(to: preferences.customization.silent)
         return preferences
     }
 

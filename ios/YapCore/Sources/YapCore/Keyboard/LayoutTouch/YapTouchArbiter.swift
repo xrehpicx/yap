@@ -96,6 +96,8 @@ public struct YapActiveTouch: Equatable, Sendable {
     var ribbonAnchor: CGPoint = .zero
     var ribbonTracking = false
     var insideTarget = true
+    /// The furthest the finger on Return, Globe or Mic has been from where it landed.
+    var travel: CGFloat = 0
     var backspaceEnded = false
     var trackpadLastX: CGFloat = 0
     /// The Mic key has been held long enough to start a dictation, and is still down.
@@ -169,12 +171,17 @@ public struct YapTouchGestureOptions: Equatable, Sendable {
     /// How long Space is held still before it is a trackpad. The Hold-Space Lens has its own:
     /// `YapHoldSpaceLatch.holdDelay`.
     public var spaceHoldDelay: TimeInterval
+    /// Return is only pressed by a finger that stayed on it: one that went further than
+    /// `YapGestureResolver.tapSlop` before it lifted sends nothing.
+    public var returnNeedsTap: Bool
 
     public init(
         glide: Bool = false, spaceSlide: Bool = false, backspaceSweep: Bool = false,
         backspaceSwipeSensitivity: Double = YapBackspaceSwipe.defaultSensitivity,
-        spaceHoldDelay: TimeInterval = YapTouchArbiter.trackpadDelay
+        spaceHoldDelay: TimeInterval = YapTouchArbiter.trackpadDelay,
+        returnNeedsTap: Bool = false
     ) {
+        self.returnNeedsTap = returnNeedsTap
         self.spaceHoldDelay = spaceHoldDelay
         self.glide = glide
         self.spaceSlide = spaceSlide
@@ -955,6 +962,8 @@ public struct YapTouchArbiter: Sendable {
 
         case .action(let keyID):
             guard !touches[index].committed else { return [] }
+            let began = touches[index].beganPoint
+            touches[index].travel = max(touches[index].travel, hypot(event.point.x - began.x, event.point.y - began.y))
             if hasLeftKeyboard(event.point) { return cancelTouch(at: index) }
             guard let frame = touches[index].targetFrame else { return [] }
             let inside = frame.insetBy(dx: -Self.retargetHysteresis, dy: -Self.retargetHysteresis)
@@ -1309,8 +1318,10 @@ public struct YapTouchArbiter: Sendable {
     }
 
     private mutating func commitReturn(at index: Int) -> [YapTouchEffect] {
-        // Return may have been disabled since the finger landed.
-        guard snapshot.returnKey.isEnabled else {
+        // Return may have been disabled since the finger landed. And a finger that slid was after
+        // something else: what is in the field is not sent for it.
+        let slid = gestures.returnNeedsTap && touches[index].travel > YapGestureResolver.tapSlop
+        guard snapshot.returnKey.isEnabled, !slid else {
             touches[index].committed = true
             return clearPresentation(at: index, linger: 0)
         }

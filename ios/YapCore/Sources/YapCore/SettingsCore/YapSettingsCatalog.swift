@@ -6,9 +6,9 @@ public enum YapSettingsCatalog {
 
     /// Every setting there is a place to save, shown or not.
     public static let registry = YapSettingsRegistry<State>(
-        settings: lookAndFeel + sound + keyboard + keyboardFineTune + keyboardStudio + dictation
+        settings: lookAndFeel + sound + keyboard + keyboardFineTune + keyboardStudio + silentTyping + dictation
             + ambientAndMeetings + vibes + mac + privacyAndStorage,
-        destinations: pages + destinations + studioDestinations,
+        destinations: pages + destinations + studioDestinations + silentDestinations,
         sections: targets.compactMapValues(\.section)
     )
 
@@ -310,6 +310,43 @@ public enum YapSettingsCatalog {
         .init(id: "studio.reset", title: "Reset Keyboard Studio", keywords: ["defaults", "restore"], page: .keyboard, isDestructive: true)
     ]
 
+    // MARK: - Silent & Fast Typing
+
+    /// `YapKeyboardCustomization.silent`, on a page of its own under the keyboard's.
+    private static let silentTyping: [AnyYapSetting<State>] = [
+        silent("expand", "Expand Shorthand", ["short", "write out", "flick up on space", "abbreviation", "full sentence"], \.expand),
+        silent("stubs", "Two-Letter Stubs", ["stubs", "short forms", "abbreviation", "tm", "learn"], \.stubs),
+        silent("telegraph", "Dropped Vowels", ["telegraph", "vowels", "txt", "text speak", "abbreviation", "consonants"], \.telegraph),
+        silent("initials", "First-Letter Taps", ["initials", "one letter per word", "acronym"], \.initials),
+        silent("safetyChips", "Check Names, Times & “Not”", ["safety chips", "ask first", "confirm", "negation", "meaning"], \.safetyChips),
+        silent("gist", "Gist", ["beats", "fragments", "notes to message", "full message", "slide up on return"], \.gist),
+
+        silent("pocket", "Pocket Drafts", ["save for later", "prepared", "dictate ahead", "draft"], \.pocket),
+        silent("pocketKeep", "Keep Drafts For", ["pocket", "expire", "one day", "one week", "until used"], \.pocketKeep),
+        silent("burst", "Blind Burst", ["without looking", "eyes-free", "two-finger hold", "under the table"], \.burst),
+        silent("burstTicks", "Doubt Ticks", ["burst", "haptic", "vibration", "unsure"], \.burstTicks),
+        silent("replyPad", "Reply Pad", ["stance pad", "reply dial", "answer", "yes or no", "brief", "warm"], \.replyPad),
+        silent("replyAmbient", "Use What Ambient Heard", ["reply", "context", "listening"], \.replyAmbient),
+
+        silent("murmur", "Murmur", ["whisper", "ear", "like a call", "raise", "beta"], \.murmur),
+        silent("murmurInhale", "Inhale Whisper", ["murmur", "breathe in", "quieter", "experimental"], \.murmurInhale),
+        silent("lipTaps", "Lip Sync Taps", ["lip reading", "first letter", "beta"], \.lipTaps),
+        silent("glance", "Glance Repair", ["eye tracking", "gaze", "look at a word", "lip reading", "beta"], \.glance),
+        silent("backbeat", "Backbeat", ["back tap", "knock", "rear", "tap the back", "beta"], \.backbeat),
+        silent("backbeatSensitivity", "Backbeat Sensitivity", ["back tap", "light", "hard", "threshold"], \.backbeatSensitivity)
+    ]
+
+    private static let silentDestinations: [YapSettingsDestination] = [
+        .init(id: "silent", title: "Silent & Fast Typing",
+              keywords: ["quiet", "discreet", "meeting", "can't talk", "cant talk", "shorthand", "eyes-free", "one-handed"], page: .keyboard),
+        .init(id: "silent.calibrate", title: "Calibrate Backbeat", keywords: ["back tap", "grip", "learn"], page: .keyboard),
+        .init(id: "silent.yourStubs", title: "Your Stubs", keywords: ["short forms", "abbreviations", "learned"], page: .keyboard),
+        .init(id: "silent.pocketDrafts", title: "Pocket", keywords: ["drafts", "saved for later"], page: .keyboard),
+        .init(id: "silent.emptyPocket", title: "Empty Pocket", keywords: ["delete drafts", "clear"], page: .keyboard, isDestructive: true),
+        .init(id: "silent.reset", title: "Reset Silent & Fast Typing", keywords: ["defaults", "restore"],
+              page: .keyboard, isDestructive: true)
+    ]
+
     // MARK: - Dictation
 
     private static let dictation: [AnyYapSetting<State>] = [
@@ -543,6 +580,14 @@ public enum YapSettingsCatalog {
     ) -> AnyYapSetting<State> {
         let path = (\State.keyboard.customization).appending(path: keyPath)
         return YapSetting(id: "studio.\(name)", title: title, keywords: keywords, page: .keyboard, keyPath: path).erased()
+    }
+
+    private static func silent<Value: Equatable>(
+        _ name: String, _ title: String, _ keywords: [String],
+        _ keyPath: WritableKeyPath<YapSilentTypingConfig, Value>
+    ) -> AnyYapSetting<State> {
+        let path = (\State.keyboard.customization.silent).appending(path: keyPath)
+        return YapSetting(id: "silent.\(name)", title: title, keywords: keywords, page: .keyboard, keyPath: path).erased()
     }
 
     /// A value the feel preset decides: unchanged at what the chosen preset says.

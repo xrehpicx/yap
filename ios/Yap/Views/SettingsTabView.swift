@@ -116,6 +116,8 @@ struct SettingsTabView: View {
             KeyboardSandboxView()
         case .keyboardThemes:
             KeyboardThemePickerView()
+        case .silentTyping:
+            YapSilentTypingSettingsView()
         case .vibes:
             VibesSettingsView()
         case .macSync:

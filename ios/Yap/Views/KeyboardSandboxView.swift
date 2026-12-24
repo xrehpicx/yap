@@ -212,8 +212,13 @@ final class KeyboardSandboxModel: ObservableObject {
             // The drawers keep what they keep where the extension's do, so a sticker added
             // here is in the keyboard everywhere.
             drawers: YapKeyboardDrawerModel(store: .shared),
-            macDraft: YapContinueFromMacModel(store: .shared)
+            macDraft: YapContinueFromMacModel(store: .shared),
+            // Shorthand, Burst, the Pocket and the Reply Pad only do anything while the store says
+            // that Privacy Lock is off.
+            sandboxStore: .shared
         )
+        // Yap has the model. The keyboard has not.
+        session.silent.composer = { await YapSilentComposeService.shared.compose($0, heard: $1) }
         document.willChange = { [weak self] in self?.pushUndoSnapshot() }
         document.didChange = { [weak self] in self?.refresh() }
         session.onLocalEdit = { [weak self] in
@@ -235,6 +240,7 @@ final class KeyboardSandboxModel: ObservableObject {
     /// The page is gone, and with it whatever a drawer or the bar was showing.
     func disappear() {
         session.drawers.close()
+        session.silent.forget()
         session.macDraft.end()
     }
 

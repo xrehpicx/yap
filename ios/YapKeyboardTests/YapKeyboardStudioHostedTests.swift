@@ -67,6 +67,12 @@ final class YapKeyboardStudioHostedTests: XCTestCase {
         @objc var autocorrectionType = UITextAutocorrectionType.default
         @objc var spellCheckingType = UITextSpellCheckingType.default
         var identifier = UUID()
+        /// It does not say whether it is a password's.
+        var saysNothing = false
+
+        override func responds(to selector: Selector!) -> Bool {
+            !(saysNothing && selector == #selector(getter: isSecureTextEntry)) && super.responds(to: selector)
+        }
 
         var text: String { before + selected + after }
         var documentContextBeforeInput: String? { before }
@@ -859,6 +865,1325 @@ final class YapKeyboardStudioHostedTests: XCTestCase {
         XCTAssertEqual(field.text, "", "Undo takes back what was typed")
     }
 
+    // MARK: - Silent & Fast Typing
+
+    /// Stands in for all three lanes.
+    private final class Lane: YapSilentLane {
+        var actions: Set<YapGestureAction> = [.expand, .gist, .burst, .pocket, .replyPad]
+        /// What is written out, by what was typed.
+        var expansions: [String: String] = [:]
+        var asked: [YapGestureAction] = []
+        var started: [YapGestureAction] = []
+        var seen: [String] = []
+        var undone: [YapSilentEdit] = []
+        var forgets = 0
+        var capturesKeys = false
+        var ignoresTouches = false
+        var strokes: [YapSilentKeystroke.Key] = []
+        var touches: [YapSilentTouch.Phase] = []
+        var keepsTouches = false
+
+        func offers(_ action: YapGestureAction, gate: YapSilentGate) -> Bool { true }
+        func answer(to action: YapGestureAction, in context: YapSilentContext) -> YapSilentAnswer {
+            asked.append(action)
+            seen.append(context.before)
+            guard action == .expand else { return .start }
+            let typed = context.openSentence
+            return expansions[typed].map { .edit(YapSilentEdit(source: .expand, replacing: typed, with: $0)) } ?? .pass
+        }
+        func start(_ action: YapGestureAction, in context: YapSilentContext) { started.append(action) }
+        func keyTyped(_ stroke: YapSilentKeystroke) -> Bool {
+            strokes.append(stroke.key)
+            return true
+        }
+        func reedTouched(_ touch: YapSilentTouch) -> Bool {
+            touches.append(touch.phase)
+            return keepsTouches
+        }
+        func editWasUndone(_ edit: YapSilentEdit) { undone.append(edit) }
+        func forget() { forgets += 1 }
+        /// How often it had been told to forget when it last read again.
+        var forgetsAtReload: Int?
+        func reload() { forgetsAtReload = forgets }
+    }
+
+    private func middle(_ deck: YapKeyDeckSurfaceView, _ id: YapKeyID) throws -> CGPoint {
+        let frame = try XCTUnwrap(deck.snapshot.key(id)).visualFrame
+        return CGPoint(x: frame.midX, y: frame.midY)
+    }
+
+    /// Until a lane answers, a default keyboard is asked nothing and types as it always did.
+    func testWithNoLaneTheKeysAreTheirOwn() throws {
+        let host = showKeyboard {
+            $0.autoCorrection = false
+            $0.customization.silent = YapSilentTypingConfig().switched(on: true)
+        }
+        host.session.silent.lanes = []
+        XCTAssertTrue(host.session.silent.gestureOwners(map: .default).isEmpty)
+        try tap(host.deck, typing: "cn")
+        flick(host.deck, from: try middle(host.deck, .space), dy: -40)
+        XCTAssertEqual(field.text, "cn ")
+        XCTAssertTrue(host.session.silent.offered.isEmpty)
+        XCTAssertNil(host.session.coordinator.tokenGuard)
+    }
+
+    // MARK: Shorthand
+
+    /// Yap's own lanes, with Full Access and Privacy Lock saved as off.
+    private func showShorthand(_ change: (inout YapKeyboardPreferences) -> Void = { _ in }) -> Host {
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true))
+        let host = showKeyboard {
+            $0.autoCorrection = false
+            change(&$0)
+        }
+        host.session.drawers.hasStorage = true
+        moveTo(host) { _ in }
+        host.session.silent.reload()
+        return host
+    }
+
+    func testShorthandIsWrittenOutAndOneDeleteBringsItBack() throws {
+        let host = showShorthand(), deck = host.deck, silent = host.session.silent
+        try tap(deck, typing: "i cnt mk it tm")
+        flick(deck, from: try middle(deck, .space), dy: -40)
+        XCTAssertEqual(field.text, "I can’t make it tomorrow")
+        XCTAssertEqual(silent.receipt?.chips.map(\.word), ["can’t", "tomorrow"])
+        XCTAssertEqual(host.session.coordinator.faultLines.candidates.map(\.reason), [.shorthand, .shorthand])
+        host.layOut()
+        tap(deck, try XCTUnwrap(deck.snapshot.key(.delete)))
+        XCTAssertEqual(field.text, "i cnt mk it tm")
+        XCTAssertNil(silent.receipt)
+
+        moveTo(host) { _ in }
+        try tap(deck, typing: "hello")
+        flick(deck, from: try middle(deck, .space), dy: -40)
+        XCTAssertEqual(field.text, "hello ", "nothing short in it")
+        try tap(deck, typing: "cn ")
+        XCTAssertEqual(field.text, "hello cn ", "a tap is a space, and nothing is put right")
+    }
+
+    func testASafetyChipPutsInAnotherWordAndDeleteStillBringsBackWhatWasTyped() throws {
+        let host = showShorthand(), deck = host.deck, silent = host.session.silent
+        try tap(deck, typing: "i cnt mk it tm")
+        silent.perform(.expand)
+        var seen: [String] = []
+        for _ in 0..<4 {
+            silent.chooseNext(for: try XCTUnwrap(silent.receipt?.chips.last))
+            seen.append(field.text)
+        }
+        XCTAssertEqual(Set(seen).count, 4)
+        XCTAssertTrue(seen.allSatisfy { $0.hasPrefix("I can’t make it ") })
+        XCTAssertEqual(seen.last, "I can’t make it tm", "as it was typed")
+        tap(deck, try XCTUnwrap(deck.snapshot.key(.delete)))
+        XCTAssertEqual(field.text, "i cnt mk it tm")
+
+        // The text is another by now: a chip that is still there takes nothing out of it.
+        silent.perform(.expand)
+        let chip = try XCTUnwrap(silent.receipt?.chips.last)
+        field.before += "x"
+        host.controller.textDidChange(nil)
+        let text = field.text
+        silent.chooseNext(for: chip)
+        XCTAssertEqual(field.text, text)
+    }
+
+    func testStubsAreLearnedOnlyWhereTheyMayBe() throws {
+        let host = showShorthand(), deck = host.deck, silent = host.session.silent
+        let lane = try XCTUnwrap(silent.lanes.compactMap { $0 as? YapShorthandLane }.first)
+        let file = storeFolder.appendingPathComponent("Shorthand/stubs.json")
+        func writeOut(_ goesOn: Bool = true) throws {
+            moveTo(host) { _ in }
+            try tap(deck, typing: "prsnt it")
+            silent.perform(.expand)
+            XCTAssertEqual(field.text, "Present it")
+            if goesOn { try tap(deck, typing: " ") } else { tap(deck, try XCTUnwrap(deck.snapshot.key(.delete))) }
+            pump(0.3)
+        }
+        try writeOut()
+        try writeOut()
+        wait("learned") { lane.book?.text(for: "prsnt") == "present" }
+        try writeOut(false)
+        wait("taken back") { lane.book?.text(for: "prsnt") == nil }
+
+        // The lock went on in Yap, and the keyboard has not heard.
+        let kept = try Data(contentsOf: file)
+        let yap = YapSharedStore(
+            customContainerURL: storeFolder, customDefaults: try XCTUnwrap(UserDefaults(suiteName: defaultsSuite)),
+            enableDarwinNotifications: false
+        )
+        XCTAssertTrue(yap.saveSettings(YapSettings(privacyLockEnabled: true)))
+        moveTo(host) { _ in }
+        try tap(deck, typing: "prsnt it")
+        silent.perform(.expand)
+        XCTAssertEqual(field.text, "prsnt it", "nothing is written out either")
+        try tap(deck, typing: " ")
+        pump(0.3)
+        XCTAssertNil(lane.book)
+        XCTAssertEqual(try Data(contentsOf: file), kept)
+
+        XCTAssertTrue(yap.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true))
+        moveTo(host) { $0.isSecureTextEntry = true }
+        try tap(deck, typing: "prsnt it")
+        flick(deck, from: try middle(deck, .space), dy: -40)
+        try tap(deck, typing: "a")
+        pump(0.3)
+        XCTAssertEqual(field.text, "prsnt it a")
+        XCTAssertNil(silent.receipt)
+        XCTAssertEqual(try Data(contentsOf: file), kept)
+    }
+
+    /// The lock is only saved: the keyboard itself has not heard of it.
+    func testUnderPrivacyLockShorthandAndGistArePutAwayAtOnce() throws {
+        let yap = YapSharedStore(
+            customContainerURL: storeFolder, customDefaults: try XCTUnwrap(UserDefaults(suiteName: defaultsSuite)),
+            enableDarwinNotifications: false
+        )
+        let shorthand: (inout YapKeyboardPreferences) -> Void = {
+            $0.customization.silent.gist = true
+            $0.customization.silent.initials = true
+        }
+        for short in ["i cnt mk it tm", "q z b", "late; cnt cm"] {
+            let host = showShorthand(shorthand), deck = host.deck, silent = host.session.silent
+            let lane = try XCTUnwrap(silent.lanes.compactMap { $0 as? YapShorthandLane }.first)
+            let action: YapGestureAction = short.contains(";") ? .gist : .expand
+            wait("the stubs") { lane.book != nil }
+            XCTAssertNotNil(host.session.coordinator.tokenGuard)
+            moveTo(host) { $0.before = short }
+            silent.perform(action)
+            XCTAssertNotEqual(field.text, short)
+            XCTAssertNotNil(silent.receipt)
+            let written = field.text
+
+            XCTAssertTrue(yap.saveSettings(YapSettings(privacyLockEnabled: true)))
+            silent.gateMayHaveChanged()
+            XCTAssertNil(silent.receipt, short)
+            XCTAssertNil(lane.book)
+            XCTAssertNil(host.session.coordinator.tokenGuard)
+            XCTAssertEqual(field.text, written, "what is in the app is the app's")
+
+            moveTo(host) { $0.before = short }
+            silent.perform(action)
+            XCTAssertEqual(field.text, short)
+            flick(deck, from: try middle(deck, .space), dy: -40)
+            XCTAssertEqual(field.text, short + " ", "Space is a space")
+            XCTAssertNil(silent.receipt)
+            XCTAssertNil(host.session.coordinator.tokenGuard)
+
+            // Off, it is all back.
+            XCTAssertTrue(yap.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true))
+            moveTo(host) { $0.before = short }
+            silent.reload()
+            silent.perform(action)
+            XCTAssertNotEqual(field.text, short)
+            XCTAssertNotNil(host.session.coordinator.tokenGuard)
+        }
+    }
+
+    func testASafetyChipOfBeforeTheLockChangesNothing() throws {
+        let host = showShorthand(), silent = host.session.silent
+        try tap(host.deck, typing: "i cnt mk it tm")
+        silent.perform(.expand)
+        let chip = try XCTUnwrap(silent.receipt?.chips.last), text = field.text
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: true)))
+        silent.chooseNext(for: chip)
+        XCTAssertEqual(field.text, text)
+        XCTAssertNil(silent.receipt)
+    }
+
+    func testTheGistChipGoesWithTheLock() throws {
+        let host = showShorthand {
+            $0.customization.silent.gist = true
+            $0.customization.gestures[.returnSlideUp] = .insertNewline
+            $0.customization.gestures[.returnHold] = .paste
+        }
+        let silent = host.session.silent
+        moveTo(host) { $0.before = "late; back by " }
+        try tap(host.deck, typing: "ten")
+        XCTAssertEqual(silent.chips.map(\.title), ["Gist"])
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: true)))
+        silent.gateMayHaveChanged()
+        XCTAssertTrue(silent.chips.isEmpty)
+        try tap(host.deck, typing: "s")
+        XCTAssertTrue(silent.chips.isEmpty)
+        XCTAssertEqual(field.text, "late; back by tens")
+    }
+
+    func testWithNothingSavedShorthandAnswersNothing() throws {
+        let host = showKeyboard {
+            $0.autoCorrection = false
+            $0.customization.silent.gist = true
+        }
+        host.session.drawers.hasStorage = true
+        moveTo(host) { $0.before = "cn u; cm" }
+        for action in [YapGestureAction.expand, .gist] {
+            host.session.silent.perform(action)
+            XCTAssertEqual(field.text, "cn u; cm")
+        }
+        XCTAssertNil(host.session.coordinator.tokenGuard)
+    }
+
+    func testAGistGoesInAndIsNotSent() throws {
+        let host = showShorthand { $0.customization.silent.gist = true }, deck = host.deck
+        moveTo(host) {
+            $0.returnKeyType = .send
+            $0.before = "running late; cn u ordr"
+        }
+        flick(deck, from: try middle(deck, .return), dy: -40)
+        XCTAssertEqual(field.text, "I’m running late. Can you order?")
+        host.layOut()
+        tap(deck, try XCTUnwrap(deck.snapshot.key(.delete)))
+        XCTAssertEqual(field.text, "running late; cn u ordr")
+        XCTAssertFalse(host.session.silent.lanes.contains { $0.watchesText }, "it has a gesture")
+    }
+
+    func testAGistIsAChipWhereBothOfReturnsGesturesAreTaken() throws {
+        let host = showShorthand {
+            $0.customization.silent.gist = true
+            $0.customization.gestures[.returnSlideUp] = .insertNewline
+            $0.customization.gestures[.returnHold] = .paste
+        }
+        let silent = host.session.silent
+        try tap(host.deck, typing: "late")
+        XCTAssertTrue(silent.chips.isEmpty, "one fragment")
+        moveTo(host) { $0.before = "late; back by " }
+        try tap(host.deck, typing: "ten")
+        XCTAssertEqual(silent.chips.map(\.title), ["Gist"])
+        silent.tap(try XCTUnwrap(silent.chips.first))
+        XCTAssertEqual(field.text, "Late. Back by ten.")
+        moveTo(host) { _ in }
+        XCTAssertTrue(silent.chips.isEmpty)
+    }
+
+    /// The keyboard drawn in Yap, as `KeyboardSandboxModel` makes it: it writes out what the real one
+    /// does, goes by the same lock, and learns nothing of what is tried there.
+    func testTheSandboxWritesOutAndLearnsNothing() throws {
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true))
+        func session(_ sandbox: YapSharedStore?) -> (YapInMemoryTextBridge, YapKeyboardTypingSession) {
+            var preferences = YapKeyboardPreferences.default
+            preferences.defaultDeckMode = .abc
+            preferences.autoCorrection = false
+            let bridge = YapInMemoryTextBridge(text: "")
+            let session = YapKeyboardTypingSession(
+                bridge: bridge, settings: YapKeyboardRuntimeSettings(preferences: preferences),
+                drawers: YapKeyboardDrawerModel(store: store), sandboxStore: sandbox
+            )
+            session.begin(field: YapKeyboardFieldContext(traits: YapTextFieldTraits(autocapitalizationKind: YapAutocapitalizationKind.none), hasTraits: true))
+            return (bridge, session)
+        }
+        func type(_ text: String, _ session: YapKeyboardTypingSession) {
+            for letter in text {
+                let now = YapKeyboardTypingSession.now()
+                if letter == " " { session.space(now: now) } else { session.character(String(letter), isShiftChord: false, now: now) }
+            }
+        }
+        for _ in 0..<3 {
+            let (bridge, sandbox) = session(store)
+            type("prsnt it", sandbox)
+            sandbox.silent.perform(.expand)
+            XCTAssertEqual(bridge.textBeforeCursor, "Present it")
+            type(" ", sandbox)
+            pump(0.2)
+            sandbox.silent.forget()
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: storeFolder.appendingPathComponent("Shorthand/stubs.json").path))
+
+        let (bridge, sandbox) = session(store)
+        type("prsnt it", sandbox)
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: true)))
+        sandbox.silent.perform(.expand)
+        XCTAssertEqual(bridge.textBeforeCursor, "prsnt it")
+    }
+
+    // MARK: Blind Burst
+
+    /// Yap's own lanes, with Burst and the Reply Pad on, Full Access and Privacy Lock saved as off.
+    private func showBurst(reed: Bool = false) -> Host {
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true))
+        let host = showKeyboard {
+            $0.autoCorrection = false
+            $0.customization.silent.burst = true
+            $0.customization.silent.replyPad = true
+            if reed { $0.customization.fusion.blend = 0.5 }
+        }
+        host.session.drawers.hasStorage = true
+        moveTo(host) { _ in }
+        host.session.silent.reload()
+        wait("the keyboard has heard that the lock is off") { !host.session.silent.gate.isPrivacyLocked }
+        return host
+    }
+
+    private func letters(_ host: Host, _ text: String) throws -> [CGPoint] {
+        try text.map { letter in
+            let frame = host.deck.isShowingReed
+                ? try XCTUnwrap(host.session.reed.layout).letterFrames[Int(letter.asciiValue! - 97)]
+                : try XCTUnwrap(host.deck.snapshot.key(typing: String(letter))).visualFrame
+            return CGPoint(x: frame.midX, y: frame.midY)
+        }
+    }
+
+    private func press(_ host: Host, at points: [CGPoint]) -> [Finger] {
+        clock = YapKeyboardTypingSession.now()
+        return points.enumerated().map { index, point in
+            let finger = Finger()
+            finger.point = point
+            finger.time = clock + 0.02 * Double(index)
+            host.deck.touchesBegan([finger], with: nil)
+            return finger
+        }
+    }
+
+    private func lift(_ host: Host, _ fingers: [Finger]) {
+        for finger in fingers {
+            finger.time = YapKeyboardTypingSession.now()
+            host.deck.touchesEnded([finger], with: nil)
+        }
+    }
+
+    /// The gesture that begins Burst, and ends it.
+    private func holdTwo(_ host: Host) throws {
+        let fingers = press(host, at: try letters(host, "dl"))
+        pump(0.6)
+        lift(host, fingers)
+    }
+
+    /// A drawer or a panel takes the deck away from under the fingers, which then lift over nothing.
+    /// None of them is still down for the next ones, neither to Burst nor to Reed or the deck.
+    func testNoFingerIsLeftBehindWhenADrawerOrAPanelOpens() throws {
+        for reed in [true, false] {
+            let host = showBurst(reed: reed), deck = host.deck, session = host.session, silent = session.silent
+            XCTAssertEqual(deck.isShowingReed, reed)
+            let ways: [(String, () -> Void, () -> Void)] = [
+                ("a drawer", { session.drawers.show(.emoji) }, { session.drawers.close() }),
+                ("a panel", { silent.show(.replyPad) }, { silent.show(nil) })
+            ]
+            for (way, open, close) in ways {
+                for (down, isBursting) in [("h", false), ("hk", false), ("h", true), ("hk", true)] {
+                    let name = "\(reed ? "Reed" : "the deck"), \(way), \(down), \(isBursting)"
+                    moveTo(host) { _ in }
+                    wait(name) { !silent.gate.isPrivacyLocked && deck.isShowingReed == reed }
+                    if isBursting {
+                        try holdTwo(host)
+                        XCTAssertEqual(silent.mode, .burst, name)
+                    }
+                    let fingers = press(host, at: try letters(host, down))
+                    open()
+                    XCTAssertTrue(deck.isHidden, name)
+                    XCTAssertTrue(session.drawers.open != nil || silent.panel != nil, "\(name): it stays open")
+                    pump(0.6)
+                    XCTAssertNil(session.reed.loupe, name)
+                    XCTAssertEqual(silent.mode, isBursting ? .burst : nil, "\(name): what was begun goes on, and nothing begins")
+                    lift(host, fingers)
+                    close()
+                    host.layOut()
+                    XCTAssertFalse(deck.isHidden, name)
+                    XCTAssertEqual(field.text, "", name)
+                    XCTAssertFalse(session.reed.isComposing, name)
+
+                    // The next two are the gesture, at the first try, and type nothing.
+                    if !isBursting {
+                        try holdTwo(host)
+                        XCTAssertEqual(silent.mode, .burst, name)
+                    }
+                    try holdTwo(host)
+                    XCTAssertNil(silent.mode, name)
+                    XCTAssertEqual(field.text, "", name)
+                    XCTAssertFalse(session.reed.isComposing, name)
+
+                    // And what is typed is what is typed.
+                    if reed {
+                        try reedTap(host, "hello")
+                        XCTAssertEqual(session.reed.state?.tapCount, 5, name)
+                        let strip = try XCTUnwrap(session.reed.layout).stripFrame
+                        flick(deck, from: CGPoint(x: strip.midX, y: strip.midY), dx: 40)
+                    } else {
+                        try tap(deck, typing: "hello")
+                    }
+                    XCTAssertEqual(field.text, "hello", name)
+                }
+            }
+        }
+    }
+
+    /// A password's field takes over while two fingers are down, in the same document. The deck asks
+    /// nobody about fingers there, and so nobody hears that these lift.
+    func testNoFingerIsLeftBehindInAFieldThatTurnsPrivate() throws {
+        let host = showBurst(), silent = host.session.silent
+        for down in ["d", "dl"] {
+            let fingers = press(host, at: try letters(host, down))
+            field.isSecureTextEntry = true
+            host.controller.textDidChange(nil)
+            pump(0.6)
+            lift(host, fingers)
+            XCTAssertNil(silent.mode)
+            field.isSecureTextEntry = false
+            field.before = ""
+            host.controller.textDidChange(nil)
+            wait("it is a field like any other") { !silent.gate.isSensitiveField && !silent.gate.isPrivacyLocked }
+            try holdTwo(host)
+            XCTAssertEqual(silent.mode, .burst, down)
+            try holdTwo(host)
+            XCTAssertNil(silent.mode, down)
+            XCTAssertEqual(field.text, "", down)
+        }
+    }
+
+    /// With Shorthand's decoder, which reads nothing while its gate has the lock on: the keys' own
+    /// gate always has.
+    func testABurstSentenceIsPutRightWithShorthandsDecoder() throws {
+        let host = showBurst(), deck = host.deck, silent = host.session.silent
+        XCTAssertTrue(silent.eyesFree?.decoder is YapShorthandDecoder)
+        try holdTwo(host)
+        XCTAssertEqual(silent.mode, .burst)
+        try tap(deck, typing: "thr station")
+        XCTAssertEqual(field.text, "thr station")
+        try holdTwo(host)
+        XCTAssertNil(silent.mode)
+        XCTAssertEqual(field.text, "The station")
+        XCTAssertEqual(silent.receipt?.source, .burst)
+        host.layOut()
+        tap(deck, try XCTUnwrap(deck.snapshot.key(.delete)))
+        XCTAssertEqual(field.text, "thr station")
+    }
+
+    /// The lock is on where it is saved, or nobody can tell, and the keyboard has not heard: Burst
+    /// changes nothing, whoever asks for it, and the two fingers that end it type nothing.
+    func testBurstChangesNothingUnlessTheLockIsSavedAsOff() throws {
+        let yap = YapSharedStore(
+            customContainerURL: storeFolder, customDefaults: try XCTUnwrap(UserDefaults(suiteName: defaultsSuite)),
+            enableDarwinNotifications: false
+        )
+        let file = storeFolder.appendingPathComponent("yap.shared.settings.v1.json")
+        let changes: [(String, () throws -> Void)] = [
+            ("on", { XCTAssertTrue(yap.saveSettings(YapSettings(privacyLockEnabled: true))) }),
+            ("damaged", { try Data("{".utf8).write(to: file) }),
+            ("gone", { try FileManager.default.removeItem(at: file) })
+        ]
+        let host = showBurst(), deck = host.deck, silent = host.session.silent
+        let edit = YapSilentEdit(source: .burst, replacing: "thr station", with: "the station")
+        for (name, change) in changes {
+            func unlock() {
+                XCTAssertTrue(yap.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true), name)
+                moveTo(host) { _ in }
+                silent.reload()
+                wait(name) { !silent.gate.isPrivacyLocked }
+            }
+            // By the gesture that ends it.
+            unlock()
+            try holdTwo(host)
+            XCTAssertEqual(silent.mode, .burst, "\(name): it starts with the lock off")
+            try tap(deck, typing: "thr station")
+            try change()
+            XCTAssertFalse(host.session.isPrivacyLocked, "\(name): the keyboard has not heard")
+            try holdTwo(host)
+            XCTAssertNil(silent.mode, name)
+            XCTAssertEqual(field.text, "thr station", "\(name): as it was typed, and not a letter more")
+            XCTAssertNil(silent.receipt, name)
+            try holdTwo(host)
+            XCTAssertNil(silent.mode, "\(name): and it does not begin")
+
+            // An edit that is there already, as the lock goes on.
+            unlock()
+            field.before = "thr station"
+            host.controller.textDidChange(nil)
+            try change()
+            XCTAssertFalse(silent.apply(edit), name)
+            XCTAssertEqual(field.text, "thr station", name)
+            XCTAssertTrue(silent.gate.allows(YapSilentFeature.burst), "\(name): its gesture is still its own")
+            XCTAssertTrue(yap.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true), name)
+            XCTAssertTrue(silent.apply(edit), name)
+            XCTAssertEqual(field.text, "the station", name)
+        }
+    }
+
+    // MARK: The Reply Pad
+
+    private final class Clipboard: YapIncomingClipboard {
+        var changeCount = 7
+        func detect(_ answer: @escaping @MainActor (Set<YapClipboardPattern>) -> Void) { MainActor.assumeIsolated { answer([]) } }
+        func read(_ answer: @escaping @MainActor (String?) -> Void) { MainActor.assumeIsolated { answer("Dinner on Friday?") } }
+    }
+
+    private final class Model: YapOnDeviceTextModel, @unchecked Sendable {
+        var asked: [YapOnDevicePrompt] = []
+        var isAvailable: Bool { true }
+        func respond(to prompt: YapOnDevicePrompt) async throws -> String {
+            asked.append(prompt)
+            return "Yes, Friday it is!"
+        }
+    }
+
+    func testTheReplyPadIsWrittenByTheComposerWhereThereIsAModel() throws {
+        let host = showBurst(), silent = host.session.silent, model = Model(), store = store!
+        let lane = try XCTUnwrap(silent.eyesFree)
+        lane.clipboard = Clipboard()
+        let own = YapStanceReplies.reply(to: "Dinner on Friday?", at: .center)
+
+        // The keyboard has no model: the pad's own words, and they stay.
+        silent.perform(.replyPad)
+        XCTAssertEqual(silent.panel, .replyPad)
+        XCTAssertEqual(lane.reply.text, own)
+        pump(0.6)
+        XCTAssertEqual(lane.reply.text, own)
+        silent.show(nil)
+        XCTAssertEqual(lane.reply.source, "")
+
+        // As Yap hands it one.
+        silent.composer = { request, heard in
+            await YapSilentComposer(model: model, prompts: YapStancePromptBuilder(heard: heard), store: store).compose(request)
+        }
+        silent.perform(.replyPad)
+        XCTAssertEqual(lane.reply.text, own, "there at once")
+        lane.reply.move(answer: 1)
+        wait("the model's") { lane.reply.text == "Yes, Friday it is!" }
+        XCTAssertEqual(model.asked.count, 1, "not for a place the finger only passed")
+        XCTAssertTrue(model.asked[0].instructions.contains("The answer is yes."))
+        lane.reply.move(answer: -1)
+        XCTAssertEqual(lane.reply.text, own, "another place has other words")
+        lane.reply.move(answer: 1)
+        lane.insertReply()
+        XCTAssertEqual(field.text, "Yes, Friday it is!")
+        XCTAssertNil(silent.panel)
+        XCTAssertNil(lane.reply.text)
+
+        // The lock is only saved. Nothing is asked, nothing goes in, and the message goes.
+        let asked = model.asked.count, yap = YapSharedStore(
+            customContainerURL: storeFolder, customDefaults: try XCTUnwrap(UserDefaults(suiteName: defaultsSuite)),
+            enableDarwinNotifications: false
+        )
+        for hasModel in [true, false] {
+            XCTAssertTrue(yap.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true))
+            moveTo(host) { _ in }
+            silent.reload()
+            if !hasModel { silent.composer = nil }
+            silent.perform(.replyPad)
+            XCTAssertEqual(silent.panel, .replyPad)
+            XCTAssertTrue(yap.saveSettings(YapSettings(privacyLockEnabled: true)))
+            wait("the pad closes by itself") { silent.panel == nil }
+            XCTAssertEqual(lane.reply.source, "")
+            XCTAssertEqual(lane.reply.message, "")
+            lane.insertReply()
+            XCTAssertEqual(field.text, "")
+        }
+        XCTAssertEqual(model.asked.count, asked)
+    }
+
+    /// Answers when the test says so, as iOS does while it asks the user.
+    private final class SlowClipboard: YapIncomingClipboard {
+        var changeCount = 7
+        var answer: (@MainActor (String?) -> Void)?
+        func detect(_ answer: @escaping @MainActor (Set<YapClipboardPattern>) -> Void) { MainActor.assumeIsolated { answer([]) } }
+        func read(_ answer: @escaping @MainActor (String?) -> Void) { self.answer = answer }
+    }
+
+    /// The lock is saved while iOS asks whether the clipboard may be read, and the keyboard has not
+    /// heard: the pad goes, and does not stay as it was, reading.
+    func testTheReplyPadGoesWhenTheClipboardAnswersUnderASavedLock() throws {
+        let host = showBurst(), silent = host.session.silent, clipboard = SlowClipboard(), yap = try quietStore()
+        let lane = try XCTUnwrap(silent.eyesFree)
+        lane.clipboard = clipboard
+        for text in ["Dinner on Friday?", nil] {
+            XCTAssertTrue(yap.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true))
+            silent.perform(.replyPad)
+            XCTAssertEqual(silent.panel, .replyPad)
+            XCTAssertTrue(host.deck.isHidden)
+            let round = lane.reply.round
+            XCTAssertTrue(yap.saveSettings(YapSettings(privacyLockEnabled: true)))
+            XCTAssertFalse(host.session.isPrivacyLocked, "the keyboard has not heard")
+            XCTAssertEqual(silent.panel, .replyPad)
+            try XCTUnwrap(clipboard.answer)(text)
+            XCTAssertNil(silent.panel)
+            XCTAssertFalse(host.deck.isHidden, "the letters are back")
+            XCTAssertGreaterThan(lane.reply.round, round)
+            XCTAssertEqual(lane.reply.source, "")
+            XCTAssertNil(lane.reply.text)
+            XCTAssertNil(lane.reply.copy)
+        }
+        // With the lock off again it is as it was.
+        XCTAssertTrue(yap.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true))
+        silent.perform(.replyPad)
+        try XCTUnwrap(clipboard.answer)("Dinner on Friday?")
+        XCTAssertEqual(silent.panel, .replyPad)
+        XCTAssertEqual(lane.reply.source, "Dinner on Friday?")
+    }
+
+    // MARK: One Lane and Another
+
+    /// Yap's, which tells nobody of what it saves.
+    private func quietStore() throws -> YapSharedStore {
+        YapSharedStore(
+            customContainerURL: storeFolder, customDefaults: try XCTUnwrap(UserDefaults(suiteName: defaultsSuite)),
+            enableDarwinNotifications: false
+        )
+    }
+
+    /// What the keyboard asks Yap to listen for now.
+    private var lease: YapSensorLease? { YapSensorLease(YapSensorChannel(.lease).value, now: YapKeyboardTypingSession.now()) }
+
+    /// Yap's own lanes, with Burst and both sensors on, and Yap asked to listen for a Murmur.
+    private func showSensors(_ change: (TextField) -> Void = { _ in }) throws -> (host: Host, field: UInt32) {
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true))
+        let host = showKeyboard {
+            $0.autoCorrection = false
+            $0.customization.silent.burst = true
+            $0.customization.silent.gist = true
+            $0.customization.silent.murmur = true
+            $0.customization.silent.backbeat = true
+        }
+        host.session.drawers.hasStorage = true
+        YapSensorChannel(.lease).post(0)
+        moveTo(host, change)
+        host.session.silent.reload()
+        wait("Yap is asked for a Murmur") { !host.session.silent.gate.isPrivacyLocked && self.lease?.wants.contains(.murmur) == true }
+        return (host, try XCTUnwrap(lease).field)
+    }
+
+    /// Yap says how a Murmur stands, and what it says has come.
+    private func say(_ phase: YapMurmurSignal.Phase, for field: UInt32) {
+        let until = YapKeyboardTypingSession.now() + YapMurmurSignal.duration
+        YapSensorChannel(.murmur).post(YapMurmurSignal(field: field, phase: phase, until: until).rawValue)
+        pump(0.2)
+    }
+
+    private var whisper: URL { storeFolder.appendingPathComponent("yap.shared.murmurWords.v1.json") }
+
+    private func leave(_ words: String, for field: UInt32) {
+        XCTAssertTrue(YapMurmurHandoff(directory: storeFolder).leave(words, for: field) { true })
+    }
+
+    /// The lock is saved after the words were left, and nobody told the keyboard: they do not get to
+    /// the strip, and what was whispered before goes from it.
+    func testAWhisperThatArrivesAfterASavedLockIsNotStaged() throws {
+        let (host, field) = try showSensors(), silent = host.session.silent, studio = host.session.studio, yap = try quietStore()
+        leave("see you at eight", for: field)
+        say(.ready, for: field)
+        XCTAssertEqual(studio.proof.text, "see you at eight", "with the lock off it waits there")
+
+        leave("bring the keys", for: field)
+        XCTAssertTrue(yap.saveSettings(YapSettings(privacyLockEnabled: true)))
+        XCTAssertFalse(host.session.isPrivacyLocked, "the keyboard has not heard")
+        say(.ready, for: field)
+        XCTAssertEqual(studio.proof, YapProofStrip())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: whisper.path))
+        XCTAssertTrue(yap.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true))
+        silent.gateMayHaveChanged()
+        studio.restoreProof()
+        studio.insertProof()
+        XCTAssertEqual(self.field.text, "", "nor does any of it come back with the lock off")
+    }
+
+    /// The copy of the settings in the defaults, where the lock goes on as soon as `isDue` says so.
+    private final class LockingDefaults: UserDefaults {
+        var isDue: () -> Bool = { false }
+        var locked: Data?
+        override func object(forKey key: String) -> Any? {
+            key == "yap.shared.settings.v1" && isDue() ? locked : super.object(forKey: key)
+        }
+    }
+
+    /// The lock is off as the keyboard looks, and on once it has the words: they are read in between.
+    func testALockThatGoesOnWhileAWhisperIsReadKeepsItOffTheStrip() throws {
+        let defaults = try XCTUnwrap(LockingDefaults(suiteName: defaultsSuite))
+        defaults.locked = try JSONEncoder().encode(YapSettings(privacyLockEnabled: true))
+        store = YapSharedStore(customContainerURL: storeFolder, customDefaults: defaults)
+        let (host, field) = try showSensors(), studio = host.session.studio
+        leave("see you at eight", for: field)
+        say(.ready, for: field)
+        XCTAssertEqual(studio.proof.text, "see you at eight")
+
+        leave("bring the keys", for: field)
+        let path = whisper.path
+        var looksBefore = 0, looksAfter = 0
+        defaults.isDue = {
+            let isTaken = !FileManager.default.fileExists(atPath: path)
+            if isTaken { looksAfter += 1 } else { looksBefore += 1 }
+            return isTaken
+        }
+        say(.ready, for: field)
+        XCTAssertGreaterThan(looksBefore, 0, "it was off, and the words were read")
+        XCTAssertGreaterThan(looksAfter, 0)
+        XCTAssertFalse(host.session.isPrivacyLocked, "the keyboard has not heard")
+        XCTAssertEqual(studio.proof, YapProofStrip(), "neither these words nor the ones before")
+        defaults.isDue = { false }
+        host.session.silent.gateMayHaveChanged()
+        studio.restoreProof()
+        studio.insertProof()
+        XCTAssertEqual(self.field.text, "")
+    }
+
+    /// Whatever wrote it, and whether it goes in or waits: a lock that is only saved, or that nobody can
+    /// tell of, comes before it. That is asked as it goes in, so one that went on while a whisper was
+    /// read counts.
+    func testNoLanesEditGoesInUnderASavedLock() throws {
+        let (host, _) = try showSensors(), silent = host.session.silent, studio = host.session.studio, yap = try quietStore()
+        let file = storeFolder.appendingPathComponent("yap.shared.settings.v1.json")
+        let locks: [(String, () throws -> Void)] = [
+            ("on", { XCTAssertTrue(yap.saveSettings(YapSettings(privacyLockEnabled: true))) }),
+            ("damaged", { try Data("{".utf8).write(to: file) })
+        ]
+        func whisper() -> YapSilentEdit { YapSilentEdit(source: .murmur, with: "see you at eight", commit: .staged) }
+        for (lock, turnOn) in locks {
+            for source in [YapSilentFeature.murmur, .expand, .gist, .burst] {
+                let name = "\(lock), \(source)"
+                XCTAssertTrue(yap.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true), name)
+                moveTo(host) { $0.before = "cn u" }
+                silent.gateMayHaveChanged()
+                XCTAssertTrue(silent.apply(whisper()), name)
+                XCTAssertFalse(studio.proof.text.isEmpty, name)
+                let edit = source == .murmur ? whisper() : YapSilentEdit(source: source, replacing: "cn u", with: "can you")
+
+                try turnOn()
+                XCTAssertFalse(host.session.isPrivacyLocked, "\(name): the keyboard has not heard")
+                XCTAssertFalse(silent.apply(edit), name)
+                XCTAssertEqual(field.text, "cn u", name)
+                XCTAssertNil(silent.receipt, name)
+                XCTAssertEqual(studio.proof, YapProofStrip(), "\(name): nor does the whisper of before stay")
+                studio.insertProof()
+                XCTAssertEqual(field.text, "cn u", name)
+                XCTAssertTrue(silent.gate.allows(YapSilentFeature.burst), "\(name): the gesture that ends Burst still gets there")
+            }
+        }
+        // With it off they go in.
+        XCTAssertTrue(yap.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true))
+        moveTo(host) { $0.before = "cn u" }
+        XCTAssertTrue(silent.apply(YapSilentEdit(source: .expand, replacing: "cn u", with: "can you")))
+        XCTAssertEqual(field.text, "can you")
+    }
+
+    /// A tap on the back is a Space like the one on the deck: Burst has it in its sentence, and Send
+    /// finds that sentence before the cursor.
+    func testATapOnTheBackIsInBurstsSentence() throws {
+        for ending in ["", "station"] {
+            let (host, _) = try showSensors { $0.returnKeyType = .send }, silent = host.session.silent, deck = host.deck
+            try holdTwo(host)
+            XCTAssertEqual(silent.mode, .burst)
+            try tap(deck, typing: "thr")
+            wait("Yap is asked for taps on the back") { self.lease?.wants.contains(.backbeat) == true }
+            pump(0.1)
+            YapSensorChannel(.backbeat).post(YapKeyboardTypingSession.now().bitPattern)
+            wait("the space") { self.field.text == "thr " }
+            try tap(deck, typing: ending)
+            XCTAssertEqual(field.text, "thr " + ending)
+            tap(deck, try XCTUnwrap(deck.snapshot.key(.return)))
+            XCTAssertEqual(field.text, "The " + ending, "put right, and not sent yet")
+            XCTAssertEqual(silent.receipt?.source, .burst)
+            silent.forget()
+            host.controller.viewWillDisappear(false)
+        }
+    }
+
+    /// Burst keeps the keys and what says so, or neither. A Murmur waits until it is over.
+    func testAMurmurNeverHidesABurstThatGoesOn() throws {
+        let (host, field) = try showSensors(), silent = host.session.silent, studio = host.session.studio
+        try holdTwo(host)
+        XCTAssertEqual(silent.mode, .burst)
+        XCTAssertNotEqual(lease?.wants.contains(.murmur), true, "Burst withdraws Murmur lease immediately before any signal")
+        try tap(host.deck, typing: "thr station")
+        // Long enough after the last key for the iPhone to be at the ear, and before the lease is renewed.
+        pump(0.7)
+        leave("see you at eight", for: field)
+        say(.listening, for: field)
+        XCTAssertEqual(silent.mode, .burst, "it is still shown")
+        XCTAssertTrue(silent.capturesKeys)
+        XCTAssertFalse(silent.ignoresTouches, "and the keys are not dead")
+        XCTAssertNotEqual(lease?.wants.contains(.murmur), true, "Yap is not asked to listen")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: whisper.path))
+        say(.ready, for: field)
+        XCTAssertEqual(silent.mode, .burst)
+        XCTAssertEqual(studio.proof, YapProofStrip())
+
+        // It ends as it does without one, and leaves nothing behind.
+        try holdTwo(host)
+        XCTAssertNil(silent.mode)
+        XCTAssertFalse(silent.capturesKeys)
+        XCTAssertEqual(self.field.text, "The station")
+
+        // Then it is the Murmur's turn, and no Burst begins under it.
+        wait("Yap is asked again") { self.lease?.wants.contains(.murmur) == true }
+        pump(0.7)
+        say(.listening, for: field)
+        XCTAssertEqual(silent.mode, .murmur)
+        silent.latch(.burst)
+        XCTAssertEqual(silent.mode, .murmur)
+        silent.perform(.burst)
+        XCTAssertEqual(silent.mode, .murmur)
+        XCTAssertFalse(silent.capturesKeys, "it did not begin out of sight")
+        say(.none, for: field)
+        XCTAssertNil(silent.mode)
+        try holdTwo(host)
+        XCTAssertEqual(silent.mode, .burst)
+    }
+
+    func testAFlickOnSpaceWritesOutAndIsASpaceWhenThereIsNothingTo() throws {
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true))
+        let host = showKeyboard { $0.autoCorrection = false }
+        let lane = Lane(), deck = host.deck
+        lane.expansions["cn u"] = "can you"
+        host.session.silent.lanes = [lane]
+        try tap(deck, typing: "cn u")
+        flick(deck, from: try middle(deck, .space), dy: -40)
+        XCTAssertEqual(field.text, "can you")
+        XCTAssertEqual(host.session.silent.receipt?.inserted, "can you")
+        host.layOut()
+        tap(deck, try XCTUnwrap(deck.snapshot.key(.delete)))
+        XCTAssertEqual(field.text, "cn u", "one Delete, exactly as typed")
+        XCTAssertEqual(lane.undone.count, 1)
+        XCTAssertNil(host.session.silent.receipt)
+
+        try tap(deck, typing: "x")
+        lane.asked = []
+        flick(deck, from: try middle(deck, .space), dy: -40)
+        XCTAssertEqual(field.text, "cn ux ")
+        XCTAssertEqual(lane.asked, [.expand], "asked once, however far the finger goes")
+        try tap(deck, typing: "a b")
+        XCTAssertEqual(field.text, "cn ux a b", "a tap on Space is still a space")
+
+        // The user's own mapping comes first.
+        var own = store.loadKeyboardPreferences()
+        own.customization.gestures[.spaceUp] = .deleteSentence
+        host.session.apply(own, replacing: nil)
+        host.layOut()
+        flick(deck, from: try middle(deck, .space), dy: -40)
+        XCTAssertEqual(field.text, "")
+    }
+
+    func testReturnSlidUpIsGistAndNeverSendsTheFragments() throws {
+        let host = showKeyboard {
+            $0.autoCorrection = false
+            $0.customization.silent.gist = true
+        }
+        let lane = Lane()
+        host.session.silent.lanes = [lane]
+        moveTo(host) { $0.returnKeyType = .send }
+        let deck = host.deck
+        try tap(deck, typing: "ok")
+        let start = try middle(deck, .return)
+        drag(deck, through: [start, CGPoint(x: start.x, y: start.y - 14)])
+        XCTAssertEqual(field.text, "ok", "too short for Gist, and not sent")
+        XCTAssertEqual(lane.started, [])
+        flick(deck, from: start, dy: -40)
+        XCTAssertEqual(lane.started, [.gist])
+        XCTAssertEqual(field.text, "ok")
+        drag(deck, through: [start])
+        XCTAssertEqual(field.text, "ok\n", "a tap sends")
+    }
+
+    func testTwoFingersHeldAreBurstAndTwoQuickLettersAreLetters() throws {
+        let host = showKeyboard {
+            $0.autoCorrection = false
+            $0.customization.silent.burst = true
+        }
+        let lane = Lane(), deck = host.deck
+        host.session.silent.lanes = [lane]
+        func press(_ keys: [String], held: TimeInterval) throws -> [Finger] {
+            clock = YapKeyboardTypingSession.now()
+            let pair = try keys.enumerated().map { index, output -> Finger in
+                let finger = Finger(), frame = try XCTUnwrap(deck.snapshot.key(typing: output)).visualFrame
+                finger.point = CGPoint(x: frame.midX, y: frame.midY)
+                finger.time = clock + 0.02 * Double(index)
+                deck.touchesBegan([finger], with: nil)
+                return finger
+            }
+            pump(held)
+            for finger in pair {
+                finger.time = YapKeyboardTypingSession.now()
+                deck.touchesEnded([finger], with: nil)
+            }
+            return pair
+        }
+        _ = try press(["o", "k"], held: 0.05)
+        XCTAssertEqual(field.text, "ok")
+        XCTAssertEqual(lane.started, [])
+        _ = try press(["d", "l"], held: 0.6)
+        XCTAssertEqual(lane.started, [.burst])
+        XCTAssertEqual(field.text, "ok", "neither finger types")
+
+        // Latched, the keys are the lane's.
+        lane.capturesKeys = true
+        host.session.silent.latch(.burst)
+        XCTAssertFalse(host.session.allowsGlide)
+        try tap(deck, typing: "a ")
+        tap(deck, try XCTUnwrap(deck.snapshot.key(.delete)))
+        XCTAssertEqual(lane.strokes, [.text("a"), .space, .delete])
+        XCTAssertEqual(field.text, "ok")
+        let forgets = lane.forgets
+        moveTo(host) { _ in }
+        XCTAssertNil(host.session.silent.mode, "another field ends it")
+        XCTAssertGreaterThan(lane.forgets, forgets)
+        lane.capturesKeys = false
+        lane.ignoresTouches = true
+        try tap(deck, typing: "zz")
+        XCTAssertEqual(field.text, "")
+    }
+
+    /// The lock went on in Yap, and the keyboard has not heard: what is saved counts.
+    func testALockThatIsOnlySavedClosesWhatItHides() throws {
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true))
+        let host = showKeyboard {
+            $0.autoCorrection = false
+            $0.customization.silent = YapSilentTypingConfig().switched(on: true)
+        }
+        let lane = Lane(), silent = host.session.silent
+        silent.lanes = [lane]
+        host.session.drawers.hasStorage = true
+        moveTo(host) { _ in }
+        // Yap's, which tells nobody.
+        let yap = YapSharedStore(
+            customContainerURL: storeFolder, customDefaults: try XCTUnwrap(UserDefaults(suiteName: defaultsSuite)),
+            enableDarwinNotifications: false
+        )
+        var taps = 0
+        func chip() -> YapSilentTypingCoordinator.Chip {
+            .init(id: "pocket.1", title: "Draft", symbol: "tray", action: .pocket) { taps += 1 }
+        }
+        let uses: [(String, () -> Void)] = [
+            ("a gesture", { silent.perform(.pocket) }),
+            ("an answer from before", { silent.carryOut(.replyPad, .start) }),
+            ("a chip", { silent.tap(chip()) }),
+            ("an edit", { XCTAssertFalse(silent.apply(YapSilentEdit(source: .pocket, with: "a draft"))) }),
+            ("a panel", { silent.show(.pocket) })
+        ]
+        for (name, use) in uses {
+            XCTAssertTrue(yap.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true))
+            silent.gateMayHaveChanged()
+            XCTAssertTrue(silent.offers(.pocket), name)
+            silent.show(.replyPad)
+            silent.setChips([chip()], of: "pocket")
+            XCTAssertEqual(silent.panel, .replyPad, name)
+            XCTAssertEqual(silent.chips.count, 1, name)
+            let forgets = lane.forgets
+
+            XCTAssertTrue(yap.saveSettings(YapSettings(privacyLockEnabled: true)))
+            XCTAssertFalse(host.session.isPrivacyLocked, "\(name): the keyboard has not heard")
+            use()
+            XCTAssertNil(silent.panel, name)
+            XCTAssertTrue(silent.chips.isEmpty, name)
+            XCTAssertEqual(silent.offered, [.expand, .gist, .burst], name)
+            XCTAssertEqual(lane.forgets, forgets + 1, name)
+        }
+        XCTAssertEqual(lane.started, [])
+        XCTAssertEqual(taps, 0)
+        XCTAssertEqual(field.text, "")
+        silent.perform(.gist)
+        XCTAssertEqual(lane.started, [.gist], "the lock hides nothing of that")
+    }
+
+    /// The lock is on in the copy in the defaults only, and `loadSettings()` goes by the file, which
+    /// says that it is off. What is on the screen goes with the next word of the store, a file or a
+    /// lane, and not only once somebody does something.
+    func testALockThatIsInOneCopyOnlyClosesWhatIsAlreadyOpen() throws {
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true))
+        let host = showKeyboard {
+            $0.autoCorrection = false
+            $0.customization.silent = YapSilentTypingConfig().switched(on: true)
+        }
+        let lane = Lane(), silent = host.session.silent, studio = host.session.studio
+        silent.lanes = [lane]
+        host.session.drawers.hasStorage = true
+        moveTo(host) { _ in }
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: defaultsSuite)), files = FileManager.default
+        let yap = YapSharedStore(customContainerURL: storeFolder, customDefaults: defaults, enableDarwinNotifications: false)
+        let telling = YapSharedStore(customContainerURL: storeFolder, customDefaults: defaults)
+        let locked = try JSONEncoder().encode(YapSettings(privacyLockEnabled: true))
+        let away = storeFolder.appendingPathExtension("away")
+
+        func open(_ name: String) {
+            XCTAssertTrue(yap.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true), name)
+            silent.gateMayHaveChanged()
+            silent.show(.replyPad)
+            silent.setChips([.init(id: "pocket.1", title: "Draft", symbol: "tray", action: .pocket) {}], of: "pocket")
+            XCTAssertTrue(silent.apply(YapSilentEdit(source: .replyPad, with: "see you there", commit: .staged)), name)
+            // Whatever is still on its way from before has come, and changes nothing.
+            pump(0.1)
+            XCTAssertEqual(silent.panel, .replyPad, name)
+            XCTAssertEqual(silent.chips.count, 1, name)
+            XCTAssertTrue(silent.offers(.pocket), name)
+            XCTAssertEqual(studio.proof.text, "see you there", name)
+        }
+        func assertClosed(_ name: String, forgets: Int) {
+            XCTAssertNil(silent.panel, name)
+            XCTAssertTrue(silent.chips.isEmpty, name)
+            XCTAssertEqual(silent.offered, [.expand, .gist, .burst], name)
+            XCTAssertEqual(lane.forgets, forgets + 1, name)
+            XCTAssertEqual(studio.proof, YapProofStrip(), "\(name): nor does anything wait on the bar")
+            studio.insertProof()
+            studio.restoreProof()
+            XCTAssertEqual(studio.proof, YapProofStrip(), name)
+            XCTAssertEqual(field.text, "", name)
+        }
+
+        let words: [(String, () -> Void)] = [
+            ("the store", {
+                YapDarwinNotifier.shared.post(.storeUpdated)
+                self.wait("the store") { silent.panel == nil }
+            }),
+            ("a file", { silent.reload() }),
+            ("what a lane offers", { silent.syncOffers() }),
+            ("the words of a lane", { silent.syncTokenGuard() }),
+            ("the chips of another lane", { silent.setChips([], of: "reply") })
+        ]
+        for (name, word) in words {
+            open(name)
+            let forgets = lane.forgets
+            lane.forgetsAtReload = nil
+            defaults.set(locked, forKey: "yap.shared.settings.v1")
+            XCTAssertFalse(store.loadSettings().privacyLockEnabled, "\(name): the file still says that it is off")
+            XCTAssertFalse(store.isPrivacyLockConfirmedOff(), name)
+            word()
+            XCTAssertFalse(host.session.isPrivacyLocked, "\(name): the session cannot tell")
+            assertClosed(name, forgets: forgets)
+            if name == "a file" { XCTAssertEqual(lane.forgetsAtReload, forgets + 1, "forgotten before it is read again") }
+        }
+
+        // How it comes to that: Yap could not get at the file, and put the lock on where it could.
+        let name = "a save that did not reach the file"
+        open(name)
+        let forgets = lane.forgets
+        try files.moveItem(at: storeFolder, to: away)
+        try files.createSymbolicLink(at: storeFolder, withDestinationURL: away)
+        XCTAssertFalse(telling.saveSettings(YapSettings(privacyLockEnabled: true)))
+        try files.removeItem(at: storeFolder)
+        try files.moveItem(at: away, to: storeFolder)
+        XCTAssertFalse(store.loadSettings().privacyLockEnabled, name)
+        wait(name) { silent.panel == nil }
+        assertClosed(name, forgets: forgets)
+    }
+
+    /// Words of the suite that wait on the strip are only there, and only go in, while they may. What
+    /// was dictated is none of its own, and stays.
+    func testWhatTheSuiteHasWaitingOnTheStripGoesWhenItMayNoLongerBeThere() throws {
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true))
+        let host = showKeyboard {
+            $0.autoCorrection = false
+            $0.customization.fusion.landing = .proofStrip
+            $0.customization.silent = YapSilentTypingConfig().switched(on: true)
+            $0.customization.silent.murmur = true
+        }
+        let silent = host.session.silent, studio = host.session.studio
+        silent.lanes = [Lane()]
+        host.session.drawers.hasStorage = true
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: defaultsSuite))
+        let yap = YapSharedStore(customContainerURL: storeFolder, customDefaults: defaults, enableDarwinNotifications: false)
+        let locked = try JSONEncoder().encode(YapSettings(privacyLockEnabled: true))
+        func open(_ name: String) {
+            XCTAssertTrue(yap.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true), name)
+            moveTo(host) { _ in }
+            silent.gateMayHaveChanged()
+        }
+        func stage(_ source: YapSilentFeature = .pocket, _ text: String = "a draft") {
+            XCTAssertTrue(silent.apply(YapSilentEdit(source: source, with: text, commit: .staged)))
+        }
+
+        // The lock is on in one copy, and nothing was said of it: the tap itself finds out.
+        let uses: [(String, () -> Void)] = [
+            ("insert", { studio.insertProof() }),
+            ("a flick", { studio.flickProof(dx: 0, dy: 40) }),
+            ("a word", { studio.tapProofWord(0) }),
+            ("what was thrown away", {
+                studio.discardProof()
+                studio.restoreProof()
+            })
+        ]
+        for (name, use) in uses {
+            open(name)
+            stage()
+            defaults.set(locked, forKey: "yap.shared.settings.v1")
+            use()
+            XCTAssertEqual(studio.proof, YapProofStrip(), name)
+            XCTAssertEqual(field.text, "", name)
+        }
+
+        // A dictation behind a draft goes with it. One alone does not, and neither does one that
+        // came after the draft had gone in.
+        open("behind a draft")
+        stage()
+        _ = studio.receive("and more")
+        XCTAssertEqual(studio.proof.text, "a draft and more")
+        defaults.set(locked, forKey: "yap.shared.settings.v1")
+        silent.reload()
+        XCTAssertEqual(studio.proof, YapProofStrip())
+        open("alone")
+        stage()
+        studio.insertProof()
+        XCTAssertEqual(field.text, "a draft ")
+        _ = studio.receive("on my way")
+        defaults.set(locked, forKey: "yap.shared.settings.v1")
+        silent.reload()
+        XCTAssertEqual(studio.proof.text, "on my way")
+
+        // Into a field where a password may be typed, with the app's word of it and without: not
+        // there, and not in the one after it.
+        let closed: [(String, (TextField) -> Void)] = [
+            ("unknown", { $0.saysNothing = true }), ("secure", { $0.isSecureTextEntry = true }),
+            ("a code", { $0.textContentType = .oneTimeCode })
+        ]
+        for (name, close) in closed {
+            for source in [YapSilentFeature.pocket, .replyPad, .murmur] {
+                open(name)
+                stage(source)
+                close(field)
+                host.controller.textDidChange(nil)
+                XCTAssertEqual(studio.proof, YapProofStrip(), "\(name), \(source)")
+                studio.insertProof()
+                XCTAssertEqual(field.text, "", name)
+
+                open(name)
+                stage(source)
+                close(field)
+                studio.insertProof()
+                XCTAssertEqual(studio.proof, YapProofStrip(), "\(name), \(source), untold")
+                XCTAssertEqual(field.text, "", name)
+                XCTAssertNil(host.viewModel.pendingText, "\(name): nor is it asked about later")
+            }
+        }
+    }
+
+    /// Two fingers with one of them on Space are a tap or two keys, and never a hold: Space held is
+    /// the cursor.
+    func testSpaceInAPairIsNeverHeldForBurst() throws {
+        let host = showKeyboard {
+            $0.autoCorrection = false
+            $0.customization.gestures[.twoFingerTap] = .undo
+            $0.customization.silent.burst = true
+        }
+        let lane = Lane(), deck = host.deck
+        host.session.silent.lanes = [lane]
+        func hold(_ points: [CGPoint]) {
+            clock = YapKeyboardTypingSession.now()
+            let pair = points.map { point -> Finger in
+                let finger = Finger()
+                finger.point = point
+                finger.time = clock
+                deck.touchesBegan([finger], with: nil)
+                return finger
+            }
+            pump(0.6)
+            for finger in pair {
+                finger.time = YapKeyboardTypingSession.now()
+                deck.touchesEnded([finger], with: nil)
+            }
+        }
+        func letter(_ output: String) throws -> CGPoint {
+            let frame = try XCTUnwrap(deck.snapshot.key(typing: output)).visualFrame
+            return CGPoint(x: frame.midX, y: frame.midY)
+        }
+        let space = try middle(deck, .space)
+        hold([try letter("d"), space])
+        hold([space, try letter("d")])
+        XCTAssertEqual(lane.started, [])
+        hold([try letter("d"), try letter("l")])
+        XCTAssertEqual(lane.started, [.burst], "two letters still are")
+    }
+
+    /// No lane sees a finger, or takes one away, where a password may be typed: not on the keys,
+    /// and not on Reed, which is also up in a field that does not say what it is.
+    func testNoLaneSeesOrStopsAFingerInAPrivateField() throws {
+        let host = showKeyboard {
+            $0.autoCorrection = false
+            $0.customization.fusion.blend = 0.5
+        }
+        let lane = Lane(), silent = host.session.silent, deck = host.deck
+        silent.lanes = [lane]
+        moveTo(host) { _ in }
+        XCTAssertTrue(deck.isShowingReed)
+        func letter() throws -> CGPoint {
+            let frame = try XCTUnwrap(host.session.reed.layout).letterFrames[7]
+            return CGPoint(x: frame.midX, y: frame.midY)
+        }
+        drag(deck, through: [try letter()])
+        XCTAssertEqual(lane.touches, [.began, .ended])
+        XCTAssertTrue(host.session.reed.isComposing)
+        lane.ignoresTouches = true
+        XCTAssertTrue(silent.ignoresTouches)
+
+        // A field that does not say, with a lane that would keep every finger.
+        lane.touches = []
+        lane.keepsTouches = true
+        lane.capturesKeys = true
+        moveTo(host) { $0.saysNothing = true }
+        XCTAssertEqual(host.session.field.sensitivity, .unknown)
+        XCTAssertTrue(deck.isShowingReed)
+        XCTAssertFalse(host.session.reed.isComposing)
+        XCTAssertFalse(silent.ignoresTouches)
+        XCTAssertFalse(silent.capturesKeys)
+        drag(deck, through: [try letter()])
+        XCTAssertEqual(lane.touches, [])
+        XCTAssertTrue(host.session.reed.isComposing, "the finger was Reed's")
+
+        // A password's, on the keys.
+        moveTo(host) { $0.isSecureTextEntry = true }
+        XCTAssertFalse(deck.isShowingReed)
+        try tap(deck, typing: "ab")
+        XCTAssertEqual(field.text, "ab")
+        XCTAssertEqual(lane.strokes, [])
+        XCTAssertEqual(lane.touches, [])
+
+        // One finger over a change of field: shown to a lane only when it landed in an open one.
+        lane.ignoresTouches = false
+        moveTo(host) { $0.saysNothing = true }
+        let finger = Finger()
+        finger.point = try letter()
+        finger.time = YapKeyboardTypingSession.now()
+        deck.touchesBegan([finger], with: nil)
+        moveTo(host) { _ in }
+        deck.touchesMoved([finger], with: nil)
+        deck.touchesEnded([finger], with: nil)
+        XCTAssertEqual(lane.touches, [])
+        deck.touchesBegan([finger], with: nil)
+        XCTAssertEqual(lane.touches, [.began])
+        moveTo(host) { $0.saysNothing = true }
+        deck.touchesMoved([finger], with: nil)
+        deck.touchesEnded([finger], with: nil)
+        XCTAssertEqual(lane.touches, [.began])
+        XCTAssertFalse(host.session.reed.isComposing, "nor is it half a tap for Reed")
+    }
+
+    func testAPrivateFieldAndPrivacyLockCloseTheSuite() throws {
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true))
+        let host = showKeyboard {
+            $0.autoCorrection = false
+            $0.customization.silent = YapSilentTypingConfig().switched(on: true)
+        }
+        let lane = Lane(), silent = host.session.silent, deck = host.deck
+        host.session.silent.lanes = [lane]
+        host.session.drawers.hasStorage = true
+        moveTo(host) { _ in }
+        XCTAssertEqual(silent.offered, [.expand, .gist, .burst, .pocket, .replyPad])
+        silent.show(.replyPad)
+        XCTAssertTrue(deck.isHidden)
+        host.session.isPrivacyLocked = true
+        XCTAssertNil(silent.panel)
+        XCTAssertFalse(deck.isHidden)
+        XCTAssertEqual(silent.offered, [.expand, .gist, .burst])
+        silent.show(.pocket)
+        XCTAssertNil(silent.panel)
+        XCTAssertFalse(silent.apply(YapSilentEdit(source: .pocket, with: "a draft")))
+        host.session.isPrivacyLocked = false
+
+        let secrets: [(TextField) -> Void] = [
+            { $0.isSecureTextEntry = true }, { $0.textContentType = .oneTimeCode }, { $0.textContentType = .creditCardNumber },
+            { $0.keyboardType = .numberPad }
+        ]
+        for change in secrets {
+            moveTo(host) { _ in }
+            lane.asked = []
+            lane.seen = []
+            moveTo(host) {
+                change($0)
+                $0.before = "hunter2"
+            }
+            XCTAssertTrue(silent.gestureOwners(map: .default).isEmpty)
+            XCTAssertTrue(silent.offered.isEmpty)
+            for action in [YapGestureAction.expand, .gist, .burst, .pocket, .replyPad] {
+                XCTAssertEqual(silent.answer(to: action), .pass)
+                silent.perform(action)
+            }
+            XCTAssertFalse(silent.apply(YapSilentEdit(source: .expand, replacing: "hunter2", with: "x")))
+            XCTAssertEqual(field.text, "hunter2")
+            XCTAssertEqual(lane.asked, [], "no lane is asked, or shown the text")
+            XCTAssertEqual(lane.seen, [])
+        }
+    }
+
     func testSpaceLeadsToWhatALetterStandsFor() throws {
         let host = showKeyboard {
             $0.customization.spaceLeader = YapSpaceLeaderConfig(isEnabled: true, bindings: ["a": .address], address: "1 Yap Street")
@@ -1365,7 +2690,7 @@ final class YapKeyboardStudioHostedTests: XCTestCase {
 
     /// What was written is there for the next keyboard, and not after the dictionary is reset.
     func testSentencesAreKeptForTheNextKeyboardUntilTheDictionaryIsReset() throws {
-        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false)))
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true))
         func write(_ session: YapKeyboardTypingSession) {
             for letter in "the kiln opens at noon." {
                 let now = YapKeyboardTypingSession.now()
@@ -1398,7 +2723,7 @@ final class YapKeyboardStudioHostedTests: XCTestCase {
     }
 
     func testAmbientFinishesSentencesOnlyWhileItsSwitchIsOn() throws {
-        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false)))
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true))
         store.appendDictation(YapDictationItem(rawText: "", formattedText: "Order the cake for Saturday"))
         let host = showKeyboard()
         let session = host.session

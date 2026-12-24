@@ -113,6 +113,8 @@ public final class YapKeyDeckSurfaceView: UIView {
     }
     /// The Studio changed something: keys are counted, and more than the arbiter is asked.
     private var isStudied = false
+    /// Fingers are shown to the gestures first: the Studio's, or those of Silent & Fast Typing.
+    private var watchesGestures = false
     /// Where the finger that is being dealt with landed.
     private var landing: (x: Double, radius: CGFloat, isReturn: Bool) = (0, 0, false)
     /// Keys that were pressed while the microphone was live, and may have been held for it.
@@ -301,7 +303,7 @@ public final class YapKeyDeckSurfaceView: UIView {
         if snapshot.layer == .letters { session.syncLetterKeys(snapshot) }
         session.reed.deckDidLayOut(snapshot)
         // Whether there are keys that act is only known once there are keys.
-        if isStudied { configureGestures() }
+        if watchesGestures || isStudied { configureGestures() }
         session.surfaceDidLayout(barHeight: snapshot.accessoryBarFrame.height, width: snapshot.size.width)
         session.surfaceInsetsDidChange(left: snapshot.request.safeAreaLeft, right: snapshot.request.safeAreaRight)
     }
@@ -526,7 +528,8 @@ public final class YapKeyDeckSurfaceView: UIView {
 
     private func studioDidChange() {
         let customization = session.settings.customization
-        isStudied = customization != .default
+        isStudied = !customization.isStudioUntouched
+        watchesGestures = isStudied || !session.silent.gestureOwners(map: customization.gestures).isEmpty
         homing = customization.craft.hapticHoming ? YapHapticHoming(layout: customization.layout.alphaLayout) : nil
         configureGestures()
         // The slider fades the letters out on their way to the microphone.
@@ -621,7 +624,18 @@ public final class YapKeyDeckSurfaceView: UIView {
             }
             guard let id = touchIDs[known] else { continue }
             if phase == .ended || phase == .cancelled { touchIDs.removeValue(forKey: known) }
-            session.reed.touch(id, phase, at: touch.location(in: self), time: touch.timestamp)
+            let point = touch.location(in: self)
+            if session.silent.takes(YapSilentTouch(id: id, phase: Self.phase(phase), point: point, time: touch.timestamp)) { continue }
+            session.reed.touch(id, phase, at: point, time: touch.timestamp)
+        }
+    }
+
+    private static func phase(_ phase: YapReedController.TouchPhase) -> YapSilentTouch.Phase {
+        switch phase {
+        case .began: return .began
+        case .moved: return .moved
+        case .ended: return .ended
+        case .cancelled: return .cancelled
         }
     }
 
@@ -658,14 +672,16 @@ public final class YapKeyDeckSurfaceView: UIView {
     /// Looks at a finger as it lands, before the arbiter does. Returns whether it is one the
     /// Studio's gestures keep.
     private func studioTakes(_ event: YapTouchEvent, radius: CGFloat) -> Bool {
-        guard isStudied else { return false }
-        let key = arbiter.snapshot.hitKey(at: event.point)
-        let width = max(bounds.width, 1)
-        landing = (Double(event.point.x / width) * 2 - 1, radius, key?.role == .return)
-        landedOn[event.touchID] = key
-        if session.voicePhase.isListening, session.settings.customization.fusion.modifiers.isEnabled,
-           let held = key.flatMap(YapDeckGestures.voiceKey(for:)) {
-            voiceHolds[event.touchID] = (held, event.timestamp)
+        guard watchesGestures else { return false }
+        if isStudied {
+            let key = arbiter.snapshot.hitKey(at: event.point)
+            let width = max(bounds.width, 1)
+            landing = (Double(event.point.x / width) * 2 - 1, radius, key?.role == .return)
+            landedOn[event.touchID] = key
+            if session.voicePhase.isListening, session.settings.customization.fusion.modifiers.isEnabled,
+               let held = key.flatMap(YapDeckGestures.voiceKey(for:)) {
+                voiceHolds[event.touchID] = (held, event.timestamp)
+            }
         }
         return studioGestures.began(event.touchID, at: event.point, time: event.timestamp) == .taken
     }
@@ -673,7 +689,7 @@ public final class YapKeyDeckSurfaceView: UIView {
     /// The finger lifted: what the Studio makes of that. Returns whether the arbiter is not to
     /// be told, or was told otherwise.
     private func studioFinishes(_ event: YapTouchEvent, prior: [YapActiveTouch]) -> Bool {
-        guard isStudied else { return false }
+        guard watchesGestures else { return false }
         if let key = landedOn.removeValue(forKey: event.touchID) {
             session.feedback.keyUp(key.role, x: YapKeySwitchAudioEngine.panPosition(of: key, in: arbiter.snapshot))
         }
@@ -690,6 +706,8 @@ public final class YapKeyDeckSurfaceView: UIView {
     }
 
     fileprivate func fingersBegan(_ touches: Set<UITouch>) {
+        // A cheek, and no finger. Its touch has no ID, so nothing more is made of it.
+        if session.silent.ignoresTouches { return }
         if isShowingReed { return passToReed(touches, .began) }
         if touches.count == 1, let touch = touches.first {
             nextTouchID &+= 1
@@ -710,7 +728,7 @@ public final class YapKeyDeckSurfaceView: UIView {
             let event = YapTouchEvent(
                 touchID: nextTouchID, point: touch.location(in: self), timestamp: touch.timestamp
             )
-            if !isStudied {
+            if !watchesGestures {
                 events.append(event)
             } else if !studioTakes(event, radius: touch.majorRadius) {
                 // One at a time: the second of two may take the first back.
@@ -727,7 +745,7 @@ public final class YapKeyDeckSurfaceView: UIView {
         if isShowingReed { return passToReed(touches, .moved) }
         for touch in touches {
             guard let touchID = touchIDs[ObjectIdentifier(touch)] else { continue }
-            if isStudied, studioGestures.moved(touchID, to: touch.location(in: self), time: touch.timestamp) == .taken {
+            if watchesGestures, studioGestures.moved(touchID, to: touch.location(in: self), time: touch.timestamp) == .taken {
                 continue
             }
             // A finger that is gliding, or may be, is followed point by point: the system
@@ -772,7 +790,7 @@ public final class YapKeyDeckSurfaceView: UIView {
                     liftedTouchIDs.remove(touchID)
                 }
                 setPressed(nil, for: touchID)
-                if isStudied { reschedule() }
+                if watchesGestures { reschedule() }
             }
             // After the character and the keycap's release, not before them: warming the
             // haptics is for the next key, and it waits a turn of the run loop.
@@ -792,7 +810,7 @@ public final class YapKeyDeckSurfaceView: UIView {
             }
             setPressed(nil, for: touchID)
         }
-        if isStudied { reschedule() }
+        if watchesGestures { reschedule() }
         // After the character and the keycap's release, not before them: warming the
         // haptics is for the next key, and it waits a turn of the run loop.
         session.feedback.prepareSoon()
@@ -804,7 +822,7 @@ public final class YapKeyDeckSurfaceView: UIView {
             guard let touchID = touchIDs.removeValue(forKey: ObjectIdentifier(touch)) else { continue }
             landedOn[touchID] = nil
             voiceHolds[touchID] = nil
-            if isStudied, studioGestures.cancelled(touchID) == .taken { continue }
+            if watchesGestures, studioGestures.cancelled(touchID) == .taken { continue }
             let prior = arbiter.touches
             let event = YapTouchEvent(touchID: touchID, point: touch.location(in: self), timestamp: touch.timestamp)
             apply(arbiter.touchCancelled(event), now: touch.timestamp, prior: prior)
@@ -859,11 +877,13 @@ public final class YapKeyDeckSurfaceView: UIView {
 
             case .commitCharacter(let commit):
                 type(commit, now: now, prior: prior)
-            case .commitSpace:
+            case .commitSpace(let touchID):
+                if session.silent.takes(.space, at: landingPoint(of: touchID, prior), now: now) { break }
                 noteKey(.space)
                 canvas?.noteKeystroke(at: now)
                 session.space(now: now)
-            case .commitReturn:
+            case .commitReturn(let touchID):
+                if session.silent.takes(.return, at: landingPoint(of: touchID, prior), now: now) { break }
                 noteKey(.return)
                 session.returnKey(now: now)
 
@@ -880,7 +900,8 @@ public final class YapKeyDeckSurfaceView: UIView {
                 }
                 needsRender = true
 
-            case .backspaceDown:
+            case .backspaceDown(let touchID):
+                if session.silent.takes(.delete, at: landingPoint(of: touchID, prior), now: now) { break }
                 noteKey(.delete)
                 let result = session.backspaceDown(now: now)
                 backspaceDeadline = result.nextBackspaceDelay.map { now + $0 }
@@ -995,12 +1016,17 @@ public final class YapKeyDeckSurfaceView: UIView {
         trackpadIsLive = session.settings.spacebarTrackpad
         guard trackpadIsLive else { return }
         session.trackpadBegan(now: now, slides: slides)
-        if session.settings.holdSpaceLens, isStudied { studioGestures.canvasLatched(touchID) }
+        if session.settings.holdSpaceLens, watchesGestures { studioGestures.canvasLatched(touchID) }
         drag.spaceBegan(touchID, at: place(of: touchID), snapshot: arbiter.snapshot, palette: palette, now: now)
     }
 
     private func place(of touchID: UInt64) -> CGPoint {
         arbiter.touches.first { $0.id == touchID }?.currentPoint ?? .zero
+    }
+
+    /// Where the finger behind a key came down.
+    private func landingPoint(of touchID: UInt64, _ prior: [YapActiveTouch]) -> CGPoint {
+        (prior.first { $0.id == touchID } ?? arbiter.touches.first { $0.id == touchID })?.beganPoint ?? .zero
     }
 
     /// Types what a finger committed, minus what the user has switched off.
@@ -1021,6 +1047,7 @@ public final class YapKeyDeckSurfaceView: UIView {
             // No row was shown, so the key types its own character.
             text = arbiter.snapshot.key(commit.key)?.output ?? commit.base
         }
+        if session.silent.takes(.text(text), at: landingPoint(of: commit.touchID, prior), now: now) { return }
         canvas?.noteKeystroke(at: now)
         noteKey(commit.key)
         if isStudied, !session.isTypingElsewhere, session.studio.underControl(text) { return }
@@ -1053,7 +1080,8 @@ public final class YapKeyDeckSurfaceView: UIView {
             backspaceSweep: settings.gboardGestures && policy.allowsShadowBuffer,
             backspaceSwipeSensitivity: settings.backspaceSwipeSensitivity,
             spaceHoldDelay: settings.holdSpaceLens && settings.spacebarTrackpad
-                ? YapHoldSpaceLatch.holdDelay : YapTouchArbiter.trackpadDelay
+                ? YapHoldSpaceLatch.holdDelay : YapTouchArbiter.trackpadDelay,
+            returnNeedsTap: YapGestureResolver.guardsReturn(map: settings.customization.gestures, silent: session.silent.keyGate)
         )
         if arbiter.gestures != gestures {
             arbiter.gestures = gestures
@@ -1204,7 +1232,7 @@ public final class YapKeyDeckSurfaceView: UIView {
         var earliest = arbiter.nextDeadline
         if let d = backspaceDeadline, earliest == nil || d < earliest! { earliest = d }
         if let d = idleDeadline, earliest == nil || d < earliest! { earliest = d }
-        if isStudied, let d = studioGestures.nextDeadline, earliest == nil || d < earliest! { earliest = d }
+        if watchesGestures, let d = studioGestures.nextDeadline, earliest == nil || d < earliest! { earliest = d }
         if let d = drag.nextDeadline, earliest == nil || d < earliest! { earliest = d }
         if let d = overlay?.nextDeadline, earliest == nil || d < earliest! { earliest = d }
         guard let earliest else {
@@ -1236,7 +1264,7 @@ public final class YapKeyDeckSurfaceView: UIView {
             idleDeadline = nil
             session.idle(now: now)
         }
-        if isStudied { studioGestures.tick(now: now) }
+        if watchesGestures { studioGestures.tick(now: now) }
         drag.tick(now: now)
         overlay?.expire(now: now)
         reschedule()
@@ -1248,7 +1276,7 @@ public final class YapKeyDeckSurfaceView: UIView {
     /// away, the field changing and the deck being hidden.
     public func cancelInteraction() {
         let now = YapKeyboardTypingSession.now()
-        if isStudied { studioGestures.cancelAll() }
+        if watchesGestures { studioGestures.cancelAll() }
         landedOn.removeAll()
         voiceHolds.removeAll()
         homing?.lifted()
@@ -1256,6 +1284,9 @@ public final class YapKeyDeckSurfaceView: UIView {
         session.feedback.glideCancelled()
         apply(arbiter.cancelAll(), now: now, prior: [])
         drag.cancel()
+        // Nobody will hear of them lifting: whoever was shown one lets go of it now.
+        if isShowingReed { session.reed.touchesWereDropped(Array(touchIDs.values)) }
+        session.silent.touchesWereDropped()
         touchIDs.removeAll()
         liftedTouchIDs.removeAll()
         for key in Set(pressedKeys.values) {
