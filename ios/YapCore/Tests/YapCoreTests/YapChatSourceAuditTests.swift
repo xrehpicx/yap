@@ -131,6 +131,57 @@ final class YapChatSourceAuditTests: XCTestCase {
         XCTAssertFalse(before.contains(".confirm("))
     }
 
+    /// The field keeps its words to itself for a moment, and the chat is told of the lock a turn after it is saved.
+    /// Send asks the lock as it is saved, in the field and in the chat, before anything is handed on or goes.
+    func testSendAndTypingAskTheLockAsItIsSaved() throws {
+        func body(_ source: String, of function: String) throws -> String {
+            let after = try XCTUnwrap(source.components(separatedBy: function).dropFirst().first, function)
+            return try XCTUnwrap(after.components(separatedBy: "\n    }\n").first)
+        }
+        for (file, send) in [
+            ("ios/Yap/Views/YapChatComposerView.swift", "private func send() {"),
+            ("native/Sources/yap-helper/Mesh/ChatComposerView.swift", "private func sendText() {")
+        ] {
+            let source = try code(file), sending = try body(source, of: send)
+            let lock = try XCTUnwrap(sending.range(of: "guard !thread.isLockedNow else { return (text, told) = (\"\", nil) }"), file)
+            for later in ["settle()", "thread.sendText()"] {
+                let range = try XCTUnwrap(sending.range(of: later), "\(file): \(later)")
+                XCTAssertLessThan(lock.lowerBound, range.lowerBound, "\(file): the lock is asked before \(later)")
+            }
+            XCTAssertEqual(source.components(separatedBy: "thread.sendText()").count, 2, "\(file): one way out")
+            XCTAssertEqual(source.components(separatedBy: "thread.typed()").count, 2, file)
+            XCTAssertTrue(try body(source, of: "private func typed() {").contains("if canSend, !thread.isLockedNow { thread.typed() }"), file)
+            // What is handed to the chat is handed in one place, and not under the lock.
+            XCTAssertEqual(source.components(separatedBy: "thread.draft = ").count, 2, file)
+            let settling = try body(source, of: "private func settle() {")
+            let asked = try XCTUnwrap(settling.range(of: "guard !thread.isLockedNow else {"), file)
+            XCTAssertLessThan(asked.lowerBound, try XCTUnwrap(settling.range(of: "thread.draft = text")).lowerBound, file)
+        }
+        for file in ["ios/Yap/Services/YapChatThreadModel.swift", "native/Sources/yap-helper/Mesh/ChatsModel.swift"] {
+            let sending = try body(try code(file), of: "func sendText() {")
+            XCTAssertTrue(sending.hasPrefix("\n        guard !isLockedNow else { return }\n        send()"), file)
+        }
+    }
+
+    /// Whatever is being made of what was chosen is called off by leaving the page and by the lock. Neither leaves
+    /// the `+` turning: it would take no press again, and nothing that came in would be read.
+    func testNothingLeavesThePlusTurning() throws {
+        let source = try code("ios/Yap/Views/YapChatAttachSheet.swift")
+        let stop = try XCTUnwrap(source.components(separatedBy: "private func stop() {").last?.components(separatedBy: "\n    }\n").first)
+        for word in ["work?.cancel()", "work = nil", "if attaching.isWorking { attaching.isWorking = false }"] { XCTAssertTrue(stop.contains(word), word) }
+        XCTAssertTrue(source.contains(".onDisappear(perform: stop)"))
+        XCTAssertTrue(source.contains(".onChange(of: attaching.isWorking) { _, isWorking in if !isWorking { stop() } }"))
+        let make = try XCTUnwrap(source.components(separatedBy: "private func make(").last)
+        // Every way out of what is made says that it is over.
+        let called = try XCTUnwrap(make.components(separatedBy: "guard !Task.isCancelled, attaching.isWorking, !isLocked() else {").last)
+        let off = try XCTUnwrap(called.components(separatedBy: "return").first)
+        for word in ["draft?.discard()", "if turn == mine {", "work = nil", "attaching.isWorking = false"] { XCTAssertTrue(off.contains(word), word) }
+        XCTAssertEqual(make.components(separatedBy: "attaching.isWorking = false").count, 3, "called off, and done")
+        XCTAssertEqual(make.components(separatedBy: "attaching.isWorking = true").count, 2)
+        // And the page counts it among what covers a chat.
+        XCTAssertTrue(source.contains("var isUp: Bool { isPickingPhoto || isPickingFile || list != nil || cameraOpened != nil || isWorking }"))
+    }
+
     /// What may be kept is asked in one place, and the lock before and after.
     func testACopyIsOnlyKeptWhenTheSenderAllowsItAndNeverUnderTheLock() throws {
         let keeper = try code("ios/Yap/Services/YapChatKeeper.swift")

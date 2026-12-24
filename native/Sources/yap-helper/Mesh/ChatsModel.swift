@@ -21,7 +21,9 @@ final class ChatsModel: ObservableObject {
     /// Takes a photo into Ambient, and tells that there is another meeting. Set by the window.
     var takePhoto: ((Data) async -> Bool)?
     var meetingsChanged: () -> Void = {}
-    @MainActor var keeper: MeshKeeper { MeshKeeper(desk: desk, takePhoto: takePhoto) }
+    /// Where a meeting that somebody sent is kept.
+    var meetings: URL = MeetingStore.rootDirectory
+    @MainActor var keeper: MeshKeeper { MeshKeeper(desk: desk, meetings: meetings, takePhoto: takePhoto) }
     /// Photos of chats, decoded.
     private let pictures = NSCache<NSData, NSImage>()
     private let notifier = ChatNotifier()
@@ -279,7 +281,9 @@ final class ChatThreadModel: YapMeshThread, @unchecked Sendable {
         if let draft { sending = draft } else { show("That can’t be read.") }
     }
 
+    /// Nothing goes under the lock as it is now, whatever the chats were last told.
     func sendText() {
+        guard !isLockedNow else { return }
         send()
         if lyla == nil { ChatNotifier.ask() }
     }
@@ -359,6 +363,13 @@ final class ChatThreadModel: YapMeshThread, @unchecked Sendable {
         case .asks, .paused, .noRoom: attempt { try await $0.fetch(id) }
         case .coming, .waiting: show("It comes when you’re near each other.")
         }
+    }
+
+    /// One that was not sent says why. Its words go back into the field, when that is empty, to be sent again.
+    func again(_ message: YapMeshMessage, name: String) {
+        guard !isLockedNow, chats?.isLocked == false, let state = message.state, case .notSent = state else { return }
+        if case .text(let text) = message.body, draft.isEmpty, editing == nil { draft = text }
+        show(YapMeshWords.detail(state, name: name))
     }
 
     func copy(_ message: YapMeshMessage) {

@@ -3,8 +3,9 @@ import UIKit
 import YapCore
 import YapMesh
 
-// How Chats looks: yours is ink, theirs is paper, and orange is only what is live and now. Glass is what floats
-// over the page. Before iOS 26 that is the thin material, and with Reduce Transparency a card.
+// How Chats looks: yours is ink, theirs is paper, and orange is what is live and now, and the two ticks of a message
+// that was read. Glass is what floats over the page. Before iOS 26 that is the thin material, and with Reduce
+// Transparency a card.
 
 enum YapChatPalette {
     /// `#121212` in Light and `#3A3A3D` in Dark; black and white themselves with Increase Contrast.
@@ -13,6 +14,10 @@ enum YapChatPalette {
     /// Under what is quiet in a bubble: the time, a strip. 4.5 to 1 on either.
     static let mineQuiet = dynamic(0xB9B5AC, 0xC9C9CC, contrast: (0xFFFFFF, 0x000000))
     static let theirsQuiet = dynamic(0x66635D, 0xA9A9AE, contrast: (0x000000, 0xFFFFFF))
+    /// The ticks of a message that was read, in its bubble: `#FF5A1F`. With Increase Contrast the colour of its words.
+    static let read = dynamic(0xFF5A1F, 0xFF5A1F, contrast: (0xFFFFFF, 0x000000))
+    /// The same in the list, on paper, where the lighter orange is under 3 to 1: `#D4460E` in Light.
+    static let readOnPaper = dynamic(0xD4460E, 0xFF5A1F, contrast: (0x000000, 0xFFFFFF))
 
     private static func dynamic(_ light: UInt32, _ dark: UInt32, contrast: (UInt32, UInt32)) -> Color {
         func color(_ hex: UInt32) -> UIColor {
@@ -28,11 +33,49 @@ enum YapChatPalette {
 
 enum YapChatMetrics {
     static let radius: CGFloat = 18
-    static let joined: CGFloat = 6
+    /// How far the tail of a bubble stands out of it.
+    static let tail: CGFloat = 5
     static let target: CGFloat = 44
+    /// From the edge of the page to a bubble, and between the page and what floats over it.
+    static let margin: CGFloat = 16
+    /// Between two messages of one person, and before those of another.
+    static let together: CGFloat = 2
+    static let apart: CGFloat = 10
+    /// Between the last message and the field: room to see that it is the last.
+    static let foot: CGFloat = 24
 
     /// How wide a bubble may be. By the width alone: with the keyboard up any page is wider than it is high.
     static func bubble(_ page: CGSize) -> CGFloat { page.width * (page.width > 600 ? 0.6 : 0.78) }
+}
+
+/// Times, lengths and counts: the face of everything else, with figures that are all as wide as each other. The
+/// codes that two people compare keep the typewriter face.
+enum YapChatType {
+    /// Under a message: the time, and "edited".
+    static let footerSize: CGFloat = 11
+    static var footer: Font { figures(footerSize, relativeTo: .caption2, limit: 1.3) }
+
+    static func figures(_ size: CGFloat, _ weight: Font.Weight = .regular, relativeTo style: UIFont.TextStyle, limit: CGFloat) -> Font {
+        .yap(size, weight, relativeTo: style, limit: limit).monospacedDigit()
+    }
+}
+
+/// As wide as what is in it, and never wider than `maxWidth`. A frame with a largest width takes all of it: "ok"
+/// would be a bubble with a page of nothing beside it, which a long press lifts along.
+struct YapChatHug: Layout {
+    let maxWidth: CGFloat
+
+    private func offer(_ proposal: ProposedViewSize) -> ProposedViewSize {
+        ProposedViewSize(width: min(proposal.width ?? maxWidth, maxWidth), height: proposal.height)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        subviews.first?.sizeThatFits(offer(proposal)) ?? .zero
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, proposal: offer(ProposedViewSize(bounds.size)))
+    }
 }
 
 extension View {
@@ -73,7 +116,9 @@ struct YapChatGlassGroup<Content: View>: View {
     }
 }
 
-/// A bubble without a tail. Within a cluster the corners on the sender's side are small.
+/// A bubble as Messages draws it: round all the way, and the last of those that one person sent one after the other
+/// has a tail at the foot, on the sender's side. The tail is drawn beyond its frame, so every bubble of a burst
+/// stands on the same line, with or without one.
 struct YapChatBubbleShape: InsettableShape {
     let isMine: Bool
     let isFirst: Bool
@@ -81,12 +126,27 @@ struct YapChatBubbleShape: InsettableShape {
     var inset: CGFloat = 0
 
     func path(in rect: CGRect) -> Path {
-        let round = YapChatMetrics.radius, joined = YapChatMetrics.joined
-        let top = isFirst ? round : joined, bottom = isLast ? round : joined
-        return UnevenRoundedRectangle(
-            topLeadingRadius: isMine ? round : top, bottomLeadingRadius: isMine ? round : bottom,
-            bottomTrailingRadius: isMine ? bottom : round, topTrailingRadius: isMine ? top : round, style: .continuous
-        ).path(in: rect.insetBy(dx: inset, dy: inset))
+        let box = rect.insetBy(dx: inset, dy: inset)
+        let radius = min(YapChatMetrics.radius - inset, box.height / 2, box.width / 2)
+        guard isLast, box.height >= 30 else { return Path(roundedRect: box, cornerRadius: radius, style: .continuous) }
+        // Drawn for a tail at the right, and turned over for one at the left.
+        let (w, h) = (box.width, box.height), tail = YapChatMetrics.tail
+        var path = Path()
+        path.move(to: CGPoint(x: radius, y: 0))
+        path.addLine(to: CGPoint(x: w - radius, y: 0))
+        path.addArc(tangent1End: CGPoint(x: w, y: 0), tangent2End: CGPoint(x: w, y: radius), radius: radius)
+        path.addLine(to: CGPoint(x: w, y: h - 11))
+        // Down the side, out to the tip, and back under the bubble.
+        path.addCurve(to: CGPoint(x: w + tail, y: h), control1: CGPoint(x: w, y: h - 4), control2: CGPoint(x: w + tail * 0.4, y: h - 0.5))
+        path.addCurve(to: CGPoint(x: w - 9, y: h - 3.5), control1: CGPoint(x: w - 1, y: h + 0.4), control2: CGPoint(x: w - 5.5, y: h - 1))
+        path.addCurve(to: CGPoint(x: w - radius - 2, y: h), control1: CGPoint(x: w - 12, y: h - 1), control2: CGPoint(x: w - radius + 2, y: h))
+        path.addLine(to: CGPoint(x: radius, y: h))
+        path.addArc(tangent1End: CGPoint(x: 0, y: h), tangent2End: CGPoint(x: 0, y: h - radius), radius: radius)
+        path.addLine(to: CGPoint(x: 0, y: radius))
+        path.addArc(tangent1End: CGPoint(x: 0, y: 0), tangent2End: CGPoint(x: radius, y: 0), radius: radius)
+        path.closeSubpath()
+        let turned = isMine ? CGAffineTransform.identity : CGAffineTransform(scaleX: -1, y: 1).translatedBy(x: -w, y: 0)
+        return path.applying(turned.concatenating(CGAffineTransform(translationX: box.minX, y: box.minY)))
     }
 
     func inset(by amount: CGFloat) -> YapChatBubbleShape {
@@ -96,20 +156,51 @@ struct YapChatBubbleShape: InsettableShape {
     }
 }
 
-/// Waiting, delivered, read or not sent: told by its shape, never by a colour.
+/// The clock, the tick or the two ticks of `YapMeshTicks`, as high as `rect` and drawn from its leading edge.
+struct YapChatTicks: Shape {
+    let state: YapMeshDeliveryState
+
+    func path(in rect: CGRect) -> Path {
+        let unit = rect.height / YapMeshTicks.height
+        func place(_ point: YapMeshTicks.Point) -> CGPoint { CGPoint(x: rect.minX + point.x * unit, y: rect.minY + point.y * unit) }
+        var path = Path()
+        if let face = YapMeshTicks.circle(state) {
+            let middle = place(face.center), radius = face.radius * unit
+            path.addEllipse(in: CGRect(x: middle.x - radius, y: middle.y - radius, width: radius * 2, height: radius * 2))
+        }
+        for line in YapMeshTicks.lines(state) { path.addLines(line.map(place)) }
+        return path
+    }
+}
+
+/// Waiting, delivered, read or not sent: told by its shape. Two ticks are orange as well, which is never the only sign.
+/// It is as wide for each of them, so the time beside it stays where it is.
 struct YapChatStateGlyph: View {
     let state: YapMeshDeliveryState
-    var size: CGFloat = 11
+    /// Of the letters beside it.
+    var size: CGFloat = YapChatType.footerSize
+    var style: UIFont.TextStyle = .caption2
+    /// In a row of the list, on paper.
+    var isOnPaper = false
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     private var isRead: Bool { if case .read = state { return true } else { return false } }
+    private var isNotSent: Bool { if case .notSent = state { return true } else { return false } }
 
     var body: some View {
-        HStack(spacing: -size * 0.42) {
-            Image(systemName: YapMeshWords.state(state).symbol)
-            if isRead { Image(systemName: "checkmark") }
+        // As `Font.yap` scales the time.
+        let height = min(UIFontMetrics(forTextStyle: style).scaledValue(for: size), size * 1.3), unit = height / YapMeshTicks.height
+        let line = StrokeStyle(lineWidth: YapMeshTicks.stroke * unit, lineCap: .round, lineJoin: .round)
+        Group {
+            if isNotSent {
+                Image(systemName: YapMeshWords.state(state).symbol).font(.system(size: height, weight: .semibold)).foregroundStyle(YapEditorialPalette.ochre)
+            } else if isRead {
+                YapChatTicks(state: state).stroke(isOnPaper ? YapChatPalette.readOnPaper : YapChatPalette.read, style: line)
+            } else { YapChatTicks(state: state).stroke(style: line) }
         }
-        .font(.yap(size, .semibold, relativeTo: .caption2, limit: 1.3))
-        .accessibilityHidden(true)
+        .frame(width: YapMeshTicks.width * unit, height: height)
+        .accessibilityElement()
+        .accessibilityLabel(YapMeshWords.state(state).word)
     }
 }
 

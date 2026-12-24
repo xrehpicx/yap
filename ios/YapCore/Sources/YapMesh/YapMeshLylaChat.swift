@@ -17,10 +17,15 @@ public struct YapLylaMeans {
     /// Somebody who can write an answer from the lines.
     public struct Writer {
         public let room: YapLylaPrompt.Room
+        /// Where it would be written now, when that is not on this device. Said while it is being written.
+        public let by: @MainActor () -> String?
         /// Nil when nobody could. `by` is where it was written, when that was not on this device.
         public let write: (YapLylaPrompt) async -> (draft: YapLylaDraft, by: String?)?
-        public init(room: YapLylaPrompt.Room, write: @escaping (YapLylaPrompt) async -> (draft: YapLylaDraft, by: String?)?) {
-            (self.room, self.write) = (room, write)
+        public init(
+            room: YapLylaPrompt.Room, by: @escaping @MainActor () -> String? = { nil },
+            write: @escaping (YapLylaPrompt) async -> (draft: YapLylaDraft, by: String?)?
+        ) {
+            (self.room, self.by, self.write) = (room, by, write)
         }
     }
 
@@ -98,8 +103,27 @@ public enum YapLylaCommand {
 /// `@preconcurrency`: the chats around it are held to the main thread by who calls them, and not by the compiler.
 @preconcurrency @MainActor
 public final class YapLylaChat: ObservableObject {
-    @Published public private(set) var turns: [YapLylaTurn] = []
+    /// How far an answer is.
+    public enum Stage: Equatable, Sendable {
+        /// What there is is being looked through.
+        case finding
+        /// Somebody writes it from the lines that fit. `by` is where, when that is not on this device.
+        case writing(by: String?)
+
+        public var words: String {
+            switch self {
+            case .finding: return "Finding what fits…"
+            case .writing(let by): return by.map { "Writing on \($0)…" } ?? "Writing…"
+            }
+        }
+    }
+
+    @Published public private(set) var turns: [YapLylaTurn] = [] { didSet { if turns != oldValue { revision &+= 1 } } }
     @Published public private(set) var isAnswering = false
+    /// Nil when no answer is being made: when it is done, could not be made, was cleared, or the lock came on.
+    @Published public private(set) var stage: Stage? { didSet { if stage != oldValue { revision &+= 1 } } }
+    /// Another one whenever something that is said, or how far an answer is, is another.
+    public private(set) var revision = 0
     @Published public private(set) var hasLoaded = false
     /// Said in the chat when something could not be kept or read.
     @Published public private(set) var problem: String?
@@ -164,7 +188,10 @@ public final class YapLylaChat: ObservableObject {
         (work, pending, last, speechless) = (nil, 0, nil, [])
         if !turns.isEmpty { turns = [] }
         (draft, isAnswering, hasLoaded, isLoading, problem, unread, isUnreadable) = ("", false, false, false, nil, 0, false)
+        at(nil)
     }
+
+    private func at(_ next: Stage?) { if stage != next { stage = next } }
 
     /// Nothing that only keeps what was said goes through here: a question is saved although the lock came on.
     @discardableResult
@@ -291,6 +318,7 @@ public final class YapLylaChat: ObservableObject {
             guard self?.isCurrent(turn) == true else { return }
             let reply = await body()
             guard let self, self.isCurrent(turn) else { return }
+            self.at(nil)
             self.pending -= 1
             self.isAnswering = self.pending > 0
             guard let reply else { return }
@@ -307,6 +335,7 @@ public final class YapLylaChat: ObservableObject {
         guard isCurrent(turn) else { return nil }
         let question = YapLylaQuestion(text, known: means.known(), now: now()).following(last)
         last = question
+        if question.isAnswerable { at(.finding) }
         guard question.isAnswerable, let there = await means.gather(question), isCurrent(turn) else {
             return (YapLylaAnswer.nothing(question), [], nil, false)
         }
@@ -324,6 +353,7 @@ public final class YapLylaChat: ObservableObject {
             let some = found.count <= writer.room.lines ? found : await best(writer.room.lines)
             guard isCurrent(turn) else { return nil }
             let prompt = YapLylaPrompt(question, some, room: writer.room, now: now())
+            at(.writing(by: writer.by()))
             let written = await writer.write(prompt)
             guard isCurrent(turn) else { return nil }
             guard let written else { continue }
@@ -463,4 +493,20 @@ public extension YapLylaChat {
     }
 
     func turn(_ id: Data) -> YapLylaTurn? { turns.first { $0.id == id } }
+
+    /// What her chat offers before anything was asked, from what can be looked through for a question now. Nothing
+    /// under Privacy Lock, and nothing that was worked out before it came on.
+    ///
+    /// - Parameter hasMore: there is something older than what is looked at here, so the record is not empty.
+    func suggestions(hasMore: Bool = false) async -> YapLylaSuggestions {
+        guard !isLocked, let means else { return YapLylaSuggestions([], isLocked: true) }
+        let now = now()
+        // This week, and yesterday when the week began today.
+        guard let recent = await means.gather(YapLylaQuestion("in the last 8 days", known: [], now: now)), !isLocked else {
+            return YapLylaSuggestions([], isLocked: true)
+        }
+        var heard = recent.sources.map { YapLylaSuggestions.Heard(at: $0.at, speaker: $0.speaker, isMeeting: $0.kind == .meeting) }
+        if heard.isEmpty, hasMore { heard.append(.init(at: .distantPast)) }
+        return YapLylaSuggestions(heard, isLocked: isLocked, now: now)
+    }
 }

@@ -43,10 +43,14 @@ struct ChatFileCard: View {
     let name: String
     let ink: Color
     let quiet: Color
-    @ObservedObject var thread: ChatThreadModel
+    /// Asked, and not listened to: a key in the field is nothing to draw a file again for.
+    let thread: ChatThreadModel
     let model: ChatsModel
     let onOpen: (YapMeshMessage) -> Void
     @State private var saved: (id: String, isSaved: Bool, hasSound: Bool)?
+    /// `ChatsModel.keptRevision`, as this card last heard of it. The bubble around it is drawn again for nothing but
+    /// its message, so what was kept since is listened for here, and only that.
+    @State private var kept = 0
 
     private var attachment: YapMeshAttachment { media.attachment }
     private var isNear: Bool { message.isMine || model.desk.status.linked.contains(message.author) }
@@ -64,7 +68,7 @@ struct ChatFileCard: View {
                 .frame(width: 38, height: 38).clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 VStack(alignment: .leading, spacing: 1) {
                     Text(title).font(.system(size: 12.5, weight: .semibold)).lineLimit(2).truncationMode(.middle)
-                    Text(detail).font(.system(size: 10.5, design: .monospaced)).foregroundStyle(quiet)
+                    Text(detail).font(ChatInk.figures).foregroundStyle(quiet)
                 }
                 Spacer(minLength: 0)
                 if media.standing != .here {
@@ -91,7 +95,8 @@ struct ChatFileCard: View {
                 .buttonStyle(QuietButtonStyle())
             }
         }
-        .task(id: "\(media.standing == .here)-\(model.keptRevision)") { saved = attachment.kind == .meeting ? await model.keeper.saved(message) : nil }
+        .onReceive(model.$keptRevision.dropFirst()) { if $0 != kept { kept = $0 } }
+        .task(id: "\(media.standing == .here)-\(kept)") { saved = attachment.kind == .meeting ? await model.keeper.saved(message) : nil }
     }
 
     private var title: String {

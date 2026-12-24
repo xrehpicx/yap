@@ -3,6 +3,9 @@ import YapCore
 import YapMesh
 
 /// Under a thread: attach, the field, and the microphone, which is Send as soon as there are words.
+///
+/// The words are the field's own while they are typed. The chat hears of the first key at once, and of the rest when
+/// the fingers have rested for a moment, so nothing above the field is drawn again for a key.
 struct YapChatComposerView: View {
     @ObservedObject var thread: YapChatThreadModel
     @ObservedObject var recorder: YapMeshVoiceRecorder
@@ -10,14 +13,32 @@ struct YapChatComposerView: View {
     let player: YapChatPlayer
     let name: String
     /// Nil where there is nothing to attach for: to Lyla.
-    let attach: (() -> Void)?
+    let attach: ((YapChatAttachSource) -> Void)?
+    /// Something that was chosen is being made ready.
+    var isAttaching = false
     @FocusState private var isWriting: Bool
+    @State private var text = ""
+    /// What the chat was last told from here. When it says the same, that is no news for the field.
+    @State private var told: String?
+    @State private var settling: Task<Void, Never>?
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    /// How long the fingers rest before the chat is told what is in the field.
+    private static let rest: Duration = .milliseconds(150)
+
+    private var canSend: Bool { !Self.isBlank(text) }
+    private static func isBlank(_ text: String) -> Bool { text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     var body: some View {
         VStack(spacing: 6) {
             if recorder.phase == .idle { answered }
             YapChatGlassGroup {
                 HStack(alignment: .bottom, spacing: 8) {
+                    // By itself beside the field, as in Messages. Not there while a note is recorded: there is nothing to attach to one.
+                    if let attach, recorder.phase == .idle {
+                        YapChatAttachMenu(isWorking: isAttaching, choose: attach).yapChatGlass(in: Circle()).transition(turn)
+                    }
                     // The field stays under a note: without it the keyboard would go, and the microphone slide from under the finger.
                     ZStack(alignment: .bottom) {
                         field.allowsHitTesting(recorder.phase == .idle)
@@ -25,40 +46,90 @@ struct YapChatComposerView: View {
                         if recorder.phase != .idle { YapChatVoiceRecorderView(recorder: recorder, player: player) }
                     }
                     // The finger that began a note stays on this one: it does not go while there is one.
-                    if thread.canSend, recorder.phase == .idle {
-                        sendButton
-                    } else if recorder.phase == .idle || recorder.phase == .held {
-                        YapChatMicButton(recorder: recorder, voice: voice) { thread.show($0) }
+                    Group {
+                        if canSend, recorder.phase == .idle {
+                            sendButton.transition(turn)
+                        } else if recorder.phase == .idle || recorder.phase == .held {
+                            YapChatMicButton(recorder: recorder, voice: voice) { thread.show($0) }.transition(turn)
+                        }
                     }
+                    .animation(.spring(duration: 0.22, bounce: 0.2), value: canSend)
                 }
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.top, 4)
+        .padding(.horizontal, 18)
+        .padding(.top, 6)
         .padding(.bottom, 8)
         .onChange(of: thread.answering?.id) { _, id in if id != nil { isWriting = true } }
         .onChange(of: thread.editing?.id) { _, id in if id != nil { isWriting = true } }
+        // What the chat puts into the field: what was kept, the words of one that is edited, nothing after Send or the lock.
+        .onChange(of: thread.draft, initial: true) { _, draft in
+            // Its own words coming back, with more typed since, are not put in the place of those.
+            guard draft != text, draft != told else { return }
+            settling?.cancel()
+            (text, told) = (draft, nil)
+        }
+        .onChange(of: text) { _, _ in typed() }
+        .onChange(of: isWriting) { _, isWriting in if !isWriting { settle() } }
+        .onChange(of: scenePhase) { _, phase in if phase != .active { settle() } }
+        .onDisappear(perform: settle)
+    }
+
+    /// One symbol in the place of the other. Without motion, it fades.
+    private var turn: AnyTransition { reduceMotion ? .opacity : .scale(scale: 0.6).combined(with: .opacity) }
+
+    // MARK: What is typed
+
+    private func typed() {
+        guard text != thread.draft else { return }
+        settling?.cancel()
+        // The first key and the last one that is taken out: Send and the microphone change places for the chat as well,
+        // and what was kept for this chat does not come into a field that somebody has begun to write in.
+        guard Self.isBlank(text) == Self.isBlank(thread.draft) else { return settle() }
+        // The other end goes on seeing that somebody types.
+        if canSend, !thread.isLockedNow { thread.typed() }
+        settling = Task {
+            try? await Task.sleep(for: Self.rest)
+            if !Task.isCancelled { settle() }
+        }
+    }
+
+    /// The chat has what is in the field, and keeps it. Under Privacy Lock nothing is handed on: it goes.
+    private func settle() {
+        settling?.cancel()
+        settling = nil
+        guard !thread.isLockedNow else {
+            if !text.isEmpty { text = "" }
+            return
+        }
+        if thread.draft != text {
+            told = text
+            thread.draft = text
+        }
+        thread.keepDraftNow()
+    }
+
+    private func send() {
+        // Privacy Lock as it is saved: what the chat was last handed is not sent under it either, and the field is empty.
+        guard !thread.isLockedNow else { return (text, told) = ("", nil) }
+        settle()
+        thread.sendText()
+        // Out of the field at once, as it is out of the chat's.
+        (text, told) = (thread.draft, nil)
     }
 
     private var field: some View {
         HStack(alignment: .bottom, spacing: 0) {
-            if let attach {
-                Button(action: attach) { Image(systemName: "plus").font(.system(size: 18, weight: .medium)).yapChatTarget() }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Attach")
-                    .accessibilityIdentifier("chat_attach")
-            }
-            TextField(thread.lyla == nil ? "Message" : "Ask Lyla", text: $thread.draft, axis: .vertical)
+            TextField(thread.lyla == nil ? "Message" : "Ask Lyla", text: $text, axis: .vertical)
                 .lineLimit(1...6)
                 .font(.yap(17, relativeTo: .body, limit: 2.6))
                 .focused($isWriting)
                 .padding(.vertical, 11)
-                .padding(.leading, attach == nil ? 16 : 0)
-                .padding(.trailing, 14)
+                .padding(.horizontal, 16)
                 .onKeyPress(keys: [.return], phases: .down) { press in
                     // Shift-Return makes a line.
                     guard !press.modifiers.contains(.shift) else { return .ignored }
-                    thread.sendText()
+                    send()
                     return .handled
                 }
                 .onKeyPress(.escape) {
@@ -74,8 +145,9 @@ struct YapChatComposerView: View {
     }
 
     private var sendButton: some View {
-        Button { thread.sendText() } label: {
+        Button(action: send) {
             Image(systemName: thread.editing == nil ? "arrow.up" : "checkmark").font(.system(size: 17, weight: .bold))
+                .contentTransition(.symbolEffect(.replace))
                 .foregroundStyle(YapEditorialPalette.canvas)
                 .frame(width: 44, height: 44)
                 .background(YapEditorialPalette.ink, in: Circle())

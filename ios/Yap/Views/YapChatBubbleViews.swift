@@ -3,8 +3,23 @@ import UIKit
 import YapCore
 import YapMesh
 
+/// What a bubble does when it is pressed, and whom it asks. Nothing of it is looked at to tell whether the bubble is
+/// to be drawn again: none of them is observed here, and a press reads them as they are then.
+struct YapChatBubbleDoing {
+    let thread: YapChatThreadModel
+    let chats: YapChatsModel
+    let player: YapChatPlayer
+    var open: (YapMeshMessage) -> Void = { _ in }
+    var quote: (Data) -> Void = { _ in }
+    /// What a long press offers. Nil where there is nothing to offer.
+    var menu: ((YapMeshMessage) -> AnyView)?
+}
+
 /// One message: words, a voice note, a photo, a moment, a part of a meeting, or what is left of one that is gone.
-struct YapChatBubble: View {
+///
+/// It is what it is given, and is drawn again only when that is something else: not with a key in the field, and not
+/// ten times a second while a note plays.
+struct YapChatBubble: View, Equatable {
     let message: YapMeshMessage
     let name: String
     let isFirst: Bool
@@ -12,14 +27,33 @@ struct YapChatBubble: View {
     let maxWidth: CGFloat
     /// A quote led here.
     var isFlashing = false
-    @ObservedObject var thread: YapChatThreadModel
-    let chats: YapChatsModel
-    @ObservedObject var player: YapChatPlayer
-    let onOpen: (YapMeshMessage) -> Void
-    let onQuote: (Data) -> Void
+    /// The colour of whoever the chat is with, beside what of theirs is quoted.
+    let tint: Color
+    /// Whoever sent it is in reach.
+    var isNear = false
+    /// The chat is kept out of screenshots, and so is what a long press lifts off the page.
+    var isProtected = true
+    /// A double tap leaves a heart. Not in the chat with Lyla, and not on what is gone.
+    var takesHeart = false
+    /// What a long press offers is less while a note is recorded.
+    var isRecording = false
+    let doing: YapChatBubbleDoing
+
+    static func == (a: YapChatBubble, b: YapChatBubble) -> Bool {
+        a.message == b.message && a.name == b.name && a.isFirst == b.isFirst && a.isLast == b.isLast && a.maxWidth == b.maxWidth
+            && a.isFlashing == b.isFlashing && a.tint == b.tint && a.isNear == b.isNear && a.isProtected == b.isProtected
+            && a.takesHeart == b.takesHeart && a.isRecording == b.isRecording
+    }
 
     @State private var isLong = false
+    /// Another one with each heart that a double tap left.
+    @State private var hearts = 0
+    /// It has been on the page for a moment: a reaction that comes now is new.
+    @State private var isSettled = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    private var thread: YapChatThreadModel { doing.thread }
+    private var chats: YapChatsModel { doing.chats }
     private var isMine: Bool { message.isMine }
     private var ink: Color { isMine ? YapChatPalette.mineText : YapEditorialPalette.ink }
     private var quiet: Color { isMine ? YapChatPalette.mineQuiet : YapChatPalette.theirsQuiet }
@@ -28,18 +62,53 @@ struct YapChatBubble: View {
     var body: some View {
         VStack(alignment: isMine ? .trailing : .leading, spacing: 4) {
             if isFirst, !isMine, !message.authorName.isEmpty {
-                Text(name).font(.yap(12, .semibold, relativeTo: .caption1, limit: 2)).foregroundStyle(.secondary).padding(.leading, 12)
+                Text(name).font(.yap(12, .semibold, relativeTo: .caption1, limit: 2)).foregroundStyle(.secondary).padding(.leading, 14)
             }
-            content
-                .foregroundStyle(ink)
-                .background { background }
-                .clipShape(shape)
-                .overlay { if !isMine { shape.strokeBorder(YapEditorialPalette.hairline, lineWidth: 0.5) } }
-                .overlay { if isFlashing { shape.fill(YapEditorialPalette.accent.opacity(0.22)) } }
-                .frame(maxWidth: maxWidth, alignment: isMine ? .trailing : .leading)
+            YapChatHug(maxWidth: maxWidth) { lifted }
             if !message.reactions.isEmpty { reactions }
         }
         .frame(maxWidth: .infinity, alignment: isMine ? .trailing : .leading)
+        .onAppear { DispatchQueue.main.async { isSettled = true } }
+    }
+
+    /// The bubble by itself: what a long press lifts, and what a double tap leaves a heart on.
+    @ViewBuilder private var lifted: some View {
+        let bubble = content
+            .foregroundStyle(ink)
+            .background { background }
+            .clipShape(shape)
+            .overlay { if !isMine { shape.strokeBorder(YapEditorialPalette.hairline, lineWidth: 0.5) } }
+            .overlay { if isFlashing { shape.fill(YapEditorialPalette.accent.opacity(0.22)) } }
+            .overlay { if takesHeart { heart } }
+            .contentShape(.contextMenuPreview, shape)
+            .modifier(YapChatLift(isProtected: isProtected, line: YapMeshWords.time(message.date), items: doing.menu.map { menu in { menu(message) } }))
+        if takesHeart { bubble.onTapGesture(count: 2, perform: love) } else { bubble }
+    }
+
+    private func love() {
+        // Only where it leaves one: the same again takes it back.
+        if !message.reactions.contains(where: { $0.isMine && $0.emoji == "❤️" }) { hearts += 1 }
+        thread.react(message, "❤️")
+    }
+
+    /// One heart that swells and goes, in less than half a second.
+    private var heart: some View {
+        Text("❤️").font(.system(size: 28))
+            .keyframeAnimator(initialValue: YapChatHeartBeat(), trigger: hearts) { heart, beat in
+                heart.scaleEffect(reduceMotion ? 1 : beat.scale).opacity(beat.opacity)
+            } keyframes: { _ in
+                KeyframeTrack(\.scale) {
+                    SpringKeyframe(1.2, duration: 0.2, spring: .bouncy)
+                    CubicKeyframe(1, duration: 0.25)
+                }
+                KeyframeTrack(\.opacity) {
+                    LinearKeyframe(1, duration: 0.06)
+                    LinearKeyframe(1, duration: 0.19)
+                    LinearKeyframe(0, duration: 0.2)
+                }
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
     }
 
     @ViewBuilder private var background: some View {
@@ -62,7 +131,7 @@ struct YapChatBubble: View {
                 padded {
                     YapChatFileCard(
                         message: message, media: media, name: name, width: maxWidth - 24, ink: ink, quiet: quiet, thread: thread, chats: chats,
-                        onOpen: onOpen)
+                        onOpen: doing.open)
                     strip(media)
                 }
                 .frame(width: maxWidth)
@@ -79,14 +148,16 @@ struct YapChatBubble: View {
             if let quote = message.quote { quoted(quote) }
             inner()
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 14)
         .padding(.vertical, 8)
     }
 
-    /// The time stands on the last line where there is room for it: as much is kept free at the end of the words.
+    /// The time stands on the last line where there is room for it: as much is kept free at the end of the words, in
+    /// the face of the time itself. Two em for the mark and what is between them: an em is as wide as that face is
+    /// high, and the mark is 1.6 of them.
     private func withFooter(_ text: String) -> some View {
-        (Text(text).font(.yap(16, relativeTo: .body, limit: 3.2))
-            + Text("  \(footerText)\(isMine ? "      " : "")").font(footerFont).foregroundStyle(.clear))
+        (Text(text).font(.yap(17, relativeTo: .body, limit: 3.2))
+            + Text("  \(footerText)\(message.state == nil ? "" : "\u{2003}\u{2003}")").font(footerFont).foregroundStyle(.clear))
             .fixedSize(horizontal: false, vertical: true)
             .overlay(alignment: .bottomTrailing) { footer }
     }
@@ -99,13 +170,21 @@ struct YapChatBubble: View {
         }
     }
 
-    private var footerFont: Font { .yap(11, mono: true, relativeTo: .caption2, limit: 1.3) }
+    private var footerFont: Font { YapChatType.footer }
     private var footerText: String { (message.editedAt == nil ? "" : "edited ") + YapMeshWords.time(message.date) }
 
     private var footer: some View {
         HStack(spacing: 4) {
             Text(footerText).font(footerFont)
-            if let state = message.state { YapChatStateGlyph(state: state) }
+            if let state = message.state {
+                if case .notSent = state {
+                    // A press says why, and puts the words back into the field to go again.
+                    Button { thread.again(message, name: name) } label: { YapChatStateGlyph(state: state).padding(12).contentShape(Rectangle()) }
+                        .buttonStyle(.plain).padding(-12)
+                        .accessibilityHint("Says why, and puts it back in the field")
+                        .accessibilityIdentifier("chat_not_sent")
+                } else { YapChatStateGlyph(state: state) }
+            }
         }
         .foregroundStyle(quiet)
         .fixedSize()
@@ -113,10 +192,11 @@ struct YapChatBubble: View {
 
     private func quoteName(_ quote: YapMeshQuote) -> String { quote.authorName.isEmpty ? name : quote.authorName }
 
+    /// As high as its two lines are, and no higher.
     private func quoted(_ quote: YapMeshQuote) -> some View {
-        Button { onQuote(quote.id) } label: {
+        Button { doing.quote(quote.id) } label: {
             HStack(spacing: 8) {
-                RoundedRectangle(cornerRadius: 1).fill(quote.isMine ? ink : thread.contact.tint).frame(width: 2)
+                RoundedRectangle(cornerRadius: 1).fill(quote.isMine ? ink : tint).frame(width: 2)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(quote.isMine ? "You" : quoteName(quote)).font(.yap(13, .semibold, relativeTo: .footnote, limit: 2.6))
                     Text(quote.body.map { YapMeshWords.line($0, isMine: quote.isMine, name: quoteName(quote)).text } ?? "Message not available")
@@ -124,7 +204,6 @@ struct YapChatBubble: View {
                 }
             }
             .padding(.vertical, 2)
-            .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -135,7 +214,7 @@ struct YapChatBubble: View {
 
     private func voice(_ media: YapMeshMedia) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            YapChatSoundBar(message: message, media: media, ink: ink, quiet: quiet, thread: thread, chats: chats, player: player)
+            YapChatSoundBar(message: message, media: media, ink: ink, quiet: quiet, thread: thread, player: doing.player)
             transcript(media)
             strip(media)
         }
@@ -188,12 +267,12 @@ struct YapChatBubble: View {
                         media.attachment.duration > 0 ? YapMeshWords.clock(media.attachment.duration) : nil,
                         from.voices > 0 ? "\(from.voices) voice\(from.voices == 1 ? "" : "s")" : nil
                     ].compactMap { $0 }.joined(separator: " · "))
-                        .font(.yap(12, mono: true, relativeTo: .caption1, limit: 1.6)).foregroundStyle(quiet)
+                        .font(YapChatType.figures(12, relativeTo: .caption1, limit: 1.6)).foregroundStyle(quiet)
                 }
                 Spacer(minLength: 0)
             }
             if media.attachment.bytes > 0 {
-                YapChatSoundBar(message: message, media: media, ink: ink, quiet: quiet, thread: thread, chats: chats, player: player)
+                YapChatSoundBar(message: message, media: media, ink: ink, quiet: quiet, thread: thread, player: doing.player)
             }
             transcript(media)
             if !media.caption.isEmpty { Text(media.caption).font(.yap(16, relativeTo: .body, limit: 3)).fixedSize(horizontal: false, vertical: true) }
@@ -234,12 +313,12 @@ struct YapChatBubble: View {
     private func photo(_ media: YapMeshMedia) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             if let quote = message.quote { quoted(quote).padding(.horizontal, 12).padding(.top, 6) }
-            Button { media.standing == .asks || isStopped(media) ? thread.attempt { try await $0.fetch(message.id) } : onOpen(message) } label: {
+            Button { media.standing == .asks || isStopped(media) ? thread.attempt { try await $0.fetch(message.id) } : doing.open(message) } label: {
                 YapChatPhoto(message: message, media: media, chats: chats, width: maxWidth)
             }
             .buttonStyle(.plain)
             VStack(alignment: .leading, spacing: 6) {
-                if let progress = YapMeshWords.progress(media, name: name, isNear: chats.status.linked.contains(message.author)), !isMine {
+                if let progress = YapMeshWords.progress(media, name: name, isNear: isNear), !isMine {
                     Text(progress).font(.yap(12, relativeTo: .caption1, limit: 2)).foregroundStyle(quiet).accessibilityIdentifier("chat_file_progress")
                 }
                 if !media.caption.isEmpty {
@@ -267,26 +346,86 @@ struct YapChatBubble: View {
         let groups = Dictionary(grouping: message.reactions, by: \.emoji).sorted { $0.key < $1.key }
         return HStack(spacing: 6) {
             ForEach(groups, id: \.key) { emoji, all in
-                let isMine = all.contains(where: \.isMine)
-                Button { thread.react(message, emoji) } label: {
-                    HStack(spacing: 4) {
-                        Text(emoji)
-                        if all.count > 1 { Text("\(all.count)").font(.yap(12, .medium, mono: true, relativeTo: .caption1, limit: 1.6)) }
-                    }
-                    .font(.yap(15, relativeTo: .subheadline, limit: 2))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4)
-                    .background(YapEditorialPalette.card, in: Capsule())
-                    .overlay { Capsule().strokeBorder(isMine ? YapEditorialPalette.ink : YapEditorialPalette.hairline, lineWidth: isMine ? 1 : 0.5) }
-                    .yapChatTarget()
-                }
-                .buttonStyle(.plain)
+                YapChatReactionChip(emoji: emoji, count: all.count, isMine: all.contains(where: \.isMine), isNew: isSettled) { thread.react(message, emoji) }
             }
         }
         // The chips are lower than what a thumb hits.
         .padding(.vertical, -8)
         .padding(.horizontal, 4)
     }
+}
+
+private struct YapChatHeartBeat {
+    var scale = 0.6
+    var opacity = 0.0
+}
+
+/// One reaction and how many gave it. It pops when it comes, and when another one gives or takes it.
+private struct YapChatReactionChip: View {
+    let emoji: String
+    let count: Int
+    let isMine: Bool
+    /// It came to a message that was on the page already, and not with it.
+    let isNew: Bool
+    let press: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var pops = 0
+
+    var body: some View {
+        Button(action: press) {
+            HStack(spacing: 4) {
+                Text(emoji)
+                if count > 1 { Text("\(count)").font(YapChatType.figures(12, .medium, relativeTo: .caption1, limit: 1.6)) }
+            }
+            .font(.yap(15, relativeTo: .subheadline, limit: 2))
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(YapEditorialPalette.card, in: Capsule())
+            .overlay { Capsule().strokeBorder(isMine ? YapEditorialPalette.ink : YapEditorialPalette.hairline, lineWidth: isMine ? 1 : 0.5) }
+            .phaseAnimator([false, true], trigger: "\(count)\(isMine)\(pops)") { chip, isBig in
+                chip.scaleEffect(isBig && !reduceMotion ? 1.25 : 1)
+            } animation: { _ in .spring(duration: 0.25, bounce: 0.45) }
+            .yapChatTarget()
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(emoji), \(count)")
+        .accessibilityAddTraits(isMine ? .isSelected : [])
+        .onAppear { if isNew { pops += 1 } }
+    }
+}
+
+/// The menu of a message. What iOS lifts off the page for it is outside of the shield, so of a protected chat only the
+/// time is lifted.
+private struct YapChatLift: ViewModifier {
+    let isProtected: Bool
+    let line: String
+    let items: (() -> AnyView)?
+
+    func body(content: Content) -> some View {
+        if let items {
+            if isProtected {
+                content.contextMenu(menuItems: items) {
+                    Label(line, systemImage: "bubble.left").font(.yap(15, .medium, relativeTo: .subheadline, limit: 2)).padding(.horizontal, 18).padding(.vertical, 12)
+                }
+            } else { content.contextMenu(menuItems: items) }
+        } else { content }
+    }
+}
+
+/// Draws again with every tenth of a second of what plays. Whatever does not play is given a clock that stands still.
+struct YapChatPlayhead<Content: View>: View {
+    @ObservedObject var clock: YapChatPlayerClock
+    @ViewBuilder let content: () -> Content
+
+    var body: some View { content() }
+}
+
+@MainActor
+private enum YapChatStillClock { static let shared = YapChatPlayerClock() }
+
+extension YapChatPlayer {
+    /// The clock of this message: the one that runs while it plays, and one that stands still otherwise.
+    func clock(of id: Data) -> YapChatPlayerClock { current == id ? time : YapChatStillClock.shared }
 }
 
 /// Play, the waveform, how long it is, and a dot until it was heard.
@@ -296,7 +435,7 @@ struct YapChatSoundBar: View {
     let ink: Color
     let quiet: Color
     let thread: YapChatThreadModel
-    let chats: YapChatsModel
+    /// Which one plays, whether it does, and how fast: each changes with a press. How far it is, is the clock's.
     @ObservedObject var player: YapChatPlayer
 
     private var isCurrent: Bool { player.current == message.id }
@@ -306,25 +445,29 @@ struct YapChatSoundBar: View {
     var body: some View {
         HStack(spacing: 8) {
             Button { thread.press(message) } label: {
-                Image(systemName: symbol).font(.system(size: 17, weight: .semibold)).yapChatTarget()
+                Image(systemName: symbol).font(.system(size: 17, weight: .semibold)).contentTransition(.symbolEffect(.replace)).yapChatTarget()
             }
             .buttonStyle(.plain)
             .accessibilityLabel(isPlaying ? "Pause" : media.standing == .here ? "Play" : "Get It")
             .accessibilityIdentifier("chat_play")
-            YapChatWaveform(bars: bars, progress: player.progress(of: message.id), filled: ink, rest: quiet.opacity(0.75))
-                .frame(height: 28)
-                .overlay { scrubber }
+            YapChatPlayhead(clock: player.clock(of: message.id)) {
+                YapChatWaveform(bars: bars, progress: player.progress(of: message.id), filled: ink, rest: quiet.opacity(0.75))
+            }
+            .frame(height: 28)
+            .overlay { scrubber }
             if isPlaying {
                 Button { player.nextRate() } label: {
                     Text(player.rate == 1.5 ? "1.5×" : "\(Int(player.rate))×")
-                        .font(.yap(12, .semibold, mono: true, relativeTo: .caption1, limit: 1.3)).yapChatTarget()
+                        .font(YapChatType.figures(12, .semibold, relativeTo: .caption1, limit: 1.3)).yapChatTarget()
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Speed")
                 .accessibilityValue("\(player.rate.formatted()) times")
             } else {
-                Text(YapMeshWords.clock(isCurrent ? player.position : seconds))
-                    .font(.yap(12, mono: true, relativeTo: .caption1, limit: 1.3)).foregroundStyle(quiet).fixedSize()
+                YapChatPlayhead(clock: player.clock(of: message.id)) {
+                    Text(YapMeshWords.clock(isCurrent ? player.position : seconds))
+                        .font(YapChatType.figures(12, relativeTo: .caption1, limit: 1.3)).foregroundStyle(quiet).fixedSize()
+                }
             }
             if !media.isPlayed { Circle().fill(ink).frame(width: 7, height: 7).accessibilityLabel("Not played yet") }
         }
@@ -368,11 +511,21 @@ struct YapChatSpoken: ViewModifier {
         if let attachment, attachment.kind == .photo || attachment.kind.isFile {
             one.accessibilityAddTraits(.isButton).accessibilityAction { onOpen(message) }
         } else if let attachment, attachment.bytes > 0 {
-            one.accessibilityValue(
-                player.current == message.id ? "\(YapMeshWords.clock(player.position)) of \(YapMeshWords.clock(attachment.duration))" : "")
+            one.modifier(YapChatSpokenTime(clock: player.clock(of: message.id), isCurrent: player.current == message.id, length: attachment.duration))
                 .accessibilityAction { thread.press(message) }
                 .accessibilityAdjustableAction { thread.step(message, isForward: $0 == .increment) }
         } else { one }
+    }
+}
+
+/// How far the one that plays is, said when it is asked for.
+private struct YapChatSpokenTime: ViewModifier {
+    @ObservedObject var clock: YapChatPlayerClock
+    let isCurrent: Bool
+    let length: TimeInterval
+
+    func body(content: Content) -> some View {
+        content.accessibilityValue(isCurrent ? "\(YapMeshWords.clock(clock.position)) of \(YapMeshWords.clock(length))" : "")
     }
 }
 

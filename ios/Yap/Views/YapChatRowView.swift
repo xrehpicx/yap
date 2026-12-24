@@ -52,22 +52,23 @@ struct YapChatRowView: View {
                     }
                 }
             } else {
-                VStack(alignment: .leading, spacing: 4) {
+                // As in Messages: the name and the time on a line, and two lines of what was last said under them.
+                VStack(alignment: .leading, spacing: 2) {
                     HStack(alignment: .firstTextBaseline) {
                         title.lineLimit(1)
                         Spacer(minLength: 8)
                         time
                     }
-                    HStack(alignment: .center) {
-                        preview.lineLimit(1)
+                    HStack(alignment: .top) {
+                        preview.lineLimit(2).multilineTextAlignment(.leading)
                         Spacer(minLength: 8)
-                        standing
+                        standing.padding(.top, 2)
                     }
                 }
             }
         }
         .padding(.vertical, 10)
-        .frame(minHeight: 72)
+        .frame(minHeight: 76)
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
         .accessibilityElement(children: .ignore)
@@ -87,7 +88,7 @@ struct YapChatRowView: View {
     }
 
     private var time: some View {
-        Text(chat.sortTime == 0 ? "" : YapMeshWords.row(YapMeshClock.date(chat.sortTime))).font(.yap(13, mono: true, relativeTo: .footnote, limit: 1.3))
+        Text(chat.sortTime == 0 ? "" : YapMeshWords.row(YapMeshClock.date(chat.sortTime))).font(YapChatType.figures(13, relativeTo: .footnote, limit: 1.3))
             .foregroundStyle(.secondary)
     }
 
@@ -121,13 +122,14 @@ struct YapChatRowView: View {
     @ViewBuilder private var standing: some View {
         if chat.unreadCount > 0 {
             Text("\(chat.unreadCount)")
-                .font(.yap(13, .semibold, mono: true, relativeTo: .footnote, limit: 1.3))
+                .font(YapChatType.figures(13, .semibold, relativeTo: .footnote, limit: 1.3))
                 .foregroundStyle(chat.isMuted ? AnyShapeStyle(.secondary) : AnyShapeStyle(YapEditorialPalette.canvas))
                 .padding(.horizontal, 7)
                 .frame(minWidth: 24, minHeight: 24)
                 .background(chat.isMuted ? YapEditorialPalette.control : YapEditorialPalette.ink, in: Capsule())
-        } else if let state = chat.lastMessage?.state {
-            YapChatStateGlyph(state: state, size: 12).foregroundStyle(.secondary)
+        } else if let state = chat.lastMessage?.state, chat.peer != YapLyla.id {
+            // Nothing that is said to Lyla goes anywhere: there is nothing to tick off.
+            YapChatStateGlyph(state: state, size: 13, style: .footnote, isOnPaper: true).foregroundStyle(.secondary)
         } else if chat.isPinned {
             Image(systemName: "pin.fill").font(.yap(12, relativeTo: .caption1, limit: 1.4)).foregroundStyle(.secondary)
         }

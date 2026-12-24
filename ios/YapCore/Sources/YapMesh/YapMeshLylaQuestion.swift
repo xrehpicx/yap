@@ -38,6 +38,46 @@ enum YapLylaText {
 
     static func oneLine(_ text: String) -> String { text.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
 
+    /// How many letters have to be put in, taken out, changed, or swapped with the one beside them, to make one word
+    /// of the other.
+    static func distance(_ a: String, _ b: String) -> Int {
+        let a = Array(a), b = Array(b)
+        guard !a.isEmpty, !b.isEmpty else { return max(a.count, b.count) }
+        var before = [Int](repeating: 0, count: b.count + 1), last = Array(0...b.count)
+        for i in 1...a.count {
+            var row = [i] + [Int](repeating: 0, count: b.count)
+            for j in 1...b.count {
+                row[j] = min(last[j] + 1, row[j - 1] + 1, last[j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1))
+                if i > 1, j > 1, a[i - 1] == b[j - 2], a[i - 2] == b[j - 1] { row[j] = min(row[j], before[j - 2] + 1) }
+            }
+            (before, last) = (last, row)
+        }
+        return last[b.count]
+    }
+
+    /// Whether `word` is `right` with a letter wrong: one in a word of five or more, two in one of seven or more. It
+    /// begins as the right one does, as a word that is typed wrong nearly always does: "heating" is not "meeting".
+    static func isMisspelt(_ word: String, _ right: String, most allowed: Int = 2) -> Bool {
+        let most = min(allowed, word.count >= 7 ? 2 : word.count >= 5 ? 1 : 0)
+        guard most > 0, word != right, word.first == right.first, abs(word.count - right.count) <= most else { return false }
+        return distance(word, right) <= most
+    }
+
+    /// Words of a question that are long enough to be known with a letter wrong, and that no word for a subject is
+    /// mistaken for. "Heppened" is one of them. "Hardened" is two letters from "happened" and is not, so most of
+    /// them are only known by one.
+    private static let known = [
+        "yesterday", "wednesday", "thursday", "saturday", "tuesday", "afternoon", "summarize", "summarise", "happened", "happening",
+        "mentioned", "discussed", "promised", "remember", "anything", "everything", "overview", "highlights",
+    ]
+    private static let knownByTwo: Set<String> = ["yesterday", "wednesday", "afternoon", "summarize", "summarise", "everything", "highlights"]
+
+    /// The same words, those written right that were plainly meant: "summerize yestrday" asks for yesterday, and
+    /// not for what was said about a summer.
+    static func mended(_ words: [String]) -> [String] {
+        words.map { word in known.first { isMisspelt(word, $0, most: knownByTwo.contains($0) ? 2 : 1) } ?? word }
+    }
+
     /// Lowercased, without accents, and without the "'s" of "Pooja's". Scripts written without spaces
     /// give one for each character.
     static func words(_ text: String) -> [String] {
@@ -132,7 +172,7 @@ public struct YapLylaWhen: Equatable, Sendable {
     ]
 
     public static func read(_ question: String, now: Date, calendar: Calendar = .current) -> YapLylaWhen? {
-        let words = YapLylaText.words(question), today = calendar.startOfDay(for: now)
+        let words = YapLylaText.mended(YapLylaText.words(question)), today = calendar.startOfDay(for: now)
         func day(_ offset: Int) -> Date { calendar.date(byAdding: .day, value: offset, to: today) ?? today }
         func made(_ start: Date, _ end: Date, _ phrase: String, _ used: [String]) -> YapLylaWhen? {
             start < end ? YapLylaWhen(range: start..<end, phrase: phrase, words: Set(used)) : nil
@@ -289,6 +329,13 @@ public struct YapLylaQuestion: Equatable, Sendable, YapperSecret {
     public private(set) var title: String?
     /// The stems of what it is about. Empty for "what happened yesterday?".
     private(set) var terms: Set<String> = []
+    /// Those of `terms` that may be a word of asking with a letter wrong: "meating". They are held to as long as
+    /// they find something.
+    private(set) var doubtful: Set<String> = []
+    /// What such a word is held against. Not the ways of typing one wrong that are words themselves: a summer is
+    /// not a summery.
+    private static let likeAsking = asking.union(saying.split(separator: "|").map(String.init))
+        .subtracting(["summerize", "summerise", "summery"]).filter { $0.count >= 6 }
 
     public static let selfNames: Set<String> = ["you", "me"]
     /// What the person who owns this device is called in a transcript.
@@ -301,6 +348,9 @@ public struct YapLylaQuestion: Equatable, Sendable, YapperSecret {
         "hours", "ago", "recent", "happen", "happened", "happening", "going", "new", "talk", "talked", "talking", "mention",
         "mentioned", "discuss", "discussed", "ask", "asked", "summarize", "summarise", "summary", "recap", "sum", "lyla", "hey",
         "conversation", "conversations", "meeting", "meetings", "moment", "moments", "speak", "spoke", "speaking", "everything", "anything",
+        // As they are typed in a hurry, and other words for the same.
+        "summerize", "summerise", "summery", "brief", "overview", "digest", "highlights", "takeaways", "rundown", "catchup", "wrap",
+        "notes", "record", "recorded", "hear", "heard", "listen", "listened",
     ]
     /// Names that are words as well. Taken for somebody only where a name has to stand.
     private static let words: Set<String> = [
@@ -321,13 +371,16 @@ public struct YapLylaQuestion: Equatable, Sendable, YapperSecret {
         when = YapLylaWhen.read(text, now: now, calendar: calendar)
         title = Self.quoted(text)
         let subject = title.map { text.replacingOccurrences(of: $0, with: " ") } ?? text
-        let words = YapLylaText.words(subject)
+        // As they were meant: a time or a word of asking with a letter wrong says nothing about the subject either.
+        let words = YapLylaText.mended(YapLylaText.words(subject))
         var used = when?.words ?? []
         (people, used) = Self.people(in: words, known: known, used: used)
-        terms = YapLylaText.stems(words.filter {
+        let about = words.filter {
             !Self.asking.contains($0) && !used.contains($0) && $0 != "say" && $0 != "said" && !Self.interrogatives.contains($0)
                 && ($0.count > 2 || $0.contains(where: \.isNumber) || $0.unicodeScalars.contains { $0.value > 0x2E7F })
-        })
+        }
+        terms = YapLylaText.stems(about)
+        doubtful = YapLylaText.stems(about.filter { word in Self.likeAsking.contains { YapLylaText.isMisspelt(word, $0) } })
     }
 
     private static let interrogatives: Set<String> = ["what", "when", "where", "who", "whom", "whose", "which", "why", "how", "any", "some", "not", "all", "out", "let", "lets", "get", "got"]

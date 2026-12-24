@@ -2,6 +2,8 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Under a chat on the Mac. The words are the field's own while they are typed: the chat hears of the first key at
+/// once, and of the rest when the fingers have rested for a moment, so nothing above the field is drawn again for a key.
 struct ChatComposerView: View {
     @ObservedObject var thread: ChatThreadModel
     @ObservedObject var recorder: YapMeshVoiceRecorder
@@ -12,18 +14,33 @@ struct ChatComposerView: View {
     /// The chat is under the list of moments and meetings.
     @Binding var isPicking: Bool
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var isWriting: Bool
+    @State private var text = ""
+    /// What the chat was last told from here. When it says the same, that is no news for the field.
+    @State private var told: String?
+    @State private var settling: Task<Void, Never>?
     @State private var isDown = false
     /// Falls back by itself, also when the system takes the press away and the gesture never ends.
     @GestureState private var isTouched = false
     private static let preview = Data("preview".utf8)
+    /// How long the fingers rest before the chat is told what is in the field.
+    private static let rest: Duration = .milliseconds(150)
+
+    private var canSend: Bool { !Self.isBlank(text) }
+    private static func isBlank(_ text: String) -> Bool { text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    /// One symbol in the place of the other. Without motion, it fades.
+    private var turn: AnyTransition { reduceMotion ? .opacity : .scale(scale: 0.6).combined(with: .opacity) }
 
     var body: some View {
         VStack(spacing: 6) {
             if let message = thread.editing ?? thread.answering, recorder.phase == .idle { answered(message) }
             HStack(alignment: .bottom, spacing: 8) {
                 if recorder.phase == .idle { field } else { recording }
-                if thread.canSend, recorder.phase == .idle { send } else if recorder.phase == .idle || recorder.phase == .held { mic }
+                Group {
+                    if canSend, recorder.phase == .idle { send.transition(turn) } else if recorder.phase == .idle || recorder.phase == .held { mic.transition(turn) }
+                }
+                .animation(.spring(duration: 0.22, bounce: 0.2), value: canSend)
             }
         }
         .padding(.horizontal, 12).padding(.vertical, 10)
@@ -35,6 +52,55 @@ struct ChatComposerView: View {
         .onAppear { isWriting = true }
         .onChange(of: thread.answering?.id) { _, _ in isWriting = true }
         .onChange(of: thread.editing?.id) { _, _ in isWriting = true }
+        // What the chat puts into the field: what was kept, the words of one that is edited, nothing after Send or the lock.
+        .onChange(of: thread.draft, initial: true) { _, draft in
+            // Its own words coming back, with more typed since, are not put in the place of those.
+            guard draft != text, draft != told else { return }
+            settling?.cancel()
+            (text, told) = (draft, nil)
+        }
+        .onChange(of: text) { _, _ in typed() }
+        .onChange(of: isWriting) { _, isWriting in if !isWriting { settle() } }
+        .onDisappear(perform: settle)
+    }
+
+    // MARK: What is typed
+
+    private func typed() {
+        guard text != thread.draft else { return }
+        settling?.cancel()
+        // The first key and the last one that is taken out: Send and the microphone change places for the chat as well.
+        guard Self.isBlank(text) == Self.isBlank(thread.draft) else { return settle() }
+        // The other end goes on seeing that somebody types.
+        if canSend, !thread.isLockedNow { thread.typed() }
+        settling = Task { @MainActor in
+            try? await Task.sleep(for: Self.rest)
+            if !Task.isCancelled { settle() }
+        }
+    }
+
+    /// The chat has what is in the field, and keeps it. With Chats shut nothing is handed on: it goes.
+    private func settle() {
+        settling?.cancel()
+        settling = nil
+        guard !thread.isLockedNow else {
+            if !text.isEmpty { text = "" }
+            return
+        }
+        if thread.draft != text {
+            told = text
+            thread.draft = text
+        }
+        thread.keepDraftNow()
+    }
+
+    private func sendText() {
+        // The lock as it is now: what the chat was last handed is not sent under it either, and the field is empty.
+        guard !thread.isLockedNow else { return (text, told) = ("", nil) }
+        settle()
+        thread.sendText()
+        // Out of the field at once, as it is out of the chat's.
+        (text, told) = (thread.draft, nil)
     }
 
     private var field: some View {
@@ -45,15 +111,16 @@ struct ChatComposerView: View {
                 Button("Meeting, or a Moment…") { if !thread.isLockedNow { isPicking = true } }
             } label: { Image(systemName: "plus").font(.system(size: 13, weight: .medium)) }
             .menuStyle(.borderlessButton).menuIndicator(.hidden).tint(Palette.ink(scheme)).frame(width: 26, height: 30).accessibilityLabel("Attach") }
-            TextField(thread.lyla == nil ? "Message" : "Ask Lyla", text: $thread.draft, axis: .vertical).lineLimit(1...6).textFieldStyle(.plain).font(.system(size: 13))
+            TextField(thread.lyla == nil ? "Message" : "Ask Lyla", text: $text, axis: .vertical).lineLimit(1...6).textFieldStyle(.plain).font(.system(size: 13))
                 .focused($isWriting).padding(.vertical, 7)
                 .onKeyPress(keys: [.return], phases: .down) { press in
                     guard !press.modifiers.contains(.shift) else { return .ignored }
-                    thread.sendText()
+                    sendText()
                     return .handled
                 }
                 .onKeyPress(.upArrow) {
-                    guard thread.draft.isEmpty, thread.editing == nil else { return .ignored }
+                    guard text.isEmpty, thread.editing == nil else { return .ignored }
+                    settle()
                     thread.editLast()
                     return .handled
                 }
@@ -63,7 +130,7 @@ struct ChatComposerView: View {
     }
 
     private var send: some View {
-        Button { thread.sendText() } label: {
+        Button(action: sendText) {
             Image(systemName: thread.editing == nil ? "arrow.up" : "checkmark").font(.system(size: 13, weight: .bold))
                 .foregroundStyle(Palette.paper(scheme)).frame(width: 30, height: 30).background(Circle().fill(Palette.ink(scheme)))
         }
@@ -110,11 +177,15 @@ struct ChatComposerView: View {
                     player.toggle(Self.preview, duration: note.duration, file: { note.audio }, failed: { thread.show($0) })
                 } label: { Image(systemName: player.current == Self.preview && player.isPlaying ? "pause.fill" : "play.fill").frame(width: 24, height: 24) }
                     .accessibilityLabel("Play")
-                ChatWaveform(bars: note.waveform, progress: player.progress(of: Self.preview), filled: Palette.ink(scheme), rest: .secondary).frame(height: 20)
-                Text(YapMeshWords.clock(note.duration)).font(.system(size: 11.5, design: .monospaced))
+                // How far it is, is the clock's: the player says only what plays.
+                ChatPlayhead(clock: player.clock(of: Self.preview)) {
+                    ChatWaveform(bars: note.waveform, progress: player.progress(of: Self.preview), filled: Palette.ink(scheme), rest: .secondary)
+                }
+                .frame(height: 20)
+                Text(YapMeshWords.clock(note.duration)).font(.system(size: 11.5).monospacedDigit())
             } else {
                 Circle().fill(Color.red).frame(width: 8, height: 8)
-                Text(YapMeshWords.clock(recorder.seconds)).font(.system(size: 12, weight: .medium, design: .monospaced))
+                Text(YapMeshWords.clock(recorder.seconds)).font(.system(size: 12, weight: .medium).monospacedDigit())
                     .foregroundStyle(recorder.isNearlyOver ? ChatInk.ochre : Palette.ink(scheme))
                 Canvas { context, size in
                     for (index, level) in recorder.levels.suffix(Int(size.width / 4)).reversed().enumerated() {

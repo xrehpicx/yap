@@ -166,9 +166,29 @@ struct ChatLylaClearing: ViewModifier {
     }
 }
 
-/// Before anything was asked.
+/// Under her name: where her answers are written, and how far the one she is on is. The first is said as long as
+/// the chat is open, also while she answers.
+struct ChatLylaStanding: View {
+    @ObservedObject var lyla: YapLylaChat
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("On this Mac")
+            if let stage = lyla.stage { Text(stage.words).transition(.opacity) }
+        }
+        .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+        .animation(.easeOut(duration: 0.15), value: lyla.stage)
+    }
+}
+
+/// Before anything was asked: what she is, and questions there is something to answer from.
 struct ChatLylaStart: View {
     let lyla: YapLylaChat
+    /// There is something on this Mac older than a week.
+    let hasMore: Bool
+    /// Nil until what is here was looked at: nothing is offered that may lead nowhere.
+    @State private var suggestions: YapLylaSuggestions?
+    @State private var hasWriter = true
 
     var body: some View {
         VStack(spacing: 8) {
@@ -176,26 +196,44 @@ struct ChatLylaStart: View {
             Text("Lyla").font(.system(size: 15, weight: .semibold))
             YapperHint("Ask about anything Yap heard, or that you saved or photographed. Every answer shows where it’s from.")
                 .multilineTextAlignment(.center).frame(maxWidth: 320)
-            ForEach(["What happened today?", "What did I promise this week?", "Summarize yesterday"], id: \.self) { text in
+            if let note = suggestions?.note { YapperHint(note).multilineTextAlignment(.center).frame(maxWidth: 320) }
+            if !hasWriter {
+                YapperHint("Written answers need Apple Intelligence or Yap’s language model. Until then Lyla shows the lines that fit.")
+                    .multilineTextAlignment(.center).frame(maxWidth: 320)
+            }
+            ForEach(suggestions?.asks ?? [], id: \.self) { text in
                 Button(text) { lyla.ask(text) }.buttonStyle(MatteButtonStyle())
             }
         }
         .padding(.vertical, 40).frame(maxWidth: .infinity)
+        .task {
+            hasWriter = LylaChatWriters.canWrite
+            suggestions = await lyla.suggestions(hasMore: hasMore)
+        }
     }
 }
 
-/// Under something Lyla says: the lines it is from, each a click away.
-struct ChatLylaSources: View {
+/// Under something Lyla says: the lines it is from, each a click away. Two of them, and the rest for whoever asks.
+///
+/// It is what the turn it is given says: drawn again when that is another one, and not when she says something else.
+struct ChatLylaSources: View, Equatable {
     let turn: YapLylaTurn
     let lyla: YapLylaChat
     let maxWidth: CGFloat
     let open: (YapLylaSource) -> Void
     @Environment(\.colorScheme) private var scheme
     @State private var hovered: String?
+    @State private var showsAll = false
+
+    static let shownAtFirst = 2
+
+    static func == (a: ChatLylaSources, b: ChatLylaSources) -> Bool { a.turn == b.turn && a.maxWidth == b.maxWidth }
+
+    private var hidden: Int { max(0, turn.sources.count - Self.shownAtFirst) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            ForEach(turn.sources) { source in
+            ForEach(turn.sources.prefix(showsAll ? turn.sources.count : Self.shownAtFirst)) { source in
                 Button { open(source) } label: {
                     HStack(alignment: .top, spacing: 8) {
                         Image(systemName: symbol(source.kind)).font(.system(size: 11.5, weight: .medium)).foregroundStyle(.secondary).frame(width: 18, height: 16)
@@ -213,6 +251,9 @@ struct ChatLylaSources: View {
                 .onHover { hovered = $0 ? source.id : hovered == source.id ? nil : hovered }
                 .help("Show it where it’s from")
                 .accessibilityElement(children: .combine)
+            }
+            if hidden > 0 {
+                Button(showsAll ? "Show fewer" : "Show \(hidden) more") { showsAll.toggle() }.buttonStyle(QuietButtonStyle()).padding(.leading, 3)
             }
             if turn.asks {
                 HStack {

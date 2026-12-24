@@ -118,6 +118,13 @@ final class YapChatVoiceService: @preconcurrency YapMeshMicrophone {
     }
 }
 
+/// How far the one that plays is. Ten times a second, so only the bar of that one listens to it: everything else of
+/// a player changes with a press.
+@MainActor
+final class YapChatPlayerClock: ObservableObject {
+    @Published var position: TimeInterval = 0
+}
+
 /// Plays a voice note or a clip, from memory. One at a time, and none under Privacy Lock.
 @MainActor
 final class YapChatPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
@@ -126,12 +133,13 @@ final class YapChatPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
     /// The message that plays or is paused.
     @Published private(set) var current: Data?
     @Published private(set) var isPlaying = false
-    @Published private(set) var position: TimeInterval = 0
     @Published private(set) var rate: Float = 1
+    let time = YapChatPlayerClock()
+    private(set) var duration: TimeInterval = 0
+    var position: TimeInterval { time.position }
 
     private unowned let app: YapAppModel
     private var player: AVAudioPlayer?
-    private var duration: TimeInterval = 0
     private var claim: YapAudioSessionClaims.Claim?
     /// The session is being switched off for whoever had it before. It begins once that is over.
     private var isWaiting = false
@@ -222,7 +230,7 @@ final class YapChatPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
             MainActor.assumeIsolated {
                 guard let self, let player = self.player else { return }
                 guard !self.isLocked else { return self.stop() }
-                self.position = min(self.duration, player.currentTime)
+                self.time.position = min(self.duration, player.currentTime)
             }
         }
     }
@@ -241,7 +249,7 @@ final class YapChatPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     func seek(_ id: Data, to fraction: Double) {
         guard id == current, let player else { return }
-        position = min(max(fraction, 0), 1) * duration
+        time.position = min(max(fraction, 0), 1) * duration
         player.currentTime = position
     }
 
@@ -257,7 +265,7 @@ final class YapChatPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
         player = nil
         isPlaying = false
         isWaiting = false
-        position = 0
+        time.position = 0
         current = nil
         isChime = false
         guard let claim else { return }

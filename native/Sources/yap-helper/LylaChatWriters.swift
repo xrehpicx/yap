@@ -18,6 +18,12 @@ enum LylaChatWriters {
         ]
     }
 
+    /// Somebody on this Mac can write an answer: its own language model, on its disk already, or the one of macOS.
+    /// Without either the lines that fit are the answer.
+    static var canWrite: Bool {
+        (SpeechRewriter.isEngineAvailable && SpeechRewriter.isModelCachedOnDisk) || YapCatchUpAppleEngine.unavailability == nil
+    }
+
     private static func apple(_ prompt: YapLylaPrompt) async -> YapLylaDraft? {
         #if canImport(FoundationModels)
         if #available(macOS 26.0, *), YapCatchUpAppleEngine.unavailability == nil {
