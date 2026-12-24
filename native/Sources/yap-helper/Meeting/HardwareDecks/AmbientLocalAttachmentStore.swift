@@ -137,7 +137,8 @@ struct AmbientLocalAttachmentRecord: Codable, Equatable, Sendable {
     var sessionId: String?
     var meetingId: String?
     var timestampSeconds: Double?
-    /// What was read on a slide. It is kept here and nowhere else, so it goes when the slide does.
+    /// What was read on a slide. It is kept here, and the search index has it for as long as the slide
+    /// is here and may be shown (`remove`, `AmbientVault.sealSession`).
     var slideText: String?
 }
 
@@ -693,6 +694,10 @@ enum AmbientLocalAttachmentStore {
                 if lstat(path, &info) == 0 { isLeft = true }
             }
             if isLeft { return false }
+        }
+        // Its name, and the words read on a slide, were searchable.
+        if removed, root.standardizedFileURL == rootDirectory.standardizedFileURL {
+            YapGlobalSearchIndex.shared.removeVisualsSync(ids: [id])
         }
         return removed
     }

@@ -5,7 +5,7 @@ import Foundation
 /// It reads what those read, `MeetingSessionRecord.searchIndexText`, and from disk only whether the
 /// session is still there and not sealed. A session sealed in the vault is never read, not even
 /// while Touch ID has it open. The vectors are in memory only: unlike the words, they are not in
-/// `meetings.sqlite`.
+/// `global-search.sqlite`.
 enum MeetingSemanticSearch {
     struct Related: Equatable, Sendable {
         let record: MeetingSessionRecord

@@ -671,7 +671,7 @@ struct HomeNotetakerView: View {
         let computed: [(session: MeetingSessionRecord, match: MeetingStore.SearchMatch?)] = await Task.detached(
             priority: .userInitiated
         ) {
-            let ftsIds: Set<String>? = savedSessions.count > 15
+            let ftsIds: Set<String>? = savedSessions.count > 15 && MeetingSearchIndex.shared.index.isComplete
                 ? Set(MeetingSearchIndex.shared.search(query: libQuery, limit: 200))
                 : nil
             let q = libQuery.lowercased()

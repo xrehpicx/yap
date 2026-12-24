@@ -60,6 +60,18 @@ struct AmbientJumpTarget: Equatable {
     let openFocusedView: Bool
     /// Whether it plays from that time. When not, the playhead goes there and waits.
     var autoplay = true
+    /// The very turn, when it is known. Without it the one nearest to the time is marked.
+    var segmentId: String? = nil
+}
+
+/// Where the Ambient tab is to land when no moment was meant: a day, and a picture on it.
+struct AmbientDayJump: Equatable {
+    let id = UUID()
+    let date: Date
+    /// `DeckVisual.id`.
+    var visualID: String? = nil
+    /// The moment it was kept with.
+    var sessionID: String? = nil
 }
 
 /// Owns the timeline's audio player without republishing its 30 Hz clock to the whole page:

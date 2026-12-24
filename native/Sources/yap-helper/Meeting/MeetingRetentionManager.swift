@@ -778,7 +778,7 @@ enum MeetingRetentionManager {
             try? FileManager.default.removeItem(at: dir)
         }
         SpeakerAdaptationStore(root: root).forget(sessionIds: [id])
-        MeetingSearchIndex.shared.remove(id: id)
+        (MeetingSearchIndex.holding(root) ?? .shared).remove(id: id)
     }
 
     /// Toggles `isPinned` on a saved meeting so it is protected from LRU audio eviction.

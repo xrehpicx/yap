@@ -341,6 +341,8 @@ enum MediaMomentStore {
         guard !item.isClip else { throw MediaMomentError.notAPicture }
         let files = try checked(item)
         guard !files.isLocked else { throw MediaMomentError.locked }
+        // The words that are covered are not found from now on. What is left of them is indexed again.
+        defer { YapGlobalSearchIndex.shared.removeVisualsSync(ids: [files.id]) }
         let earlier = files.loadRecipe()
         guard let original = MediaImages.read(earlier == nil ? files.media : files.original),
               let image = MediaImages.decode(original, maxPixels: MediaImages.fullPixels)
@@ -428,6 +430,9 @@ enum MediaMomentStore {
             return files.id
         }
         guard environment.backend.isAvailable else { throw AmbientVaultError.secureEnclaveUnavailable }
+        // Its caption and words are not found once this returns. A picture that could not be locked is
+        // indexed again.
+        defer { YapGlobalSearchIndex.shared.removeVisualsSync(ids: [files.id]) }
         let recipe = files.loadRecipe()
         guard let shown = MediaImages.read(files.media),
               let original = recipe == nil ? shown : MediaImages.read(files.original)

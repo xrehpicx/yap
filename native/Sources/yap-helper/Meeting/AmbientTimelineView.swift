@@ -45,6 +45,10 @@ struct AmbientTimelineView: View {
     @State private var filter: Filter
     @State private var query: String
     @State private var searchOpen: Bool
+    /// What was said, seen and saved on any day with the words looked for.
+    @State private var found: AmbientFound?
+    /// Goes up as the index takes in more.
+    @State private var indexRevision = 0
     @FocusState private var searchFocused: Bool
     @State private var docs: [String: MeetingTranscriptDocument]
     @State private var missingDocs: Set<String> = []
@@ -156,7 +160,8 @@ struct AmbientTimelineView: View {
             _consumedJumpId = State(initialValue: rec.isEncrypted ? nil : jump.id)
             if jump.openFocusedView && !rec.isEncrypted {
                 _focus = State(initialValue: AmbientConversationFocus(
-                    sessionId: rec.id, timestampSeconds: jump.timestampSeconds, autoplay: jump.autoplay))
+                    sessionId: rec.id, timestampSeconds: jump.timestampSeconds, autoplay: jump.autoplay,
+                    segmentId: jump.segmentId))
             }
         }
     }
@@ -215,8 +220,66 @@ struct AmbientTimelineView: View {
     @State private var rowInfo: [String: RowInfo] = [:]
     private var allMoments: [AmbientTimelineMoment] { page.moments }
 
+    private struct AmbientFound: Equatable {
+        /// Until the next answer is here, the last one stays on screen.
+        var query: String
+        var results: YapGlobalSearchIndex.AmbientResults
+        /// Of `relatedGate`, when it was looked for.
+        var generation: Int
+    }
+
+    /// Something was sealed, forgotten or edited since they were found: only what may still be shown.
+    private var foundDays: [YapSearchDay] {
+        guard let found else { return [] }
+        guard found.generation != store.relatedGate.generation else { return found.results.days }
+        let kept = Set(store.searchIndex.readable(found.results.days.flatMap(\.hits)).map(\.uid))
+        return found.results.days.compactMap { day in
+            let left = day.hits.filter { kept.contains($0.uid) }
+            return left.isEmpty ? nil : YapSearchDay(day: day.day, hits: left)
+        }
+    }
+
     private var trimmedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var isSearching: Bool { searchOpen && !trimmedQuery.isEmpty }
+    /// Search asks the index, turn by turn. A preview has none, and until every day has been read once
+    /// the moments themselves are looked through, as they always were.
+    private var searchesIndex: Bool {
+        (store.ambientPreview == nil || store.searchIndex !== YapGlobalSearchIndex.shared) && store.searchIndex.isComplete
+    }
+
+    private var findKey: String {
+        guard isSearching else { return "" }
+        return "\(trimmedQuery)|\(store.timelineRevision)|\(store.relatedGate.generation)|\(trace.snapshot.events.count)|\(indexRevision)"
+    }
+
+    /// Every keystroke comes here, and it takes a few milliseconds. Nothing is read but the index.
+    @MainActor
+    private func find() async {
+        guard isSearching, activity.isActive, searchesIndex else {
+            found = nil
+            return
+        }
+        let text = trimmedQuery, generation = store.relatedGate.generation
+        // This is the main thread: one that was cancelled never takes the place of the one after it.
+        guard !Task.isCancelled else { return }
+        let ticket = store.searchIndex.enter(.ambient)
+        // `redaction at the office`: what was said about it while there, and the words as they are.
+        let during = AmbientTraceCoalescer.search(text, in: trace.snapshot.events)
+        guard let results = await store.searchIndex.searchAmbient(
+            text, during: during, calendar: calendar, ticket: ticket), !Task.isCancelled
+        else { return }
+        found = AmbientFound(query: text, results: results, generation: generation)
+    }
+
+    private func openHit(_ hit: YapSearchHit) {
+        guard !store.searchIndex.readable([hit]).isEmpty else { return }
+        if hit.kind != .visual, let m = hit.sessionID.flatMap(lookup), !m.record.isEncrypted {
+            return openFocus(
+                m, at: hit.kind == .sessionMeta ? nil : hit.offset, segmentId: hit.kind.isTurn ? hit.itemID : nil,
+                autoplay: false)
+        }
+        store.jump(to: hit)
+    }
 
     /// Photos from a paired iPhone: a preview's own, else what the store read from `SyncedMedia`.
     private var syncedPhotos: [AmbientSyncedPhoto] {
@@ -394,6 +457,7 @@ struct AmbientTimelineView: View {
                     activity.isActive = active
                     if active {
                         consumeJump()
+                        consumeDayJump()
                         pushWindowBackdrop()
                         if activity.isDirty {
                             activity.isDirty = false
@@ -417,6 +481,11 @@ struct AmbientTimelineView: View {
                 }
             )
         }
+        .task(id: findKey) { await find() }
+        .onReceive(
+            NotificationCenter.default.publisher(for: YapGlobalSearchIndex.didChange, object: store.searchIndex)
+                .receive(on: DispatchQueue.main)
+        ) { _ in if isSearching { indexRevision &+= 1 } }
         .task(id: docsLoadKey) {
             if !showsRelated, page.relatedGeneration >= 0 { page.dropRelated() }
             if activity.isActive {
@@ -479,7 +548,10 @@ struct AmbientTimelineView: View {
         .onChange(of: filter) { _, _ in
             player.stopClip()
         }
-        .onAppear { consumeJump() }
+        .onAppear {
+            consumeJump()
+            consumeDayJump()
+        }
         .onChange(of: store.meetingsRevision) { _, _ in consumeJump() }
     }
 
@@ -503,6 +575,7 @@ struct AmbientTimelineView: View {
             }
         }
         .onChange(of: navigation.pendingAmbientJump) { _, _ in consumeJump() }
+        .onChange(of: navigation.pendingDayJump) { _, _ in consumeDayJump() }
         .onDisappear {
             unlockRequest = nil
             levelFeed.stop()
@@ -572,14 +645,17 @@ struct AmbientTimelineView: View {
         }
     }
 
-    private func openFocus(_ m: AmbientTimelineMoment, at transcriptTime: Double?) {
+    private func openFocus(
+        _ m: AmbientTimelineMoment, at transcriptTime: Double?, segmentId: String? = nil, autoplay: Bool = true
+    ) {
         if m.record.isEncrypted, unlockedSession?.sessionId != m.id {
             unlockMoment(m, openFocusedAt: transcriptTime ?? 0)
             return
         }
         withAnimation(.easeOut(duration: 0.18)) {
             expandedId = m.id
-            focus = AmbientConversationFocus(sessionId: m.id, timestampSeconds: transcriptTime)
+            focus = AmbientConversationFocus(
+                sessionId: m.id, timestampSeconds: transcriptTime, autoplay: autoplay, segmentId: segmentId)
         }
     }
 
@@ -614,9 +690,25 @@ struct AmbientTimelineView: View {
             expandedId = m.id
             focus = jump.openFocusedView
                 ? AmbientConversationFocus(
-                    sessionId: m.id, timestampSeconds: jump.timestampSeconds, autoplay: jump.autoplay)
+                    sessionId: m.id, timestampSeconds: jump.timestampSeconds, autoplay: jump.autoplay,
+                    segmentId: jump.segmentId)
                 : nil
         }
+    }
+
+    /// Goes to a day, and to a picture on it, found with ⌘K. A picture that may not be shown is not
+    /// among the ones here, and then it is only the day.
+    private func consumeDayJump() {
+        guard activity.isActive, let jump = navigation.pendingDayJump else { return }
+        navigation.pendingDayJump = nil
+        closeSearch()
+        filter = .all
+        ledgerKind = .all
+        focus = nil
+        selectedDay = calendar.startOfDay(for: jump.date)
+        expandedId = jump.sessionID.flatMap(lookup).flatMap { $0.record.isEncrypted ? nil : $0.id }
+        ledgerPick = jump.visualID
+        if let photo = syncedPhotos.first(where: { DeckVisual.photo($0).id == jump.visualID }) { lightboxPhoto = photo }
     }
 
     private var timeline: some View {
@@ -865,7 +957,7 @@ struct AmbientTimelineView: View {
             : sameYear ? monthDay : "\(monthDay), \(AmbientFormat.year.string(from: selectedDay))"
         var summaries: [String]
         if isSearching {
-            let found = searchGroups.reduce(0) { $0 + $1.items.count }
+            let found = found?.results.total ?? searchGroups.reduce(0) { $0 + $1.items.count }
             let related = relatedGroups.reduce(0) { $0 + $1.items.count }
             summaries = [(found == 1 ? "1 result" : "\(found) results") + (related == 0 ? "" : ", \(related) related")]
         } else if saved {
@@ -973,7 +1065,12 @@ struct AmbientTimelineView: View {
 
     @ViewBuilder
     private func ledgerSheet(items: [AmbientTimelineItem], metrics: AmbientLedgerMetrics) -> some View {
-        if page.day != selectedDay || (isSearching && page.query != trimmedQuery) {
+        if isSearching, searchesIndex {
+            foundSheet(margin: metrics.margin) {
+                AmbientLedgerSheet(sections: relatedSections, cardHeight: metrics.cardHeight, context: ledgerContext)
+                    .padding(.top, 12)
+            }
+        } else if page.day != selectedDay || (isSearching && page.query != trimmedQuery) {
             ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             let sections = isSearching ? searchSections : filter == .saved ? savedSections : ledgerSections(items)
@@ -993,12 +1090,48 @@ struct AmbientTimelineView: View {
         }
     }
 
+    /// Every turn, picture and saved line with the words, day by day, and under them the moments that are
+    /// about the same thing.
+    @ViewBuilder
+    private func foundSheet<Related: View>(margin: CGFloat, @ViewBuilder related: () -> Related) -> some View {
+        let days = foundDays
+        let hasRelated = !relatedGroups.isEmpty
+        if days.isEmpty, !hasRelated {
+            // Before the first answer there is nothing to say yet.
+            if found?.query == trimmedQuery { emptyNote("No moments match “\(trimmedQuery)”.") } else { Color.clear }
+        } else {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 1) {
+                    ForEach(days) { day in
+                        Text(dayHeadingText(day.day))
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 8)
+                            .padding(.top, 14)
+                            .padding(.bottom, 3)
+                            .accessibilityAddTraits(.isHeader)
+                        ForEach(day.hits) { hit in
+                            YapSearchHitRow(hit: hit, showsDay: false) { openHit(hit) }
+                        }
+                    }
+                    if hasRelated { related() }
+                }
+                .padding(.horizontal, margin)
+                .padding(.bottom, 12)
+            }
+        }
+    }
+
     private var searchSections: [AmbientLedgerSection] {
         searchGroups.map { group in
             AmbientLedgerSection(
                 id: "day-\(Int(group.day.timeIntervalSince1970))", label: dayHeadingText(group.day),
                 cards: AmbientLedgerSections.cards(items: group.items, kind: .all) { visuals(in: $0) }.reversed())
-        } + relatedGroups.map { group in
+        } + relatedSections
+    }
+
+    private var relatedSections: [AmbientLedgerSection] {
+        relatedGroups.map { group in
             AmbientLedgerSection(
                 id: "related-\(Int(group.day.timeIntervalSince1970))", label: "Related · \(dayHeadingText(group.day))",
                 cards: AmbientLedgerSections.cards(items: group.items, kind: .all) { visuals(in: $0) }.reversed())
@@ -2343,7 +2476,9 @@ struct AmbientTimelineView: View {
 
     @ViewBuilder
     private func stream(items: [AmbientTimelineItem], proxy: ScrollViewProxy) -> some View {
-        if page.day != selectedDay || (isSearching && page.query != trimmedQuery) {
+        if isSearching, searchesIndex {
+            foundSheet(margin: 22) { relatedRows(proxy: proxy) }
+        } else if page.day != selectedDay || (isSearching && page.query != trimmedQuery) {
             ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if isSearching {
             let groups = searchGroups, related = relatedGroups
@@ -2356,21 +2491,7 @@ struct AmbientTimelineView: View {
                             dayHeading(group.day)
                             ForEach(group.items) { row($0, foldedCues: [], proxy: proxy) }
                         }
-                        ForEach(related, id: \.day) { group in
-                            dayHeading(group.day, prefix: "Related · ")
-                                .help("About the same thing, in other words")
-                            ForEach(group.items) { item in
-                                if case .moment(let m) = item, let line = relatedLines[m.id] {
-                                    Text("“\(line)”")
-                                        .font(.system(size: 11.5))
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(2)
-                                        .padding(.leading, Self.railX + 18)
-                                        .padding(.top, 6)
-                                }
-                                row(item, foldedCues: [], proxy: proxy)
-                            }
-                        }
+                        relatedRows(proxy: proxy)
                     }
                     .padding(.vertical, 8)
                     .padding(.trailing, 22)
@@ -2393,6 +2514,24 @@ struct AmbientTimelineView: View {
                 }
                 .padding(.vertical, 10)
                 .padding(.trailing, 22)
+            }
+        }
+    }
+
+    private func relatedRows(proxy: ScrollViewProxy) -> some View {
+        ForEach(relatedGroups, id: \.day) { group in
+            dayHeading(group.day, prefix: "Related · ")
+                .help("About the same thing, in other words")
+            ForEach(group.items) { item in
+                if case .moment(let m) = item, let line = relatedLines[m.id] {
+                    Text("“\(line)”")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .padding(.leading, Self.railX + 18)
+                        .padding(.top, 6)
+                }
+                row(item, foldedCues: [], proxy: proxy)
             }
         }
     }
@@ -3347,8 +3486,17 @@ struct AmbientTimelineView: View {
         // Taken with the sessions: one that is sealed or forgotten after this is not found.
         let generation = store.relatedGate.generation
         let relatedSearch = query.isEmpty ? nil : store.relatedSearch()
-        let traced = query.isEmpty ? [] : trace.snapshot.events
+        // The index answers the words by itself (`find`). What is left to do here are the related ones.
+        let searchesIndex = searchesIndex, searchIndex = store.searchIndex
+        let traced = query.isEmpty || searchesIndex ? [] : trace.snapshot.events
         let next = await PageLoading.run {
+            // Only what is typed changed: the page behind it is as it was.
+            if searchesIndex, !query.isEmpty, var same = previous, same.day == day {
+                same.search = []
+                same.dropRelated()
+                same.query = query
+                return same
+            }
             let moments = previous?.moments ?? AmbientTimelineStore.moments(from: sessions, loops: loops)
             // A sealed moment that is not unlocked shows none of its photos, attachments, or cues.
             let photos = AmbientTimelineStore.visiblePhotos(synced, moments: moments, unlockedSessionId: unlockedId)
@@ -3376,7 +3524,7 @@ struct AmbientTimelineView: View {
                 $0 + ($1.record.isPinned ? 1 : 0) + $1.record.momentCount
             }
             return TimelinePage(day: day, moments: moments, days: days.sorted(by: >), items: items,
-                                search: Self.search(query, moments: moments, cues: visibleCues, photos: photoIndex,
+                                search: searchesIndex ? [] : Self.search(query, moments: moments, cues: visibleCues, photos: photoIndex,
                                                     calendar: calendar, unlockedSessionId: unlockedId, trace: traced),
                                 query: query,
                                 stats: AmbientTimelineStore.stats(
@@ -3402,10 +3550,12 @@ struct AmbientTimelineView: View {
             try? await Task.sleep(for: .milliseconds(150))
             guard !Task.isCancelled else { return }
             let found = await PageLoading.run {
-                let exact = next.search.flatMap(\.items).compactMap { item -> String? in
-                    if case .moment(let m) = item { return m.id }
-                    return nil
-                }
+                let exact = searchesIndex
+                    ? searchIndex.sessionIDs(matching: query, limit: 1_000)
+                    : next.search.flatMap(\.items).compactMap { item -> String? in
+                        if case .moment(let m) = item { return m.id }
+                        return nil
+                    }
                 return relatedSearch.find(query, in: next.moments.map(\.record), besides: Set(exact))
             }
             // Held to the sessions there are now, not to the ones this began with. When something

@@ -70,6 +70,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             tellAgentContextOfAmbientVault()
             BilingualSubtitles.engine.setLocked(.vault, config.ambientEncryptWithSecureEnclave)
             store?.peopleVoices.gate.setVaultOn(config.ambientEncryptWithSecureEnclave)
+            tellSearchOfAmbientVault()
             BilingualSubtitles.configure(config)
             // Held to the settings as they are the moment they change, however that came about.
             if config != oldValue { store?.trace.apply(config) }
@@ -112,6 +113,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     /// The Ambient Vault switch as it is right now, for threads that cannot ask the main one.
     /// On until the config has been read, so nothing Ambient is taken before then.
     private let ambientVaultSwitch = PhoneSyncLiveFlag(true)
+    /// Keeps the search index up to date with what the store shows.
+    private var searchFeed: YapGlobalSearchFeed?
     /// The same switch with a memory: what was gathered for an iPhone before the vault came on is
     /// not handed over after it went off again. Closed until the config has been read.
     private let vaultShutter = PrivacyShutter(isPrivacyLocked: false)
@@ -996,8 +999,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         store?.reloadMeetings()
     }
 
+    private func tellSearchOfAmbientVault() {
+        YapGlobalSearchIndex.shared.setVaultLocked(
+            config.ambientEncryptWithSecureEnclave && AmbientVault.isHardwareAvailable)
+    }
+
     private func setupStoreAndWindow() {
         let store = AppStore(config: config, state: state)
+        YapGlobalSearchIndex.shared.writesInBackground = true
+        tellSearchOfAmbientVault()
+        searchFeed = YapGlobalSearchFeed(store: store)
         setUpPeopleVoices(store)
         store.onTogglePaused = { [weak self] paused in
             guard let self else { return }
@@ -1526,6 +1537,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
         editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenu.addItem(.separator())
+        let searchItem = NSMenuItem(title: "Search Everything…", action: #selector(searchEverything), keyEquivalent: "k")
+        searchItem.target = target
+        editMenu.addItem(searchItem)
         editItem.submenu = editMenu
         mainMenu.addItem(editItem)
 
@@ -7663,6 +7678,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     @objc private func openSettingsTab() {
         openSettings(tab: .settings)
+    }
+
+    /// ⌘K, on whichever page. Opens the window first when it is closed.
+    @objc private func searchEverything() {
+        guard let store, !store.showOnboarding else { return }
+        if windowController?.isVisible == true, store.isMainWindowKey { return store.globalSearch.toggle() }
+        openSettings()
+        store.globalSearch.open()
     }
 
     private func openSettings(tab: AppStore.Tab? = nil) {

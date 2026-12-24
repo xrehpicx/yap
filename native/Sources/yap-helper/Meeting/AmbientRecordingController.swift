@@ -1912,6 +1912,8 @@ final class AmbientRecordingController: @unchecked Sendable {
                         sessionIds: Set(deletedIds), root: storage.attachmentsRoot)
                 }
 
+                // What was erased is out of the search index, and off the disk, before this says so.
+                YapGlobalSearchIndex.shared.waitForWrites()
                 Log.info("ambient: retroactive peer erase (\(Int(clampedSeconds)) s) removed \(finalErased) segment(s)")
                 let resultCount = finalErased
                 let notifyIds = Array(Set(touchedIds))
