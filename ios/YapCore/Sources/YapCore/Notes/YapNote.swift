@@ -12,14 +12,18 @@ public struct YapNote: Codable, Equatable, Identifiable, Sendable {
     /// Its first line is the title, even while there is nothing on it.
     public var isTitled: Bool
     public var isPinned: Bool
+    /// A Scratchpad draft, and how far along it is. `nil` for a note that is kept.
+    public var draft: YapNoteDraft?
     // In whole milliseconds, which come back from a file exactly as they went in.
     public var createdAtMillis: Int64
     public var updatedAtMillis: Int64
 
     public init(
         id: UUID = UUID(), text: String = "", marks: [YapNoteMark] = [], paper: Int = 0, isTitled: Bool = false,
-        isPinned: Bool = false, createdAtMillis: Int64 = YapNote.now(), updatedAtMillis: Int64? = nil
+        isPinned: Bool = false, createdAtMillis: Int64 = YapNote.now(), updatedAtMillis: Int64? = nil,
+        draft: YapNoteDraft? = nil
     ) {
+        self.draft = draft
         self.id = id
         self.text = text
         self.marks = marks
@@ -68,7 +72,7 @@ public struct YapNote: Codable, Equatable, Identifiable, Sendable {
     // MARK: - Reading
 
     private enum CodingKeys: String, CodingKey {
-        case id, text, marks, paper, createdAtMillis, updatedAtMillis
+        case id, text, marks, paper, createdAtMillis, updatedAtMillis, draft
         case isTitled = "titled", isPinned = "pinned"
     }
 
@@ -85,7 +89,9 @@ public struct YapNote: Codable, Equatable, Identifiable, Sendable {
             isTitled: try values.decodeIfPresent(Bool.self, forKey: .isTitled) ?? false,
             isPinned: try values.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false,
             createdAtMillis: created,
-            updatedAtMillis: try values.decodeIfPresent(Int64.self, forKey: .updatedAtMillis) ?? created
+            updatedAtMillis: try values.decodeIfPresent(Int64.self, forKey: .updatedAtMillis) ?? created,
+            // One that makes no sense costs the draft its state, and not the user their notes.
+            draft: (try? values.decodeIfPresent(YapNoteDraft.self, forKey: .draft)) ?? nil
         )
     }
 }

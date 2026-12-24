@@ -1467,6 +1467,7 @@ final class YapNotesTests: XCTestCase {
     private static let appFiles = [
         "Yap/Services/YapNotesModel.swift", "Yap/Views/NotesWallView.swift", "Yap/Views/NotePageView.swift",
         "Yap/Views/YapNoteTextView.swift", "Yap/Views/NoteToolsBar.swift", "Yap/Views/NotePaperPicker.swift",
+        "Yap/Views/YapContinuedDraftView.swift",
     ]
 
     func testTheCoreIsFoundationOnly() throws {
@@ -1474,7 +1475,7 @@ final class YapNotesTests: XCTestCase {
         let files = try FileManager.default.contentsOfDirectory(atPath: ios.appendingPathComponent(folder).path)
             .filter { $0.hasSuffix(".swift") }.sorted()
         XCTAssertEqual(files, [
-            "YapNote.swift", "YapNoteCard.swift", "YapNoteEditing.swift", "YapNoteMerge.swift", "YapNotePaper.swift", "YapNoteText.swift",
+            "YapNote.swift", "YapNoteCard.swift", "YapNoteDraft.swift", "YapNoteEditing.swift", "YapNoteMerge.swift", "YapNotePaper.swift", "YapNoteText.swift",
             "YapNotesDesk.swift", "YapNotesStore.swift",
         ])
         for file in files {

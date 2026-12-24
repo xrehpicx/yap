@@ -1021,6 +1021,16 @@ private final class YapAudioEngineHost: @unchecked Sendable {
     }
 }
 
+/// What was recorded of a dictation that was cancelled (`YapSpeechService.recordingToKeep`).
+struct YapCancelledRecording: Sendable {
+    fileprivate let samples: [Float]
+    fileprivate let usesParakeet: Bool
+    fileprivate let liveTranscript: String
+    /// The Simulator's phrase, which stands in for a recording there.
+    fileprivate let scripted: String?
+    let seconds: TimeInterval
+}
+
 /// On-device dictation (FluidAudio Parakeet, or Apple's on-device recognizer), the warm
 /// microphone engine behind the keyboard voice bridge, and the continuous capture behind
 /// Ambient Listening and meeting recordings.
@@ -2685,6 +2695,8 @@ final class YapSpeechService: NSObject, ObservableObject {
             }
             if let stream {
                 self.beginDictationStream(stream, id: id, captureMode: captureMode)
+                // It was made a draft while the microphone was coming up.
+                if self.active?.usesPairedMac == false { self.leaveMacOutOfDictation() }
             }
             self.startVoiceActivityLoop(generation: generation)
             self.startLevelTimer()
@@ -2853,6 +2865,52 @@ final class YapSpeechService: NSObject, ObservableObject {
         ])
         dictation.onPartial(dictation.livePartials ? dictation.latestText : "", 0)
         return true
+    }
+
+    /// What was recorded so far of the dictation that is about to be cancelled, for as long as Undo
+    /// may ask for it. It is in memory and nowhere else, and nobody has read all of it yet. `nil`
+    /// when nothing was recorded, or it is being read already.
+    func recordingToKeep() -> YapCancelledRecording? {
+        guard let dictation = active, !dictation.isStopping else { return nil }
+        if isRunningOnSimulator {
+            return YapCancelledRecording(
+                samples: [], usesParakeet: false, liveTranscript: dictation.latestText, scripted: dictation.simulatedRaw,
+                seconds: Date().timeIntervalSince(dictation.startedAt))
+        }
+        let samples = box.samples(from: 0)
+        guard samples.count >= 1_600 else { return nil }
+        return YapCancelledRecording(
+            samples: samples, usesParakeet: box.currentMode == .parakeet, liveTranscript: dictation.latestText, scripted: nil,
+            seconds: Double(samples.count) / YapCaptureBox.sampleRate)
+    }
+
+    /// Reads a cancelled dictation after all. On this iPhone, whatever Settings → Compute says: what
+    /// was thrown away once is not sent anywhere.
+    func read(_ recording: YapCancelledRecording) async -> String {
+        if let scripted = recording.scripted { return scripted }
+        guard recording.usesParakeet else {
+            let text = await transcribeBufferWithSystem(recording.samples, isIsland: false)
+            return text.isEmpty ? recording.liveTranscript : text
+        }
+        return await transcribeWithParakeet(
+            recording.samples, liveTranscript: recording.liveTranscript, allowsSystem: true).text
+    }
+
+    /// The dictation is for a note from here on, and what is said into one stays on this iPhone. A
+    /// Mac that was hearing it is told to drop what it has.
+    func keepDictationOnThisIPhone() {
+        guard let dictation = active, !dictation.isStopping, dictation.usesPairedMac else { return }
+        active?.usesPairedMac = false
+        leaveMacOutOfDictation()
+    }
+
+    private func leaveMacOutOfDictation() {
+        guard let dictation = active, let handle = dictationStream else { return }
+        dropDictationStream()
+        yapLog(.audio, "stream.dictation_dropped", ["why": "note", "loads_model": handle.skipsEagerLocalModelLoad])
+        // The speech model here was left unloaded for that Mac.
+        guard handle.skipsEagerLocalModelLoad, box.currentMode == .parakeet else { return }
+        startLocalRecognition(id: dictation.id, captureMode: dictation.livePartials ? .liveParakeet : .bufferedParakeet)
     }
 
     /// Stops listening and throws the audio away. No callback fires.

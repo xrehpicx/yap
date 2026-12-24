@@ -113,6 +113,22 @@ struct NotePageView: View {
                 .accessibilityIdentifier("note_pin")
 
                 Menu {
+                    if let draft = editing.draft {
+                        Button {
+                            YapHaptics.light()
+                            notes.setDraft(noteID, nil)
+                        } label: {
+                            Label("Keep as Note", systemImage: "note.text")
+                        }
+                        Button {
+                            YapHaptics.light()
+                            notes.setDraft(noteID, draft.state == .done ? .open : .done)
+                        } label: {
+                            Label(
+                                draft.state == .done ? "Move Back to Drafts" : "Mark Done",
+                                systemImage: draft.state == .done ? "arrow.uturn.backward" : "checkmark")
+                        }
+                    }
                     if !editing.isBlank {
                         ShareLink(item: editing.text.trimmingCharacters(in: .whitespacesAndNewlines))
                     }
@@ -146,6 +162,9 @@ struct NotePageView: View {
                     .monospacedDigit()
                     .contentTransition(.numericText())
                     .accessibilityIdentifier("note_progress")
+            } else if let draft = editing.draft {
+                Text(draft.state == .done ? "Done Draft" : "Draft · Ready on Yap Keyboard")
+                    .accessibilityIdentifier("note_draft")
             }
         }
         .font(.yap(13, .semibold, relativeTo: .footnote, limit: 1.25))

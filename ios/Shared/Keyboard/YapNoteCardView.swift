@@ -14,6 +14,12 @@ struct YapNoteCardView: View {
         var onJot: (() -> Void)?
         /// Speaks into a note, or finishes that.
         var onDictate: ((UUID) -> Void)?
+        /// Types a Scratchpad draft. Without it a draft is typed as a note is.
+        var onPasteDraft: ((_ id: UUID, _ text: String, _ state: YapNoteDraft.State) -> Void)?
+        var onCopyDraft: ((String) -> Void)?
+        /// The microphone at the end of the bar speaks into the open draft, and the card has none of
+        /// its own for that: there is one key that starts it, and it is the one that finishes.
+        var hasMicOnBar = false
     }
 
     @ObservedObject var model: YapNoteCardModel
@@ -48,22 +54,30 @@ struct YapNoteCardView: View {
     private var list: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
+                sides
+                messageText(
+                    model.message ?? (model.side == .notes && model.unlisted > 0 ? "\(model.unlisted) more in Yap" : ""))
                 if actions.onJot != nil || actions.onDictate != nil {
-                    pill("New Note", "square.and.pencil", id: "new") {
+                    pill(model.side == .drafts ? "New Draft" : "New Note", "square.and.pencil", id: "new") {
                         feedback.tap()
                         model.openNewNote()
                     }
                 }
-                messageText(model.message ?? (model.unlisted > 0 ? "\(model.unlisted) more in Yap" : ""))
             }
             .padding(.horizontal, 10)
             .frame(height: 36)
-            if model.shelf.isEmpty {
-                YapDrawerMessage(text: "No notes yet. What you write here is in Yap’s Notes too.", palette: palette)
+            let shown = model.side == .drafts ? model.drafts : model.shelf
+            if shown.isEmpty {
+                YapDrawerMessage(
+                    text: model.side == .drafts
+                        ? "No drafts. Say something here first, and paste it when it is right."
+                        : "No notes yet. What you write here is in Yap’s Notes too.",
+                    palette: palette
+                )
             } else {
                 ScrollView {
                     LazyVStack(spacing: 5) {
-                        ForEach(model.shelf) { row($0) }
+                        ForEach(shown) { row($0) }
                     }
                     .padding(.horizontal, 8)
                     .padding(.bottom, 4)
@@ -71,6 +85,46 @@ struct YapNoteCardView: View {
                 .yapWithoutScrollEdgeEffect()
             }
         }
+    }
+
+    /// Drafts and notes, side by side.
+    private var sides: some View {
+        HStack(spacing: 0) {
+            ForEach(YapNoteCardModel.Side.allCases) { side in
+                let isOn = model.side == side
+                Button {
+                    feedback.tap()
+                    model.show(side)
+                } label: {
+                    Text(side.title)
+                        .font(.system(size: 13, weight: isOn ? .semibold : .regular))
+                        .foregroundStyle(isOn ? palette.activeCandidateLabel : palette.secondaryLabel)
+                        .padding(.horizontal, 10)
+                        .frame(minWidth: 56)
+                        .frame(height: 28)
+                        .background { if isOn { Capsule().fill(palette.activeCandidateFill) } }
+                        .frame(height: 36)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(isOn ? .isSelected : [])
+                .accessibilityIdentifier("yap_keyboard_note_side_\(side.rawValue)")
+            }
+        }
+        .fixedSize()
+    }
+
+    /// How old a draft is, and whether it was used: "Pasted 2m ago".
+    private func age(of note: YapNoteSummary, _ draft: YapNoteDraft) -> some View {
+        let isPasted = draft.state == .pasted
+        return HStack(spacing: 3) {
+            if isPasted { Image(systemName: "checkmark").font(.system(size: 10, weight: .semibold)) }
+            Text(YapDraftAge.text(for: draft, updatedAtMillis: note.updatedAtMillis))
+        }
+        .font(.system(size: 12))
+        .foregroundStyle(palette.keySecondaryLabel)
+        .fixedSize()
+        .accessibilityElement(children: .combine)
     }
 
     private func row(_ note: YapNoteSummary) -> some View {
@@ -91,6 +145,7 @@ struct YapNoteCardView: View {
                 }
                 .lineLimit(1)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                if let draft = note.draft { age(of: note, draft) }
                 if note.boxes > 0 {
                     Text("\(note.done)/\(note.boxes)")
                         .font(.system(size: 12).monospacedDigit())
@@ -117,18 +172,20 @@ struct YapNoteCardView: View {
     // MARK: One of Them
 
     private func note(_ card: YapNoteCard) -> some View {
-        VStack(spacing: 0) {
+        let isDraft = card.draft != nil, isListening = model.dictating == card.id
+        return VStack(spacing: 0) {
             HStack(spacing: 6) {
                 if !model.isScratch {
-                    symbol("chevron.left", "All Notes", id: "back") { model.backToList() }
+                    symbol("chevron.left", isDraft ? "All Drafts" : "All Notes", id: "back") { model.backToList() }
                 }
-                if model.dictating == card.id {
-                    messageText(liveText.isEmpty ? "Listening…" : liveText, truncation: .head)
+                if isListening {
+                    // On the pad the words are where they will be, and there is room for them.
+                    messageText(isDraft ? "Draft" : liveText.isEmpty ? "Listening…" : liveText, truncation: .head)
                 } else {
-                    messageText(model.message ?? (model.isScratch ? "Not saved: Notes need Full Access" : progress(card)))
+                    messageText(
+                        model.message ?? (model.isScratch ? "Not saved: Notes need Full Access" : isDraft ? "Draft" : progress(card)))
                 }
-                if let onDictate = actions.onDictate, !model.isScratch {
-                    let isListening = model.dictating == card.id
+                if let onDictate = actions.onDictate, !model.isScratch, !isDraft || !actions.hasMicOnBar {
                     symbol(
                         isListening ? "stop.circle.fill" : "mic", isListening ? "Finish Dictating" : "Dictate Into Note",
                         id: "dictate", color: isListening ? YapTheme.accent : nil
@@ -140,10 +197,27 @@ struct YapNoteCardView: View {
                         }
                     }
                 }
-                if let onJot = actions.onJot {
-                    symbol("square.and.pencil", "Write in Note", id: "write", action: onJot)
+                if let onJot = actions.onJot, !isListening || !isDraft {
+                    symbol("square.and.pencil", isDraft ? "Write in Draft" : "Write in Note", id: "write", action: onJot)
                 }
-                if !card.isBlank {
+                if isDraft, !card.isBlank, !isListening, let onCopyDraft = actions.onCopyDraft {
+                    symbol("doc.on.doc", "Copy Draft", id: "copy") {
+                        if let text = model.textToInsert() { onCopyDraft(text) }
+                    }
+                }
+                if let draft = card.draft, !card.isBlank, !isListening {
+                    pill(model.selectedLine == nil ? "Paste" : "Paste Line", "text.insert", id: "paste") {
+                        let isWhole = model.selectedLine == nil
+                        guard let text = model.textToInsert() else { return feedback.tap() }
+                        feedback.keyDown(.character)
+                        if isWhole, let onPasteDraft = actions.onPasteDraft {
+                            onPasteDraft(card.id, text, draft.state)
+                        } else {
+                            actions.onInsert(text)
+                            if isWhole { model.mark(card.id, as: .pasted) }
+                        }
+                    }
+                } else if !isDraft, !card.isBlank {
                     pill(model.selectedLine == nil ? "Insert" : "Insert Line", "text.insert", id: "insert") {
                         guard let text = model.textToInsert() else { return feedback.tap() }
                         feedback.keyDown(.character)
@@ -153,12 +227,13 @@ struct YapNoteCardView: View {
             }
             .padding(.horizontal, 8)
             .frame(height: 36)
-            if card.isBlank {
-                YapDrawerMessage(text: emptyText, palette: palette)
+            if card.isBlank, !(isDraft && isListening) {
+                YapDrawerMessage(text: isDraft ? emptyDraftText : emptyText, palette: palette)
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         ForEach(card.lines) { line($0) }
+                        if isDraft, isListening { spoken }
                         if card.text == nil {
                             Text("The rest of it is in Yap")
                                 .font(.system(size: 12))
@@ -172,9 +247,30 @@ struct YapNoteCardView: View {
                     .padding(.bottom, 4)
                 }
                 .yapWithoutScrollEdgeEffect()
-                .id(card.id)
+                // What was said last is what is being read.
+                .yapFollowsSpeech(isDraft && isListening)
+                .id("\(card.id)\(isDraft && isListening)")
             }
         }
+    }
+
+    /// Heard so far, as it comes, and where it will be.
+    private var spoken: some View {
+        (Text(liveText.isEmpty ? "Listening…" : liveText)
+            .foregroundStyle(liveText.isEmpty ? palette.keySecondaryLabel : palette.keyLabel)
+            + Text(" ▍").foregroundStyle(YapTheme.accent))
+            .font(.system(size: 16))
+            .multilineTextAlignment(.leading)
+            .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .accessibilityLabel(liveText.isEmpty ? "Listening" : liveText)
+            .accessibilityIdentifier("yap_keyboard_draft_live_text")
+    }
+
+    private var emptyDraftText: String {
+        if actions.onDictate != nil { return "Tap the microphone and say it. Nothing is typed until you paste it." }
+        return actions.onJot != nil ? "Tap the pencil to write." : "Nothing on it yet."
     }
 
     private var emptyText: String {
@@ -358,5 +454,19 @@ struct YapNoteJotBar: View {
         .font(.system(size: 15))
         .foregroundStyle(palette.functionKeyLabel)
         .lineLimit(1)
+    }
+}
+
+extension View {
+    /// Keeps the end of a scroll view in sight while words are added to it. Fewer than fill it stay
+    /// at its top, where one begins to read. Before iOS 18 the two could not be told apart, and the
+    /// words that were said last matter more.
+    @ViewBuilder
+    func yapFollowsSpeech(_ isOn: Bool = true) -> some View {
+        if #available(iOS 18.0, *) {
+            defaultScrollAnchor(isOn ? .bottom : .top).defaultScrollAnchor(.top, for: .alignment)
+        } else {
+            defaultScrollAnchor(isOn ? .bottom : .top)
+        }
     }
 }

@@ -27,7 +27,17 @@ public final class YapNoteCardModel: ObservableObject {
         case unreadable
     }
 
-    /// The line being written, on either side of the cursor.
+    /// The two sides of the list. What is on its way somewhere comes first.
+    public enum Side: String, CaseIterable, Identifiable, Sendable {
+        case drafts
+        case notes
+
+        public var id: String { rawValue }
+        public var title: String { self == .drafts ? "Drafts" : "Notes" }
+    }
+
+    /// The line being written, on either side of the cursor. Not a Scratchpad draft, which is a note
+    /// that has a `YapNoteDraft`.
     public struct Draft: Equatable, Sendable {
         public var before = ""
         public var after = ""
@@ -48,6 +58,11 @@ public final class YapNoteCardModel: ObservableObject {
 
     @Published public private(set) var page = Page.closed
     @Published public private(set) var shelf: [YapNoteSummary] = []
+    /// The Scratchpad drafts that are not done, the one touched last first.
+    @Published public private(set) var drafts: [YapNoteSummary] = []
+    @Published public private(set) var side = Side.notes
+    /// The user went to a side of their own accord, and is not taken to the other.
+    private var hasChosenSide = false
     /// How many notes there are that the list has no room for.
     @Published public private(set) var unlisted = 0
     @Published public private(set) var card: YapNoteCard?
@@ -126,6 +141,7 @@ public final class YapNoteCardModel: ObservableObject {
         outbox.clear()
         scratch = YapNote()
         draftNote = nil
+        isDraftNoteADraft = false
         if draft != nil { draft = nil }
         if dictating != nil { dictating = nil }
         letGo()
@@ -136,6 +152,8 @@ public final class YapNoteCardModel: ObservableObject {
         tickets.letGo()
         if page != .closed { page = .closed }
         if !shelf.isEmpty { shelf = [] }
+        if !drafts.isEmpty { drafts = [] }
+        hasChosenSide = false
         if unlisted != 0 { unlisted = 0 }
         if card != nil { card = nil }
         if selectedLine != nil { selectedLine = nil }
@@ -181,14 +199,29 @@ public final class YapNoteCardModel: ObservableObject {
     }
 
     public func openNote(_ id: UUID) {
-        guard page == .list, shelf.contains(where: { $0.id == id }) else { return }
+        guard page == .list, (shelf + drafts).contains(where: { $0.id == id }) else { return }
         read(id)
     }
 
-    /// A note with nothing on it. It is in the file once there is.
+    /// A note with nothing on it, or on the drafts' side a draft. It is in the file once there is.
     public func openNewNote() {
         guard isOpenToNotes, !isScratch, page == .list else { return }
-        show(YapNoteCard(YapNote()))
+        show(YapNoteCard(YapNote(draft: side == .drafts ? YapNoteDraft() : nil)))
+    }
+
+    public func show(_ side: Side) {
+        guard page == .list else { return }
+        hasChosenSide = true
+        if self.side != side { self.side = side }
+    }
+
+    /// The pad: a draft that is being spoken into, or is about to be. It need not be there yet.
+    func openPad(_ id: UUID) {
+        guard isOpenToNotes, !isScratch else { return }
+        // Not the list that is still being read.
+        tickets.letGo()
+        show(YapNoteCard(YapNote(id: id, draft: YapNoteDraft())))
+        read(id)
     }
 
     public func backToList() {
@@ -251,12 +284,14 @@ public final class YapNoteCardModel: ObservableObject {
     func beginDraft() -> Bool {
         guard page == .note, draft == nil, let card, mayGoOn(), page == .note else { return false }
         draftNote = card.id
+        isDraftNoteADraft = card.draft != nil
         draft = Draft(isBox: card.endsInBox)
         return true
     }
 
     /// The note the draft is for.
     private(set) var draftNote: UUID?
+    private var isDraftNoteADraft = false
 
     /// What is typed so far.
     public func type(before: String, after: String) {
@@ -286,12 +321,62 @@ public final class YapNoteCardModel: ObservableObject {
 
     private func put(_ line: Draft) {
         guard let id = draftNote, !line.isBlank else { return }
-        let (text, isBox) = (line.text, line.isBox)
+        let (text, isBox, isDraft) = (line.text, line.isBox, isDraftNoteADraft)
         // Taken out of a list of boxes on purpose, it is a plain line. Otherwise the note goes on
         // as it was: with a bullet, or the next number.
         change(id) { note in
-            note.adding(text, isBox: isBox ? true : YapNoteCard(note).endsInBox ? false : nil)
+            if isDraft, note.isBlank, !isBox { return note.drafting(text) }
+            var next = note.adding(text, isBox: isBox ? true : YapNoteCard(note).endsInBox ? false : nil)
+            // Not where it was made a note in Yap meanwhile.
+            if isDraft, note.isBlank || note.draft != nil { next?.draft = YapNoteDraft() }
+            return next
         }
+    }
+
+    // MARK: - Scratchpad Drafts
+
+    /// Keeps `text` as a draft. `done` is called once it is in the file, and only then may it go
+    /// from wherever it was. Where Privacy Lock has come on it is not called at all.
+    public func saveDraft(_ text: String, id: UUID, done: @escaping @MainActor (_ isSaved: Bool) -> Void) {
+        guard mayGoOn(), !isScratch else { return done(false) }
+        run({ store in _ = try store.change([(id, { @Sendable in $0.drafting(text) })]) }) { model, outcome in
+            switch outcome {
+            case .done:
+                model.onWrite?()
+                model.refresh()
+                done(true)
+            case .shut: break
+            case .locked: model.onLockFound?()
+            case .failed: done(false)
+            }
+        }
+    }
+
+    /// What a draft says, to type, and how far along it is. `nil` when it is gone or too long. It is
+    /// read from the file at this moment, and not at all once Privacy Lock is on.
+    public func readDraft(_ id: UUID, done: @escaping @MainActor (_ found: (text: String, state: YapNoteDraft.State)?) -> Void) {
+        guard mayGoOn(), !isScratch else { return }
+        run({ store -> (String, YapNoteDraft.State)? in
+            try autoreleasepool {
+                guard let note = try store.load().first(where: { $0.id == id }),
+                      let text = YapNoteCard(note).text, !text.isEmpty else { return nil }
+                // One that was made a note in Yap is still what was dictated here.
+                return (text, note.draft?.state ?? .open)
+            }
+        }) { model, outcome in
+            switch outcome {
+            case .done(let found): done(found)
+            case .shut: break
+            case .locked: model.onLockFound?()
+            case .failed: done(nil)
+            }
+        }
+    }
+
+    /// The draft was pasted, is done, or is neither after all.
+    public func mark(_ id: UUID, as state: YapNoteDraft.State) {
+        guard mayGoOn(), !isScratch else { return }
+        change(id) { $0.marked(state) }
     }
 
     // MARK: - Speaking
@@ -315,16 +400,21 @@ public final class YapNoteCardModel: ObservableObject {
     /// What comes of the notes for the card. The notes themselves never leave the worker.
     private struct Shown: Sendable {
         var shelf: [YapNoteSummary] = []
+        var drafts: [YapNoteSummary] = []
         var unlisted = 0
         var card: YapNoteCard?
 
-        /// - Parameter note: the one to open.
-        init(_ notes: [YapNote], opening note: UUID?) {
+        /// - Parameters:
+        ///   - note: the one to open.
+        ///   - isDraft: what it is to begin as when it is not there.
+        init(_ notes: [YapNote], opening note: UUID?, isDraft: Bool) {
             if let note {
                 card = notes.first { $0.id == note }.map(YapNoteCard.init)
                     // One that nothing is written on yet, or that was deleted in Yap.
-                    ?? YapNoteCard(YapNote(id: note))
+                    ?? YapNoteCard(YapNote(id: note, draft: isDraft ? YapNoteDraft() : nil))
             } else {
+                drafts = notes.lazy.filter(\.isDraftInHand).prefix(YapNoteCardModel.maximumShelf).map(YapNoteSummary.init)
+                let notes = notes.filter { $0.draft == nil }
                 shelf = notes.prefix(YapNoteCardModel.maximumShelf).map(YapNoteSummary.init)
                 unlisted = max(notes.count - YapNoteCardModel.maximumShelf, 0)
             }
@@ -340,8 +430,9 @@ public final class YapNoteCardModel: ObservableObject {
     }
 
     private func read(_ note: UUID?) {
+        let isDraft = note != nil && card?.id == note && card?.draft != nil
         run(onlyWhileOpen: true, { store in
-            try autoreleasepool { Shown(try store.load(), opening: note) }
+            try autoreleasepool { Shown(try store.load(), opening: note, isDraft: isDraft) }
         }) { model, outcome in
             switch outcome {
             case .done(let shown): model.take(shown)
@@ -350,6 +441,7 @@ public final class YapNoteCardModel: ObservableObject {
             case .failed:
                 model.show(nil)
                 model.shelf = []
+                model.drafts = []
                 model.page = .unreadable
             }
         }
@@ -357,6 +449,12 @@ public final class YapNoteCardModel: ObservableObject {
 
     private func take(_ shown: Shown) {
         if shelf != shown.shelf { shelf = shown.shelf }
+        if drafts != shown.drafts { drafts = shown.drafts }
+        if shown.card == nil, !hasChosenSide {
+            // Whoever has no drafts comes for their notes, as before there were any.
+            let next: Side = shown.drafts.isEmpty ? .notes : .drafts
+            if side != next { side = next }
+        }
         if unlisted != shown.unlisted { unlisted = shown.unlisted }
         show(shown.card)
     }

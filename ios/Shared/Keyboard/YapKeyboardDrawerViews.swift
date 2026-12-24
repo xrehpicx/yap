@@ -34,6 +34,9 @@ struct YapKeyboardDrawerPanel: View {
     var onJot: (() -> Void)?
     /// Speaks into a note. Without it there is no microphone on the card.
     var onDictateNote: ((UUID) -> Void)?
+    /// Types a Scratchpad draft into the field, which then says so on the bar.
+    var onPasteDraft: ((_ id: UUID, _ text: String, _ state: YapNoteDraft.State) -> Void)?
+    var onCopyDraft: ((String) -> Void)?
     /// Heard so far, while it is spoken into.
     var liveText = ""
 
@@ -62,7 +65,9 @@ struct YapKeyboardDrawerPanel: View {
                 case .notes:
                     YapNoteCardView(
                         model: model.notes, palette: palette, feedback: feedback, liveText: liveText,
-                        actions: .init(onInsert: onInsert, onJot: onJot, onDictate: onDictateNote)
+                        actions: .init(
+                            onInsert: onInsert, onJot: onJot, onDictate: onDictateNote, onPasteDraft: onPasteDraft,
+                            onCopyDraft: onCopyDraft, hasMicOnBar: coversLetters)
                     )
                 case .stickers:
                     YapStickerDrawer(

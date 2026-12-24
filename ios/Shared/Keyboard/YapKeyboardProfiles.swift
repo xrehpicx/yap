@@ -166,6 +166,13 @@ struct YapKeyboardMemory {
         nonmutating set { defaults.set(newValue, forKey: prefix + "prefersReed") }
     }
 
+    /// How many hands-free dictations were taken on this keyboard, as far as it matters to somebody
+    /// who is new to it (`YapDictationBar.coachedTakes`).
+    var handsFreeTakes: Int {
+        get { defaults.integer(forKey: prefix + "handsFreeTakes") }
+        nonmutating set { defaults.set(newValue, forKey: prefix + "handsFreeTakes") }
+    }
+
     /// The "Reset Keyboard Dictionary" this keyboard last acted on.
     var resetGeneration: Int {
         get { defaults.integer(forKey: prefix + "resetGeneration") }

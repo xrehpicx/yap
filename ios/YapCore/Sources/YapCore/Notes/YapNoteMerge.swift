@@ -49,6 +49,8 @@ extension YapNote {
         }
         next.paper = paper == base.paper ? stored.paper : paper
         next.isPinned = isPinned == base.isPinned ? stored.isPinned : isPinned
+        // Pasted on the keyboard while it was open in Yap, or kept as a note here.
+        next.draft = draft == base.draft ? stored.draft : draft
         next.updatedAtMillis = max(updatedAtMillis, stored.updatedAtMillis)
         return next
     }

@@ -21,6 +21,14 @@ final class KeyboardExtensionViewModel: ObservableObject {
     /// A finished dictation that is waiting for Insert or Discard, because the cursor may
     /// no longer be where it was asked for.
     @Published private(set) var pendingText: String?
+    /// The dictation that was cancelled a moment ago, for as long as Undo can bring it back.
+    @Published private(set) var cancelledTake: YapCancelledTake?
+    /// What the bar says of a Scratchpad draft. Never while there is a cancelled dictation there.
+    @Published private(set) var draftBar: YapDraftBar?
+    /// Where the words of the dictation being taken go.
+    @Published private(set) var destination = YapDictationBar.Destination.field
+    /// How many hands-free dictations there were before this one.
+    @Published private(set) var takesSoFar = 0
     @Published var settings: YapSettings {
         didSet {
             settingsGeneration &+= 1
@@ -28,6 +36,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
             if settings.privacyLockEnabled {
                 cadence.isBlocked = true
                 dropWhatWaits()
+                dropAftermath()
             }
             onPrivacyLockChanged?(settings.privacyLockEnabled)
         }
@@ -101,6 +110,25 @@ final class KeyboardExtensionViewModel: ObservableObject {
     var onStoreUpdated: (() -> Void)?
     /// Which note is spoken into from now on. `nil` when none is any more.
     var onNoteDictation: ((UUID?) -> Void)?
+    /// The notes on this keyboard, which are where the Scratchpad drafts are. They ask Privacy Lock
+    /// themselves, every time, and answer nothing at all once it is on.
+    struct Drafts {
+        /// Opens the pad on a draft, which need not be there yet.
+        var open: (UUID) -> Void
+        /// The pad goes when there is nothing on it.
+        var closeIfBlank: () -> Void
+        /// The keys are back.
+        var close: () -> Void
+        var isOpen: (UUID) -> Bool
+        /// The draft that is open on the pad, to be spoken into. `nil` when none is, or it may not be.
+        var openID: () -> UUID?
+        var save: (_ text: String, _ id: UUID, _ done: @escaping @MainActor (Bool) -> Void) -> Void
+        var read: (_ id: UUID, _ done: @escaping @MainActor ((text: String, state: YapNoteDraft.State)?) -> Void) -> Void
+        var mark: (UUID, YapNoteDraft.State) -> Void
+    }
+    var drafts: Drafts?
+    /// Takes the last insertion back out of the field. Says whether it is out.
+    var takeBackInsertion: (() -> Bool)?
     /// Opens the host app. The completion reports whether iOS accepted the request.
     var openHostApp: ((URL, @escaping (Bool) -> Void) -> Void)?
     var openSystemSettings: (() -> Void)?
@@ -193,6 +221,15 @@ final class KeyboardExtensionViewModel: ObservableObject {
     private var sendFieldWasAllSelected = false
     private var lastDeleteAt = -Double.infinity
     private var sendRecheck: Task<Void, Never>?
+    /// The draft that was typed into the field, until it is sent.
+    private var pastedDraft: YapPastedDraft?
+    /// Since when the draft on the bar has been offered. Not for ever, from one app to the next.
+    private var readySince = Date()
+    /// What `cancelledTake` and `draftBar` say goes by itself.
+    private var aftermath: Task<Void, Never>?
+    /// The cancelled dictation that Yap has been asked to read after all.
+    private var restoring: (requestID: UUID, take: YapCancelledTake)?
+    private let memory: YapKeyboardMemory
     /// Times how fast the letter keys are typed on. See `YapTypingCadenceTracker`.
     private var cadence = YapTypingCadenceTracker()
     /// An app may take this long to show that Delete emptied the field.
@@ -212,6 +249,8 @@ final class KeyboardExtensionViewModel: ObservableObject {
     init(store: YapSharedStore, diagnostics: YapDiagnosticLog?) {
         self.store = store
         self.diagnostics = diagnostics
+        memory = YapKeyboardMemory(store: store)
+        takesSoFar = memory.handsFreeTakes
         // Read once, here. The turns are not: see `loadTurnsIfNeeded()`.
         let loadedSettings = store.loadSettings()
         self.settings = loadedSettings
@@ -235,6 +274,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
         sendRecheck?.cancel()
         watchdog?.cancel()
         noteTask?.cancel()
+        aftermath?.cancel()
         overrideExpiry?.cancel()
         for (token, name) in observerTokens {
             YapDarwinNotifier.shared.removeObserver(token, for: name)
@@ -308,6 +348,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
             log("request.gone", ["request": mine.id])
             endInk()
             activeRequest = nil
+            destination = .field
             onNoteDictation?(nil)
             liveText = ""
             audioLevel = 0
@@ -328,6 +369,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
             if overdue == nil { overdue = saved }
         } else if Date().timeIntervalSince1970 - saved.startedAt < Self.requestLifetime {
             activeRequest = saved
+            destination = .init(noteID: saved.noteID, isDraft: saved.isDraft)
             onNoteDictation?(saved.noteID)
         }
     }
@@ -347,6 +389,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
         guard isOnScreen, knowsPrivacyLock else { return }
         refreshSession()
         dropUnansweredLipReading()
+        settleContinuedDraft()
         // One that was posted while the keyboard was still coming up.
         handleDirectDelivery()
     }
@@ -373,6 +416,13 @@ final class KeyboardExtensionViewModel: ObservableObject {
         if canUndo { canUndo = false }
         if offersUndoFirst { offersUndoFirst = false }
         if showsResultActions { showsResultActions = false }
+        // A draft that is ready may be for the next chat: it is offered there. Only which one it is
+        // is written down.
+        if case .ready(let id)? = draftBar, activeRequest == nil, overdue == nil, mayUseDrafts {
+            store.savePendingKeyboardRequest(YapKeyboardPendingRequest(
+                startedAt: readySince, noteID: id, isDraft: true, isContinued: true))
+        }
+        dropAftermath()
         // The transcript is the largest thing the keyboard holds. It goes with the keyboard
         // and is read again if Catch-Up is opened next time.
         wantsTurns = false
@@ -730,7 +780,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
         // Text that was just inserted on the way back from Yap should not start another take.
         guard Date().timeIntervalSince(lastDeliveryAt) > 2 else { return }
         // Nor should a dictation that is waiting to be placed be pushed aside.
-        guard pendingText == nil else { return }
+        guard pendingText == nil, draftBar == nil, cancelledTake == nil else { return }
         let status = store.loadBridgeStatus()
         guard YapBridgeLogic.shouldAutoListen(
             hasFullAccess: hasFullAccess,
@@ -779,11 +829,11 @@ final class KeyboardExtensionViewModel: ObservableObject {
     private func perform(_ action: YapMicKeyGesture.Action) {
         switch action {
         case .startHold:
-            start(trigger: .hold)
+            startWhereTheUserLooks(trigger: .hold)
         case .startHandsFree, .wakeHost:
             // `start` asks the store again: a bridge that warmed up since the key was last
             // drawn dictates in place, and a cold one opens Yap.
-            start(trigger: .tap)
+            startWhereTheUserLooks(trigger: .tap)
         case .finish:
             finish()
         case .cancel:
@@ -795,7 +845,13 @@ final class KeyboardExtensionViewModel: ObservableObject {
         }
     }
 
-    /// Cancel in the bar: stop listening and keep nothing.
+    /// With a draft open on the pad the microphone is for that, and not for the field above it.
+    private func startWhereTheUserLooks(trigger: YapDictationTrigger) {
+        let draft = drafts?.openID()
+        start(trigger: trigger, noteID: draft, isDraft: draft != nil)
+    }
+
+    /// Cancel in the bar: stop listening and keep nothing, but for what Undo needs.
     func voiceCancelled() {
         switch phase {
         case .connecting, .listening:
@@ -807,16 +863,18 @@ final class KeyboardExtensionViewModel: ObservableObject {
 
     /// The microphone on the note card: speaks into that note, or finishes it. Yap writes what it
     /// hears in the note itself. Nothing of it is typed, copied or put in Yap's history.
-    func dictateNote(_ id: UUID) {
+    ///
+    /// - Parameter isDraft: it is a Scratchpad draft, and is begun as one when it is not there yet.
+    func dictateNote(_ id: UUID, isDraft: Bool = false) {
         if activeRequest?.noteID == id {
             if phase.isListening { finish() }
             return
         }
         guard activeRequest == nil, !phase.isBusy else { return flash("Finish dictating first") }
-        start(trigger: .tap, noteID: id)
+        start(trigger: .tap, noteID: id, isDraft: isDraft)
     }
 
-    private func start(trigger: YapDictationTrigger, noteID: UUID? = nil) {
+    private func start(trigger: YapDictationTrigger, noteID: UUID? = nil, isDraft: Bool = false) {
         // Without Full Access it says so instead, and starts nothing.
         guard !hasFullAccess || isInOrdinaryField else {
             log("start.refused", ["trigger": trigger.rawValue])
@@ -841,7 +899,8 @@ final class KeyboardExtensionViewModel: ObservableObject {
             openSystemSettings?()
 
         case .startWarm:
-            let request = YapKeyboardPendingRequest(trigger: trigger, anchor: currentAnchor?(), noteID: noteID)
+            let request = YapKeyboardPendingRequest(
+                trigger: trigger, anchor: currentAnchor?(), noteID: noteID, isDraft: isDraft ? true : nil)
             begin(request)
             stopTimingSend()
             store.postKeyboardCommand(YapKeyboardCommand(
@@ -849,7 +908,8 @@ final class KeyboardExtensionViewModel: ObservableObject {
                 payload: "keyboard",
                 requestId: request.id,
                 trigger: trigger,
-                noteID: noteID
+                noteID: noteID,
+                isDraft: isDraft ? true : nil
             ))
             // Yap has been asked to listen: nothing waits for these. A note is not sent.
             if noteID == nil {
@@ -965,6 +1025,8 @@ final class KeyboardExtensionViewModel: ObservableObject {
         pendingText = nil
         showsResultActions = false
         offersUndoFirst = false
+        dropAftermath()
+        destination = .init(noteID: request.noteID, isDraft: request.isDraft)
         // Before the phase: the card stays where it is for this one.
         onNoteDictation?(request.noteID)
         phase = .connecting
@@ -983,7 +1045,10 @@ final class KeyboardExtensionViewModel: ObservableObject {
         store.postKeyboardCommand(YapKeyboardCommand(
             action: .stopDictation,
             payload: "keyboard",
-            requestId: requestId
+            requestId: requestId,
+            // Again: there is room for one command at a time, and Yap may not have read the last.
+            noteID: request.noteID,
+            isDraft: request.isDraft
         ))
         phase = .processing
         watchFinish(of: requestId)
@@ -1031,6 +1096,10 @@ final class KeyboardExtensionViewModel: ObservableObject {
             "waited_ms": Int(now.timeIntervalSince(askedAt) * 1000)
         ])
         giveUpWaiting()
+        if verdict == .gone, let restoring, restoring.requestID == requestId {
+            keepWhatWasOnScreen(of: restoring.take)
+            return nil
+        }
         flash(verdict == .gone ? "Yap didn't answer" : "Still working on it", duration: 4)
         return nil
     }
@@ -1072,7 +1141,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
         guard YapLateDelivery.isOffered(request, completedAt: session.updatedAt, now: now),
               session.finalTextId == nil || session.finalTextId != lastHandledFinalId else { return }
         lastHandledFinalId = session.finalTextId
-        if request.noteID != nil { return flash("Added to the note") }
+        if request.noteID != nil, text.isEmpty { return noteWasWritten(request) }
         guard !text.isEmpty else { return }
         placeLate(text, for: request, ink: ink, completedAt: session.updatedAt, now: now)
     }
@@ -1138,6 +1207,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
             flashNotTyped()
             return false
         }
+        dropAftermath()
         pendingText = text
         return true
     }
@@ -1159,6 +1229,9 @@ final class KeyboardExtensionViewModel: ObservableObject {
 
     /// The settings are read only when there is something to lose.
     private func dropWhatWaitsIfLocked() {
+        if cancelledTake != nil || draftBar != nil || pastedDraft != nil, store.draftsUnlockedGeneration == nil {
+            dropAftermath()
+        }
         guard pendingText != nil || overdue != nil, isPrivacyLockOnOrUnknown else { return }
         dropWhatWaits()
     }
@@ -1183,23 +1256,324 @@ final class KeyboardExtensionViewModel: ObservableObject {
             refreshIdlePhase()
             return
         }
-        log("cancel", ["request": request.id])
         stopTimingSend()
         // The user threw it away, and saw it in the field: it goes there too.
         if inkRequest != nil { discardInk?() }
+        // One slip of a finger is not to cost a minute of talking. Yap closes the microphone now, and
+        // holds on to what it has for as long as Undo is on the bar.
+        let take = mayUseDrafts ? YapCancelledTake(
+            requestID: request.id, noteID: request.noteID ?? UUID(), isDraft: request.noteID == nil || request.isDraft == true,
+            heard: liveText, startedAt: Date(timeIntervalSince1970: request.startedAt), wasListening: phase.isListening,
+            generation: store.draftsUnlockedGeneration, isSpoken: UIAccessibility.isVoiceOverRunning
+        ) : nil
+        log("cancel", ["request": request.id, "undoable": take != nil])
         store.postKeyboardCommand(YapKeyboardCommand(
             action: .cancelDictation,
             payload: "keyboard",
-            requestId: request.id
+            requestId: request.id,
+            noteID: take?.noteID,
+            isDraft: take?.isDraft
         ))
         watchdog?.cancel()
         abandonRequest()
+        drafts?.closeIfBlank()
         refreshIdlePhase()
+        if let take { offerUndo(of: take) }
+    }
+
+    // MARK: - Undo of a Cancelled Dictation
+
+    private func offerUndo(of take: YapCancelledTake) {
+        dropAftermath()
+        cancelledTake = take
+        aftermath = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(take.window))
+            guard !Task.isCancelled, self?.cancelledTake == take else { return }
+            self?.cancelledTake = nil
+        }
+    }
+
+    /// Undo on "Discarded": Yap reads it after all, into a draft. Not back into the field, where the
+    /// cursor and the words around it may be others by now.
+    func undoCancel() {
+        guard let take = cancelledTake else { return }
+        guard mayUseDrafts else {
+            dropWhatWaitsIfLocked()
+            return flash("Can't do that here")
+        }
+        dropAftermath()
+        guard take.isRestorable(generation: store.draftsUnlockedGeneration), activeRequest == nil else {
+            return flash("Too late to bring it back")
+        }
+        let request = YapKeyboardPendingRequest(noteID: take.noteID, isDraft: take.isDraft)
+        log("cancel.undone", ["request": request.id])
+        begin(request)
+        restoring = (request.id, take)
+        store.postKeyboardCommand(YapKeyboardCommand(
+            action: .restoreDictation,
+            payload: "keyboard",
+            requestId: request.id,
+            noteID: take.noteID,
+            isDraft: take.isDraft,
+            cancelledRequestId: take.requestID
+        ))
+        phase = .processing
+        watchFinish(of: request.id)
+    }
+
+    /// Yap is gone, and the recording with it. The words that were on screen are still here.
+    private func keepWhatWasOnScreen(of take: YapCancelledTake) {
+        restoring = nil
+        // Nothing more will come of it.
+        forgetOverdue()
+        guard !take.heard.isEmpty, mayUseDrafts, let drafts else { return flash("Yap didn't answer", duration: 4) }
+        let id = UUID()
+        drafts.save(take.heard, id) { [weak self] isSaved in
+            if isSaved { self?.show(.ready(id)) } else { self?.flash("Yap didn't answer", duration: 4) }
+        }
+    }
+
+    // MARK: - Scratchpad Drafts
+
+    /// Asked again for whatever is done with a draft: the saved settings, and the field.
+    private var mayUseDrafts: Bool {
+        drafts != nil && YapDraftAccess.isOpen(
+            isPrivacyLocked: settings.privacyLockEnabled, generation: store.draftsUnlockedGeneration,
+            sensitivity: fieldSensitivity?() ?? .unknown, hasStorage: hasFullAccess && !store.isUsingFallbackContainer)
+    }
+
+    /// What the bar has for a moment after a dictation or a draft goes.
+    private func dropAftermath() {
+        aftermath?.cancel()
+        aftermath = nil
+        if cancelledTake != nil { cancelledTake = nil }
+        if draftBar != nil { draftBar = nil }
+        pastedDraft = nil
+        restoring = nil
+    }
+
+    private func show(_ bar: YapDraftBar, since: Date = Date()) {
+        aftermath?.cancel()
+        readySince = since
+        cancelledTake = nil
+        showsResultActions = false
+        offersUndoFirst = false
+        draftBar = bar
+        aftermath = bar.lifetime(isSpoken: UIAccessibility.isVoiceOverRunning).map { seconds in
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(seconds))
+                guard !Task.isCancelled, let self else { return }
+                // From here on it is only a draft that was pasted once, whatever becomes of the field.
+                self.pastedDraft = nil
+                if self.draftBar == bar { self.draftBar = nil }
+            }
+        }
+    }
+
+    /// The dictation being taken goes into a new draft from here on. What it put in the field so far
+    /// is taken out again, and the pad shows it. Yap has the microphone, and nothing is interrupted.
+    func talkIntoDraft() {
+        if let request = moveToDraft(), let id = request.noteID { drafts?.open(id) }
+    }
+
+    /// Slid up with a finger on the microphone: into a draft, and done.
+    func voiceHoldDrafted() {
+        guard activeRequest?.trigger == .hold else { return }
+        _ = moveToDraft()
+        voiceHoldEnded()
+    }
+
+    private func moveToDraft() -> YapKeyboardPendingRequest? {
+        guard phase.isListening, var request = activeRequest, request.isLipReading != true else { return nil }
+        guard request.noteID == nil else { return request.isDraft == true ? request : nil }
+        guard mayUseDrafts else {
+            flash("Drafts are closed here")
+            return nil
+        }
+        // It is not sent from here, and not timed.
+        stopTimingSend()
+        if inkRequest != nil { discardInk?() }
+        inkRequest = nil
+        inkLeft = nil
+        request.noteID = UUID()
+        request.isDraft = true
+        activeRequest = request
+        destination = .draft
+        store.savePendingKeyboardRequest(request)
+        log("draft.retarget", ["request": request.id])
+        store.postKeyboardCommand(YapKeyboardCommand(
+            action: .retargetDictation,
+            payload: "keyboard",
+            requestId: request.id,
+            noteID: request.noteID,
+            isDraft: true
+        ))
+        onNoteDictation?(request.noteID)
+        return request
+    }
+
+    /// Yap has written a dictation in a note.
+    private func noteWasWritten(_ request: YapKeyboardPendingRequest) {
+        restoring = nil
+        guard request.isDraft == true, let id = request.noteID else { return flash("Added to the note") }
+        guard mayUseDrafts else { return dropAftermath() }
+        if drafts?.isOpen(id) == true { return flash("Added to the draft") }
+        show(.ready(id), since: request.isContinued == true ? Date(timeIntervalSince1970: request.startedAt) : Date())
+    }
+
+    /// A button on the bar that says what became of a draft.
+    func perform(_ action: YapDraftBar.Action) {
+        guard let bar = draftBar else { return }
+        guard mayUseDrafts else {
+            dropAftermath()
+            return flash("Can't do that here")
+        }
+        let id = bar.draftID
+        switch action {
+        case .paste:
+            let document = currentDocumentID?()
+            drafts?.read(id) { [weak self] found in
+                // The cursor may be in another chat by the time it is read.
+                guard let self, self.draftBar == bar, self.currentDocumentID?() == document else { return }
+                guard let found else {
+                    self.dropAftermath()
+                    return self.flash("Open it in Yap")
+                }
+                self.pasteDraft(id, found.text, state: found.state)
+            }
+        case .continueInYap:
+            openInYap(YapKeyboardPendingRequest(noteID: id, isDraft: true, isContinued: true))
+        case .undo:
+            if case .sent = bar {
+                drafts?.mark(id, .pasted)
+                dropAftermath()
+                return flash("Kept in Drafts")
+            }
+            let previous = pastedDraft?.previous ?? .open
+            // Says so itself when the text is not what it was.
+            guard takeBackInsertion?() == true else { return }
+            pastedDraft = nil
+            drafts?.mark(id, previous)
+            show(.ready(id))
+        case .markDone:
+            drafts?.mark(id, .done)
+            dropAftermath()
+            flash("Done")
+        }
+    }
+
+    /// Types a draft into the field. It stays a draft: the same one often goes to three chats.
+    func pasteDraft(_ id: UUID, _ text: String, state: YapNoteDraft.State) {
+        guard mayUseDrafts, !text.isEmpty else { return flash("Can't type this here") }
+        stopTimingSend()
+        dropAftermath()
+        guard insertText?(text) == true else { return }
+        sendDocumentID = currentDocumentID?()
+        pastedDraft = YapPastedDraft(id: id, previous: state, length: text.count, at: YapDictationSendClock.now())
+        log("draft.pasted", ["chars": text.count])
+        drafts?.mark(id, .pasted)
+        drafts?.close()
+        show(.pasted(id))
+        // Not every app reports what the keyboard itself puts in.
+        checkWhetherSentSoon()
+    }
+
+    /// Copy on the pad.
+    func copyDraft(_ text: String) {
+        guard mayUseDrafts else { return flash("Can't do that here") }
+        copyByHand(text)
+    }
+
+    private func draftWasSent() {
+        guard let draft = pastedDraft else { return }
+        pastedDraft = nil
+        guard mayUseDrafts else { return dropAftermath() }
+        log("draft.sent")
+        drafts?.mark(draft.id, .done)
+        show(.sent(draft.id))
+    }
+
+    /// Lift on the bar after a dictation went in: it comes out of the field again, and is a draft.
+    /// It is saved first, so that there is no moment in which it is nowhere.
+    func liftLastResult() {
+        guard let text = lastResult, canUndo else { return }
+        guard mayUseDrafts, let drafts else { return flash("Drafts are closed here") }
+        let id = UUID(), document = currentDocumentID?()
+        drafts.save(text, id) { [weak self] isSaved in
+            guard let self else { return }
+            guard isSaved else { return self.flash("Couldn't save the draft") }
+            guard self.currentDocumentID?() == document, self.takeBackInsertion?() == true else {
+                return self.flash("Kept as a draft too", duration: 3)
+            }
+            self.log("draft.lifted", ["chars": text.count])
+            self.show(.ready(id))
+        }
+    }
+
+    // MARK: - Continue in Yap
+
+    /// The dictation goes on in Yap, on a page of its own, or the one that waits here opens there.
+    /// Either way it is a draft: once this keyboard is gone nothing can be typed where it was.
+    func continueInYap() {
+        if phase.isCapturing {
+            guard var request = moveToDraft(), let id = request.noteID else { return }
+            request.isContinued = true
+            activeRequest = request
+            // For when Yap does not open.
+            drafts?.open(id)
+            return openInYap(request)
+        }
+        guard let text = pendingText else { return }
+        guard mayUseDrafts, let drafts else {
+            dropWhatWaitsIfLocked()
+            return flash("Drafts are closed here")
+        }
+        let id = UUID()
+        drafts.save(text, id) { [weak self] isSaved in
+            guard let self, self.pendingText == text else { return }
+            guard isSaved else { return self.flash("Couldn't save the draft") }
+            self.pendingText = nil
+            self.stopTimingSend()
+            self.show(.ready(id))
+            self.openInYap(YapKeyboardPendingRequest(noteID: id, isDraft: true, isContinued: true))
+        }
+    }
+
+    /// - Parameter request: what the keyboard comes back to. One for a dictation that is being taken,
+    ///   or for a draft that is done and only opened.
+    private func openInYap(_ request: YapKeyboardPendingRequest) {
+        guard let openHostApp, let id = request.noteID else { return }
+        store.savePendingKeyboardRequest(request)
+        log("draft.continue", ["request": request.id, "running": activeRequest?.id == request.id])
+        openHostApp(YapKeyboardWakeLink.continueURL(requestID: request.id, noteID: id)) { [weak self] opened in
+            Task { @MainActor [weak self] in
+                guard let self, !opened else { return }
+                if self.activeRequest?.id == request.id {
+                    // It goes on here, into the pad.
+                    self.activeRequest?.isContinued = nil
+                    if let mine = self.activeRequest { self.store.savePendingKeyboardRequest(mine) }
+                } else if self.store.loadPendingKeyboardRequest()?.id == request.id {
+                    self.store.clearPendingKeyboardRequest()
+                }
+                self.flash("Couldn't open Yap", duration: 4)
+            }
+        }
+    }
+
+    /// Back from Yap, where a draft that was done was only opened: Yap says nothing about that, and
+    /// it is as ready as it was.
+    private func settleContinuedDraft() {
+        guard let request = activeRequest, request.isContinued == true,
+              store.loadKeyboardSession().requestId != request.id else { return }
+        abandonRequest()
+        refreshIdlePhase()
+        noteWasWritten(request)
     }
 
     private func abandonRequest() {
         endInk()
         activeRequest = nil
+        if destination != .field { destination = .field }
         finishAskedAt = nil
         onNoteDictation?(nil)
         store.clearPendingKeyboardRequest()
@@ -1261,6 +1635,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
         }
         if showsResultActions { showsResultActions = false }
         if offersUndoFirst { offersUndoFirst = false }
+        dropAftermath()
         guard pendingText != nil else { return }
         pendingText = nil
         stopTimingSend()
@@ -1376,6 +1751,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
                     "request": request.id,
                     "ack_ms": Int((Date().timeIntervalSince1970 - request.startedAt) * 1000)
                 ])
+                countTake(request)
             }
             phase = .listening(hold: request.trigger == .hold)
             liveText = session.partialText
@@ -1403,10 +1779,12 @@ final class KeyboardExtensionViewModel: ObservableObject {
                 return
             }
             if request.noteID != nil {
-                // Yap has written it down.
                 abandonRequest()
                 refreshIdlePhase()
-                return flash("Added to the note")
+                // Yap has written it down. Or it was done before Yap heard that it was for a draft,
+                // and hands the words back: they wait on the bar, and nothing types them.
+                if text.isEmpty { noteWasWritten(request) } else { offer(text) }
+                return
             }
             if !text.isEmpty, session.finalTextId != lastHandledFinalId {
                 lastHandledFinalId = session.finalTextId
@@ -1423,6 +1801,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
             if quiet, inkRequest == request.id { discardInk?() }
             abandonRequest()
             refreshIdlePhase()
+            if let restoring, restoring.requestID == request.id { return keepWhatWasOnScreen(of: restoring.take) }
             if !quiet {
                 flash(session.errorMessage ?? "Didn't catch that")
             }
@@ -1431,8 +1810,17 @@ final class KeyboardExtensionViewModel: ObservableObject {
             log("error", ["request": request.id])
             abandonRequest()
             refreshIdlePhase()
+            if let restoring, restoring.requestID == request.id { return keepWhatWasOnScreen(of: restoring.take) }
             flash(session.errorMessage ?? "Yap couldn't listen", duration: 4)
         }
+    }
+
+    /// For whoever is new to it the bar says how a hands-free dictation is finished.
+    private func countTake(_ request: YapKeyboardPendingRequest) {
+        guard request.trigger != .hold, request.noteID == nil else { return }
+        let count = memory.handsFreeTakes
+        takesSoFar = count
+        if count < YapDictationBar.coachedTakes { memory.handsFreeTakes = count + 1 }
     }
 
     /// With no dictation in flight, the voice key shows whether a tap dictates in place
@@ -1572,6 +1960,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
     ///     a dictation that came from the Action Button.
     private func deliver(_ text: String, offersUndo: Bool = false, copies: Bool = true) {
         guard isInOrdinaryField else { return withhold(text) }
+        dropAftermath()
         let inserted = insertText?(text + " ") ?? false
         if inserted {
             let deliveredAt = YapDictationSendClock.now()
@@ -1632,7 +2021,12 @@ final class KeyboardExtensionViewModel: ObservableObject {
             flash("Copy needs Full Access")
             return
         }
-        UIPasteboard.general.string = lastResult
+        copyByHand(lastResult)
+    }
+
+    /// Somebody pressed Copy: it goes wherever the clipboard goes, a Mac nearby included.
+    private func copyByHand(_ text: String) {
+        UIPasteboard.general.string = text
         onOwnCopy?()
         flash("Copied", duration: 1.4)
     }
@@ -1653,6 +2047,8 @@ final class KeyboardExtensionViewModel: ObservableObject {
         if offersUndoFirst {
             offersUndoFirst = false
         }
+        // What was pasted is watched a little longer: it may be sent now.
+        if draftBar != nil { draftBar = nil }
     }
 
     // MARK: - Undo
@@ -1748,6 +2144,14 @@ final class KeyboardExtensionViewModel: ObservableObject {
 
     /// The keyboard put `text` in the field for the user. Called before it does.
     func willInsertForSend(_ text: String, returnKeyType: @autoclosure () -> YapReturnKeyType) {
+        if pastedDraft?.isAwaitingSend == true {
+            let now = YapDictationSendClock.now()
+            if !text.hasSuffix("\n") {
+                pastedDraft?.edited(at: now)
+            } else if pastedDraft?.returnPressed(at: now, returnKeyType: returnKeyType().rawValue) == true {
+                draftWasSent()
+            }
+        }
         guard sendTracker.isAwaitingSend else { return }
         let now = YapDictationSendClock.now()
         guard text.hasSuffix("\n") else {
@@ -1762,8 +2166,9 @@ final class KeyboardExtensionViewModel: ObservableObject {
     }
 
     func deletedForSend() {
-        guard sendTracker.isAwaitingSend else { return }
+        guard sendTracker.isAwaitingSend || pastedDraft?.isAwaitingSend == true else { return }
         lastDeleteAt = YapDictationSendClock.now()
+        pastedDraft?.edited(at: lastDeleteAt)
         sendTracker.userEdited(at: lastDeleteAt)
     }
 
@@ -1779,14 +2184,21 @@ final class KeyboardExtensionViewModel: ObservableObject {
     /// The app's own Send button cannot be seen from here, only that the field is empty
     /// afterward without the user having emptied it.
     private func checkWhetherSent() {
-        guard sendTracker.isAwaitingSend, let extent = currentFieldExtent?() ?? nil else { return }
+        guard sendTracker.isAwaitingSend || pastedDraft?.isAwaitingSend == true,
+              let extent = currentFieldExtent?() ?? nil else { return }
         if let current = currentDocumentID?(), let sendDocumentID, current != sendDocumentID {
             sendTracker.fieldOrAppChanged()
+            pastedDraft?.leftTheField()
             return
         }
         let now = YapDictationSendClock.now()
         let mayHaveEmptiedIt = sendFieldWasAllSelected || now - lastDeleteAt < Self.deleteSettleSeconds
         sendFieldWasAllSelected = extent.isAllSelected
+        if pastedDraft?.fieldChanged(
+            at: now, before: extent.before, after: extent.after, hadRecentDelete: mayHaveEmptiedIt
+        ) == true { draftWasSent() }
+        if pastedDraft?.needsRecheck == true { checkWhetherSentSoon() }
+        guard sendTracker.isAwaitingSend else { return }
         // Only an empty field can mean a send.
         if extent.before == 0, extent.after == 0 { checkFieldForSend() }
         saveSend(sendTracker.hostDocumentChanged(
@@ -2208,7 +2620,19 @@ final class KeyboardViewController: UIInputViewController {
                 self?.updateHeight(animated: true)
             },
             onLipRead: { [weak self] in self?.viewModel.openLipReading() },
-            onDictateNote: { [weak self] id in self?.viewModel.dictateNote(id) }
+            onDictateNote: { [weak self] id in
+                self?.viewModel.dictateNote(id, isDraft: self?.typing?.drawers.notes.card?.draft != nil)
+            },
+            drafts: .init(
+                onTalkInto: { [weak self] in self?.viewModel.talkIntoDraft() },
+                onHoldInto: { [weak self] in self?.viewModel.voiceHoldDrafted() },
+                onContinueInYap: { [weak self] in self?.viewModel.continueInYap() },
+                onUndoCancel: { [weak self] in self?.viewModel.undoCancel() },
+                onBar: { [weak self] in self?.viewModel.perform($0) },
+                onPaste: { [weak self] in self?.viewModel.pasteDraft($0, $1, state: $2) },
+                onCopy: { [weak self] in self?.viewModel.copyDraft($0) },
+                onLift: { [weak self] in self?.viewModel.liftLastResult() }
+            )
         )
 
         // The keyboard's settings: Settings → Keyboard, read from the shared store and
@@ -2344,6 +2768,25 @@ final class KeyboardViewController: UIInputViewController {
     /// The note card, to the microphone and to the field it must not be seen over.
     private func connectNotes(_ typing: YapKeyboardTypingSession) {
         viewModel.onNoteDictation = { [weak typing] id in typing?.drawers.notes.setDictating(id) }
+        let drawers = typing.drawers, notes = drawers.notes
+        viewModel.drafts = .init(
+            open: { [weak drawers] in drawers?.openDraft($0) },
+            closeIfBlank: { [weak drawers] in
+                if drawers?.open == .notes, drawers?.notes.card?.draft != nil, drawers?.notes.card?.isBlank == true {
+                    drawers?.close()
+                }
+            },
+            close: { [weak drawers] in if drawers?.open == .notes { drawers?.close() } },
+            isOpen: { [weak drawers] in drawers?.open == .notes && drawers?.notes.card?.id == $0 },
+            openID: { [weak drawers] in
+                guard drawers?.open == .notes, drawers?.notes.card?.draft != nil else { return nil }
+                return drawers?.notes.noteToDictateInto()
+            },
+            save: { [weak notes] text, id, done in notes?.saveDraft(text, id: id, done: done) },
+            read: { [weak notes] id, done in notes?.readDraft(id, done: done) },
+            mark: { [weak notes] in notes?.mark($0, as: $1) }
+        )
+        viewModel.takeBackInsertion = { [weak self] in self?.performUndo() ?? false }
         // Not every app says at once that its field has become another, a password's maybe.
         typing.drawers.notes.lookAgain = { [weak self] in
             guard let self, self.viewModel.isVisible else { return }
@@ -2913,11 +3356,14 @@ final class KeyboardViewController: UIInputViewController {
     /// Takes the keyboard's last insertion back out, and only that. The exact text is
     /// checked against what is in front of the cursor first: if the cursor moved, the text
     /// was edited or this is a different field, nothing is deleted.
-    private func performUndo() {
+    ///
+    /// - Returns: whether it is out.
+    @discardableResult
+    private func performUndo() -> Bool {
         typing?.leaveInk()
         guard let count = viewModel.popUndo() else {
             viewModel.flash("Nothing to undo here")
-            return
+            return false
         }
         // What is sent after this is no longer what was dictated.
         viewModel.stopTimingSend()
@@ -2926,6 +3372,7 @@ final class KeyboardViewController: UIInputViewController {
         }
         viewModel.ownEditHappened()
         typing?.noteExternalEdit()
+        return true
     }
 
     // MARK: - Opening The Host App
@@ -2985,6 +3432,10 @@ private struct KeyboardExtensionRootView: View {
             turns: viewModel.turns,
             privacyLockEnabled: viewModel.settings.privacyLockEnabled,
             defaultCatchUpWindow: viewModel.settings.defaultCatchUpWindow,
+            dictation: .init(
+                destination: viewModel.destination, takesSoFar: viewModel.takesSoFar,
+                canUndoCancel: viewModel.cancelledTake != nil, draftBar: viewModel.draftBar
+            ),
             paintsBackdrop: false,
             isCompact: viewModel.isCompact,
             visualMoments: viewModel.visualMoments,

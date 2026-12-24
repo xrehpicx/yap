@@ -168,6 +168,18 @@ public struct YapNotesDesk: Sendable {
         }
     }
 
+    /// Moves a draft along: done, open again, or `nil` to keep it as a note for good.
+    public mutating func setDraft(_ id: UUID, _ draft: YapNoteDraft?) {
+        guard !isSealed else { return }
+        if open[id] != nil {
+            open[id]?.draft = draft
+            keep(id)
+        } else if var note = find(id) {
+            note.draft = draft
+            put(note)
+        }
+    }
+
     /// Takes a note away. `putBack` undoes it.
     public mutating func remove(_ id: UUID) -> YapNote? {
         guard !isSealed else { return nil }

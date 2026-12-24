@@ -53,7 +53,8 @@ public struct YapNotesStore: Sendable {
         }
         guard let notes else { return [] }
         guard let notes else { throw YapNotesStoreError.privacyLocked }
-        return notes.sorted(by: YapNotesDesk.inOrder)
+        let now = YapNote.now()
+        return notes.filter { !$0.isExpiredDraft(now: now) }.sorted(by: YapNotesDesk.inOrder)
     }
 
     /// Writes down what happened to some of the notes. Every other note in the file is left as
@@ -76,6 +77,8 @@ public struct YapNotesStore: Sendable {
                     notes.removeAll { $0.id == change.id }
                     if let next { notes.append(next) }
                 }
+                let now = YapNote.now()
+                notes.removeAll { $0.isExpiredDraft(now: now) }
                 notes.sort(by: YapNotesDesk.inOrder)
                 // It can have come on while the change was made.
                 try askLock()
@@ -102,6 +105,8 @@ public struct YapNotesStore: Sendable {
                     guard let next = work(note), next.id == id, place != nil || !next.isBlank else { continue }
                     if let place { notes[place] = next } else { notes.append(next) }
                 }
+                let now = YapNote.now()
+                notes.removeAll { $0.isExpiredDraft(now: now) }
                 notes.sort(by: YapNotesDesk.inOrder)
                 // It can have come on while the change was made.
                 guard !isPrivacyLocked() else { throw YapNotesStoreError.privacyLocked }
@@ -145,6 +150,8 @@ public struct YapNotesStore: Sendable {
 /// are only ready once the lock is off again are still from before it.
 public struct YapNoteSpeech: Equatable, Sendable {
     public let noteID: UUID
+    /// A note that is not there yet begins as a Scratchpad draft.
+    public let isDraft: Bool
     fileprivate let turn: Int
 }
 
@@ -158,7 +165,7 @@ public final class YapNotesWriter: @unchecked Sendable {
     private var waiting: [UUID: YapNoteChange] = [:]
     /// What was said for a note and could not be written yet. Apart from the rest, as none of it
     /// may be written once Privacy Lock is on: it is forgotten then. Only touched on `queue`.
-    private var said: [(id: UUID, text: String)] = []
+    private var said: [(id: UUID, text: String, isDraft: Bool)] = []
     /// Privacy Lock sealed the desk: all that waits is from before it. Only touched on `queue`.
     private var isSealed = false {
         didSet { if isSealed != oldValue { lock.withLock { turn += 1 } } }
@@ -228,8 +235,8 @@ public final class YapNotesWriter: @unchecked Sendable {
     public func unseal() { queue.sync { isSealed = false } }
 
     /// Something is about to be said for this note. What `add` takes has to have begun here.
-    public func listen(for id: UUID) -> YapNoteSpeech {
-        YapNoteSpeech(noteID: id, turn: lock.withLock { turn })
+    public func listen(for id: UUID, asDraft isDraft: Bool = false) -> YapNoteSpeech {
+        YapNoteSpeech(noteID: id, isDraft: isDraft, turn: lock.withLock { turn })
     }
 
     /// Writes what was said at the end of a note as it is in the file, after everything that was
@@ -242,7 +249,7 @@ public final class YapNotesWriter: @unchecked Sendable {
             guard !isSealed, speech.turn == lock.withLock({ turn }) else { return .privacyLocked }
             defer { noteUnsaved() }
             _ = writeWaiting()
-            said.append((speech.noteID, text))
+            said.append((speech.noteID, text, speech.isDraft))
             return writeSaid()
         }
     }
@@ -261,16 +268,16 @@ public final class YapNotesWriter: @unchecked Sendable {
 
     /// One at a time, so that one there is no room for keeps no other out.
     private func writeSaid() -> YapNotesStoreError? {
-        var left: [(id: UUID, text: String)] = [], failed: YapNotesStoreError?
-        for (id, text) in said {
+        var left: [(id: UUID, text: String, isDraft: Bool)] = [], failed: YapNotesStoreError?
+        for (id, text, isDraft) in said {
             do {
-                try store.change([(id, { @Sendable in $0.adding(text) })])
+                try store.change([(id, { @Sendable in isDraft ? $0.drafting(text) : $0.adding(text) })])
             } catch YapNotesStoreError.privacyLocked {
                 said = []
                 return .privacyLocked
             } catch {
                 failed = error as? YapNotesStoreError ?? .storage(.notSaved)
-                left.append((id, text))
+                left.append((id, text, isDraft))
             }
         }
         said = left

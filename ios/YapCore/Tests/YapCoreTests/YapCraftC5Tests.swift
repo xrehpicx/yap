@@ -563,7 +563,7 @@ final class YapCraftC5Tests: XCTestCase {
         let local = "UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: text]], options: [.localOnly: true])"
         for (path, button) in [
             ("Yap/Services/YapDictationBridge.swift", "func copyToClipboard(_ text: String) {\n        UIPasteboard.general.string = text"),
-            ("YapKeyboard/KeyboardViewController.swift", "UIPasteboard.general.string = lastResult"),
+            ("YapKeyboard/KeyboardViewController.swift", "private func copyByHand(_ text: String) {\n        UIPasteboard.general.string = text"),
         ] {
             let code = try source(path)
             XCTAssertEqual(code.components(separatedBy: "UIPasteboard.general.string =").count - 1, 1, path)

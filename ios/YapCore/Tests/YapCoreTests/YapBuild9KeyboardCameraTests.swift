@@ -511,10 +511,14 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
         XCTAssertNotEqual(cold.symbolName, warm.symbolName)
         XCTAssertEqual(cold.accessibilityLabel, "Open Yap to wake the microphone")
 
-        // Live: a waveform on the accent, whichever way it was started.
-        XCTAssertEqual(live.symbolName, "waveform")
+        // Live: on the accent, whichever way it was started. Hands-free it is the one thing that
+        // finishes, and says so. Held, letting go does.
+        let handsFree = YapKeyboardVoicePhase.listening(hold: false).micKey
+        XCTAssertEqual(YapKeyboardVoicePhase.listening(hold: true).micKey.symbolName, "waveform")
+        XCTAssertEqual(handsFree.symbolName, "stop.fill")
         XCTAssertTrue(live.isAccentFilled)
-        XCTAssertEqual(YapKeyboardVoicePhase.listening(hold: false).micKey, live)
+        XCTAssertTrue(handsFree.isAccentFilled)
+        XCTAssertEqual(handsFree.accessibilityLabel, live.accessibilityLabel)
 
         // The three are told apart by the symbol alone, and only one is ever filled.
         XCTAssertEqual(Set([warm.symbolName, cold.symbolName, live.symbolName]).count, 3)
@@ -806,13 +810,17 @@ final class YapBuild9KeyboardCameraTests: XCTestCase {
         XCTAssertTrue(bar.contains("case .capture:\n                if isQwerty {\n                    recordingStrip"))
         let strip = block(in: view, from: "private var recordingStrip: some View {")
         XCTAssertTrue(strip.contains("YapLiveDot(size: 8)"))
-        XCTAssertTrue(strip.contains("YapWaveformView("))
+        XCTAssertTrue(strip.contains("stripWaveform"))
+        XCTAssertTrue(block(in: view, from: "private var stripWaveform: some View {").contains("YapWaveformView("))
         XCTAssertTrue(strip.contains("Text(releaseHint)"))
         XCTAssertTrue(block(in: view, from: "private var releaseHint: String {")
             .contains("throwsAway ? \"Release to discard\" : \"Release to insert\""))
-        XCTAssertTrue(strip.contains("Text(\"Done\")"))
-        XCTAssertTrue(strip.contains("cancelButton"))
-        XCTAssertTrue(strip.contains("liveText"))
+        // The microphone key finishes, and there is no second button for it.
+        XCTAssertFalse(view.contains("yap_keyboard_done"))
+        XCTAssertFalse(strip.contains("onVoiceTap"))
+        XCTAssertTrue(block(in: view, from: "private func control(_ control: YapDictationBar.Control) -> some View {")
+            .contains("case .cancel: cancelButton"))
+        XCTAssertTrue(block(in: view, from: "private var captureBar: YapDictationBar {").contains("words: liveText"))
         // Nothing in the view hides the letters when listening starts.
         let phaseChanged = block(in: view, from: ".onChange(of: phase, initial: true) { _, newPhase in")
         XCTAssertFalse(phaseChanged.contains("isDeckActive"))

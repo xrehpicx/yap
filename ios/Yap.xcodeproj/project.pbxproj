@@ -138,6 +138,7 @@
 		A07E5A200000000000000005 /* NoteToolsBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = A07E5A100000000000000005 /* NoteToolsBar.swift */; };
 		A07E5A200000000000000006 /* NotePaperPicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = A07E5A100000000000000006 /* NotePaperPicker.swift */; };
 		A07E5A200000000000000007 /* YapNotesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A07E5A100000000000000007 /* YapNotesTests.swift */; };
+		D4AF7A200000000000000002 /* YapDictationBarTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D4AF7A100000000000000002 /* YapDictationBarTests.swift */; };
 		11B0A2000000000000000003 /* YapLipReadingSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 11B0A1000000000000000003 /* YapLipReadingSheet.swift */; };
 		22F0A2000000000000000001 /* YapAppleOfflineTranslator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 22F0A1000000000000000001 /* YapAppleOfflineTranslator.swift */; };
 		22F0A2000000000000000002 /* YapOfflineTranslationService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 22F0A1000000000000000002 /* YapOfflineTranslationService.swift */; };
@@ -409,6 +410,7 @@
 		517EA200000000000000000D /* YapGlanceTracker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 517EA100000000000000000D /* YapGlanceTracker.swift */; };
 		517EA200000000000000000E /* YapSilentTypingSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 517EA100000000000000000E /* YapSilentTypingSettingsView.swift */; };
 		517EA200000000000000000F /* YapPocketDraftsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 517EA100000000000000000F /* YapPocketDraftsView.swift */; };
+		D4AF7A200000000000000001 /* YapContinuedDraftView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D4AF7A100000000000000001 /* YapContinuedDraftView.swift */; };
 		517EA2000000000000000010 /* YapStubListView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 517EA1000000000000000010 /* YapStubListView.swift */; };
 		517EA2000000000000000011 /* YapLipSyncStripView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 517EA1000000000000000011 /* YapLipSyncStripView.swift */; };
 		517EA2000000000000000012 /* YapBackbeatCalibrationView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 517EA1000000000000000012 /* YapBackbeatCalibrationView.swift */; };
@@ -610,6 +612,7 @@
 		A07E5A100000000000000005 /* NoteToolsBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "NoteToolsBar.swift"; path = "Yap/Views/NoteToolsBar.swift"; sourceTree = "<group>"; };
 		A07E5A100000000000000006 /* NotePaperPicker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "NotePaperPicker.swift"; path = "Yap/Views/NotePaperPicker.swift"; sourceTree = "<group>"; };
 		A07E5A100000000000000007 /* YapNotesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapNotesTests.swift"; path = "YapCore/Tests/YapCoreTests/YapNotesTests.swift"; sourceTree = "<group>"; };
+		D4AF7A100000000000000002 /* YapDictationBarTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapDictationBarTests.swift"; path = "YapCore/Tests/YapCoreTests/YapDictationBarTests.swift"; sourceTree = "<group>"; };
 		11B0A1000000000000000003 /* YapLipReadingSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapLipReadingSheet.swift"; path = "Yap/Views/YapLipReadingSheet.swift"; sourceTree = "<group>"; };
 		22F0A1000000000000000010 /* Translation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Translation.framework; path = System/Library/Frameworks/Translation.framework; sourceTree = SDKROOT; };
 		11B0A1000000000000000010 /* ARKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = ARKit.framework; path = System/Library/Frameworks/ARKit.framework; sourceTree = SDKROOT; };
@@ -842,6 +845,7 @@
 		517EA100000000000000000D /* YapGlanceTracker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapGlanceTracker.swift"; path = "Yap/Services/YapGlanceTracker.swift"; sourceTree = "<group>"; };
 		517EA100000000000000000E /* YapSilentTypingSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapSilentTypingSettingsView.swift"; path = "Yap/Views/YapSilentTypingSettingsView.swift"; sourceTree = "<group>"; };
 		517EA100000000000000000F /* YapPocketDraftsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapPocketDraftsView.swift"; path = "Yap/Views/YapPocketDraftsView.swift"; sourceTree = "<group>"; };
+		D4AF7A100000000000000001 /* YapContinuedDraftView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapContinuedDraftView.swift"; path = "Yap/Views/YapContinuedDraftView.swift"; sourceTree = "<group>"; };
 		517EA1000000000000000010 /* YapStubListView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapStubListView.swift"; path = "Yap/Views/YapStubListView.swift"; sourceTree = "<group>"; };
 		517EA1000000000000000011 /* YapLipSyncStripView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapLipSyncStripView.swift"; path = "Yap/Views/YapLipSyncStripView.swift"; sourceTree = "<group>"; };
 		517EA1000000000000000012 /* YapBackbeatCalibrationView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapBackbeatCalibrationView.swift"; path = "Yap/Views/YapBackbeatCalibrationView.swift"; sourceTree = "<group>"; };
@@ -1071,6 +1075,7 @@
 				517EA100000000000000000D /* YapGlanceTracker.swift */,
 				517EA100000000000000000E /* YapSilentTypingSettingsView.swift */,
 				517EA100000000000000000F /* YapPocketDraftsView.swift */,
+				D4AF7A100000000000000001 /* YapContinuedDraftView.swift */,
 				517EA1000000000000000010 /* YapStubListView.swift */,
 				517EA1000000000000000011 /* YapLipSyncStripView.swift */,
 				517EA1000000000000000012 /* YapBackbeatCalibrationView.swift */,
@@ -1318,6 +1323,7 @@
 				DC12B1000000000000000001 /* YapAmbientDeckDeviceTests.swift */,
 				546EB2783F3CB250D4FACCEE /* YapBuild8SettingsTests.swift */,
 				A07E5A100000000000000007 /* YapNotesTests.swift */,
+				D4AF7A100000000000000002 /* YapDictationBarTests.swift */,
 				D9A100000000000000000004 /* YapBuild9KeyboardCameraTests.swift */,
 				DB18A0100000000000000010 /* YapKeyboardHandsTests.swift */,
 				DB18A0100000000000000014 /* YapEmojiPickerTests.swift */,
@@ -1873,6 +1879,7 @@
 				517EA200000000000000000D /* YapGlanceTracker.swift in Sources */,
 				517EA200000000000000000E /* YapSilentTypingSettingsView.swift in Sources */,
 				517EA200000000000000000F /* YapPocketDraftsView.swift in Sources */,
+				D4AF7A200000000000000001 /* YapContinuedDraftView.swift in Sources */,
 				517EA2000000000000000010 /* YapStubListView.swift in Sources */,
 				517EA2000000000000000011 /* YapLipSyncStripView.swift in Sources */,
 				517EA2000000000000000012 /* YapBackbeatCalibrationView.swift in Sources */,
@@ -1958,6 +1965,7 @@
 				D8A0A2000000000000000011 /* YapWidgetsIntegrationTests.swift in Sources */,
 				7E1078A9CB50BD72B9DC5FCC /* YapBuild8SettingsTests.swift in Sources */,
 				A07E5A200000000000000007 /* YapNotesTests.swift in Sources */,
+				D4AF7A200000000000000002 /* YapDictationBarTests.swift in Sources */,
 				D9A100000000000000000014 /* YapBuild9KeyboardCameraTests.swift in Sources */,
 				DB18A0200000000000000010 /* YapKeyboardHandsTests.swift in Sources */,
 				DB18A0200000000000000014 /* YapEmojiPickerTests.swift in Sources */,

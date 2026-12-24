@@ -237,6 +237,11 @@ public struct YapNoteEditing: Sendable {
 
     public var id: UUID { note.id }
     public var text: String { YapNoteText.string(units) }
+    /// How far along it is as a draft. `nil` for a note that is kept.
+    public var draft: YapNoteDraft? {
+        get { note.draft }
+        set { note.draft = newValue }
+    }
 
     private var titleEnd: Int { units.firstIndex(of: YapNoteText.lineBreak) ?? units.count }
     public var titleIsEmpty: Bool { units.first == YapNoteText.lineBreak }

@@ -29,6 +29,8 @@ struct YapApp: App {
                 // "Mic Ready", across the top, when Yap Keyboard sent the user here to
                 // wake the microphone. Over every page, so no page has to know about it.
                 .yapKeyboardWakeBanner()
+                // A dictation the keyboard sent here to go on with, over every page too.
+                .yapContinuedDraft()
                 .environmentObject(model)
                 .environmentObject(model.sync)
                 .onOpenURL { url in

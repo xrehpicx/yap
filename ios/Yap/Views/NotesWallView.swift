@@ -42,8 +42,9 @@ struct NotesWallView: View {
 
     private var shown: [YapNote] {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !needle.isEmpty else { return notes.notes }
-        return notes.notes.filter {
+        let notes = notes.kept
+        guard !needle.isEmpty else { return notes }
+        return notes.filter {
             $0.text.range(of: needle, options: [.caseInsensitive, .diacriticInsensitive]) != nil
                 || YapMeetingLibrary.tagged(tagger.shelf.words(for: YapShelfDocument.noteID($0.id)), needle) != nil
         }
@@ -98,12 +99,13 @@ struct NotesWallView: View {
             let count = max(Int((width + Self.spacing) / (least + Self.spacing)), 1)
             ScrollView {
                 VStack(spacing: 14) {
-                    if notes.notes.count > 3 || !query.isEmpty {
+                    if notes.kept.count > 3 || !query.isEmpty {
                         YapEditorialSearchField(prompt: "Search notes", text: $query, isFocused: $searchFocused)
                             .accessibilityIdentifier("notes_search_field")
                     }
-                    if notes.notes.isEmpty {
-                        empty
+                    if query.isEmpty { NoteDraftsShelf(notes: notes, open: open) }
+                    if notes.kept.isEmpty {
+                        if notes.notes.isEmpty { empty }
                     } else if shown.isEmpty {
                         Text("No note says “\(query)”.")
                             .font(.yap(14, relativeTo: .subheadline))
@@ -363,11 +365,9 @@ struct NotesEntryRow: View {
 
     private var caption: String {
         if notes.isPrivacyLocked { return "Hidden by Privacy Lock" }
-        switch notes.notes.count {
-        case 0: return "Write one, or say it"
-        case 1: return "1 note"
-        default: return "\(notes.notes.count) notes"
-        }
+        let kept = notes.kept.count, drafts = notes.drafts.count
+        let said = [(kept, "note"), (drafts, "draft")].filter { $0.0 > 0 }.map { "\($0.0) \($0.1)\($0.0 == 1 ? "" : "s")" }
+        return said.isEmpty ? "Write one, or say it" : said.joined(separator: " · ")
     }
 }
 

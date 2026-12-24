@@ -75,7 +75,7 @@ public extension YapKeyboardVoicePhase {
     ///
     ///   ready             `mic.fill`                    hold to talk, right here
     ///   needsWake         `arrow.up.forward.app.fill`   one tap opens Yap to wake the mic
-    ///   listening         `waveform`, accent fill       live
+    ///   listening         `stop.fill`, accent fill      live, and a tap finishes (`waveform` while held)
     ///   connecting        `mic.fill`, faded             starting
     ///   processing        `ellipsis`, faded             the words are on their way
     ///   needsFullAccess   `lock.fill`                   opens Settings
@@ -91,9 +91,10 @@ public extension YapKeyboardVoicePhase {
                 symbolName: "arrow.up.forward.app.fill", emphasis: .attention,
                 accessibilityLabel: "Open Yap to wake the microphone"
             )
-        case .listening:
+        case .listening(let hold):
             return YapMicKeyAppearance(
-                symbolName: "waveform", emphasis: .active,
+                // The one thing on the bar that finishes says so. Held, letting go does.
+                symbolName: hold ? "waveform" : "stop.fill", emphasis: .active,
                 accessibilityLabel: "Finish dictation and insert"
             )
         case .connecting:
@@ -139,7 +140,7 @@ public enum YapMicKeyGesture {
     public enum Action: Equatable, Sendable {
         /// Start a dictation that ends when the finger lifts.
         case startHold
-        /// Start a hands-free dictation: it ends on the next tap, or on Done.
+        /// Start a hands-free dictation: it ends on the next tap.
         case startHandsFree
         /// Stop listening and insert what was said.
         case finish
@@ -182,6 +183,11 @@ public enum YapMicKeyGesture {
     /// dictation away when it lifts. To the left, and not up or down: sliding back takes it back.
     public static func discards(dx: Double, dy: Double) -> Bool {
         dx <= -discardDistance && abs(dx) > abs(dy) * 1.2
+    }
+
+    /// The same upwards: what was said goes into a draft, and not into the field.
+    public static func drafts(dx: Double, dy: Double) -> Bool {
+        dy <= -discardDistance && abs(dy) > abs(dx) * 1.2
     }
 
     /// The finger that was holding the key lifted.
@@ -228,6 +234,24 @@ public enum YapKeyboardWakeLink {
         case wakeOnly
         /// Take the microphone and record a dictation in Yap.
         case dictate(requestId: UUID?)
+        /// Go on with a dictation, or with a draft that is done, on the draft's own page:
+        /// `continue=<request>&note=<draft>`. Nothing new is recorded.
+        case continueDraft(requestId: UUID, noteID: UUID)
+    }
+
+    /// `yap://dictate?source=keyboard&continue=<request>&note=<draft>`. Two identifiers, and nothing
+    /// of what was said.
+    public static func continueURL(requestID: UUID, noteID: UUID) -> URL {
+        var components = URLComponents()
+        components.scheme = scheme
+        components.host = host
+        components.queryItems = [
+            URLQueryItem(name: "source", value: sourceValue),
+            URLQueryItem(name: "continue", value: requestID.uuidString),
+            URLQueryItem(name: "note", value: noteID.uuidString)
+        ]
+        // Built from constants and two UUIDs: it cannot fail.
+        return components.url ?? URL(fileURLWithPath: "/")
     }
 
     /// `nil` when the link is not a keyboard's `yap://dictate`.
@@ -239,6 +263,12 @@ public enum YapKeyboardWakeLink {
         }
         guard value("source") == sourceValue else { return nil }
         if value("wake") == "1" { return .wakeOnly }
+        if let continued = value("continue") {
+            // One that is cut short must not start a recording instead.
+            guard let requestId = UUID(uuidString: continued),
+                  let noteID = value("note").flatMap(UUID.init(uuidString:)) else { return nil }
+            return .continueDraft(requestId: requestId, noteID: noteID)
+        }
         return .dictate(requestId: value("request").flatMap(UUID.init(uuidString:)))
     }
 }

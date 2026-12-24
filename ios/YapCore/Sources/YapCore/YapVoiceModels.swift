@@ -1058,8 +1058,14 @@ public enum YapSaveRetry {
 public enum YapKeyboardCommandAction: String, Codable, Sendable {
     case startDictation
     case stopDictation
-    /// Stop listening and throw the audio away without inserting anything.
+    /// Stop listening and throw the audio away without inserting anything. With a `noteID`, which is
+    /// where Undo would put it, Yap first holds the audio in memory for a few seconds, in case
+    /// `restoreDictation` comes (`YapCancelledTake`).
     case cancelDictation
+    /// Undo on a cancelled dictation: `cancelledRequestId` is read after all, into `noteID`.
+    case restoreDictation
+    /// The dictation being taken goes into `noteID` from here on, and not into the field.
+    case retargetDictation
     case insertText
     case triggerCatchUp
     case heartbeat
@@ -1091,6 +1097,10 @@ public struct YapKeyboardCommand: Identifiable, Codable, Equatable, Sendable {
     /// The note the dictation is for. Yap writes it there itself, and hands no words back.
     /// `nil` for one that is to be typed.
     public var noteID: UUID?
+    /// That note is a Scratchpad draft, and is begun as one when it is not there yet.
+    public var isDraft: Bool?
+    /// The dictation that Undo brings back.
+    public var cancelledRequestId: UUID?
 
     public init(
         id: UUID = UUID(),
@@ -1101,8 +1111,12 @@ public struct YapKeyboardCommand: Identifiable, Codable, Equatable, Sendable {
         requestId: UUID? = nil,
         trigger: YapDictationTrigger? = nil,
         touchDownUptime: TimeInterval? = nil,
-        noteID: UUID? = nil
+        noteID: UUID? = nil,
+        isDraft: Bool? = nil,
+        cancelledRequestId: UUID? = nil
     ) {
+        self.isDraft = isDraft
+        self.cancelledRequestId = cancelledRequestId
         self.noteID = noteID
         self.id = id
         self.action = action
@@ -1408,6 +1422,11 @@ public struct YapKeyboardPendingRequest: Codable, Equatable, Sendable {
     /// The note it is spoken into, from the keyboard's note card. None of it is typed. `nil` for
     /// a dictation into the field.
     public var noteID: UUID?
+    /// That note is a Scratchpad draft: once it is done the bar offers to paste it.
+    public var isDraft: Bool?
+    /// The draft is there already, or goes on in Yap (`YapKeyboardWakeLink.continueURL`): the keyboard
+    /// comes back to it, and may have nothing to wait for.
+    public var isContinued: Bool?
     /// Why there is no `anchor`, for the log.
     public var anchorLoss: AnchorLoss?
     /// When the keyboard stopped waiting for its text, in seconds since 1970. It is kept so that
@@ -1436,8 +1455,12 @@ public struct YapKeyboardPendingRequest: Codable, Equatable, Sendable {
         anchor: YapDocumentAnchor? = nil,
         wake: YapWakeReturn? = nil,
         isLipReading: Bool? = nil,
-        noteID: UUID? = nil
+        noteID: UUID? = nil,
+        isDraft: Bool? = nil,
+        isContinued: Bool? = nil
     ) {
+        self.isDraft = isDraft
+        self.isContinued = isContinued
         self.noteID = noteID
         self.isLipReading = isLipReading
         self.id = id

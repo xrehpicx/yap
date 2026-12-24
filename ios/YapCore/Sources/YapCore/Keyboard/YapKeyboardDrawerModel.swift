@@ -190,6 +190,10 @@ public final class YapKeyboardDrawerModel: ObservableObject {
         if !isOrdinary, open == .notes { close() }
     }
 
+    /// Scratchpad drafts may be written and shown here: there is a file for them, Privacy Lock is
+    /// off, and the field is known to be an ordinary one. Whoever does something asks again.
+    public var offersDrafts: Bool { offersNotes && !isPrivacyLocked && hasStorage && !notes.isScratch }
+
     // MARK: Opening And Closing
 
     /// The button in the bar: opens the drawer used last, or puts the keys back.
@@ -209,6 +213,13 @@ public final class YapKeyboardDrawerModel: ObservableObject {
         endSearch()
         if drawer == .emoji { enterEmoji() }
         load(drawer)
+    }
+
+    /// The Scratchpad, open on one draft: what is said into it shows there. It need not be there yet.
+    public func openDraft(_ id: UUID) {
+        guard offersDrafts else { return }
+        show(.notes)
+        notes.openPad(id)
     }
 
     /// The keys are back, and nothing the drawer showed is held any more.

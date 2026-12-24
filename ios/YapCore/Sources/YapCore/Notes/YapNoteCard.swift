@@ -33,6 +33,8 @@ public struct YapNoteCard: Equatable, Identifiable, Sendable {
     public let boxes: Int
     /// The whole of it, to type. `nil` when it is longer than fits here, and `lines` is its start.
     public let text: String?
+    /// A Scratchpad draft, and how far along it is.
+    public let draft: YapNoteDraft?
 
     public init(_ note: YapNote) {
         let all = note.withTitle().text.noteUnits
@@ -41,6 +43,7 @@ public struct YapNoteCard: Equatable, Identifiable, Sendable {
         let shown = isCut ? all[..<(all[..<Self.maximumLength].lastIndex(of: YapNoteText.lineBreak) ?? Self.maximumLength)] : all[...]
         id = note.id
         title = note.title
+        draft = note.draft
         lines = YapNoteLine.lines(of: Array(shown)).filter { !$0.text.isEmpty || $0.list?.isBox == true }
         let progress = YapNoteText.progress(all)
         done = progress?.done ?? 0
@@ -64,8 +67,12 @@ public struct YapNoteSummary: Equatable, Identifiable, Sendable {
     public let isPinned: Bool
     public let done: Int
     public let boxes: Int
+    public let draft: YapNoteDraft?
+    public let updatedAtMillis: Int64
 
     public init(_ note: YapNote) {
+        draft = note.draft
+        updatedAtMillis = note.updatedAtMillis
         // Its start says what it is. A long one is not taken apart for that.
         let start = Array(note.text.utf16.prefix(YapNoteCard.maximumLength))
         let written = YapNoteLine.lines(of: start).map(\.text).filter { !$0.isEmpty }

@@ -42,6 +42,12 @@ final class YapNotesModel: ObservableObject {
     /// The note that was just deleted, for as long as it can be put back.
     @Published private(set) var removed: YapNote?
 
+    /// The notes that are no Scratchpad drafts.
+    var kept: [YapNote] { notes.filter { $0.draft == nil } }
+    /// The drafts the keyboard offers, and those that are done and can still be had back.
+    var drafts: [YapNote] { notes.filter(\.isDraftInHand) }
+    var doneDrafts: [YapNote] { notes.filter { $0.draft?.state == .done && !$0.isExpiredDraft() } }
+
     let page = YapNotePageModel()
     /// What was being said has lost its place: somebody wrote in the middle of it, or undid it.
     /// The microphone is to close now, and not at the next word.
@@ -124,8 +130,10 @@ final class YapNotesModel: ObservableObject {
     }
 
     /// Something is about to be said for a note from Yap Keyboard. `nil` under Privacy Lock.
-    func listen(for id: UUID) -> YapNoteSpeech? {
-        isPrivacyLocked ? nil : writer.listen(for: id)
+    ///
+    /// - Parameter isDraft: the note is begun as a Scratchpad draft when it is not there yet.
+    func listen(for id: UUID, asDraft isDraft: Bool = false) -> YapNoteSpeech? {
+        isPrivacyLocked ? nil : writer.listen(for: id, asDraft: isDraft)
     }
 
     /// Writes down what was said for a note from Yap Keyboard. It may be any note, or a new one,
@@ -191,6 +199,14 @@ final class YapNotesModel: ObservableObject {
 
     func pin(_ id: UUID) {
         desk.pin(id)
+        if page.editing?.id == id { page.editing = desk.editing(id) }
+        publish()
+        saveSoon()
+    }
+
+    /// Moves a Scratchpad draft along, or with `nil` keeps it as a note for good.
+    func setDraft(_ id: UUID, _ state: YapNoteDraft.State?) {
+        desk.setDraft(id, state.map { YapNoteDraft($0) })
         if page.editing?.id == id { page.editing = desk.editing(id) }
         publish()
         saveSoon()

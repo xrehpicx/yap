@@ -1102,7 +1102,7 @@ final class YapNoteCardTests: XCTestCase {
         // Into the file, which asks the lock, and never onto the desk: that is saved as it is sealed.
         let model = try source("Yap/Services/YapNotesModel.swift")
         let add = try function("func add(_ text: String", in: model)
-        XCTAssertTrue(try function("func listen(for", in: model).contains("isPrivacyLocked ? nil : writer.listen(for: id)"))
+        XCTAssertTrue(try function("func listen(for", in: model).contains("isPrivacyLocked ? nil : writer.listen(for: id, asDraft: isDraft)"))
         XCTAssertTrue(add.contains("guard !isPrivacyLocked else { return .privacyLocked }"))
         XCTAssertTrue(add.contains("writer.add(text, for: speech)"))
         XCTAssertFalse(add.contains("desk."))
@@ -1118,7 +1118,7 @@ final class YapNoteCardTests: XCTestCase {
         XCTAssertTrue(finish.contains("self.keyboardNoteTasks[id] = nil"))
         XCTAssertTrue(try function("private func cancelKeyboardNoteDictation()", in: app)
             .contains("keyboardNoteTasks.values.forEach { $0.cancel() }"))
-        XCTAssertTrue(app.contains("let speech = command.noteID.flatMap { notes.listen(for: $0) }"))
+        XCTAssertTrue(app.contains("let speech = command.noteID.flatMap { notes.listen(for: $0, asDraft: command.isDraft == true) }"))
         XCTAssertTrue(app.contains("keyboardNote: speech\n"))
         XCTAssertTrue(app.contains("observe(.notesChanged) { $0.notes.refresh() }"))
         XCTAssertTrue(try function("func sceneDidBecomeActive()", in: app).contains("notes.refresh()"))
