@@ -213,6 +213,12 @@ final class PrivateFolder {
         }
     }
 
+    /// Removes a file, or a link and not what it leads to. Never a folder.
+    func remove(_ name: String) throws {
+        let name = try Self.checked(name)
+        try Self.call(orNil: ENOENT) { unlinkat(descriptor, name, 0) }
+    }
+
     /// About an open file, which has to be a plain one of this user's with exactly one name. Nil when it
     /// has none any more, because it was replaced or deleted after it was opened.
     private static func plainInfo(_ file: Int32) throws -> stat? {

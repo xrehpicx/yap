@@ -652,6 +652,7 @@ final class YapPhoneSyncServer: @unchecked Sendable {
         // So is the end of a pairing: someone has to say yes at this Mac.
         let isLong = PhoneSyncComputeRoute.isWork(path) || PhoneSyncParityExtraRoute.isServed(path)
             || PhoneSyncRemoteRoute.isRemote(path) || path == PhoneSyncPairV2.finishPath
+            || path == YapperHandoff.path
         return isLong ? computeResponseTimeout : responseTimeout
     }
 
@@ -757,6 +758,8 @@ final class YapPhoneSyncServer: @unchecked Sendable {
         // Only pairing and syncing hand an address back, so only they look the interfaces up.
         let finishesPairing = request.path == PhoneSyncPairV2.finishPath
         let isPairing = request.path == "/v1/pair" || finishesPairing
+        // Both wait for somebody at this Mac to say yes.
+        let asksSomebody = finishesPairing || request.path == YapperHandoff.path
         let known = isPairing || request.path == "/v1/sync" ? addresses() : nil
         let local = isPairing ? known.flatMap { PhoneSyncNetwork.pairingHost(dialed: dialed, addresses: $0) } : nil
         var info = PhoneSyncConnectionInfo(localHost: local, port: port, tailscaleHost: known?.tailscale)
@@ -789,11 +792,11 @@ final class YapPhoneSyncServer: @unchecked Sendable {
         }
         // Stopped when the caller goes away first, so a catch-up nobody will read lets go of
         // the recognizer and the LLM too.
-        if isCompute || isRemote || finishesPairing {
+        if isCompute || isRemote || asksSomebody {
             session.work = work
             // A clean-up nobody waits for any more would keep the compute slot, and the only place
             // for a large body, for as long as ten minutes.
-            if finishesPairing || request.path == PhoneSyncParityExtraRoute.isolateVoice.rawValue {
+            if asksSomebody || request.path == PhoneSyncParityExtraRoute.isolateVoice.rawValue {
                 watchForHangUp(session)
             }
         }

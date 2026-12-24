@@ -141,6 +141,11 @@ final class YapMacParityExtraTests: XCTestCase {
             (.coverArt, { _ = try await client.renderCover(.init(kind: .dayCover, seed: 1), id: "d", on: mac, store: store) }),
             (.fireHook, { _ = try await client.fireHook(.init(event: .meetingEnded), on: mac) }),
             (.agentPanels, { _ = try await client.agentPanels(on: mac) }),
+            // What asks it in the app is `YapperHandoffClient`.
+            (.yapperID, {
+                let _: YapperHandoff.Answer = try await client.post(
+                    .yapperID, YapperHandoff.Request(operation: .status, nonce: Data(count: 16)), to: mac)
+            }),
         ]
     }
 

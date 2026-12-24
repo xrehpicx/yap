@@ -9,6 +9,7 @@ import YapCore
 ///   Sound Effects           On or off · Sound Pack
 ///   Features                Ambient & Meetings · Dictation & Correction · Keyboard · Vibes & Visual Capture
 ///   Connected & Compute     Paired Computers & Sync · Compute & Streaming · On-Device Models & Storage
+///   People                  My Yapper ID
 ///   System & Privacy        Shortcuts, Controls & Widgets · Privacy & Data
 ///   About & Setup           What's New · Run Setup Guide, and the version
 ///
@@ -46,6 +47,7 @@ struct SettingsTabView: View {
                     cameraSection
                     soundSection
                     featuresSection
+                    peopleSection
                     connectedSection
                     systemSection
                     aboutSection
@@ -134,6 +136,8 @@ struct SettingsTabView: View {
             SoundPackSettingsView()
         case .camera:
             YapCameraThemeSettingsView()
+        case .yapperID:
+            YapYapperIDView(yapper: model.yapper)
         }
     }
 
@@ -334,6 +338,22 @@ struct SettingsTabView: View {
         if model.settings.moodAnalysisEnabled { parts.append("Moods") }
         if model.settings.soundTaggingEnabled { parts.append("Sounds") }
         return parts.isEmpty ? "Off" : parts.joined(separator: " · ")
+    }
+
+    // MARK: - People
+
+    private var peopleSection: some View {
+        Section {
+            // Not whether there is one, and not who: this row is there with Privacy Lock on too.
+            YapSettingsLink(
+                .yapperID, "My Yapper ID",
+                systemImage: "person.text.rectangle",
+                value: model.settings.privacyLockEnabled ? "Locked" : "",
+                identifier: "settings_yapper_id"
+            )
+        } header: {
+            Text("People")
+        }
     }
 
     // MARK: - Connected & Compute

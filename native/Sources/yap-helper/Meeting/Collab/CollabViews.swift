@@ -799,7 +799,9 @@ struct NearbySettingsSection: View {
                 set: { on in store.updateConfig { $0.collabVisible = on } }
             )) {
                 Text("Visible to other Yappers")
-                Text("Other Yappers on this network can see your name and connect.")
+                Text(store.yapper.broadcast(isAmbientRecording: false) == nil
+                    ? "Other Yappers on this network can see your name and connect."
+                    : "Other Yappers on this network can connect. My Yapper ID in People decides whether they see your name.")
             }
             .disabled(!store.config.collabEnabled)
 

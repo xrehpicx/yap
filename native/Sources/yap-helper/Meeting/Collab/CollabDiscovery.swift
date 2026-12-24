@@ -104,6 +104,8 @@ final class CollabDiscovery: @unchecked Sendable {
     private var token = CollabDiscovery.makeToken()
     /// This Mac's current and previous tokens, for filtering itself out of browse results.
     private var ownTokens: [String] = []
+    /// The exposure changed in a live room, whose members dial this Mac by its token.
+    private var owesNewToken = false
     private var rotationTimer: DispatchSourceTimer?
     private var peers: [String: NearbyPeer] = [:]
     private var endpoints: [String: NWEndpoint] = [:]
@@ -120,7 +122,7 @@ final class CollabDiscovery: @unchecked Sendable {
 
     func start(_ settings: Settings) {
         queue.async { [self] in
-            self.settings = settings
+            applyLocked(settings)
             guard !running else {
                 restartLocked()
                 return
@@ -135,7 +137,8 @@ final class CollabDiscovery: @unchecked Sendable {
         queue.async { [self] in
             guard self.settings != settings else { return }
             let previous = self.settings
-            self.settings = settings
+            let previousToken = self.token
+            applyLocked(settings)
             guard running else { return }
             let browserChanged = previous.browserIncludesPeerToPeer != settings.browserIncludesPeerToPeer
             let listenerChanged = previous.visible != settings.visible
@@ -147,6 +150,7 @@ final class CollabDiscovery: @unchecked Sendable {
                 || previous.ambientSessionToken != settings.ambientSessionToken
                 || previous.appVersion != settings.appVersion
                 || previous.capabilities != settings.capabilities
+                || self.token != previousToken
             if browserChanged {
                 restartBrowserLocked()
             }
@@ -181,11 +185,24 @@ final class CollabDiscovery: @unchecked Sendable {
         queue.sync { token }
     }
 
+    /// Another token for a room that is about to be joined, which its members are given. It is heard for
+    /// the first time together with this Mac's tag, and never as that of a ghost.
+    func renewTokenForRoom() {
+        queue.async { [self] in rotateTokenLocked() }
+    }
+
     // MARK: Helpers (pure, tested)
 
     static func makeToken() -> String {
         let bytes = (0..<5).map { _ in UInt8.random(in: .min ... .max) }
         return "yap-" + bytes.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Whether this Mac says more or less of who it is than before. Whoever keeps what they hear would
+    /// know a ghost by the name or the tag that came with the same token a moment ago, and the other way
+    /// round, so then it has to be another token.
+    static func isExposureChanged(from previous: Settings, to next: Settings) -> Bool {
+        previous.staticPublicKey != next.staticPublicKey || (previous.displayName == nil) != (next.displayName == nil)
     }
 
     static func makeAmbientSessionToken() -> String {
@@ -320,6 +337,13 @@ final class CollabDiscovery: @unchecked Sendable {
 
     // MARK: Internals (queue-confined)
 
+    /// The listener has to be started again after this when it is running.
+    private func applyLocked(_ next: Settings) {
+        if Self.isExposureChanged(from: settings, to: next) { owesNewToken = true }
+        settings = next
+        if owesNewToken, !next.freezeToken { rotateTokenLocked() }
+    }
+
     private func restartLocked() {
         restartBrowserLocked()
         restartListenerLocked()
@@ -437,12 +461,19 @@ final class CollabDiscovery: @unchecked Sendable {
         timer.schedule(deadline: .now() + Self.tokenRotationInterval, repeating: Self.tokenRotationInterval, leeway: .seconds(30))
         timer.setEventHandler { [weak self] in
             guard let self, self.running, !self.settings.freezeToken else { return }
-            self.token = Self.makeToken()
-            self.ownTokens = Array(([self.token] + self.ownTokens).prefix(3))
+            self.rotateTokenLocked()
             self.restartListenerLocked()
         }
         rotationTimer = timer
         timer.resume()
+    }
+
+    /// The listener has to be started again after this.
+    private func rotateTokenLocked() {
+        owesNewToken = false
+        token = Self.makeToken()
+        // More than the timer needs: somebody may go back and forth between Ghost and not.
+        ownTokens = Array(([token] + ownTokens).prefix(12))
     }
 
     private func emitLocked(force: Bool = false) {

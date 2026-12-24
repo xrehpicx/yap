@@ -2154,6 +2154,8 @@ final class PhoneSyncEngine: @unchecked Sendable {
         var selectionEnvironment: PhoneSyncSelectionEnvironment = .nowhere
         /// Ambient Trace. Nil answers as a Mac from before there was one.
         var trace: PhoneSyncTraceHost? = nil
+        /// Who the user of this Mac is, for an iPhone to be too. Nil answers as a Mac from before that.
+        var yapperID: YapperHandoffHost? = nil
         /// A paired iPhone's resource samples were just kept, so Settings → Models can
         /// show them.
         var phoneTelemetryReceived: @MainActor (PhoneResourceDeviceInfo) -> Void = { _ in }
@@ -2314,6 +2316,8 @@ final class PhoneSyncEngine: @unchecked Sendable {
                 return .error(401, "Unauthorized", headers: ["WWW-Authenticate": "Bearer"])
             }
             return await trace(request, device: device, connection: connection)
+        case YapperHandoff.path:
+            return await respondToHandoff(request)
         case let path where PhoneSyncParityExtraRoute.isServed(path):
             return await parity.respond(to: request, device: authenticate(request))
         case PhoneSyncMedia.path:
@@ -2766,6 +2770,7 @@ final class PhoneSyncEngine: @unchecked Sendable {
         case PhoneSyncTelemetry.path:
             return min(PhoneSyncTelemetry.maxBodyBytes, PhoneSyncProtocol.maxBodyBytes)
         case AmbientTraceSyncRequest.path: return AmbientTraceSyncRequest.maxBodyBytes
+        case YapperHandoff.path: return min(YapperHandoff.maxBodyBytes, PhoneSyncProtocol.maxBodyBytes)
         default: return PhoneSyncProtocol.maxBodyBytes
         }
         guard head.method == "POST", head.headers["origin"] == nil, authenticateHead(head) != nil
@@ -2799,7 +2804,7 @@ final class PhoneSyncEngine: @unchecked Sendable {
     static func needsPairedDevice(_ path: String) -> Bool {
         switch path {
         case "/v1/sync", "/v1/logs", "/v1/paste", "/v1/vibes", PhoneSyncMedia.path, PhoneSyncTelemetry.path,
-             AmbientTraceSyncRequest.path,
+             AmbientTraceSyncRequest.path, YapperHandoff.path,
              PhoneSyncComputeRoute.capabilities, PhoneSyncComputeRoute.transcribe, PhoneSyncComputeRoute.polish,
              PhoneSyncComputeRoute.meetingTitle, PhoneSyncComputeRoute.streamChunk, PhoneSyncComputeRoute.streamFinish, PhoneSyncComputeRoute.streamCancel,
              PhoneSyncRemoteRoute.status, PhoneSyncRemoteRoute.action, PhoneSyncRemoteRoute.selection,

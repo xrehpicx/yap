@@ -3228,6 +3228,9 @@ enum SpeakerVoiceprintStore {
         var linkedDeviceId: String?
         /// That Mac's display name when it was linked, for display only.
         var linkedDeviceName: String?
+        /// The contact this person is (`YapperContact.id`), when the user said so. Known on this Mac
+        /// only: no sync and no shared room sends it.
+        var linkedYapperID: String?
         /// The Ambient conversation this person was named in, without their voice being kept. When it
         /// is sealed the name goes with it, unless there is more to them by then.
         var ambientSessionId: String?
@@ -3248,6 +3251,7 @@ enum SpeakerVoiceprintStore {
             isSelf: Bool? = nil,
             linkedDeviceId: String? = nil,
             linkedDeviceName: String? = nil,
+            linkedYapperID: String? = nil,
             ambientSessionId: String? = nil
         ) {
             self.id = id
@@ -3268,12 +3272,13 @@ enum SpeakerVoiceprintStore {
             self.isSelf = isSelf == true ? true : nil
             self.linkedDeviceId = linkedDeviceId?.lowercased().nilIfEmpty
             self.linkedDeviceName = linkedDeviceName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            self.linkedYapperID = linkedYapperID?.nilIfEmpty
             self.ambientSessionId = ambientSessionId
         }
 
         private enum CodingKeys: String, CodingKey {
             case id, name, role, notes, colorHex, centroid, samples, sampleCount, updatedAt, isSelf
-            case linkedDeviceId, linkedDeviceName, ambientSessionId
+            case linkedDeviceId, linkedDeviceName, linkedYapperID, ambientSessionId
         }
 
         func encode(to encoder: Encoder) throws {
@@ -3291,6 +3296,7 @@ enum SpeakerVoiceprintStore {
             if isSelf == true { try c.encode(true, forKey: .isSelf) }
             try c.encodeIfPresent(linkedDeviceId, forKey: .linkedDeviceId)
             try c.encodeIfPresent(linkedDeviceName, forKey: .linkedDeviceName)
+            try c.encodeIfPresent(linkedYapperID, forKey: .linkedYapperID)
             try c.encodeIfPresent(ambientSessionId, forKey: .ambientSessionId)
         }
 
@@ -3324,6 +3330,7 @@ enum SpeakerVoiceprintStore {
             self.isSelf = (try? c.decodeIfPresent(Bool.self, forKey: .isSelf)) == true ? true : nil
             self.linkedDeviceId = (try? c.decodeIfPresent(String.self, forKey: .linkedDeviceId))??.lowercased().nilIfEmpty
             self.linkedDeviceName = (try? c.decodeIfPresent(String.self, forKey: .linkedDeviceName))??.nilIfEmpty
+            self.linkedYapperID = (try? c.decodeIfPresent(String.self, forKey: .linkedYapperID))??.nilIfEmpty
             self.ambientSessionId = (try? c.decodeIfPresent(String.self, forKey: .ambientSessionId)) ?? nil
         }
     }
@@ -3813,6 +3820,25 @@ enum SpeakerVoiceprintStore {
         return load(root: root)
     }
 
+    /// Says which contact a person is, or with nil that they are none. One contact is one person. Neither
+    /// the voice nor its date changes, so nothing is synced because of it. `known` is every ID the contact
+    /// has or had (`YapperContact.allIDs`): whoever is linked to any of them no longer is.
+    static func linkYapperID(
+        _ yapperID: String?, toProfile id: String, known: [String] = [], root: URL = MeetingStore.rootDirectory
+    ) throws {
+        MeetingStore.reviewLock.lock()
+        defer { MeetingStore.reviewLock.unlock() }
+        var entries = try loadThrowing(root: root)
+        guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
+        let before = entries.map(\.linkedYapperID), theirs = Set(known + [yapperID].compactMap { $0 })
+        for other in entries.indices where entries[other].linkedYapperID.map(theirs.contains) == true {
+            entries[other].linkedYapperID = nil
+        }
+        entries[index].linkedYapperID = yapperID
+        guard entries.map(\.linkedYapperID) != before else { return }
+        try saveThrowing(entries, root: root)
+    }
+
     /// Updates a saved speaker's profile (name, role, notes, color). If `newName` matches another existing
     /// profile, merges both profiles and all their voice signature samples cleanly.
     @discardableResult
@@ -3873,6 +3899,7 @@ enum SpeakerVoiceprintStore {
                 updated.linkedDeviceId = other.linkedDeviceId
                 updated.linkedDeviceName = other.linkedDeviceName
             }
+            if updated.linkedYapperID == nil { updated.linkedYapperID = other.linkedYapperID }
             if updated.role == nil { updated.role = other.role }
             if updated.notes == nil { updated.notes = other.notes }
             if updated.colorHex == nil { updated.colorHex = other.colorHex }

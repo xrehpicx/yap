@@ -75,6 +75,19 @@ struct YapPeopleView: View {
 
     private var footer: some View {
         VStack(alignment: .leading, spacing: 12) {
+            Button { model.openSettings(.yapperID) } label: {
+                HStack {
+                    Label("My Yapper ID & Contacts", systemImage: "person.text.rectangle")
+                    Spacer()
+                    Image(systemName: "chevron.right").imageScale(.small).foregroundStyle(.tertiary)
+                }
+                .font(.yap(15, relativeTo: .subheadline))
+                .frame(minHeight: 32)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("people_yapper_id")
+            YapHairline(faint: true)
             NavigationLink(value: YapMeetingsRoute.syncHistory) {
                 HStack {
                     Label("Sync History", systemImage: "arrow.triangle.2.circlepath")
@@ -349,6 +362,7 @@ struct YapAccentButtonStyle: ButtonStyle {
 struct YapPersonView: View {
     @ObservedObject var people: YapPeopleModel
     let personID: String
+    @EnvironmentObject private var model: YapAppModel
     @Environment(\.dismiss) private var dismiss
     @State private var merging: YapPersonSummary?
     @State private var isForgetting = false
@@ -369,7 +383,11 @@ struct YapPersonView: View {
         }
         .yapEditorialCanvas()
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear { people.reload() }
+        .onAppear {
+            // Before the people, whose change draws the page again.
+            model.yapper.reload()
+            people.reload()
+        }
         .onChange(of: people.isLocked) { _, locked in
             if locked {
                 merging = nil
@@ -397,6 +415,9 @@ struct YapPersonView: View {
                     // One that came from the Mac may never have been heard here.
                     if person.lastHeard != nil { line("Heard on", "This iPhone") }
                     line("Recognition", person.record.line ?? "Not checked yet")
+                    if let contact = person.linkedYapperID.flatMap({ model.yapper.snapshot.book.contact($0) }) {
+                        line("Yapper ID", "\(contact.name) · \(contact.trust.label)")
+                    }
                 }
                 .padding(16)
                 .yapEditorialCard()

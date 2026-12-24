@@ -22,6 +22,8 @@ public struct YapPersonSummary: Equatable, Identifiable, Sendable, YapPrivateCon
     public var record: YapRecognitionRecord
     /// What they were heard talking about, from their voiceprint.
     public var topics: [String]
+    /// The contact they are, when the user said so.
+    public var linkedYapperID: String?
 
     public var profileID: String? { id.hasPrefix(YapPeopleLibrary.nameOnlyPrefix) ? nil : id }
     public var lastHeard: Date? { conversations.first?.at }
@@ -222,7 +224,7 @@ public final class YapPeopleLibrary {
                 record: YapRecognitionRecord(
                     answers: kept.answers.values.filter { $0.personID == id }.sorted { $0.at < $1.at }.map(\.wasRight)
                 ),
-                topics: profile?.heardTopics ?? []
+                topics: profile?.heardTopics ?? [], linkedYapperID: profile?.linkedYapperID
             )
         }
         var seen = Set<String>()
@@ -670,6 +672,14 @@ public final class YapPeopleLibrary {
         if !change.removed.isEmpty { try forgetHeard(of: change.removed.reduce(into: []) { $0.formUnion($1.origins) }) }
         guard try voiceprints.commit(change) else { throw YapPeopleError.changed }
         return change
+    }
+
+    /// Says which contact a person is, or that they are none. Only somebody whose voice is known can be:
+    /// a name in a transcript is not a person yet.
+    public func link(_ person: YapPersonSummary, toYapperID yapperID: String?, known: [String] = []) throws {
+        guard !isLocked() else { throw YapPeopleError.locked }
+        guard let id = person.profileID else { throw YapPeopleError.changed }
+        try voiceprints.link(id: id, toYapperID: yapperID, known: known)
     }
 
     /// Turns remembering voices on, or off: then every voice is deleted from this iPhone, and none

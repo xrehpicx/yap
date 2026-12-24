@@ -363,6 +363,11 @@ final class YapPeopleModel: ObservableObject {
         changed()
     }
 
+    func link(_ person: YapPersonSummary, toYapperID yapperID: String?, known: [String]) {
+        _ = attempt { try library.link(person, toYapperID: yapperID, known: known) }
+        reload()
+    }
+
     func forget(_ person: YapPersonSummary) {
         let ids = library.voiceIDs(of: person)
         if attempt({ try library.forget(person) }) != nil { forgetInHistory(ids) }

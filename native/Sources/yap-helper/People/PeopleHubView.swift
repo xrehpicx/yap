@@ -14,6 +14,7 @@ struct PeopleHubView: View {
     @State private var search = ""
     @State private var showsSyncHistory = false
     @State private var showsNearbySync = false
+    @State private var showsYapper = false
     @State private var isNaming = false
     @State private var newName = ""
     @State private var copied = false
@@ -30,8 +31,13 @@ struct PeopleHubView: View {
         Group {
             if gate.isShut {
                 PeopleLockedView(gate: gate)
+                    .overlay(alignment: .bottom) { YapperHoldingNote(yapper: store.yapper.model).padding(24) }
             } else if model.batch != nil {
                 QuickSortView(model: model)
+            } else if showsYapper {
+                YapperPage(
+                    store: store, desk: store.yapper, yapper: store.yapper.model,
+                    people: model.contents.people) { showsYapper = false }
             } else if let person = openPerson {
                 PersonPage(store: store, model: model, person: person) { openPersonId = nil }
             } else {
@@ -52,6 +58,13 @@ struct PeopleHubView: View {
         .onChange(of: store.meetingsRevision) { _, _ in if model.hasLoaded, visibility.isActive { model.reload() } }
         .onChange(of: store.speakerProfiles) { _, _ in if model.hasLoaded, visibility.isActive { model.reload() } }
         .onChange(of: store.wantsQuickSort) { _, wanted in if wanted, visibility.isActive { startWantedSort() } }
+        .onReceive(store.yapper.$wantsPage) { wanted in
+            guard wanted else { return }
+            openPersonId = nil
+            showsYapper = true
+            DispatchQueue.main.async { store.yapper.wantsPage = false }
+        }
+        .modifier(YapperQuestions(desk: store.yapper, yapper: store.yapper.model))
         .onChange(of: gate.isShut) { _, shut in
             guard shut else { return }
             openPersonId = nil
@@ -95,6 +108,7 @@ struct PeopleHubView: View {
             VStack(alignment: .leading, spacing: 14) {
                 header
                 YouCard(store: store, person: model.contents.you) { openPersonId = model.contents.you?.id }
+                YapperHubCard(yapper: store.yapper.model) { showsYapper = true }
                 if let problem = model.problem { PeopleNote(symbol: "exclamationmark.circle", text: problem, tint: .orange) }
                 if !model.contents.proposals.isEmpty || model.approved != nil { AgentApprovalCard(model: model) }
                 if !model.contents.cards.isEmpty { SortBanner(model: model) }
@@ -590,6 +604,9 @@ private struct PersonPage: View {
                 if let last = person.lastHeard { line("Last heard", PeopleFormat.day(last).prefix(1).uppercased() + PeopleFormat.day(last).dropFirst()) }
                 if !person.habits.places.isEmpty { line("Heard", person.habits.places.joined(separator: ", ")) }
                 line("Recognition", person.record.line ?? "Not checked yet")
+                if let contact = person.entry.linkedYapperID.flatMap({ store.yapper.model.snapshot.book.contact($0) }) {
+                    line("Yapper ID", "\(contact.name) · \(contact.trust.label)")
+                }
                 if person.strength < .strong {
                     PeopleNote(symbol: "info.circle", text: isYou
                         ? "Another ten seconds in a different room makes your voice easier to recognise."
