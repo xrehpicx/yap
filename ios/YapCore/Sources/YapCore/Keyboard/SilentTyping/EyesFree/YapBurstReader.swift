@@ -39,9 +39,6 @@ public struct YapBurstReader: Sendable {
     static let readingsPerWord = 4
     /// What a word costs that no list has. About as much as a rare word and a slip onto the next key.
     static let unlistedCost = 9.0
-    /// `YapReedDecoder` finds a word doubtful when the next is closer than this. The lattice's
-    /// decoders find one doubtful under `doubtfulConfidence`: the two are made to meet.
-    static let costPerNat = YapSilentDecoding.doubtfulConfidence / YapReedDecoder.confidentGap
 
     private var decoder: YapReedDecoder
     /// Where the finger was means nothing on this deck: each letter counts as hit in the middle.
@@ -70,11 +67,12 @@ public struct YapBurstReader: Sendable {
         return read(sentence, previousWord: previousWord, learns: false)
     }
 
-    /// The words of a lattice nobody has decoded that are close calls as they stand.
+    /// The words of a lattice nobody has decoded that are close calls as they stand, by the same
+    /// measure as Reed's.
     public static func doubts(in lattice: YapSentenceLattice) -> Int {
         lattice.tokens.filter { token in
             let costs = token.readings.map(\.cost).sorted()
-            return costs.count > 1 && costs[1] - costs[0] < YapSilentDecoding.doubtfulConfidence
+            return costs.count > 1 && costs[1] - costs[0] < YapReedDecoder.confidentGap
         }.count
     }
 
@@ -141,10 +139,12 @@ public struct YapBurstReader: Sendable {
             found.append((core, .asTyped, hit - Self.unlistedCost))
         }
         guard let best = found.map(\.score).max() else { return token }
+        // Left in `YapReedDecoder`'s units: what `YapShorthandDecoder` knows of one word after another is
+        // in the same, and must not outweigh where the fingers were.
         token.readings = found.sorted { $0.score > $1.score }.prefix(Self.readingsPerWord + 1).map {
             YapSilentReading(
                 String(head.map(\.character)) + $0.text + String(tail.map(\.character)), kind: $0.kind,
-                cost: (best - $0.score) * Self.costPerNat
+                cost: best - $0.score
             )
         }
         // Only a word that was no close call says where the hand is.

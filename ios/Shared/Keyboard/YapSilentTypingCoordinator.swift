@@ -54,6 +54,12 @@ public final class YapSilentTypingCoordinator: ObservableObject {
         didSet { gateMayHaveChanged() }
     }
     let store: YapSharedStore?
+    /// The keyboard drawn in Yap, for trying things out. It is no keyboard: nothing listens for it,
+    /// learns from it or is used up by it.
+    let isSandbox: Bool
+    /// Writes a message whole, knowing what Ambient heard that is about it: `YapSilentComposeService`,
+    /// where there is a model. The keyboard extension carries none and leaves it out.
+    var composer: (@MainActor (_ request: YapSilentComposeRequest, _ heard: [String]) async -> YapDraftResult)?
     /// The host opens a link in Yap, and says whether it did.
     public var onOpenYap: ((URL, @escaping @Sendable (Bool) -> Void) -> Void)?
 
@@ -70,19 +76,20 @@ public final class YapSilentTypingCoordinator: ObservableObject {
     /// The fingers on Reed that the lanes saw land.
     private var shownTouches: Set<UInt64> = []
 
-    init(store: YapSharedStore?) {
+    init(store: YapSharedStore?, isSandbox: Bool = false) {
         self.store = store
+        self.isSandbox = isSandbox
         lanes = [YapShorthandLane(host: self), YapEyesFreeLane(host: self), YapSensorLane(host: self)]
     }
 
     // MARK: - What May Be Done
 
     /// Whether the lanes may see anything of this field: a key, a finger or the text. A field that
-    /// did not say what it is may be a password's, and the keys may be typing into the emoji search.
-    /// Asked for every touch, so it reads no file.
+    /// did not say what it is may be a password's, and the keys may be typing into the emoji search or
+    /// a note. Asked for every touch, so it reads no file.
     private var isFieldOpen: Bool {
         guard let session else { return false }
-        return session.isDeckActive && !session.isSearchingEmoji
+        return session.isDeckActive && !session.isTypingElsewhere
             && session.field.sensitivity == .ordinary && !session.hidesFieldText && !session.policy.isRestricted
     }
 
@@ -112,6 +119,16 @@ public final class YapSilentTypingCoordinator: ObservableObject {
         let gate = gate
         gateDidChange(to: gate)
         return gate
+    }
+
+    /// Whether a lane may change the text for `feature`, asked right before it does.
+    ///
+    /// Burst hides nothing, so `followsPrivacyLock` leaves it out, and the gesture that ends it still
+    /// gets to its lane under the lock. What it writes goes by what is saved all the same: only a lock
+    /// that every copy says is off is off. `keyGate` cannot say, for there the lock is always on.
+    private func mayChange(for feature: YapSilentFeature) -> Bool {
+        let gate = gateForUse()
+        return gate.allows(feature) && (feature != .burst || !gate.isPrivacyLocked)
     }
 
     private func lane(for action: YapGestureAction) -> (any YapSilentLane)? {
@@ -230,7 +247,7 @@ public final class YapSilentTypingCoordinator: ObservableObject {
     /// - Returns: whether it was taken.
     @discardableResult
     func apply(_ edit: YapSilentEdit) -> Bool {
-        guard let session, edit.changesText, gateForUse().allows(edit.source) else { return false }
+        guard let session, edit.changesText, mayChange(for: edit.source) else { return false }
         guard edit.commit == .atOnce else {
             session.studio.hold(edit.inserted, from: edit.source)
             return true
@@ -315,6 +332,12 @@ public final class YapSilentTypingCoordinator: ObservableObject {
         case .ended, .cancelled: shownTouches.remove(touch.id)
         }
         return lanes.contains { !$0.actions.isEmpty && $0.reedTouched(touch) }
+    }
+
+    /// The deck let go of the fingers that are down, and tells of none of them again.
+    func touchesWereDropped() {
+        shownTouches = []
+        lanes.forEach { $0.touchesWereDropped() }
     }
 
     func textDidChange(_ result: YapTypingResult, isLocalEdit: Bool) {

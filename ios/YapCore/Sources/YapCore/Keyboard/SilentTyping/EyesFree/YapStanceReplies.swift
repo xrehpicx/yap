@@ -97,7 +97,7 @@ public enum YapStanceReplies {
 public struct YapStancePromptBuilder: YapSilentPromptBuilder {
     /// Lines from `YapStanceAmbient`, for a reply. Leave it empty unless `replyAmbient` is allowed.
     public var heard: [String]
-    private let base = YapReferencePromptBuilder()
+    private let base = YapSilentComposePrompts()
 
     public init(heard: [String] = []) {
         self.heard = heard

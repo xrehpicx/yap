@@ -238,7 +238,7 @@ final class YapSilentShorthandGistTests: XCTestCase {
         result = await composer.compose(requests[0])
         XCTAssertEqual(result.text, "")
         XCTAssertTrue(model.asked.isEmpty)
-        store.saveSettings(YapSettings(privacyLockEnabled: false))
+        store.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true)
         result = await composer.compose(requests[0])
         XCTAssertEqual(result, YapDraftResult(text: "I'm running late. Order without me.", rejection: .modelFailed))
     }

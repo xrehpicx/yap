@@ -76,8 +76,8 @@ final class YapSensorLane: YapSilentLane {
     }
 
     func textDidChange(in context: YapSilentContext) {
-        // The sandbox in Yap shows a keyboard, and is none: it has no store.
-        guard renewal == nil, host.store != nil else { return }
+        // The sandbox in Yap shows a keyboard, and is none.
+        guard renewal == nil, !host.isSandbox, host.store != nil else { return }
         renewal = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(YapSensorLease.renewal))

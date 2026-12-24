@@ -164,10 +164,10 @@ final class YapShorthandLane: YapSilentLane {
         save(YapStubBook.Lesson(words: kept.edit.words, chosen: kept.chosen)) { $0.learn($1) }
     }
 
-    /// Nothing is learned in a private field, one the user asked Yap not to learn from, or while
-    /// anything that is saved says that Privacy Lock is on.
+    /// Nothing is learned in Yap's sandbox, in a private field or one the user asked Yap not to learn
+    /// from, or while anything that is saved says that Privacy Lock is on.
     private var mayLearn: Bool {
-        guard let session = host.session else { return false }
+        guard let session = host.session, !host.isSandbox else { return false }
         let gate = host.gate
         return gate.allows(YapSilentFeature.stubs) && !gate.isPrivacyLocked && gate.hasFullAccess
             && session.coordinator.policy.allowsLearning && session.recentWriting.isLearningEnabled

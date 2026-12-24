@@ -5,7 +5,7 @@ import FoundationModels
 #endif
 
 /// Writes a message whole, for Gist and the Reply Pad, on this iPhone's own model. What to ask it
-/// is a `YapSilentPromptBuilder`'s, so a lane that knows better brings its own.
+/// is up to `YapStancePromptBuilder`.
 ///
 /// `YapSilentComposer` checks every answer. Unless every saved copy of the settings has Privacy Lock
 /// off, before and after, nothing is asked and there is no text. The model is here and not in the keyboard, which is not to carry
@@ -13,8 +13,6 @@ import FoundationModels
 @MainActor
 final class YapSilentComposeService {
     static let shared = YapSilentComposeService()
-
-    var prompts: any YapSilentPromptBuilder = YapSilentComposePrompts()
 
     private let store: YapSharedStore
     private let model: any YapOnDeviceTextModel
@@ -25,16 +23,20 @@ final class YapSilentComposeService {
     }
 
     /// Whether there is a model, and it may be asked.
-    var isAvailable: Bool { composer.isAvailable }
+    var isAvailable: Bool { composer().isAvailable }
 
     /// The message. Without the model a Gist is its fragments as sentences, and a reply is empty;
     /// `rejection` says why. Under Privacy Lock both are empty. Cancelling the task gives up on the model.
-    func compose(_ request: YapSilentComposeRequest) async -> YapDraftResult {
-        let composer = composer
-        return await composer.compose(request)
+    ///
+    /// - Parameter heard: lines of Ambient's that are about the message being answered. None unless
+    ///   the user has that on.
+    func compose(_ request: YapSilentComposeRequest, heard: [String] = []) async -> YapDraftResult {
+        await composer(heard: heard).compose(request)
     }
 
-    private var composer: YapSilentComposer { YapSilentComposer(model: model, prompts: prompts, store: store) }
+    private func composer(heard: [String] = []) -> YapSilentComposer {
+        YapSilentComposer(model: model, prompts: YapStancePromptBuilder(heard: heard), store: store)
+    }
 }
 
 /// Apple's on-device model, for one message at a time.

@@ -359,9 +359,12 @@ public struct YapShorthandDecoder: YapSentenceDecoding, YapRedactedDebugOutput {
     // MARK: Style
 
     private func styled(_ text: String, like typed: String, part: YapShorthandToken) -> String {
-        // Another lane's reading may have the punctuation in it already.
         guard text != typed else { return typed }
-        let text = YapKeyboardCorrectorEngine.apostrophe(text, curly: prefersCurlyApostrophe)
+        // Another lane's reading has the marks round the word in it already.
+        let hasMarks = text.count > part.leading.count + part.trailing.count
+            && text.hasPrefix(part.leading) && text.hasSuffix(part.trailing)
+        let bare = hasMarks ? String(text.dropFirst(part.leading.count).dropLast(part.trailing.count)) : text
+        let text = YapKeyboardCorrectorEngine.apostrophe(bare, curly: prefersCurlyApostrophe)
         let isTitle = YapKeyboardCorrectorEngine.casePattern(of: part.core) == .title
         return part.with(isTitle ? Self.capitalized(text) : text)
     }

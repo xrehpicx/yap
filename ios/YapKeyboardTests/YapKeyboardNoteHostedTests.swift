@@ -298,6 +298,7 @@ final class YapKeyboardNoteHostedTests: XCTestCase {
         let card = open(note, in: host)
         session.beginJotting()
         XCTAssertTrue(session.isJotting)
+        XCTAssertTrue(session.silent.gate.isSensitiveField, "Silent & Fast Typing is for the text in the field")
         XCTAssertFalse(host.surface.deck.isHidden, "the letters are back")
         XCTAssertNil(session.drawers.open)
         XCTAssertEqual(card.draft?.isBox, true, "it goes on with the list")

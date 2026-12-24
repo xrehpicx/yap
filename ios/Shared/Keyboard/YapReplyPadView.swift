@@ -66,6 +66,10 @@ final class YapReplyPadModel: ObservableObject {
     @Published private(set) var message = ""
     /// Something Ambient heard that is about it.
     @Published var heard: String?
+    /// The message, all of it.
+    private(set) var source = ""
+    /// What the model wrote, and for which place.
+    @Published private var written: (cell: YapStanceCell, text: String)?
     /// Which copy the message is.
     private(set) var copy: Int?
     /// Goes up each time the pad opens or closes: an answer to an earlier one is not for this one.
@@ -75,7 +79,11 @@ final class YapReplyPadModel: ObservableObject {
     var cell: YapStanceCell { grid.cell }
 
     /// The reply as it would go in. `nil` until there is something to answer.
-    var text: String? { phase == .ready ? YapStanceReplies.reply(for: kind, at: cell) : nil }
+    var text: String? {
+        guard phase == .ready else { return nil }
+        if let written, written.cell == cell { return written.text }
+        return YapStanceReplies.reply(for: kind, at: cell)
+    }
 
     func begin() { clear() }
 
@@ -86,6 +94,8 @@ final class YapReplyPadModel: ObservableObject {
         round += 1
         copy = nil
         kind = .other
+        source = ""
+        if written != nil { written = nil }
         // Asked for as the panel changes: what is so already is not said again.
         if phase != .reading { phase = .reading }
         if grid != YapStanceGrid() { grid = YapStanceGrid() }
@@ -95,9 +105,15 @@ final class YapReplyPadModel: ObservableObject {
 
     func received(_ text: String, copy: Int) {
         self.copy = copy
+        source = text
         kind = YapStanceMessageKind(message: text)
         message = YapStanceReplies.preview(of: text)
         phase = .ready
+    }
+
+    /// Shown once the finger is in that place.
+    func wrote(_ text: String, for cell: YapStanceCell) {
+        if phase == .ready { written = (cell, text) }
     }
 
     func receivedNothing(isPrivate: Bool) { phase = .nothing(isPrivate: isPrivate) }

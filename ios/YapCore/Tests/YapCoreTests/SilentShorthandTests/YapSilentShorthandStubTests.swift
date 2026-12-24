@@ -134,7 +134,7 @@ final class YapSilentShorthandStubTests: XCTestCase {
         XCTAssertNil(try stubs.change { try $0.set("adr", to: "Main Street") })
         XCTAssertFalse(isMade(), "not even an empty one")
 
-        shared.saveSettings(YapSettings(privacyLockEnabled: false))
+        shared.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true)
         XCTAssertEqual(stubs.load(), YapStubBook())
         XCTAssertFalse(isMade(), "looking makes none")
         XCTAssertEqual(try stubs.change { try $0.set("adr", to: "Main Street") }?.own.count, 1)
@@ -148,7 +148,7 @@ final class YapSilentShorthandStubTests: XCTestCase {
         XCTAssertFalse(stubs.isOpen)
         // Forgetting is always allowed.
         try stubs.clear()
-        shared.saveSettings(YapSettings(privacyLockEnabled: false))
+        shared.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true)
         XCTAssertEqual(stubs.load()?.own.count, 0)
     }
 

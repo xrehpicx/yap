@@ -13,8 +13,8 @@ import YapCore
 @MainActor
 final class YapEyesFreeLane: YapSilentLane {
     private unowned let host: YapSilentTypingCoordinator
-    /// Reads Burst's lattice until Shorthand's decoder takes its place.
-    var decoder: any YapSentenceDecoding = YapReferenceSentenceDecoder()
+    /// Reads Burst's lattice. It has none of the user's stubs: Burst is for whole words.
+    var decoder: any YapSentenceDecoding = YapShorthandDecoder()
     /// Read for a tap on Reply and for nothing else.
     var clipboard: any YapIncomingClipboard = YapSystemIncomingClipboard()
 
@@ -27,6 +27,7 @@ final class YapEyesFreeLane: YapSilentLane {
     /// Goes up when what is on its way is no longer wanted.
     private var place = 0
     private var panelSink: AnyCancellable?
+    private var replySink: AnyCancellable?
 
     init(host: YapSilentTypingCoordinator) {
         self.host = host
@@ -35,6 +36,9 @@ final class YapEyesFreeLane: YapSilentLane {
         // However the pad closes, what was copied goes with it.
         panelSink = host.$panel.sink { [weak self] panel in
             if panel != .replyPad { self?.reply.reset() }
+        }
+        replySink = reply.$phase.combineLatest(reply.$grid, reply.$heard).sink { [weak self] phase, grid, heard in
+            self?.composeReply(phase == .ready ? grid.cell : nil, heard: heard)
         }
     }
 
@@ -136,7 +140,13 @@ final class YapEyesFreeLane: YapSilentLane {
         )
         dropBurst()
         // The coordinator forgets the fingers on Reed too, and tells of none of them again.
+        touchesWereDropped()
+    }
+
+    func touchesWereDropped() {
         strip.reset()
+        stripWork?.cancel()
+        stripWork = nil
     }
 
     // MARK: - Pocket Drafts
@@ -226,7 +236,8 @@ final class YapEyesFreeLane: YapSilentLane {
                     guard self.host.apply(edit) else { return }
                     self.session?.feedback.say(.committed)
                     self.host.show(nil)
-                    guard keep == .untilUsed else { return }
+                    // Trying it out in Yap does not use it up.
+                    guard keep == .untilUsed, !self.host.isSandbox else { return }
                     self.lastUsed = draft
                     self.onDisk { try? pocketStore.remove(id: id) }
                     self.readPocket()
@@ -306,6 +317,48 @@ final class YapEyesFreeLane: YapSilentLane {
         }
     }
 
+    /// How long the finger has to stay in a place before a reply is written for it.
+    static let replyRest: TimeInterval = 0.35
+    private var composing: Task<Void, Never>?
+
+    /// Has the reply for `cell` written by the model, where there is one. Until it is there, and where
+    /// there is none or its answer will not do, the pad has its own (`YapStanceReplies`).
+    private func composeReply(_ cell: YapStanceCell?, heard: String?) {
+        composing?.cancel()
+        composing = nil
+        guard let cell else { return }
+        let asked = place, round = reply.round
+        let request = YapSilentComposeRequest.reply(to: reply.source, stance: cell.stance)
+        composing = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(Self.replyRest))
+            guard !Task.isCancelled, let self else { return }
+            let result = await self.compose(request, heard: heard.map { [$0] } ?? [])
+            guard !Task.isCancelled, self.place == asked, self.reply.round == round else { return }
+            guard result.rejection != .privacyLocked else {
+                // The keyboard may not have heard of it: what was copied goes now.
+                self.reply.reset()
+                return self.host.show(nil)
+            }
+            if !result.text.isEmpty { self.reply.wrote(result.text, for: cell) }
+        }
+    }
+
+    /// Under Privacy Lock there is no text, and no model is asked.
+    private func compose(_ request: YapSilentComposeRequest, heard: [String]) async -> YapDraftResult {
+        if let composer = host.composer { return await composer(request, heard) }
+        let store = host.store
+        let composer = YapSilentComposer(model: NoModel(), prompts: YapStancePromptBuilder(heard: heard)) {
+            store?.isPrivacyLockConfirmedOff() != true
+        }
+        return await composer.compose(request)
+    }
+
+    /// The keyboard carries none.
+    private struct NoModel: YapOnDeviceTextModel {
+        var isAvailable: Bool { false }
+        func respond(to prompt: YapOnDevicePrompt) async throws -> String { throw CancellationError() }
+    }
+
     func insertReply() {
         guard let text = reply.text, let copy = reply.copy else {
             session?.feedback.refused()
@@ -353,7 +406,10 @@ final class YapEyesFreeLane: YapSilentLane {
         syncPocketChips("")
         if showsReplyChip { hideReplyChip() }
         let epoch = YapGlideLexicon.cacheEpoch
-        queue.async { _ = YapReedLexiconIndex.warmEnglish(ifNotPurgedSince: epoch) }
+        queue.async {
+            _ = YapReedLexiconIndex.warmEnglish(ifNotPurgedSince: epoch)
+            YapShorthandDecoder.warm()
+        }
         waitForIdle()
         UIAccessibility.post(notification: .announcement, argument: "Blind Burst On")
     }
@@ -458,8 +514,8 @@ final class YapEyesFreeLane: YapSilentLane {
     private func writeSentence() -> Bool {
         guard let session else { return false }
         catchUpWithDelete()
-        // None of what the lock hides is any of the decoder's business.
-        let outcome = burst.write(before: textBefore, gate: host.keyGate, decoder: decoder) {
+        // By what is saved: `keyGate` always has the lock on, and the decoder reads nothing then.
+        let outcome = burst.write(before: textBefore, gate: host.gate, decoder: decoder) {
             reader(for: session, $0)
         } apply: {
             host.apply($0)

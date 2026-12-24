@@ -203,7 +203,7 @@ final class SilentEyesFreeBurstTests: XCTestCase {
     }
 
     private func lock(_ store: YapSharedStore, _ isLocked: Bool) {
-        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: isLocked)))
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: isLocked), explicitUnlock: !isLocked))
     }
 
     /// Says what it is told to, and does something while it reads.
@@ -351,6 +351,112 @@ final class SilentEyesFreeBurstTests: XCTestCase {
         XCTAssertEqual(outcome, .locked)
         XCTAssertEqual(edits, [])
         assertNothingIsLeft(of: run)
+    }
+
+    /// Whoever puts the edit in asks for the lock once more. Refused for that, Burst is over, and the
+    /// gesture that would have ended it is still kept.
+    func testAnEditRefusedForTheLockEndsBurst() throws {
+        let store = try makeStore(locked: false), run = YapBurstRun(store: store)
+        func write(_ apply: (YapSilentEdit) -> Bool) -> YapBurstRun.Outcome {
+            type("thr", into: run)
+            return run.write(before: "thr", gate: gate(locked: false), decoder: Decoder(), prepare: {
+                $0 ?? YapBurstReader(geometry: geometry)
+            }, apply: apply)
+        }
+        XCTAssertTrue(run.begin(at: 1))
+        XCTAssertEqual(write { _ in false }, .nothing, "the text is another by now")
+        XCTAssertTrue(run.isOn)
+        XCTAssertEqual(write { _ in
+            self.lock(store, true)
+            XCTAssertNil(run.tokenGuard(for: self.gate(locked: true)))
+            return false
+        }, .locked)
+        assertNothingIsLeft(of: run)
+        XCTAssertTrue(run.holdsGesture)
+        XCTAssertTrue(run.keeps(.return))
+
+        // Refused because the field is another by now: that is no lock.
+        lock(store, false)
+        XCTAssertTrue(run.begin(at: 2))
+        XCTAssertEqual(write { _ in
+            run.leave(isSameField: false, isPrivacyLocked: false)
+            return false
+        }, .nothing)
+        // Refused for a lock that Burst was not told of.
+        XCTAssertTrue(run.begin(at: 3))
+        XCTAssertEqual(write { _ in
+            self.lock(store, true)
+            return false
+        }, .locked)
+        XCTAssertTrue(run.holdsGesture)
+    }
+
+    // MARK: - Shorthand's decoder
+
+    private func shorthand(_ sentence: YapBurstSentence, locked: Bool = false, expand: Bool = true) -> YapSilentDecoding? {
+        var gate = gate(locked: locked), reader = YapBurstReader(geometry: geometry)
+        gate.config.expand = expand
+        return YapShorthandDecoder().decode(
+            reader.lattice(for: sentence), in: YapSilentContext(before: sentence.raw, gate: gate))
+    }
+
+    /// Burst's readings have the marks round a word in them. They are not put round it once more.
+    func testTheMarksRoundAWordStayAsTheyAre() throws {
+        for (hit, meant) in [("Hellp, are yoi there?", "Hello, are you there?"), ("I can come (reslly) at 7:30!", "I can come (really) at 7:30!")] {
+            var sentence = YapBurstSentence(), field = ""
+            for (letter, aimed) in zip(hit, meant) {
+                field.append(letter)
+                let point = geometry.center(of: letter).map { at in
+                    let to = geometry.center(of: aimed) ?? at
+                    return CGPoint(x: at.x * 0.55 + to.x * 0.45, y: at.y * 0.55 + to.y * 0.45)
+                }
+                sentence.typed(String(letter), at: point, before: field)
+            }
+            for expand in [true, false] {
+                let read = try XCTUnwrap(shorthand(sentence, expand: expand))
+                XCTAssertEqual(read.text, meant)
+                for word in read.words { XCTAssertFalse(word.alternates.contains { $0.contains(",,") || $0.contains("((") }) }
+            }
+        }
+    }
+
+    /// Where the fingers were still counts for more than which word often follows which.
+    func testShorthandsDecoderReadsBlindSentencesAsWellAsTheReference() {
+        let sentences = [
+            "i will be there in about ten minutes", "please start the meeting without me", "can you send me the address again",
+            "the train is late so i will call you tonight", "what time does the shop close today", "he said that it was not his fault"
+        ]
+        var wrong = 0, wrongReference = 0, words = 0
+        for (index, text) in sentences.enumerated() {
+            for seed in 1...6 {
+                let sentence = typed(text, dx: 0.4, dy: 0.2, spread: 0.2, seed: UInt64(index * 10 + seed)), meant = text.split(separator: " ")
+                func misses(_ read: String) -> Int { zip(meant, read.split(separator: " ")).filter { $0.lowercased() != $1.lowercased() }.count }
+                words += meant.count
+                wrong += misses(shorthand(sentence)?.text ?? sentence.raw)
+                wrongReference += misses(read(sentence))
+            }
+            XCTAssertEqual((shorthand(typed(text))?.text ?? text).lowercased(), text, "clean taps stay")
+        }
+        print("Blind Burst with Shorthand's decoder: \(wrong) of \(words) wrong, \(wrongReference) with the reference")
+        XCTAssertLessThan(wrong, words / 10)
+        XCTAssertLessThanOrEqual(wrong, wrongReference + words / 50)
+    }
+
+    /// Under the lock, or where nobody can tell, it gives nothing. The sentence is left as it was typed.
+    func testADecoderThatGivesNothingLeavesTheSentence() throws {
+        XCTAssertNil(shorthand(typed("see you there", dx: 0.4, spread: 0.2), locked: true))
+        let run = YapBurstRun(store: try makeStore(locked: false))
+        XCTAssertTrue(run.begin(at: 1))
+        type("thr", into: run)
+        let outcome = run.write(before: "thr", gate: gate(locked: true), decoder: YapShorthandDecoder(), prepare: {
+            $0 ?? YapBurstReader(geometry: geometry)
+        }, apply: { _ in
+            XCTFail("nothing goes in")
+            return true
+        })
+        guard case .asTyped = outcome else { return XCTFail("\(outcome)") }
+        XCTAssertTrue(run.isOn, "and it goes on")
+        XCTAssertTrue(run.sentence.isEmpty)
     }
 
     // MARK: The Return after the lock

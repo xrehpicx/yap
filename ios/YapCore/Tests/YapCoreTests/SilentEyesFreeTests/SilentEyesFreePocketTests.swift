@@ -16,7 +16,7 @@ final class SilentEyesFreePocketTests: XCTestCase {
         suite = "pocket.\(UUID().uuidString)"
         defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         store = YapSharedStore(customContainerURL: folder, customDefaults: defaults, enableDarwinNotifications: false)
-        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false)))
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true))
     }
 
     override func tearDown() {
@@ -126,7 +126,7 @@ final class SilentEyesFreePocketTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: pocket.fileURL.path)[.systemFileNumber] as? Int, written)
         store.saveSettings(YapSettings(privacyLockEnabled: true))
         try pocket.removeExpired(keep: .oneDay, now: Date() + 2 * 86_400)
-        store.saveSettings(YapSettings(privacyLockEnabled: false))
+        store.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true)
         XCTAssertEqual(try pocket.drafts(keep: .untilUsed), [], "with the lock on as well")
     }
 
@@ -192,13 +192,13 @@ final class SilentEyesFreePocketTests: XCTestCase {
         try pocket.save(two, keep: .oneDay)
         store.saveSettings(YapSettings(privacyLockEnabled: true))
         try pocket.remove(id: one.id)
-        store.saveSettings(YapSettings(privacyLockEnabled: false))
+        store.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true)
         XCTAssertEqual(try pocket.drafts(keep: .oneDay).map(\.id), [two.id])
         try Data("not json".utf8).write(to: pocket.fileURL)
         XCTAssertThrowsError(try pocket.drafts(keep: .oneDay))
         store.saveSettings(YapSettings(privacyLockEnabled: true))
         try pocket.empty()
-        store.saveSettings(YapSettings(privacyLockEnabled: false))
+        store.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true)
         XCTAssertEqual(try pocket.drafts(keep: .oneDay), [])
     }
 

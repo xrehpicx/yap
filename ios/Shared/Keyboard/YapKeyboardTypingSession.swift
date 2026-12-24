@@ -397,6 +397,8 @@ public final class YapKeyboardTypingSession: ObservableObject {
     ///   - incoming: what was copied or sent from Yap. Left out, there is never anything.
     ///   - keepsakes: where Reed's touch model, the keys' wear, the sentences and what is
     ///     remembered of kinds of field are kept. Left out, they last as long as the session.
+    ///   - sandboxStore: for the keyboard drawn in Yap, which keeps none of those: where Silent &
+    ///     Fast Typing finds out about Privacy Lock, and has the Pocket and the user's stubs from.
     public init(
         bridge: any YapTextInputBridge,
         settings: YapKeyboardRuntimeSettings = .default,
@@ -406,7 +408,8 @@ public final class YapKeyboardTypingSession: ObservableObject {
         drawers: YapKeyboardDrawerModel? = nil,
         macDraft: YapContinueFromMacModel? = nil,
         incoming: YapIncomingChipModel? = nil,
-        keepsakes: YapSharedStore? = nil
+        keepsakes: YapSharedStore? = nil,
+        sandboxStore: YapSharedStore? = nil
     ) {
         self.drawers = drawers ?? YapKeyboardDrawerModel(store: nil)
         self.macDraft = macDraft ?? YapContinueFromMacModel(store: nil)
@@ -423,7 +426,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
         self.bridge = noteBridge
         self.reed = YapReedController(store: keepsakes)
         self.studio = YapKeyboardStudio(store: keepsakes, bridge: taped)
-        self.silent = YapSilentTypingCoordinator(store: keepsakes)
+        self.silent = YapSilentTypingCoordinator(store: keepsakes ?? sandboxStore, isSandbox: sandboxStore != nil)
         self.checker = checker
         self.language = language
         self.sentenceStore = keepsakes
@@ -798,6 +801,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
         let result = coordinator.handleDocumentChanged(traits: traitsInField(field.traits), now: now)
         coordinator.personalModel = nil
         coordinator.sentenceEngine = nil
+        silent.gateMayHaveChanged()
         onFieldChange?(false)
         finish(result, now: now, isLocalEdit: false)
     }
@@ -813,6 +817,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
         let now = Self.now()
         let result = coordinator.handleDocumentChanged(traits: traitsInField(field.traits), now: now)
         learnAgain()
+        silent.gateMayHaveChanged()
         onFieldChange?(false)
         finish(result, now: now, isLocalEdit: false)
     }

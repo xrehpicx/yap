@@ -230,6 +230,15 @@ public final class YapReedController {
         scheduleHold()
     }
 
+    /// The deck lets go of these fingers and will not say that they lift. One that stayed here would
+    /// be typed as a tap when the next one lands, or be in its way for good.
+    func touchesWereDropped(_ ids: [UInt64]) {
+        guard arbiter != nil, !ids.isEmpty else { return }
+        let now = YapKeyboardTypingSession.now()
+        for id in ids { run(arbiter?.touchCancelled(id) ?? [], now: now) }
+        scheduleHold()
+    }
+
     /// A finger held on the strip opens the Loupe with nothing more happening to it.
     private func scheduleHold() {
         holdWork?.cancel()

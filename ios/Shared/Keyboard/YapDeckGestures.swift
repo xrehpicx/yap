@@ -101,6 +101,8 @@ final class YapDeckGestures {
         if leader.config != customization.spaceLeader { leader.config = customization.spaceLeader }
         owners = host.session.silent.gestureOwners(map: map)
         isIdle = owners.isEmpty && !leader.config.isEnabled && !hasActionKeys
+        // Idle, it is not told that a finger lifts, and one that stayed would be in the way of the next.
+        if isIdle, !fingers.isEmpty { cancelAll() }
     }
 
     var nextDeadline: TimeInterval? {

@@ -1264,6 +1264,9 @@ public final class YapKeyDeckSurfaceView: UIView {
         session.feedback.deleteEnded()
         apply(arbiter.cancelAll(), now: now, prior: [])
         drag.cancel()
+        // Nobody will hear of them lifting: whoever was shown one lets go of it now.
+        if isShowingReed { session.reed.touchesWereDropped(Array(touchIDs.values)) }
+        session.silent.touchesWereDropped()
         touchIDs.removeAll()
         liftedTouchIDs.removeAll()
         for key in Set(pressedKeys.values) {

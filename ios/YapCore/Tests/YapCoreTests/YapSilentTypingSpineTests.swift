@@ -253,7 +253,7 @@ final class YapSilentTypingSpineTests: XCTestCase {
         store.saveSettings(YapSettings(privacyLockEnabled: true))
         let locked = try Data(contentsOf: file)
         check(false, "locked, and not heard of", store: store)
-        store.saveSettings(YapSettings(privacyLockEnabled: false))
+        store.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true)
         let unlocked = try Data(contentsOf: file)
         check(true, "saved as off", store: store)
         check(false, "heard of before it is read", store: store, heardLocked: true)

@@ -70,6 +70,49 @@ final class SilentEyesFreeStanceTests: XCTestCase {
         XCTAssertFalse(try YapStancePromptBuilder(heard: ["secret plan"]).prompt(for: gist, privacyLockEnabled: false).get().prompt.contains("secret"))
     }
 
+    /// The pad's prompt and Shorthand's composer, as Yap puts them together.
+    func testTheComposerIsGivenThePadsPromptAndNothingUnderTheLock() async throws {
+        final class Model: YapOnDeviceTextModel, @unchecked Sendable {
+            var asked: [YapOnDevicePrompt] = []
+            var isAvailable: Bool { true }
+            func respond(to prompt: YapOnDevicePrompt) async throws -> String {
+                asked.append(prompt)
+                return "Yes, dinner sounds great!"
+            }
+        }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("reply-\(UUID().uuidString)", isDirectory: true)
+        let suite = "reply.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: folder)
+        }
+        let store = YapSharedStore(customContainerURL: folder, customDefaults: defaults, enableDarwinNotifications: false)
+        let model = Model()
+        let composer = YapSilentComposer(model: model, prompts: YapStancePromptBuilder(heard: ["dinner is at Ana's"]), store: store)
+        let request = YapSilentComposeRequest.reply(to: "Dinner on Friday?", stance: YapStanceCell(.yes, .warm).stance)
+        let locked = YapDraftResult(text: "", rejection: .privacyLocked)
+
+        var result = await composer.compose(request)
+        XCTAssertEqual(result, locked, "nothing is saved: there is no telling")
+        store.saveSettings(YapSettings(privacyLockEnabled: true))
+        result = await composer.compose(request)
+        XCTAssertEqual(result, locked)
+        XCTAssertTrue(model.asked.isEmpty)
+
+        store.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true)
+        result = await composer.compose(request)
+        XCTAssertEqual(result, YapDraftResult(text: "Yes, dinner sounds great!", rejection: nil))
+        XCTAssertEqual(model.asked.count, 1)
+        XCTAssertTrue(model.asked[0].prompt.contains("dinner is at Ana's"))
+        XCTAssertTrue(model.asked[0].instructions.contains("If the answer is not settled"))
+
+        try Data("{".utf8).write(to: folder.appendingPathComponent("yap.shared.settings.v1.json"))
+        result = await composer.compose(request)
+        XCTAssertEqual(result, locked, "settings that cannot be read")
+        XCTAssertEqual(model.asked.count, 1)
+    }
+
     // MARK: - What Ambient heard
 
     func testWhatAmbientHeardIsReadOnlyWithTheLockKnownToBeOff() throws {
@@ -88,7 +131,7 @@ final class SilentEyesFreeStanceTests: XCTestCase {
         let message = "Any news on the restaurant for dinner?"
         XCTAssertEqual(YapStanceAmbient.lines(from: store, about: message), [], "nobody said that it is off")
 
-        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false)))
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true))
         let lines = YapStanceAmbient.lines(from: store, about: message)
         XCTAssertTrue(lines.contains { $0.localizedCaseInsensitiveContains("restaurant") }, "\(lines)")
         XCTAssertFalse(lines.contains { $0.contains("secret") }, "a dictation is nothing Ambient heard")

@@ -341,6 +341,10 @@ public protocol YapSilentLane: AnyObject {
     /// until the finger lifts. Never one that landed in a private field, and after `forget()` no
     /// more of those that were down.
     func reedTouched(_ touch: YapSilentTouch) -> Bool
+    /// The deck let go of every finger and will not tell of them lifting: a drawer or a panel opened
+    /// over it, or the keyboard goes. What else the lane holds stays: `forget()` would close the panel
+    /// that is just opening.
+    func touchesWereDropped()
     /// Delete took it back, right after it went in.
     func editWasUndone(_ edit: YapSilentEdit)
     /// The keyboard came up, or Yap saved something: what is read from its files is read again,
@@ -361,6 +365,7 @@ public extension YapSilentLane {
     func textDidChange(in context: YapSilentContext) {}
     func keyTyped(_ stroke: YapSilentKeystroke) -> Bool { false }
     func reedTouched(_ touch: YapSilentTouch) -> Bool { false }
+    func touchesWereDropped() {}
     func editWasUndone(_ edit: YapSilentEdit) {}
     func reload() {}
     func forget() {}

@@ -146,7 +146,8 @@ public final class YapBurstRun {
     ///
     /// - Parameters:
     ///   - before: the text before the cursor.
-    ///   - gate: what the decoder is told may be done.
+    ///   - gate: what the decoder is told may be done. One that has the lock on gets nothing out of
+    ///     `YapShorthandDecoder`, and the sentence stays as it was typed.
     ///   - prepare: the reader for the deck as it is now, given the one so far.
     ///   - apply: puts the edit in, and says whether it was taken. Never called under Privacy Lock.
     public func write(
@@ -169,7 +170,10 @@ public final class YapBurstRun {
         guard let decoding, decoding.text != raw else { return .asTyped(doubts: YapBurstReader.doubts(in: lattice)) }
         let doubts = YapBurstReader.doubts(in: decoding)
         let edit = YapSilentEdit(source: .burst, replacing: raw, with: decoding.text, words: decoding.words, doubts: doubts)
-        return apply(edit) ? .wrote(doubts: doubts.count) : .nothing
+        if apply(edit) { return .wrote(doubts: doubts.count) }
+        // Whoever puts it in asks for the lock once more, and may have ended it here.
+        guard isOn else { return holdsGesture ? .locked : .nothing }
+        return isStillOff() ? .nothing : .locked
     }
 
     /// Off, and never on since it began. Otherwise it ends here.
