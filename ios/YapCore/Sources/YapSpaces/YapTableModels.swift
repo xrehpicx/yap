@@ -269,8 +269,9 @@ struct YapTableLetter: Equatable, Sendable {
     let data: Data
 
     private static func signed(_ id: UUID, _ table: UUID, _ at: Date, _ cleared: Date?, _ body: Data) -> Data {
-        func time(_ date: Date?) -> Data { withUnsafeBytes(of: (date.map(YapSpaces.milliseconds) ?? 0).bigEndian) { Data($0) } }
-        return YapSpaces.label("table") + YapSpaces.bytes(id) + YapSpaces.bytes(table) + time(at) + time(cleared) + body
+        func time(_ date: Date) -> Data { withUnsafeBytes(of: YapSpaces.milliseconds(date).bigEndian) { Data($0) } }
+        let mark = cleared.map { Data([1]) + time($0) } ?? Data([0])
+        return YapSpaces.label("table") + YapSpaces.bytes(id) + YapSpaces.bytes(table) + time(at) + mark + body
     }
 
     init(_ message: YapTableMessage, table: UUID, at date: Date, cleared: Date? = nil, keys: YapperMeshKeys) throws {

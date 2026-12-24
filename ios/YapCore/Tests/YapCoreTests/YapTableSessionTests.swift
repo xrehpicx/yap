@@ -389,6 +389,26 @@ final class YapTableSessionTests: XCTestCase {
         XCTAssertNil(ready.data)
     }
 
+    func testALettersClearedMarkCannotBeSwappedBetweenAbsentAndZero() throws {
+        let table = try YapTableBench("Ada"), now = table.clock.now, id = UUID()
+        func swapCleared(_ letter: YapTableLetter, to cleared: Double?) throws -> Data {
+            let count = letter.data.prefix(4).reduce(0) { $0 << 8 | Int($1) }
+            let headerData = Data(letter.data.dropFirst(4).prefix(count))
+            let body = Data(letter.data.dropFirst(4 + count))
+            var json = try XCTUnwrap(JSONSerialization.jsonObject(with: headerData) as? [String: Any])
+            if let cleared { json["cleared"] = cleared } else { json.removeValue(forKey: "cleared") }
+            let tampered = try JSONSerialization.data(withJSONObject: json)
+            return withUnsafeBytes(of: UInt32(tampered.count).bigEndian) { Data($0) } + tampered + body
+        }
+        let absent = try YapTableLetter(.here(audio: .off, offersMac: false, isOut: false), table: id, at: now, cleared: nil, keys: table.seats[0].keys)
+        XCTAssertNil(try YapTableLetter(data: absent.data, now: now).cleared)
+        XCTAssertSpaceFailure(.notAuthentic, try YapTableLetter(data: swapCleared(absent, to: 0), now: now))
+
+        let zero = try YapTableLetter(.here(audio: .off, offersMac: false, isOut: false), table: id, at: now, cleared: Date(timeIntervalSince1970: 0), keys: table.seats[0].keys)
+        XCTAssertEqual(try YapTableLetter(data: zero.data, now: now).cleared, Date(timeIntervalSince1970: 0))
+        XCTAssertSpaceFailure(.notAuthentic, try YapTableLetter(data: swapCleared(zero, to: nil), now: now))
+    }
+
     func testSomebodyWhoOnlyLostTheNetworkIsBackWithWhatTheySaid() throws {
         let table = try YapTableBench("Ada", "Ben")
         try table.sit()
