@@ -213,6 +213,13 @@ final class PrivateFolder {
         }
     }
 
+    /// Whether anything has that name, a link too.
+    func contains(_ name: String) throws -> Bool {
+        let name = try Self.checked(name)
+        var info = stat()
+        return try Self.call(orNil: ENOENT) { fstatat(descriptor, name, &info, AT_SYMLINK_NOFOLLOW) } != nil
+    }
+
     /// Removes a file, or a link and not what it leads to. Never a folder.
     func remove(_ name: String) throws {
         let name = try Self.checked(name)

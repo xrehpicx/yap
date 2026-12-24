@@ -90,9 +90,10 @@
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_yap-sync._tcp</string>
+		<string>_yap-mesh._tcp</string>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Yap finds your Mac on your local network or nearby to sync dictations, vocabulary and snippets directly between your devices.</string>
+	<string>Yap finds your Mac and your contacts on your local network or nearby, to sync and to chat directly between devices.</string>
 	<key>NSCalendarsFullAccessUsageDescription</key>
 	<string>Yap reads the meetings about to start to show you a short brief before each one. Your calendar is read on this iPhone, is never changed, and never leaves it.</string>
 	<key>NSCameraUsageDescription</key>

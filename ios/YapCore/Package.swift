@@ -43,6 +43,13 @@ let package = Package(
         .library(
             name: "YapSearch",
             targets: ["YapSearch"]
+        ),
+        // Chats between devices that are near each other: the crypto, the store and the links. Linked
+        // by the Yap app only: it imports SQLite3 and Network and holds message keys, and nothing of it
+        // is anywhere an extension can read.
+        .library(
+            name: "YapMesh",
+            targets: ["YapMesh"]
         )
     ],
     targets: [
@@ -75,9 +82,14 @@ let package = Package(
             dependencies: ["YapCore"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
+        .target(
+            name: "YapMesh",
+            dependencies: ["YapCore"],
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
         .testTarget(
             name: "YapCoreTests",
-            dependencies: ["YapCore", "YapVision", "YapTelemetry", "YapSemantics", "YapTrace", "YapSearch"],
+            dependencies: ["YapCore", "YapVision", "YapTelemetry", "YapSemantics", "YapTrace", "YapSearch", "YapMesh"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         )
     ]

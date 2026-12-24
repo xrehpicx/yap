@@ -202,7 +202,9 @@ struct YapYapperIDView: View {
         } header: {
             Text("Nearby")
         } footer: {
-            Text("For when Yap can find people nearby. This iPhone doesn’t announce you to anybody yet. With Privacy Lock on you’re always a Ghost.")
+            Text(model.mesh == nil
+                ? "For when Yap can find people nearby. This iPhone doesn’t announce you to anybody yet. With Privacy Lock on you’re always a Ghost."
+                : "Who can tell that you’re near while Find Contacts Nearby is on in a chat. With Privacy Lock on you’re always a Ghost.")
         }
     }
 

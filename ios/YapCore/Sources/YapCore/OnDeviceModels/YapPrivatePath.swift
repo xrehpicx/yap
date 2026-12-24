@@ -26,7 +26,7 @@ enum YapPrivatePath {
 /// An open folder of Yap's own. It was reached without a link anywhere on the way, also far
 /// above it, and everything after that is done by name in the open folder. A path could lead
 /// to somebody else's files by then; the open folder stays the one that was checked.
-final class YapPrivateFolder {
+package final class YapPrivateFolder {
     enum Problem: Error, Equatable, Sendable {
         /// There is a link where a folder or file of Yap's should be.
         case link
@@ -40,7 +40,7 @@ final class YapPrivateFolder {
     }
 
     /// When a file can be opened. The numbers are the kernel's.
-    enum Protection: Int32, Sendable {
+    package enum Protection: Int32, Sendable {
         /// `FileProtectionType.completeUnlessOpen`: not while the iPhone is locked, though a new one
         /// can be made then. For voices, and for what a sync changed.
         case unlessOpen = 2
@@ -60,7 +60,7 @@ final class YapPrivateFolder {
     // MARK: Opening
 
     /// `nil` when there is no such folder and it was not to be made.
-    static func open(_ url: URL, creating: Bool = false) throws -> YapPrivateFolder? {
+    package static func open(_ url: URL, creating: Bool = false) throws -> YapPrivateFolder? {
         guard url.isFileURL, let path = YapPrivatePath.resolved(url.absoluteURL.path) else { throw Problem.unusable }
         var names = YapPrivatePath.names(in: path), missing: [String] = []
         while true {
@@ -179,7 +179,7 @@ final class YapPrivateFolder {
 
     /// Writes a file in one piece: the new one takes the old one's place when it is complete.
     /// Throws when something that is not a plain file has the name.
-    func write(_ data: Data, to name: String, protection: Protection) throws {
+    package func write(_ data: Data, to name: String, protection: Protection) throws {
         _ = try file(name)
         // A name of its own: the app and the keyboard may write at the same time.
         let draft = "\(name).\(UUID().uuidString)\(Self.draftSuffix)"
@@ -222,7 +222,7 @@ final class YapPrivateFolder {
     }
 
     /// Removes a file, or a link and not what it leads to. Never a folder.
-    func remove(_ name: String) throws {
+    package func remove(_ name: String) throws {
         try Self.call(orNil: ENOENT) { unlinkat(descriptor, name, 0) }
     }
 
@@ -238,7 +238,7 @@ final class YapPrivateFolder {
     // MARK: The folder
 
     /// The names of everything in it.
-    func names() throws -> [String] {
+    package func names() throws -> [String] {
         // Opened again: the place reached in the list belongs to the open folder.
         let opened = try Self.call { openat(descriptor, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC) }
         guard let list = fdopendir(opened) else {
@@ -267,7 +267,7 @@ final class YapPrivateFolder {
 
     /// Keeps the folder and all that is in it out of backups. What
     /// `URLResourceValues.isExcludedFromBackup` does, which only takes a path.
-    func excludeFromBackup() throws {
+    package func excludeFromBackup() throws {
         let mark = try PropertyListSerialization.data(fromPropertyList: "com.apple.backupd", format: .binary, options: 0)
         try Self.call {
             mark.withUnsafeBytes {

@@ -422,6 +422,7 @@ struct YapYapperContactView: View {
     @ObservedObject var yapper: YapperModel
     @ObservedObject var people: YapPeopleModel
     let contactID: String
+    @EnvironmentObject private var model: YapAppModel
     @Environment(\.dismiss) private var dismiss
     @State private var isRemoving = false
 
@@ -453,6 +454,12 @@ struct YapYapperContactView: View {
                     }
                     Spacer(minLength: 0)
                     YapYapperBadgeView(badge: contact.card.badge, size: 38)
+                }
+            }
+            if let mesh = model.mesh {
+                Section {
+                    NavigationLink("Chat (Rehearsal)") { YapMeshRehearsalView(mesh: mesh, yapper: yapper, contactID: contact.id) }
+                        .accessibilityIdentifier("mesh_open")
                 }
             }
             if let code = try? yapper.vault.safetyCode(with: contact) {

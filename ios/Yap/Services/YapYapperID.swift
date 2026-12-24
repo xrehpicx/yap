@@ -67,6 +67,8 @@ extension YapAppModel {
     /// The page and the lock change together. A card that waited is shown where it can be answered.
     func setYapperLocked(_ locked: Bool) {
         yapperLock.say(locked)
+        // Before the page lets go: nobody is written to or heard from while it does.
+        mesh?.setLocked(yapperLock.isLocked)
         let wasHolding = yapper.isHolding
         yapper.setLocked(locked)
         if wasHolding, !yapper.isLocked, !yapper.isHolding { openSettings(.yapperID) }

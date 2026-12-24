@@ -774,6 +774,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     func applicationWillTerminate(_ notification: Notification) {
         ResourceUsageMonitor.shared.stop()
+        store?.mesh?.stop()
         systemPacks.shutdown()
         fileTranscriber.cancel()
         BilingualSubtitles.engine.setTarget(nil)
@@ -5757,6 +5758,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             tokenHashes: { [pairedPhones] in pairedPhones.devices.map(\.tokenHash) })
         self.ghost = ghost
         store?.ghost = ghost
+        store?.mesh?.follow(ghost)
     }
 
     @MainActor

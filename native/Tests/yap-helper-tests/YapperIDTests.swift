@@ -135,7 +135,7 @@ final class YapperIDTests: XCTestCase {
         func names(_ folder: URL) throws -> Set<String> { Set(try FileManager.default.contentsOfDirectory(atPath: folder.path)) }
         let shared = try names(mine).subtracting(own)
         XCTAssertEqual(shared, try names(theirs).subtracting(["YapperFile.swift", "YapperHandoffClient.swift"]))
-        XCTAssertEqual(shared.count, 10)
+        XCTAssertEqual(shared.count, 11)
         for name in shared {
             XCTAssertTrue(
                 try Data(contentsOf: mine.appendingPathComponent(name)) == Data(contentsOf: theirs.appendingPathComponent(name)), name)

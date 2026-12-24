@@ -27,7 +27,7 @@ private struct YapperSheetFrame<Content: View, Buttons: View>: View {
     }
 }
 
-private struct YapperHint: View {
+struct YapperHint: View {
     let text: String
     init(_ text: String) { self.text = text }
     var body: some View { Text(text).font(.system(size: 11.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
@@ -241,6 +241,7 @@ struct YapperContactPage: View {
             Spacer(minLength: 6)
             YapperBadgeView(badge: contact.card.badge, size: 36)
         }
+        if let mesh = store.mesh { MeshRehearsalView(mesh: mesh, yapper: yapper, contact: contact) }
         if let code = try? yapper.vault.safetyCode(with: contact) {
             PeopleCard {
                 VStack(alignment: .leading, spacing: 8) {
