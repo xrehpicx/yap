@@ -166,6 +166,59 @@ final class YapChatSourceAuditTests: XCTestCase {
         XCTAssertTrue(try code("ios/YapCore/Sources/YapMesh/YapMeshChats.swift").contains("private(set) var allowsScreenshots = false"))
     }
 
+    /// Whatever lies over a chat has a shield of its own: a sheet is outside of the layer the messages are in.
+    func testSheetsOverAChatAreBehindAShieldToo() throws {
+        let thread = try code("ios/Yap/Views/YapChatThreadView.swift")
+        let sheet = try XCTUnwrap(thread.components(separatedBy: ".sheet(item: $thread.sending)").last?.components(separatedBy: ".fullScreenCover(").first)
+        for name in ["YapChatSendPreview(", "YapChatMessageInfo("] {
+            XCTAssertTrue(try XCTUnwrap(sheet.components(separatedBy: name).first).contains("protected {"), name)
+        }
+        XCTAssertEqual(sheet.components(separatedBy: "protected {").count, 3)
+        XCTAssertTrue(thread.contains("YapChatShield(isOn: !thread.allowsScreenshots, onScreenshot: thread.screenshotTaken, content: sheet)"))
+        XCTAssertEqual(try code("native/Sources/yap-helper/Mesh/ChatThreadView.swift").components(separatedBy: ".chatShield(!thread.allowsScreenshots)").count, 4)
+        // Where it is on the screen, and not whether the chat under it is read.
+        XCTAssertTrue(try code("ios/Yap/Views/YapChatShield.swift").contains("onScreenshot(place.isShown)"))
+    }
+
+    func testWaitingForAFileIsNotHeldToWhetherItMayBeKept() throws {
+        let phone = try code("ios/Yap/Views/YapChatFileViews.swift")
+        let actions = try XCTUnwrap(phone.components(separatedBy: "var actions: some View {").last?.components(separatedBy: "\n    }\n").first)
+        let kept = try XCTUnwrap(actions.components(separatedBy: "\n        }\n").first)
+        XCTAssertTrue(kept.contains("YapChatKeeper.mayKeep(message) != nil"))
+        XCTAssertFalse(kept.contains("Get it when"))
+        XCTAssertTrue(actions.contains("\n        if message.canWaitForSender(isNear: isNear) {"))
+        XCTAssertTrue(try code("native/Sources/yap-helper/Mesh/ChatFileViews.swift").contains("if mayKeep || mayWait {"))
+    }
+
+    /// What was put on the disk to be sent goes when it is not: by Cancel, a sheet that is drawn down, or the lock.
+    func testWhatIsNotSentDoesNotStayOnTheDisk() throws {
+        let thread = try code("ios/Yap/Services/YapChatThreadModel.swift")
+        XCTAssertTrue(thread.contains("didSet { if let oldValue, oldValue.id != sending?.id, oldValue.id != going { oldValue.discard() } }"))
+        XCTAssertTrue(thread.contains("going = draft.id\n        sending = nil"))
+        XCTAssertTrue(try code("ios/Yap/Views/YapChatThreadView.swift").contains("guard isAttaching, !isLocked else { return draft.discard() }"))
+        XCTAssertTrue(try code("ios/Yap/Views/YapChatsTabView.swift").contains(".onDisappear { if !isSent { draft.discard() } }"))
+        let chats = try code("ios/Yap/Services/YapChatsModel.swift")
+        XCTAssertTrue(chats.contains("guard !isLockedNow, !addresses.isEmpty else { return draft.discard() }"))
+        XCTAssertTrue(chats.contains("let draft else {\n                draft?.discard()"))
+        let media = try code("ios/Yap/Services/YapChatMediaService.swift")
+        XCTAssertEqual(media.components(separatedBy: "copyItem(").count, 2, "one place copies, and protects what it copied")
+        XCTAssertTrue(media.contains("setAttributes([.protectionKey: FileProtectionType.completeUnlessOpen], ofItemAtPath: copy.path)"))
+        XCTAssertFalse(media.contains("Data(contentsOf:"), "nothing that was picked is read whole")
+        XCTAssertTrue(media.contains("size <= maxPicture"))
+        XCTAssertTrue(media.contains("data.count <= maxPicture"))
+    }
+
+    /// The viewers lie over every page, and go by themselves.
+    func testTheViewersAskBothLocks() throws {
+        for name in ["YapChatBubbleViews", "YapChatFileViews"] {
+            let viewer = try XCTUnwrap(code("ios/Yap/Views/\(name).swift").components(separatedBy: name == "YapChatBubbleViews" ? "struct YapChatPhotoViewer" : "struct YapChatFileViewer").last)
+            XCTAssertTrue(viewer.contains("@ObservedObject var chats: YapChatsModel"), name)
+            XCTAssertTrue(viewer.contains("private var isLocked: Bool { chats.isLocked || model.settings.privacyLockEnabled }"), name)
+            XCTAssertTrue(viewer.contains("if isLocked { YapChatsLockedView() } else {"), name)
+            XCTAssertTrue(viewer.contains(".onChange(of: isLocked, initial: true)"), name)
+        }
+    }
+
     /// The sheet over the camera: nothing is made, shown or sent under the lock.
     func testSendToAsksTheLock() throws {
         let sheet = try code("ios/Yap/Views/YapChatSendTo.swift")
@@ -173,7 +226,7 @@ final class YapChatSourceAuditTests: XCTestCase {
         XCTAssertTrue(sheet.contains(".onChange(of: isLocked) { _, isLocked in if isLocked { dismiss() } }"))
         let send = try XCTUnwrap(sheet.components(separatedBy: "private func send() {").last)
         XCTAssertTrue(send.contains("guard !isLocked, let draft, !isSending else { return }"))
-        XCTAssertTrue(try XCTUnwrap(send.components(separatedBy: "chats.send(ready, to: to)").first).contains("guard !isLocked else {"))
+        XCTAssertTrue(try XCTUnwrap(send.components(separatedBy: "chats.send(ready, to: to)").first).contains("guard !isLocked, !isGone else {"))
         let camera = try code("ios/Yap/Views/YapCameraCaptureView.swift")
         XCTAssertTrue(camera.contains("private var canSendTo: Bool { model.chats.isTabShown && !isPrivacyLocked }"))
         XCTAssertTrue(camera.contains("guard canSendTo, !isLockedNow(), let now = visual.moment(moment.id), !now.isLocked else { return }"))

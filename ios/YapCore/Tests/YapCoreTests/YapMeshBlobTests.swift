@@ -209,7 +209,7 @@ final class YapMeshBlobTests: XCTestCase {
 
     func testSomebodyElseGetsNoneOfIt() throws {
         let three = try three(), cat = try YapMeshBench.Person("Cat"), id = try three.phone.share(file(500), to: three.ben)
-        three.phone.room.setContacts([three.ben.card, cat.card])
+        three.phone.room.setContacts([three.ben.card, cat.card], met: [])
         let hers = try YapMeshBench.Device(self, cat, [three.ada], clock: three.phone.clock)
         let link = try three.phone.room.begin(hers.peer(), over: .lan)
         XCTAssertEqual(try three.phone.room.handle(.blobWant(id, from: 0), link).frames, [.blob(id, 0, Data())])

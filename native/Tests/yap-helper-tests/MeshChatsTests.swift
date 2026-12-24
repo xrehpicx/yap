@@ -54,7 +54,7 @@ final class MeshChatsTests: XCTestCase {
         let chats = ChatsModel(desk: desk), keys = try maya.keys(), me = yapper.snapshot.card!
         let phone = YapMeshEngine(
             gate: YapMeshGate { false }, folder: MeshFolder(directory: folder()), secrets: YapperMemorySecrets(),
-            transport: YapMeshLoopbackTransport(room: room), app: "iPhone", people: { YapMeshPeople(keys: keys, contacts: [me]) },
+            transport: YapMeshLoopbackTransport(room: room), app: "iPhone", people: { YapMeshPeople(keys: keys, contacts: [me], met: []) },
             conditions: { YapMeshConditions(isPrivacyLocked: false, visibility: YapperVisibility(), isGhostModeOn: false, isNearbyOn: true) })
         addTeardownBlock { @MainActor in
             desk.stop()
@@ -388,6 +388,64 @@ final class MeshChatsTests: XCTestCase {
         XCTAssertTrue(drop(late))
         try await Task.sleep(nanoseconds: 500_000_000)
         XCTAssertEqual(taken.drafts.count, 3)
+    }
+
+    /// Copied to be sent, and then the lock, Cancel, or a second one in its place.
+    func testNothingThatWasNotSentStaysOnTheDisk() async throws {
+        ChatMedia.removeWaiting()
+        let folder = folder(), words = folder.appendingPathComponent("notes.txt")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data("a secret".utf8).write(to: words)
+        func waiting() throws -> [String] { try FileManager.default.contentsOfDirectory(atPath: ChatMedia.waitingFolder().path) }
+        func draft() throws -> ChatDraft { try XCTUnwrap(ChatMedia.file(at: words)) }
+        // Dropped, and locked while it was copied: asked for the third time, on the main thread, the lock is on.
+        final class Asked: @unchecked Sendable {
+            private let lock = NSLock()
+            private var count = 0
+            var isLocked: Bool { lock.withLock { count += 1; return count > 2 } }
+            var times: Int { lock.withLock { count } }
+        }
+        let asked = Asked()
+        XCTAssertTrue(ChatMedia.take([NSItemProvider(object: words as NSURL)], isLocked: { asked.isLocked }, done: { _ in XCTFail("given under the lock") }))
+        try await eventually("dropped again") { try asked.times >= 3 && waiting().isEmpty }
+
+        let mac = try await mac()
+        mac.desk.setNearby(true)
+        mac.chats.setShown(true)
+        await eventually("linked") { !mac.desk.status.linked.isEmpty }
+        mac.chats.open(mac.maya.card.yapperID)
+        let thread = try XCTUnwrap(mac.chats.thread)
+        // Cancel, as the sheet does it.
+        thread.preview(try draft())
+        XCTAssertEqual(try waiting().count, 1)
+        thread.sending = nil
+        XCTAssertEqual(try waiting(), [])
+        // Another one in its place.
+        thread.preview(try draft())
+        thread.preview(try draft())
+        XCTAssertEqual(try waiting().count, 1)
+        // Sent: it is there until it has gone, and arrives.
+        thread.confirm(try XCTUnwrap(thread.sending).outgoing)
+        try await eventually("on the iPhone") {
+            guard case .media(let media)? = try await mac.phone.messages(with: mac.me).last?.body else { return false }
+            return media.attachment.name == "notes.txt" && media.standing == .here
+        }
+        try await eventually("and gone from here") { try waiting().isEmpty }
+        // Privacy Mute goes on while the file is made, before anybody has been told.
+        let late = try draft(), sent = try draft()
+        mac.mute.set(true)
+        XCTAssertFalse(mac.desk.isLocked, "not told yet")
+        thread.preview(late)
+        XCTAssertNil(thread.sending)
+        thread.confirm(sent.outgoing)
+        XCTAssertEqual(try waiting(), [])
+        // And with one in front of the person.
+        mac.mute.set(false)
+        thread.preview(try draft())
+        mac.mute.set(true)
+        mac.desk.privacyChanged()
+        XCTAssertNil(thread.sending)
+        XCTAssertEqual(try waiting(), [])
     }
 
     func testAChosenFileIsOnlyReadWhenItIsAPictureOfASensibleSize() throws {

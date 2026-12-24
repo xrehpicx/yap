@@ -81,7 +81,7 @@ final class YapChatsModel: YapMeshChats, @unchecked Sendable {
             gate: YapMeshGate { lock.isLocked }, folder: YapMeshFolder(directory: folder),
             secrets: YapperKeychain(service: YapMeshEngine.keychainService), transport: Self.makeTransport(),
             app: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "",
-            people: { YapMeshPeople(keys: try vault.meshKeys(), contacts: try vault.snapshot().book.contacts.map(\.card)) },
+            people: { YapMeshPeople(keys: try vault.meshKeys(), contacts: try vault.snapshot().book.contacts) },
             conditions: {
                 // Without the vault nobody knows whether this iPhone may be seen.
                 let snapshot = try? vault.snapshot()
@@ -325,7 +325,10 @@ final class YapChatsModel: YapMeshChats, @unchecked Sendable {
         Task { @MainActor [weak self] in
             let draft = await make(media)
             // The lock may have come on while it was being made.
-            guard let self, !self.isLockedNow, !self.isLocked, let draft else { return }
+            guard let self, !self.isLockedNow, !self.isLocked, let draft else {
+                draft?.discard()
+                return
+            }
             self.sharing = draft
         }
     }

@@ -207,7 +207,7 @@ final class YapMeshStorageTests: XCTestCase {
         let (a, _) = try pair()
         let message = try a.messages(b(a))[0]
         let conversation = try a.room.store.conversations(me: a.person.card.identityKey)[0]
-        for value in [message, conversation, a.keys, YapMeshPeople(keys: a.keys, contacts: [])] as [Any] {
+        for value in [message, conversation, a.keys, YapMeshPeople(keys: a.keys, contacts: [], met: [])] as [Any] {
             let text = "\(value) \(String(reflecting: value)) \(Mirror(reflecting: value).children.count)"
             XCTAssertTrue(text.contains("redacted"), text)
             XCTAssertFalse(text.contains("owl") || text.contains("Benfranklin"), text)

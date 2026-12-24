@@ -169,11 +169,12 @@ struct YapChatFileCard: View {
                        id: "chat_add_ambient") { keep { try await $0.addToAmbient(message, from: name) } }
             default: EmptyView()
             }
-            if !isHere, !isNear {
-                Toggle("Get it when \(name) is nearby", isOn: Binding(
-                    get: { media.standing != .asks }, set: { wants in thread.attempt { wants ? try await $0.fetch(message.id) : try await $0.letGo(of: message.id) } }))
-                    .font(.yap(13, relativeTo: .footnote, limit: 2.4)).frame(minHeight: 44).accessibilityIdentifier("chat_auto_fetch")
-            }
+        }
+        // Also of what is only lent: it can be looked at in Yap once it is here.
+        if message.canWaitForSender(isNear: isNear) {
+            Toggle("Get it when \(name) is nearby", isOn: Binding(
+                get: { media.standing != .asks }, set: { wants in thread.attempt { wants ? try await $0.fetch(message.id) : try await $0.letGo(of: message.id) } }))
+                .font(.yap(13, relativeTo: .footnote, limit: 2.4)).frame(minHeight: 44).accessibilityIdentifier("chat_auto_fetch")
         }
     }
 
@@ -228,7 +229,7 @@ struct YapChatFileViewer: View {
     let message: YapMeshMessage
     let name: String
     @ObservedObject var thread: YapChatThreadModel
-    let chats: YapChatsModel
+    @ObservedObject var chats: YapChatsModel
     @EnvironmentObject private var model: YapAppModel
     @Environment(\.dismiss) private var dismiss
     @State private var url: URL?
@@ -241,7 +242,28 @@ struct YapChatFileViewer: View {
         return media
     }
 
+    /// Asked of both: whichever hears of the lock first empties the page.
+    private var isLocked: Bool { chats.isLocked || model.settings.privacyLockEnabled }
+
     var body: some View {
+        Group { if isLocked { YapChatsLockedView() } else { viewer } }
+            .task { await open() }
+            .onDisappear(perform: letGo)
+            .onChange(of: isLocked, initial: true) { _, isLocked in
+                guard isLocked else { return }
+                letGo()
+                dismiss()
+            }
+            .onChange(of: media == nil) { _, isGone in if isGone { dismiss() } }
+            .accessibilityIdentifier("chat_file_viewer")
+    }
+
+    private func letGo() {
+        if let url { chats.opened.remove(url) }
+        (url, meeting, isExporting) = (nil, nil, false)
+    }
+
+    private var viewer: some View {
         NavigationStack {
             YapChatShield(isOn: !thread.allowsScreenshots, onScreenshot: thread.screenshotTaken) { page }
                 .ignoresSafeArea(.container, edges: .bottom)
@@ -257,10 +279,6 @@ struct YapChatFileViewer: View {
                     }
                 }
         }
-        .task { await open() }
-        .onDisappear { if let url { chats.opened.remove(url) } }
-        .onChange(of: media == nil || chats.isLocked) { _, isGone in if isGone { dismiss() } }
-        .accessibilityIdentifier("chat_file_viewer")
     }
 
     private var title: String { media.map { $0.attachment.kind == .meeting ? $0.attachment.attribution.title : $0.attachment.name } ?? "" }
@@ -274,16 +292,17 @@ struct YapChatFileViewer: View {
     }
 
     private func open() async {
-        guard let media else { return }
+        guard let media, !isLocked else { return }
         do {
             if media.attachment.kind == .meeting {
-                meeting = try YapMeshMeeting(head: await chats.engine.head(of: message.id))
+                let read = try YapMeshMeeting(head: await chats.engine.head(of: message.id))
+                if !isLocked, !Task.isCancelled { meeting = read }
                 return
             }
             let kind = media.attachment.kind, name = media.attachment.name
             let place = try chats.opened.place(for: message.id, name: name.isEmpty ? kind == .video ? "Video.mov" : "File" : name)
             try await chats.engine.open(message.id, into: place)
-            guard !chats.isLocked, !Task.isCancelled else { return chats.opened.remove(place) }
+            guard !isLocked, !Task.isCancelled else { return chats.opened.remove(place) }
             url = place
         } catch { problem = YapMeshWords.problem(error) }
     }

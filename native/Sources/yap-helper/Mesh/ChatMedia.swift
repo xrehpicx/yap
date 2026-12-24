@@ -16,6 +16,9 @@ struct ChatDraft: Identifiable {
     var notice: String? { YapMeshShare.notice(lines) }
     var namesOthers: Bool { lines.contains { !$0.isMe && !$0.isUnnamed } }
 
+    /// What was put on the disk for it. The original stays where it is.
+    func discard() { if let url = outgoing.url { ChatMedia.discard(url) } }
+
     func finished(caption: String, expires: Date?, myName: String, givesNames: Bool, maySave: Bool = false) -> YapMeshOutgoing {
         var outgoing = outgoing
         outgoing.maySave = maySave
@@ -58,7 +61,8 @@ enum ChatMedia {
         @Sendable func finish(_ make: () -> ChatDraft?) {
             guard !isLocked() else { return }
             let draft = make()
-            DispatchQueue.main.async { if !isLocked() { done(draft) } }
+            // The lock may have come on while it was read: what was copied for it does not stay.
+            DispatchQueue.main.async { isLocked() ? draft?.discard() : done(draft) }
         }
         if let item = items.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) {
             _ = item.loadObject(ofClass: URL.self) { url, _ in finish { url.flatMap { file(at: $0) } } }

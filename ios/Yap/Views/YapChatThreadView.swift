@@ -103,17 +103,25 @@ struct YapChatThreadView: View {
         .yapEditorialCanvas()
         .sheet(isPresented: $isAttaching) {
             YapChatAttachSheet(chats: chats) { draft in
+                // Closed, or locked, while it was being made.
+                guard isAttaching, !isLocked else { return draft.discard() }
                 isAttaching = false
                 thread.sending = draft
             }
         }
         .sheet(item: $thread.sending) { draft in
-            NavigationStack {
-                YapChatSendPreview(draft: draft, name: name, media: chats.media) { thread.confirm($0) }
-                    .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { thread.sending = nil } } }
+            // A sheet is outside of the layer the messages are in, and has one of its own.
+            protected {
+                NavigationStack {
+                    YapChatSendPreview(draft: draft, name: name, media: chats.media) { thread.confirm($0) }
+                        // What was put on the disk for it goes with it, here and when the sheet is drawn down.
+                        .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { thread.sending = nil } } }
+                }
             }
         }
-        .sheet(item: $details) { YapChatMessageInfo(message: $0, name: author($0)) }
+        .sheet(item: $details) { message in
+            protected { YapChatMessageInfo(message: message, name: author(message)) }.presentationDetents([.medium, .large])
+        }
         .fullScreenCover(item: $viewing) { message in
             if case .media(let media) = message.body, media.attachment.kind.isFile {
                 YapChatFileViewer(message: message, name: author(message), thread: thread, chats: chats)
@@ -127,6 +135,11 @@ struct YapChatThreadView: View {
                 Text("It will be removed from their devices when they’re next in reach. A copy they were allowed to keep stays.")
             }
         }
+    }
+
+    private func protected<Sheet: View>(@ViewBuilder _ sheet: @escaping () -> Sheet) -> some View {
+        YapChatShield(isOn: !thread.allowsScreenshots, onScreenshot: thread.screenshotTaken, content: sheet).ignoresSafeArea(.container)
+            .background { YapEditorialPalette.canvas.ignoresSafeArea() }
     }
 
     // MARK: Rows
@@ -386,6 +399,13 @@ struct YapChatThreadView: View {
             }
         }
         .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: thread.toast)
+        // What scrolls on under the field fades out there: neither read through it, nor cut off below it.
+        .background {
+            LinearGradient(
+                stops: [.init(color: YapEditorialPalette.canvas.opacity(0), location: 0), .init(color: YapEditorialPalette.canvas, location: 0.35)],
+                startPoint: .top, endPoint: .bottom)
+                .padding(.top, -20).ignoresSafeArea().allowsHitTesting(false).accessibilityHidden(true)
+        }
         .background { GeometryReader { place in Color.clear.onChange(of: place.size.height, initial: true) { _, height in footHeight = height } } }
     }
 
@@ -498,6 +518,5 @@ struct YapChatMessageInfo: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
         }
-        .presentationDetents([.medium, .large])
     }
 }

@@ -176,6 +176,7 @@ struct ChatSendPreview: View {
     @State private var maySave = false
     @State private var withSound = false
     @State private var isWorking = false
+    @State private var isGone = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -223,6 +224,7 @@ struct ChatSendPreview: View {
         }
         .padding(18).frame(width: 380)
         .onAppear { maySave = draft.meeting != nil }
+        .onDisappear { isGone = true }
     }
 
     private func finish() {
@@ -236,6 +238,11 @@ struct ChatSendPreview: View {
             let made = await Task.detached(priority: .userInitiated) { ChatMedia.finished(draft, withSound: withSound, myName: myName, givesNames: givesNames) }.value
             isWorking = false
             guard var made else { return }
+            // Closed, or locked, while its sound was being put to it.
+            guard !isGone else {
+                if let url = made.url { ChatMedia.discard(url) }
+                return
+            }
             (made.expires, made.maySave) = (expires, maySave)
             send(made)
         }

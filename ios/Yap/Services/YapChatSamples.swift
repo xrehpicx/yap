@@ -4,7 +4,7 @@ import UIKit
 import YapCore
 import YapMesh
 
-/// The Simulator has nobody near it. `-YapSampleChats 1` makes a Yapper ID and three contacts when there are none,
+/// The Simulator has nobody near it. `-YapSampleChats 1` makes a Yapper ID and four contacts when there are none,
 /// and one of them, Maya, is in the room: a second engine in this process, linked to the app's own over a pipe in
 /// memory. What is on the screen then came the way everything comes. Debug builds on the Simulator only.
 @MainActor
@@ -37,11 +37,14 @@ enum YapChatSamples {
         app.yapper.reload()
         guard app.yapper.snapshot.card == nil else { return }
         let maya = try Person("Maya Rao", color: 4), dev = try Person("Dev Patel", color: 1), sana = try Person("Sana", color: 5)
+        // From a link alone, and so in no group.
+        let noor = try Person("Noor", color: 2)
         app.yapper.attempt { vault in
             try vault.create(name: "Ada")
             _ = try vault.take(maya.share, trust: .scannedInPerson)
-            _ = try vault.take(dev.share, trust: .addedViaLink)
+            _ = try vault.take(dev.share, trust: .scannedInPerson)
             _ = try vault.take(sana.share, trust: .verifiedInPerson)
+            _ = try vault.take(noor.share, trust: .addedViaLink)
         }
         guard let me = app.yapper.snapshot.card, let share = app.yapper.snapshot.share else { return }
         _ = try maya.vault.take(share, trust: .scannedInPerson)
@@ -50,7 +53,7 @@ enum YapChatSamples {
         let engine = YapMeshEngine(
             gate: YapMeshGate { false }, folder: YapMeshFolder(directory: folder), secrets: YapperMemorySecrets(),
             transport: YapMeshLoopbackTransport(room: room), app: "sample",
-            people: { YapMeshPeople(keys: try maya.vault.meshKeys(), contacts: [me]) },
+            people: { YapMeshPeople(keys: try maya.vault.meshKeys(), contacts: [me], met: []) },
             conditions: { YapMeshConditions(isPrivacyLocked: false, visibility: YapperVisibility(), isGhostModeOn: false, isNearbyOn: true) })
         self.maya = engine
         engine.unlock()

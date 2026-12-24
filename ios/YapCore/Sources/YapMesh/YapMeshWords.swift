@@ -294,6 +294,7 @@ public enum YapMeshWords {
         case .gone: return "That isn’t there any more."
         case .notHere: return "It isn’t on this device yet. It comes when you’re near each other."
         case .notAContact: return "They aren’t in your contacts any more."
+        case .notMet: return "Compare codes with them first. A group is for people you’ve met."
         case .empty: return "There is nothing to send."
         case .noRoom: return "There isn’t enough room on this device."
         case .notInGroup: return "You can’t change that in this group."

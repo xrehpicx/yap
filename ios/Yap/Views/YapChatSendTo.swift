@@ -200,7 +200,8 @@ struct YapChatSendToSheet: View {
                 ready = made
             } else { ready.outgoing.caption = String(caption.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1_000)) }
             ready.outgoing.maySave = maySave
-            guard !isLocked else {
+            // Closed, or locked, while its sound was being put to it.
+            guard !isLocked, !isGone else {
                 ready.discard()
                 return
             }

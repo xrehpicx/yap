@@ -163,6 +163,8 @@ open class YapMeshThread: ObservableObject, @unchecked Sendable {
     private var hasDraft = false
     private var saving: DispatchWorkItem?
     private var beforeEditing = ""
+    /// A chat, a sheet over it and a photo over both may each say that there was one screenshot.
+    private var isTellingOfScreenshot = false
 
     /// - Parameter group: when it is the chat of one. `contact` is its admin then.
     public init(contact: YapperCard, group: YapMeshGroup? = nil, chats: YapMeshChats) {
@@ -387,9 +389,14 @@ open class YapMeshThread: ObservableObject, @unchecked Sendable {
         attempt { try await $0.allowScreenshots(isAllowed, in: address) }
     }
 
-    /// With this chat in front. Everybody in it is told.
-    public func screenshotTaken() {
-        guard isSeen, !allowsScreenshots, let chats, !chats.isLocked else { return }
+    /// Everybody in the chat is told, once for each screenshot. This has nothing to do with `isSeen`: under a photo, a
+    /// sheet or Chat Info nothing new is read, and what is shown is of this chat all the same.
+    ///
+    /// - Parameter isShown: whether something of this chat was on the screen.
+    public func screenshotTaken(whileShowingProtectedView isShown: Bool) {
+        guard isShown, !allowsScreenshots, !isTellingOfScreenshot, let chats, !chats.isLocked else { return }
+        isTellingOfScreenshot = true
+        DispatchQueue.main.async { [weak self] in self?.isTellingOfScreenshot = false }
         let engine = chats.engine, address = address
         Task { try? await engine.tellOfScreenshot(in: address) }
     }

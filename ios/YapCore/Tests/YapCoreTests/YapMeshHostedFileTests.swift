@@ -82,7 +82,7 @@ final class YapMeshHostedFileTests: XCTestCase {
 
     func testAMemberWhoCameLaterGetsNoFileFromBefore() throws {
         let all = try trio(), dan = try YapMeshBench.Person("Dan"), id = try host(bytes(500), all.a, to: all.group)
-        all.a.room.setContacts([all.ben, all.cat, dan].map(\.card))
+        all.a.room.setContacts([all.ben, all.cat, dan].map(\.card), met: Set([all.ben, all.cat, dan].map(\.card.identityKey)))
         let d = try YapMeshBench.Device(self, dan, [all.ada], clock: all.a.clock)
         try all.a.room.changeGroup(all.group, adding: [dan.card.identityKey])
         try YapMeshBench.meet(all.a, d)

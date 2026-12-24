@@ -63,7 +63,7 @@ final class MeshDesk: YapMeshChats, @unchecked Sendable {
             secrets: secrets ?? (TestDataGuard.isRunningUnderXCTest
                 ? YapperMemorySecrets() : YapperKeychain(service: YapMeshEngine.keychainService) as YapperSecretStoring),
             transport: transport, app: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "",
-            people: { YapMeshPeople(keys: try vault.meshKeys(), contacts: try vault.snapshot().book.contacts.map(\.card)) },
+            people: { YapMeshPeople(keys: try vault.meshKeys(), contacts: try vault.snapshot().book.contacts) },
             conditions: {
                 // Without the vault nobody knows whether this Mac may be seen.
                 let snapshot = try? vault.snapshot()

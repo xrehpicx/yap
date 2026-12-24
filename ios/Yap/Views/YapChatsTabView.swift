@@ -84,6 +84,7 @@ struct YapChatShareSheet: View {
     @EnvironmentObject private var model: YapAppModel
     @Environment(\.dismiss) private var dismiss
     @State private var chosen: String?
+    @State private var isSent = false
 
     var body: some View {
         NavigationStack {
@@ -114,6 +115,7 @@ struct YapChatShareSheet: View {
                     YapChatSendPreview(draft: draft, name: chats.group(id)?.name ?? chats.contact(id)?.name ?? "", media: chats.media) { finished in
                         dismiss()
                         guard !model.yapperLock.isLocked else { return }
+                        isSent = true
                         chats.show(id)
                         thread.confirm(finished)
                     }
@@ -121,6 +123,7 @@ struct YapChatShareSheet: View {
             }
         }
         .onAppear { if !model.yapper.hasLoaded { model.yapper.reload() } }
+        .onDisappear { if !isSent { draft.discard() } }
     }
 }
 

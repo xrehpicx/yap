@@ -345,6 +345,8 @@ enum YapMeshFrame: Equatable, Sendable {
 
     static let maxIDs = 1_000
     static let maxPieces = 64
+    /// In one frame. More than anybody has.
+    static let maxKnownChats = 4_096
     static let nobody = Data(count: YapMesh.keyBytes)
 
     private var type: UInt8 {
@@ -445,6 +447,7 @@ enum YapMeshFrame: Equatable, Sendable {
         case 11, 17:
             var chats: [YapMeshKnown] = []
             while !reader.isAtEnd {
+                guard chats.count < Self.maxKnownChats else { throw YapMesh.Failure.tooLarge }
                 var chat = YapMeshKnown(conversation: try reader.take(16), streams: [:])
                 let count: UInt16 = try reader.number()
                 guard count <= YapMeshKnown.maxStreams else { throw YapMesh.Failure.tooLarge }

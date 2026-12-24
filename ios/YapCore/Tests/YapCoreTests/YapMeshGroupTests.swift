@@ -477,6 +477,118 @@ final class YapMeshGroupTests: XCTestCase {
         XCTAssertEqual(try messages(all.a, group).last?.authorName, "Cat")
     }
 
+    // MARK: Only people who were met
+
+    func testNobodyFromALinkAloneIsPutIntoAGroup() throws {
+        let all = try circle(), cards = [all.ben, all.cat, all.dan].map(\.card)
+        let keys = cards.map(\.identityKey)
+        // Cat came from a link. No page is asked: this is the call itself.
+        all.a.room.setContacts(cards, met: [keys[0], keys[2]])
+        XCTAssertMeshFailure(.notMet, try all.a.room.makeGroup("Trip", with: [keys[0], keys[1]]))
+        XCTAssertEqual(try all.a.room.store.groupIDs(), [], "not even without her")
+        let group = try all.a.room.makeGroup("Trip", with: [keys[0]])
+        XCTAssertMeshFailure(.notMet, try all.a.room.changeGroup(group, adding: [keys[2], keys[1]]))
+        XCTAssertEqual(try self.group(all.a, group)?.epoch, 1)
+        XCTAssertEqual(try self.group(all.a, group)?.members.count, 2)
+        // The two compare their codes.
+        all.a.room.setContacts(cards, met: Set(keys))
+        try all.a.room.changeGroup(group, adding: [keys[1]])
+        // Known from a link again, as after her card was added anew: she is in it, and it goes on.
+        all.a.room.setContacts(cards, met: [keys[0]])
+        try all.a.room.changeGroup(group, name: "Lake")
+        XCTAssertEqual(try self.group(all.a, group)?.members.map(\.name).sorted(), ["Ada", "Ben", "Cat"])
+        try all.a.room.changeGroup(group, removing: [keys[1]])
+        XCTAssertMeshFailure(.notMet, try all.a.room.changeGroup(group, adding: [keys[1]]))
+    }
+
+    func testTheEngineHearsWhenSomebodyWasMet() async throws {
+        let ada = try YapMeshBench.Person("Ada"), ben = try YapMeshBench.Person("Ben")
+        let yap = try YapMeshBench.Yap(self, ada, [ben], YapMeshLoopbackTransport(room: .init()))
+        yap.met = []
+        yap.engine.unlock()
+        do {
+            _ = try await yap.engine.makeGroup("Trip", with: [ben.card])
+            XCTFail("made with somebody from a link")
+        } catch { XCTAssertEqual(error as? YapMesh.Failure, .notMet) }
+        // The same contacts, and one of them compared codes.
+        yap.met = [ben.card.identityKey]
+        yap.engine.refresh()
+        try await eventually("made") { (try? await yap.engine.makeGroup("Trip", with: [ben.card])) != nil }
+    }
+
+    func testTrustComesFromTheContacts() throws {
+        let vault = YapperVault(secrets: YapperMemorySecrets(), file: YapperFile(directory: YapMeshBench.folder(self)), kind: .iPhone, isLocked: { false })
+        try vault.create(name: "Ada")
+        let people = try [YapperTrust.addedViaLink, .scannedInPerson, .verifiedInPerson].map { trust -> YapperCard in
+            let person = try YapMeshBench.Person(trust.label)
+            _ = try vault.take(YapperShare(card: person.card), trust: trust)
+            return person.card
+        }
+        let read = try YapMeshPeople(keys: vault.meshKeys(), contacts: vault.snapshot().book.contacts)
+        XCTAssertEqual(read.contacts.count, 3)
+        XCTAssertEqual(read.met, Set(people.dropFirst().map(\.identityKey)))
+    }
+
+    // MARK: Bounds
+
+    func testWhatIsRememberedOfALinkHasAnEnd() throws {
+        var recent = YapMeshRecent()
+        let ids = (0..<5_000).map { YapMesh.hash("test", Data("\($0)".utf8)) }
+        for (index, id) in ids.enumerated() {
+            XCTAssertTrue(recent.insert(id))
+            XCTAssertFalse(recent.insert(id))
+            XCTAssertLessThanOrEqual(recent.count, 1_000)
+            // The latest are there, whatever else is not.
+            XCTAssertTrue(recent.contains(ids[max(0, index - 400)]))
+        }
+        XCTAssertFalse(recent.contains(ids[0]))
+        let all = try circle(), link = try all.a.room.begin(all.b.peer(), over: .lan), log = Data(count: 16)
+        for id in ids { _ = link.tells(YapMeshKnown(conversation: log, streams: [:]), to: id) }
+        XCTAssertLessThanOrEqual(link.knownTold.count, 1_000)
+        XCTAssertFalse(link.tells(YapMeshKnown(conversation: log, streams: [:]), to: ids[4_999]), "not again to the same")
+    }
+
+    /// More than is remembered, over one link: all of it comes, and once.
+    func testMoreThanIsRememberedStillComesOverOneLink() throws {
+        let all = try circle(), group = try all.a.room.makeGroup("Trip", with: [all.ben.card.identityKey])
+        for number in 0..<1_300 { try say("\(number)", all.a, group) }
+        XCTAssertEqual(try YapMeshBench.meet(all.a, all.b).filter(isPost).count, 1_301)
+        XCTAssertEqual(try texts(all.b, group).count, 1_300)
+        XCTAssertEqual(try heads(all.a, group), try heads(all.b, group))
+    }
+
+    func testOnlyWhatIsAuthenticIsRememberedAsHandedOver() throws {
+        let all = try circle(), group = try all.a.room.makeGroup("Trip", with: [all.ben, all.cat].map(\.card.identityKey))
+        for other in [all.b, all.c] { try YapMeshBench.meet(all.a, other) }
+        let log = try XCTUnwrap(all.a.room.store.logs(of: group).first).id, link = try all.a.room.begin(all.b.peer(), over: .lan)
+        var key = YapMeshSenderKey(log: log, device: all.b.keys.deviceID)
+        link.keys[key.id] = key
+        func post(_ op: YapMeshOp, _ author: YapperDeviceCert) throws -> Bool {
+            try all.a.room.handle(.post(key.seal(YapMeshContent(op: op, author: author, peer: nil).data).data), link).hasChanged
+        }
+        // Said to be Cat's, and signed by Ben.
+        let prev = try all.b.room.store.heads(log).map(\.id)
+        let forged = try YapMeshOp(
+            kind: .text, conversation: log, seq: 1 << 32 | 1, hlc: YapMeshClock.hlc(all.clock.now), depth: 2, prev: prev,
+            body: YapMeshText("hers", replyTo: nil).body, keys: all.b.keys)
+        XCTAssertFalse(try post(forged, all.c.keys.certificate))
+        XCTAssertFalse(link.handed.contains(forged.id))
+        XCTAssertEqual(link.handed.count, 0)
+        let id = try say("his", all.b, group), (real, author) = try XCTUnwrap(all.b.room.store.op(id))
+        XCTAssertTrue(try post(real, author))
+        XCTAssertTrue(link.handed.contains(id))
+        XCTAssertEqual(try texts(all.a, group), ["his"])
+    }
+
+    func testAFrameNamesOnlySoManyChats() throws {
+        func known(_ count: Int) -> [YapMeshKnown] {
+            (0..<count).map { YapMeshKnown(conversation: YapMesh.hash("chat", Data("\($0)".utf8)).prefix(16).bytes, streams: [:]) }
+        }
+        let most = known(YapMeshFrame.maxKnownChats), more = known(YapMeshFrame.maxKnownChats + 1)
+        for frame in [YapMeshFrame.known(most), .groupKnown(most)] { XCTAssertEqual(try YapMeshFrame(data: frame.data), frame) }
+        for frame in [YapMeshFrame.known(more), .groupKnown(more)] { XCTAssertMeshFailure(.tooLarge, try YapMeshFrame(data: frame.data)) }
+    }
+
     // MARK: Bytes
 
     func testAManifestIsWrittenOneWay() throws {

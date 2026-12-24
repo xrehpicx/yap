@@ -8,8 +8,13 @@ import YapMesh
 /// to go into it.
 @MainActor
 final class YapChatThreadModel: YapMeshThread, @unchecked Sendable {
-    /// The photo, moment or clip that is being looked at before it goes.
-    @Published var sending: YapChatDraft?
+    /// The photo, moment or clip that is being looked at before it goes. When it does not go, whether by Cancel, by drawing
+    /// the sheet down or by the lock, its file goes from the disk.
+    @Published var sending: YapChatDraft? {
+        didSet { if let oldValue, oldValue.id != sending?.id, oldValue.id != going { oldValue.discard() } }
+    }
+    /// This one was sent, and is removed once it has gone.
+    private var going: UUID?
     /// A line over the field, for two seconds.
     @Published private(set) var toast: String?
     /// "Yap has no server…", under the first message that ever waited here. Once per install.
@@ -157,8 +162,9 @@ final class YapChatThreadModel: YapMeshThread, @unchecked Sendable {
     }
 
     func confirm(_ draft: YapChatDraft) {
+        going = draft.id
         sending = nil
-        guard let chats = chats as? YapChatsModel else { return }
+        guard let chats = chats as? YapChatsModel else { return draft.discard() }
         chats.send(draft, to: [address], replyTo: answering?.id) { [weak self] in self?.problem = $0 }
         answering = nil
         chats.askToNotify()

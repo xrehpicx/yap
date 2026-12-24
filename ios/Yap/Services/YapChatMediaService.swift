@@ -29,6 +29,8 @@ struct YapChatDraft: Identifiable {
 @MainActor
 final class YapChatMediaService {
     nonisolated private static let longestEdge = 2_560
+    /// Larger than any picture somebody sends. Nothing of a larger one is read.
+    nonisolated static let maxPicture = 256 * 1_024 * 1_024
     private unowned let app: YapAppModel
     private let isLocked: @Sendable () -> Bool
     private var turn = 0
@@ -39,6 +41,8 @@ final class YapChatMediaService {
         self.app = app
         self.isLocked = isLocked
         pictures.totalCostLimit = 40 * 1_024 * 1_024
+        // Left when Yap was ended with something on its way.
+        Self.discardAll()
     }
 
     /// Privacy Lock: what is being made is dropped, and every picture.
@@ -46,7 +50,7 @@ final class YapChatMediaService {
         turn += 1
         pictures.removeAllObjects()
         // One that is being sent stops at the lock by itself, and has it open.
-        for url in (try? FileManager.default.contentsOfDirectory(at: Self.waiting, includingPropertiesForKeys: nil)) ?? [] { Self.discard(url) }
+        Self.discardAll()
     }
 
     private var myName: String { app.yapper.snapshot.card?.name ?? "" }
@@ -61,6 +65,24 @@ final class YapChatMediaService {
         return waiting
     }
 
+    nonisolated private static func discardAll() {
+        for url in (try? FileManager.default.contentsOfDirectory(at: waiting, includingPropertiesForKeys: nil)) ?? [] { discard(url) }
+    }
+
+    /// A copy to send from, closed whenever this iPhone is locked: one from elsewhere brings its own protection along, or
+    /// none. On the same disk it is a clone, and takes no room.
+    nonisolated private static func stage(_ original: URL) -> URL? {
+        guard let copy = try? folder().appendingPathComponent("\(UUID().uuidString).\(original.pathExtension)") else { return nil }
+        do {
+            try FileManager.default.copyItem(at: original, to: copy)
+            try FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUnlessOpen], ofItemAtPath: copy.path)
+            return copy
+        } catch {
+            discard(copy)
+            return nil
+        }
+    }
+
     /// Only what is in that folder, whatever it was given.
     nonisolated static func discard(_ url: URL) {
         guard url.standardizedFileURL.path.hasPrefix(waiting.standardizedFileURL.path + "/") else { return }
@@ -72,11 +94,7 @@ final class YapChatMediaService {
         let turn = turn
         guard !isLocked(), !moment.isLocked, let video = moment.video, let staged = YapSharedStore.shared.stageVisualMoment(moment) else { return nil }
         let poster = await YapVisualImageLoader.shared.image(filename: moment.imageFilename, maxPixel: 640, look: moment.look)
-        let url: URL? = await Task.detached(priority: .userInitiated) {
-            guard let folder = try? Self.folder() else { return nil }
-            let copy = folder.appendingPathComponent("\(UUID().uuidString).\(staged.url.pathExtension)")
-            return (try? FileManager.default.copyItem(at: staged.url, to: copy)) == nil ? nil : copy
-        }.value
+        let url: URL? = await Task.detached(priority: .userInitiated) { Self.stage(staged.url) }.value
         guard let url else { return nil }
         guard self.turn == turn, !isLocked() else {
             Self.discard(url)
@@ -96,14 +114,9 @@ final class YapChatMediaService {
         let isOpen = picked.startAccessingSecurityScopedResource()
         defer { if isOpen { picked.stopAccessingSecurityScopedResource() } }
         let type = UTType(filenameExtension: picked.pathExtension) ?? .data
-        if type.conforms(to: .image), let data = try? Data(contentsOf: picked, options: .mappedIfSafe) {
-            return await draft(photo: data, source: .library, takenAt: Date())
-        }
+        if type.conforms(to: .image) { return await draft(source: .library, takenAt: Date()) { Self.photo(at: picked) } }
         let made = await Task.detached(priority: .userInitiated) { () -> (URL, TimeInterval, CGSize, Data)? in
-            guard let folder = try? Self.folder() else { return nil }
-            let copy = folder.appendingPathComponent("\(UUID().uuidString).\(picked.pathExtension)")
-            // On the same disk this is a clone, and takes no room.
-            guard (try? FileManager.default.copyItem(at: picked, to: copy)) != nil else { return nil }
+            guard let copy = Self.stage(picked) else { return nil }
             guard type.conforms(to: .movie) else { return (copy, 0, .zero, Data()) }
             let asset = AVURLAsset(url: copy), maker = AVAssetImageGenerator(asset: asset)
             maker.appliesPreferredTrackTransform = true
@@ -174,8 +187,20 @@ final class YapChatMediaService {
     }
 
     nonisolated static func photo(_ data: Data) -> Photo? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
-              let image = scaled(source, longestEdge), let file = jpeg(image, 0.85) else { return nil }
+        guard data.count <= maxPicture else { return nil }
+        return CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary).flatMap(photo)
+    }
+
+    /// Read by ImageIO as far as it needs it, and never whole into memory first.
+    nonisolated static func photo(at url: URL) -> Photo? {
+        let url = url.resolvingSymlinksInPath()
+        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]), values.isRegularFile == true,
+              let size = values.fileSize, size <= maxPicture else { return nil }
+        return CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary).flatMap(photo)
+    }
+
+    nonisolated private static func photo(_ source: CGImageSource) -> Photo? {
+        guard let image = scaled(source, longestEdge), let file = jpeg(image, 0.85) else { return nil }
         return Photo(file: file, thumbnail: thumbnail(source) ?? Data(), width: image.width, height: image.height)
     }
 
@@ -203,8 +228,14 @@ final class YapChatMediaService {
     }
 
     func draft(photo data: Data, source: YapMeshAttachment.Attribution.Source, takenAt: Date) async -> YapChatDraft? {
+        await draft(source: source, takenAt: takenAt) { Self.photo(data) }
+    }
+
+    private func draft(
+        source: YapMeshAttachment.Attribution.Source, takenAt: Date, _ read: @escaping @Sendable () -> Photo?
+    ) async -> YapChatDraft? {
         let turn = turn
-        guard !isLocked(), let photo = await Task.detached(priority: .userInitiated, operation: { Self.photo(data) }).value,
+        guard !isLocked(), let photo = await Task.detached(priority: .userInitiated, operation: read).value,
               self.turn == turn, !isLocked() else { return nil }
         var outgoing = YapMeshOutgoing(kind: .photo, file: photo.file, mime: "image/jpeg", source: source, time: takenAt)
         (outgoing.width, outgoing.height, outgoing.thumbnail) = (photo.width, photo.height, photo.thumbnail)

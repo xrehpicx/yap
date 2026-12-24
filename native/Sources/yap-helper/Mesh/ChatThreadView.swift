@@ -60,10 +60,7 @@ struct ChatThreadView: View {
         }
         .onChange(of: isOnScreen && !isCovered, initial: true) { _, isInFront in model.setInFront(thread, page: page, isInFront) }
         .sheet(item: $thread.sending) { draft in
-            ChatSendPreview(draft: draft, name: name, myName: desk.yapper.snapshot.card?.name ?? "", cancel: {
-                if let url = $0.outgoing.url { ChatMedia.discard(url) }
-                thread.sending = nil
-            }, send: thread.confirm).chatShield(!thread.allowsScreenshots)
+            ChatSendPreview(draft: draft, name: name, myName: desk.yapper.snapshot.card?.name ?? "", cancel: { _ in thread.sending = nil }, send: thread.confirm).chatShield(!thread.allowsScreenshots)
         }
         .sheet(item: $details) { message in
             VStack(alignment: .leading, spacing: 8) {
@@ -75,7 +72,7 @@ struct ChatThreadView: View {
                     Button("Done") { details = nil }.keyboardShortcut(.defaultAction)
                 }
             }
-            .font(.system(size: 12.5)).padding(18).frame(width: 320)
+            .font(.system(size: 12.5)).padding(18).frame(width: 320).chatShield(!thread.allowsScreenshots)
         }
         .confirmationDialog(question, isPresented: Binding(get: { asking != nil }, set: { if !$0 { asking = nil } }), presenting: asking) { message in
             if case .media = message.body, message.isMine {

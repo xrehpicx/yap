@@ -83,7 +83,7 @@ enum YapMeshBench {
             try YapMeshMailroom(
                 store: YapMeshStore(
                     folder: YapMeshFolder(directory: folder), secrets: secrets, owner: keys.card.identityKey, now: clock.now),
-                keys: keys, contacts: contacts.map(\.card), now: { clock.now })
+                keys: keys, contacts: contacts.map(\.card), met: Set(contacts.map(\.card.identityKey)), now: { clock.now })
         }
 
         /// As after Yap was started again.
@@ -193,11 +193,17 @@ enum YapMeshBench {
         private let lock = NSLock()
         private var seen = YapMeshStatus()
         private var known: [YapperCard]
+        private var inPerson: Set<Data>
 
         var status: YapMeshStatus { lock.withLock { seen } }
         var contacts: [YapperCard] {
             get { lock.withLock { known } }
             set { lock.withLock { known = newValue } }
+        }
+        /// Those of them who were met in person: all, until a test says otherwise.
+        var met: Set<Data> {
+            get { lock.withLock { inPerson } }
+            set { lock.withLock { inPerson = newValue } }
         }
 
         init(
@@ -209,11 +215,12 @@ enum YapMeshBench {
             self.keys = try keys ?? person.keys(kind, now: Date())
             self.folder = folder ?? YapMeshBench.folder(test)
             known = contacts.map(\.card)
+            inPerson = Set(contacts.map(\.card.identityKey))
             let conditions = conditions, saved = isSavedLocked, mine = self.keys
             let box = Box()
             engine = YapMeshEngine(
                 gate: YapMeshGate { saved.isOn }, folder: YapMeshFolder(directory: self.folder), secrets: secrets, transport: transport,
-                app: "test", people: { YapMeshPeople(keys: mine, contacts: box.yap?.contacts ?? []) }, conditions: { conditions.now })
+                app: "test", people: { YapMeshPeople(keys: mine, contacts: box.yap?.contacts ?? [], met: box.yap?.met ?? []) }, conditions: { conditions.now })
             box.yap = self
             engine.observe(changed: {}, status: { status in box.yap?.saw(status) })
             let engine = engine

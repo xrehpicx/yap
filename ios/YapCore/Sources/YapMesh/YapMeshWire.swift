@@ -40,6 +40,8 @@ public enum YapMesh {
         /// The chats here are those of another Yapper ID that was on this device before.
         case notYours
         case notAContact
+        /// A contact who was only added from a link: nobody has made sure who they are.
+        case notMet
         case empty
         /// Ten thousand messages of one chat are waiting already.
         case tooManyWaiting

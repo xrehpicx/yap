@@ -77,14 +77,16 @@ struct ChatFileCard: View {
                 Text(progress).font(.system(size: 10.5)).foregroundStyle(quiet).fixedSize(horizontal: false, vertical: true)
             }
             if !media.caption.isEmpty { Text(media.caption).font(.system(size: 12)).lineLimit(4).fixedSize(horizontal: false, vertical: true) }
-            if MeshKeeper.mayKeep(message) != nil {
+            // To wait for it is no copy: also what is only lent can be looked at in Yap once it is here.
+            let mayKeep = MeshKeeper.mayKeep(message) != nil, mayWait = media.standing == .asks && message.canWaitForSender(isNear: isNear)
+            if mayKeep || mayWait {
                 HStack(spacing: 6) {
-                    if attachment.kind == .meeting {
+                    if !mayKeep { EmptyView() } else if attachment.kind == .meeting {
                         let isDone = saved.map { $0.isSaved && ($0.hasSound || !hasSound || media.standing != .here) } ?? false
                         Button(saved?.isSaved == true ? isDone ? "In My Meetings" : "Add Its Audio" : "Save to My Meetings") { model.saveMeeting(message, from: name) }
                             .disabled(isDone || saved == nil)
                     } else if media.standing == .here { Button("Download…") { model.download(message) } }
-                    if media.standing == .asks, !isNear { Button("Get It When Nearby") { thread.attempt { try await $0.fetch(message.id) } } }
+                    if mayWait { Button("Get It When Nearby") { thread.attempt { try await $0.fetch(message.id) } } }
                 }
                 .buttonStyle(QuietButtonStyle())
             }

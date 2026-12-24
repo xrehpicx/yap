@@ -459,7 +459,8 @@ struct YapChatPhotoViewer: View {
     let message: YapMeshMessage
     let name: String
     @ObservedObject var thread: YapChatThreadModel
-    let chats: YapChatsModel
+    @ObservedObject var chats: YapChatsModel
+    @EnvironmentObject private var model: YapAppModel
     @Environment(\.dismiss) private var dismiss
     @State private var picture: UIImage?
     @State private var pull: CGFloat = 0
@@ -471,12 +472,26 @@ struct YapChatPhotoViewer: View {
         return media
     }
 
+    /// Asked of both: whichever hears of the lock first empties the page.
+    private var isLocked: Bool { chats.isLocked || model.settings.privacyLockEnabled }
+
     var body: some View {
-        YapChatShield(isOn: !thread.allowsScreenshots, onScreenshot: thread.screenshotTaken) { picturePage }
-            .ignoresSafeArea()
+        Group {
+            if isLocked { YapChatsLockedView() } else {
+                YapChatShield(isOn: !thread.allowsScreenshots, onScreenshot: thread.screenshotTaken) { picturePage }.ignoresSafeArea()
+            }
+        }
         .environment(\.colorScheme, .dark)
         .statusBarHidden(!showsWords)
-        .task(id: media?.standing == .here) { picture = await chats.media.picture(message, engine: chats.engine) }
+        .task(id: media?.standing == .here) {
+            let read = await chats.media.picture(message, engine: chats.engine)
+            if !isLocked { picture = read }
+        }
+        .onChange(of: isLocked, initial: true) { _, isLocked in
+            guard isLocked else { return }
+            picture = nil
+            dismiss()
+        }
         .onChange(of: media == nil) { _, isGone in if isGone { dismiss() } }
         .accessibilityAction(.escape) { dismiss() }
         .accessibilityIdentifier("chat_photo_viewer")

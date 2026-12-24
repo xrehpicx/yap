@@ -8,10 +8,18 @@ import YapCore
 public struct YapMeshPeople: Sendable, YapperSecret {
     public var keys: YapperMeshKeys
     public var contacts: [YapperCard]
+    /// The identity keys of those of them who were met in person. Only they can be put into a group.
+    public var met: Set<Data>
 
-    public init(keys: YapperMeshKeys, contacts: [YapperCard]) {
+    public init(keys: YapperMeshKeys, contacts: [YapperCard], met: Set<Data>) {
         self.keys = keys
         self.contacts = contacts
+        self.met = met
+    }
+
+    public init(keys: YapperMeshKeys, contacts: [YapperContact]) {
+        self.init(
+            keys: keys, contacts: contacts.map(\.card), met: Set(contacts.filter { $0.trust != .addedViaLink }.map(\.card.identityKey)))
     }
 }
 
@@ -261,7 +269,7 @@ public final class YapMeshEngine: @unchecked Sendable {
             let people = try people()
             let store = try YapMeshStore(folder: folder, secrets: secrets, owner: people.keys.card.identityKey, now: now())
             do {
-                let mailroom = try YapMeshMailroom(store: store, keys: people.keys, contacts: people.contacts, now: now)
+                let mailroom = try YapMeshMailroom(store: store, keys: people.keys, contacts: people.contacts, met: people.met, now: now)
                 guard !gate.isLocked else {
                     store.close()
                     shut()
@@ -798,9 +806,9 @@ public final class YapMeshEngine: @unchecked Sendable {
             // Nobody any more, or somebody else.
             return shut()
         }
-        guard people.contacts != session.contacts else { return }
+        guard people.contacts != session.contacts || people.met != session.mailroom.met else { return }
         session.contacts = people.contacts
-        session.mailroom.setContacts(people.contacts)
+        session.mailroom.setContacts(people.contacts, met: people.met)
         followGroups(session)
         for link in session.links.values where !link.exchange.isOwn && !session.mailroom.isKnown(link.exchange.identity) { end(link) }
         // The tags are for those who are contacts now.

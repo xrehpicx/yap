@@ -162,6 +162,12 @@ public struct YapMeshMessage: Identifiable, Equatable, Sendable, YapperSecret {
     public var isUnread = false
 
     public var date: Date { YapMeshClock.date(time) }
+
+    /// Whether to offer to get it once its sender is near. Also when no copy may be kept: it is looked at in Yap then.
+    public func canWaitForSender(isNear: Bool) -> Bool {
+        guard !isMine, !isNear, case .media(let media) = body else { return false }
+        return media.standing != .here
+    }
 }
 
 /// A message that has just come, for a notification.

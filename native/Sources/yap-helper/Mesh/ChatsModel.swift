@@ -171,7 +171,11 @@ final class ChatsModel: ObservableObject {
 
 /// One chat on the Mac: what `YapMeshThread` has of it, and what is about to go into it.
 final class ChatThreadModel: YapMeshThread, @unchecked Sendable {
-    @Published var sending: ChatDraft?
+    /// When it does not go, whether by Cancel or by the lock, its file goes from the disk.
+    @Published var sending: ChatDraft? {
+        didSet { if let oldValue, oldValue.id != sending?.id, !isConfirming { oldValue.discard() } }
+    }
+    private var isConfirming = false
     @Published private(set) var toast: String?
     private(set) var recorder: YapMeshVoiceRecorder!
     private let voice: ChatVoice
@@ -254,7 +258,10 @@ final class ChatThreadModel: YapMeshThread, @unchecked Sendable {
 
     /// The one look at it before it goes. Nil when it was no picture.
     func preview(_ draft: ChatDraft?) {
-        guard !isLockedNow else { return }
+        guard !isLockedNow, chats?.isLocked == false else {
+            draft?.discard()
+            return
+        }
         if let draft { sending = draft } else { show("That can’t be read.") }
     }
 
@@ -264,7 +271,13 @@ final class ChatThreadModel: YapMeshThread, @unchecked Sendable {
     }
 
     func confirm(_ outgoing: YapMeshOutgoing) {
+        isConfirming = true
         sending = nil
+        isConfirming = false
+        guard !isLockedNow, chats?.isLocked == false else {
+            if let url = outgoing.url { ChatMedia.discard(url) }
+            return
+        }
         let address = address, answered = answering
         answering = nil
         if outgoing.url != nil { show("Getting it ready…") }

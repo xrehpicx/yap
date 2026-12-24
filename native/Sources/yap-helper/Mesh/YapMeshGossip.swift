@@ -192,9 +192,10 @@ extension YapMeshMailroom {
         exchange.keys[post.key] = key
         let content = try YapMeshContent(data: plain)
         guard content.op.conversation == post.log else { throw YapMesh.Failure.notAuthentic }
-        exchange.handed.insert(content.op.id)
         do {
             let hasChanged = try db.attempt { try settle(post: content, from: exchange.identity) }
+            // Only now: before, it was no more than what the other side says it is.
+            exchange.handed.insert(content.op.id)
             if hasChanged { try letGoOfLeavers() }
             return ([], hasChanged)
         } catch let failure as YapMesh.Failure where [.notAuthentic, .malformed, .notAContact].contains(failure) {
@@ -341,9 +342,11 @@ extension YapMeshMailroom {
 
     // MARK: - Making and changing one
 
+    /// Of those who can be put into a group: contacts who were met in person, whatever page or script asks.
     private func cards(_ identities: [Data]) throws -> [YapperCard] {
         try Set(identities).subtracting([me]).map {
             guard let card = contacts[$0] else { throw YapMesh.Failure.notAContact }
+            guard met.contains($0) else { throw YapMesh.Failure.notMet }
             return card
         }
     }

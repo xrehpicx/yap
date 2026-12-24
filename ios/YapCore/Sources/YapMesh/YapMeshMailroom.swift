@@ -3,6 +3,26 @@ import Foundation
 import YapCore
 #endif
 
+/// What went by lately, and never more than `limit` of it, however long a link lasts and whatever comes over it. The
+/// older half goes when there is no more room. Nothing depends on what is forgotten: at worst it is said once more.
+struct YapMeshRecent {
+    static let limit = 1_000
+    private var new: Set<Data> = []
+    private var old: Set<Data> = []
+
+    var count: Int { new.count + old.count }
+    func contains(_ one: Data) -> Bool { new.contains(one) || old.contains(one) }
+
+    /// Whether it was not there yet.
+    @discardableResult
+    mutating func insert(_ one: Data) -> Bool {
+        guard !contains(one) else { return false }
+        if new.count >= Self.limit / 2 { (old, new) = (new, []) }
+        new.insert(one)
+        return true
+    }
+}
+
 /// One link, as the mailroom sees it. Gone with the link.
 final class YapMeshExchange {
     /// Somebody's identity key, or one's own.
@@ -27,13 +47,13 @@ final class YapMeshExchange {
     var tips: [Data: Data] = [:]
     /// What was said of how far this side is, and to what. Said once for each: not again to the same, and again as
     /// soon as the other side has something else.
-    var knownTold: Set<Data> = []
+    var knownTold = YapMeshRecent()
 
     func tells(_ known: YapMeshKnown, to theirs: Data) -> Bool {
-        knownTold.insert(YapMesh.hash("told", YapMeshFrame.groupKnown([known]).data, theirs)).inserted
+        knownTold.insert(YapMesh.hash("told", YapMeshFrame.groupKnown([known]).data, theirs))
     }
-    /// Ops of groups that went over this link, whichever way. None goes twice.
-    var handed: Set<Data> = []
+    /// Ops of groups that went over this link lately, whichever way. None of them goes twice.
+    var handed = YapMeshRecent()
     /// Sender keys of the other device, and those of this one that it was told.
     var keys: [Data: YapMeshSenderKey] = [:]
     var keysTold: Set<Data> = []
@@ -116,6 +136,8 @@ final class YapMeshMailroom {
     var freeSpace: () -> Int64? = { nil }
     private(set) var roster: YapMeshRoster
     private(set) var contacts: [Data: YapperCard] = [:]
+    /// Those of them who were met in person, by their identity keys.
+    private(set) var met: Set<Data> = []
     /// Those in a group with this person who are no contacts of theirs. Only of groups they said yes to.
     private(set) var companions: [Data: YapperCard] = [:]
     let now: () -> Date
@@ -132,7 +154,7 @@ final class YapMeshMailroom {
     var arrivals: [Data] = []
     private var agree: YapMeshRatchet.Agree { { [keys] in try YapMesh.bytes(keys.agree(with: $0)) } }
 
-    init(store: YapMeshStore, keys: YapperMeshKeys, contacts: [YapperCard], now: @escaping () -> Date) throws {
+    init(store: YapMeshStore, keys: YapperMeshKeys, contacts: [YapperCard], met: Set<Data>, now: @escaping () -> Date) throws {
         self.store = store
         self.keys = keys
         self.now = now
@@ -143,7 +165,7 @@ final class YapMeshMailroom {
         } else {
             roster = try YapMeshRoster(entries: [entry], revision: YapMeshRoster.nextRevision(after: 0, now: now()), keys: keys)
         }
-        setContacts(contacts)
+        setContacts(contacts, met: met)
         try change { try keep(roster) }
         try findCompanions()
         // Before anything of it is read: also what ran out while Privacy Lock was on.
@@ -166,7 +188,8 @@ final class YapMeshMailroom {
         return value
     }
 
-    func setContacts(_ cards: [YapperCard]) {
+    func setContacts(_ cards: [YapperCard], met: Set<Data>) {
+        self.met = met
         contacts = Dictionary(cards.map { ($0.identityKey, $0) }) { a, b in a.revision >= b.revision ? a : b }
         contacts[me] = nil
         try? findCompanions()
@@ -570,7 +593,7 @@ final class YapMeshMailroom {
                 guard !exchange.hasToldKnown || (exchange.arrived > 0 && (isWaiting || exchange.arrived >= limits.page / 2)) else { break }
                 exchange.hasToldKnown = true
                 exchange.arrived = 0
-                answer.frames = [.known(try shared(with: exchange).map { try store.known($0) })]
+                answer.frames = [.known(try shared(with: exchange).prefix(YapMeshFrame.maxKnownChats).map { try store.known($0) })]
                 let missing = try missing(exchange)
                 if !missing.isEmpty { answer.frames.append(.lacking(missing)) }
             case .known(let known):
@@ -595,7 +618,7 @@ final class YapMeshMailroom {
             case .post(let data): (answer.frames, answer.hasChanged) = try takePost(data, exchange)
             case .keyless(let id):
                 exchange.keysTold.remove(id)
-                exchange.handed = []
+                exchange.handed = YapMeshRecent()
                 exchange.tips = [:]
             case .parting(let data): answer.hasChanged = try takeParting(data, exchange)
             case .pieceWant(let id, let pieces): answer.frames = try handOver(id, pieces.map(Int.init), exchange)
@@ -638,6 +661,8 @@ final class YapMeshMailroom {
         for conversation in try shared(with: exchange) {
             let chat = try store.chat(conversation)
             guard chat != nil || conversation == privateLog else { continue }
+            // There was no more room in what the other side said: of this one nothing is known.
+            if theirs[conversation] == nil, known.count >= YapMeshFrame.maxKnownChats { continue }
             var missing: [(place: YapMeshPlace, id: Data)] = []
             for (stream, count) in try store.known(conversation).streams {
                 let has = theirs[conversation]?.streams[stream] ?? 0, base = UInt64(stream.epoch) << 32

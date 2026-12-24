@@ -11,18 +11,28 @@ import YapMesh
 /// the chat. A photo of the screen, taken with something else, nobody can prevent.
 struct YapChatShield<Content: View>: View {
     let isOn: Bool
-    /// The person took a screenshot with this in front of them.
-    var onScreenshot: () -> Void = {}
+    /// The person took a screenshot, and whether this was on the screen then: a page under another one, or in another tab,
+    /// hears of it too.
+    var onScreenshot: (Bool) -> Void = { _ in }
     @ViewBuilder let content: () -> Content
     @State private var isCaptured = false
+    @State private var place = YapShieldPlace()
 
     var body: some View {
         Group {
             if isOn, isCaptured { YapChatCapturedView() } else { YapSecureContainer(isOn: isOn, content: content) }
         }
-        .background { YapCaptureProbe(isCaptured: $isCaptured).allowsHitTesting(false).accessibilityHidden(true) }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.userDidTakeScreenshotNotification)) { _ in if isOn { onScreenshot() } }
+        .background { YapCaptureProbe(isCaptured: $isCaptured, place: place).allowsHitTesting(false).accessibilityHidden(true) }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.userDidTakeScreenshotNotification)) { _ in if isOn { onScreenshot(place.isShown) } }
     }
+}
+
+/// Where a shield is. What another tab holds, and what lies under a pushed page, is in no window. Yap's camera is over
+/// all of it.
+@MainActor
+private final class YapShieldPlace {
+    weak var view: UIView?
+    var isShown: Bool { view?.window != nil && !YapVisualCaptureService.shared.isCameraPresented }
 }
 
 /// In place of the messages while the screen is recorded, mirrored or shared.
@@ -39,6 +49,7 @@ private struct YapChatCapturedView: View {
 /// Asked of the scene this is in: another window may be on another screen.
 private struct YapCaptureProbe: UIViewRepresentable {
     @Binding var isCaptured: Bool
+    let place: YapShieldPlace
 
     final class Probe: UIView {
         var told: ((Bool) -> Void)?
@@ -74,6 +85,7 @@ private struct YapCaptureProbe: UIViewRepresentable {
     func makeUIView(context: Context) -> Probe {
         let probe = Probe()
         probe.isUserInteractionEnabled = false
+        place.view = probe
         return probe
     }
 
