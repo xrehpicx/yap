@@ -122,10 +122,10 @@ final class MacSettingsCatalogTests: XCTestCase {
             (.imggen, .models, ["models-imggen"]),
             (.resources, .models, ["resources-timeline"]),
             (.updates, .general, ["general-updates"]),
-            (.history, .general, ["general-history"]),
+            (.history, .general, ["general-history", "general-ghost"]),
             (.app, .general, ["general-app"]),
         ]
-        XCTAssertEqual(MacSettingsCatalog.entries.count, 88)
+        XCTAssertEqual(MacSettingsCatalog.entries.count, 89)
         XCTAssertEqual(expected.flatMap(\.2), MacSettingsCatalog.entries.map(\.id))
         XCTAssertEqual(expected.map(\.0), MacSettingsSection.allCases)
         for (section, page, ids) in expected {

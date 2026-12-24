@@ -39,7 +39,7 @@ final class YapGhostLeakTests: XCTestCase {
         return ""
     }
 
-    /// Bluetooth is the app's alone, and in one file of it (which is yet to come).
+    /// Bluetooth is the app's alone, and in one file of it.
     func testNoExtensionAndNothingTheyShareKnowsOfBluetooth() throws {
         let folders = [
             "ios/YapKeyboard", "ios/YapLiveActivity", "ios/YapShareExtension", "ios/YapLockedCameraCapture", "ios/Shared",
@@ -56,7 +56,58 @@ final class YapGhostLeakTests: XCTestCase {
             XCTAssertNil(source.range(of: #"(?m)^\s*(@\w+\s+)*import\s+(\w+\s+)?CoreBluetooth\b"#, options: .regularExpression), file)
             XCTAssertNil(source.range(of: #"\bCB(Central|Peripheral)?Manager\b|\bCB(Peripheral|Central|UUID)\b"#, options: .regularExpression), file)
         }
-        XCTAssertFalse(try text("ios/Yap.xcodeproj/project.pbxproj").contains("CoreBluetooth"))
+        let project = try text("ios/Yap.xcodeproj/project.pbxproj")
+        XCTAssertFalse(project.contains("CoreBluetooth"))
+        // Compiled once, with the app.
+        let phases = project.components(separatedBy: "isa = PBXSourcesBuildPhase;").dropFirst()
+            .map { $0.components(separatedBy: "runOnlyForDeploymentPostprocessing")[0] }
+            .filter { $0.contains("/* YapGhostBluetooth.swift in Sources */") }
+        XCTAssertEqual(phases.count, 1)
+        XCTAssertTrue(phases[0].contains("/* YapGhostService.swift in Sources */"))
+        // Only the app gives a reason for it, and only the app goes on with it in the background.
+        for target in ["YapKeyboard", "YapLiveActivity", "YapShareExtension", "YapLockedCameraCapture"] {
+            let info = try text("ios/\(target)/Info.plist")
+            XCTAssertNil(info.range(of: "bluetooth", options: .caseInsensitive), target)
+        }
+    }
+
+    /// One service that is everybody's is all there is in an advertisement. No name, no number.
+    func testNothingOnTheAirIsAboutThisDevice() throws {
+        let file = try text("ios/Yap/Services/YapGhostBluetooth.swift")
+        XCTAssertTrue(file.contains(
+            "static var advertisement: [String: Any] { [CBAdvertisementDataServiceUUIDsKey: [service]] }"))
+        XCTAssertEqual(file.components(separatedBy: "startAdvertising(").count, 2)
+        XCTAssertTrue(file.contains("startAdvertising(Self.advertisement)"))
+        for word in [
+            "LocalNameKey", "ManufacturerData", "ServiceDataKey", ".name", "UIDevice", "Host.current", "identifierForVendor",
+            "UUID()", "Yapper", "UserDefaults", "FileManager", "advertisementData[",
+        ] { XCTAssertFalse(file.contains(word), word) }
+        XCTAssertTrue(file.contains("properties: .read, value: nil, permissions: .readable"), "asked for every time")
+    }
+
+    func testTheReasonForBluetoothIsPlain() throws {
+        for (path, device) in [("ios/Yap/Info.plist", "iPhone"), ("native/Resources/InfoPlist.d/bluetooth.plist", "Mac")] {
+            let data = try Data(contentsOf: root.appendingPathComponent(path))
+            let info = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+            XCTAssertEqual(
+                info["NSBluetoothAlwaysUsageDescription"] as? String,
+                "Ghost Mode asks people nearby who use Yap not to record you, and lets this \(device) notice when they ask the same. Yap uses Bluetooth for that and nothing else. It never sends your name or anything that says who you are.")
+        }
+    }
+
+    /// App Store Connect turns a build away for these words in what an intent says (ITMS-90626).
+    func testNoIntentDescriptionNamesThePlatform() throws {
+        var count = 0
+        for file in try ["ios/Shared", "ios/Yap", "ios/YapLiveActivity"].flatMap(swiftFiles) {
+            for part in try text(file).components(separatedBy: "IntentDescription(").dropFirst() {
+                let words = part.components(separatedBy: ")")[0]
+                count += 1
+                XCTAssertNil(
+                    words.range(of: #"iPhone|iPad|Apple|Siri|iOS|macOS"#, options: [.regularExpression, .caseInsensitive]),
+                    "\(file): \(words)")
+            }
+        }
+        XCTAssertGreaterThan(count, 30)
     }
 
     func testTheProtocolIsFoundationAndCryptoKit() throws {
@@ -177,27 +228,53 @@ final class YapGhostLeakTests: XCTestCase {
         let model = try text("ios/Yap/Services/YapDictationBridge.swift")
         let setup = try body("    private func setupGhostMode() {", in: model)
         for line in [
-            "setWriteDelay(ghost.isWatching ? YapMeetingAudioDelay.standard : 0)",
-            "sync.settleTime = ghost.isWatching ? YapGhostQuarantine.settleTime : 0",
-            "keepsAmbientAudioForGhost = ghost.isWatching",
+            "ghost.$isWatching.removeDuplicates().sink", "setWriteDelay(isWatching ? YapMeetingAudioDelay.standard : 0)",
+            "sync.settleTime = isWatching ? YapGhostQuarantine.settleTime : 0", "keepsAmbientAudioForGhost = isWatching",
         ] { XCTAssertTrue(setup.contains(line), line) }
-        XCTAssertTrue(try text("ios/Yap/Services/YapGhostService.swift").contains("isWatching = transport != nil"))
+        XCTAssertTrue(try text("ios/Yap/Services/YapGhostService.swift").contains("isWatching = session.reach.mayNotice"))
         XCTAssertTrue(try text("ios/Yap/Services/YapMeetingAudio.swift").contains("writeDelay: TimeInterval = 0\n"))
         XCTAssertTrue(try text("ios/Yap/Services/YapSyncManager.swift").contains("var settleTime: TimeInterval = 0\n"))
     }
 
-    /// Until there is a radio, a switch would be a promise nobody around is told of.
+    /// Without a radio, a switch would be a promise nobody around is told of.
     func testItIsNotOfferedWithoutARadio() throws {
         let service = try text("ios/Yap/Services/YapGhostService.swift")
-        let make = try body("    private static func makeTransport() -> YapGhostTransport? {", in: service)
-        XCTAssertTrue(make.contains("#if DEBUG"))
-        XCTAssertTrue(make.contains("#endif\n        return nil"))
-        XCTAssertTrue(try text("native/Sources/yap-helper/Ghost/GhostService.swift")
-            .contains("static func makeTransport() -> GhostTransport? { nil }"))
+        let make = try body("    private static func makeTransport(store: YapSharedStore) -> YapGhostTransport? {", in: service)
+        XCTAssertTrue(make.contains("YapGhostRadio(hardware: YapGhostBluetooth(), isLocked: { store.loadPrivacyLockEnabled() })"))
+        let rehearsal = try XCTUnwrap(make.range(of: "YapGhostFakeTransport()"))
+        XCTAssertLessThan(try XCTUnwrap(make.range(of: "#if DEBUG")).upperBound, rehearsal.lowerBound)
+        XCTAssertGreaterThan(try XCTUnwrap(make.range(of: "#endif")).lowerBound, rehearsal.upperBound)
         let views = try text("ios/Yap/Views/YapGhostViews.swift")
         for view in ["struct YapGhostSettingsSection: View {", "struct YapGhostPill: View {"] {
-            XCTAssertTrue(try body(view, in: views).contains("if ghost.isAvailable {"), view)
+            XCTAssertTrue(try body(view, in: views).contains("if ghost.isOffered"), view)
         }
-        XCTAssertFalse(try text("ios/YapLiveActivity/YapLiveActivityWidget.swift").contains("YapGhostControl()"))
+        XCTAssertFalse(views.contains(".alert("))
+        XCTAssertTrue(try text("ios/YapLiveActivity/YapLiveActivityWidget.swift").contains("YapGhostControl()"))
+    }
+
+    /// Privacy Lock has the audio of what was just read go in the turn it is switched on in, and none
+    /// is kept while it is on or cannot be read.
+    func testTheAudioOfWhatWasReadGoesWithTheLock() throws {
+        let speech = try text("ios/Yap/Services/YapSpeechService.swift")
+        XCTAssertTrue(try body("    func setPrivacyLocked(_ locked: Bool) {", in: speech).contains("if locked { recentlyRead.lock() }"))
+        XCTAssertTrue(try body("    private func remember(", in: speech)
+            .contains("isLocked: isPrivacyLocked || YapSharedStore.shared.loadPrivacyLockEnabled()"))
+        XCTAssertTrue(try body("    private func scheduleRecentExpiry() {", in: speech).contains("recentlyRead.expire(at: Date())"))
+        XCTAssertTrue(speech.contains("didSet { scheduleRecentExpiry() }"))
+        XCTAssertTrue(try body("    func stopAmbientCapture() {", in: speech).contains("recentlyRead.clear()"))
+        let model = try text("ios/Yap/Services/YapDictationBridge.swift")
+        XCTAssertTrue(try body("    private func applyPrivacyLockEffects(", in: model)
+            .contains("speechService.setPrivacyLocked(settings.privacyLockEnabled)"))
+    }
+
+    /// What was left over for later is called off by a hold, and by one that came during the sync.
+    func testAHoldCallsOffWhatWasLeftOver() throws {
+        let sync = try text("ios/Yap/Services/YapSyncManager.swift")
+        let hold = try body("    private func hold(for requirement: YapPeerUpdateRequirement) {", in: sync)
+        XCTAssertTrue(hold.contains("leftOverSync?.cancel()\n        leftOverSync = nil"))
+        let queue = try body("    private func syncLeftOver(", in: sync)
+        XCTAssertLessThan(
+            try XCTUnwrap(queue.range(of: "guard peerUpdateRequirement == nil else { return }")).upperBound,
+            try XCTUnwrap(queue.range(of: "leftOverSync = Task")).lowerBound)
     }
 }

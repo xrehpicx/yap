@@ -1191,10 +1191,16 @@ final class YapSpeechService: NSObject, ObservableObject {
     /// Shut while it is being found out whether somebody in Ghost Mode is near.
     let ambientWindow = YapGhostGate()
     /// Whether anybody is listened for: only then is what was read a moment ago held on to.
-    var keepsAmbientAudioForGhost = false
+    var keepsAmbientAudioForGhost = false {
+        didSet { if !keepsAmbientAudioForGhost { recentlyRead.clear() } }
+    }
     /// What has just been written down, and as which turn: one that goes on past a cutoff is read
-    /// again up to there. In memory only, and never more than a minute of it.
-    private var recentlyRead: [(captured: YapCapturedUtterance, turn: UUID)] = []
+    /// again up to there. In memory only, never more than a minute of it, and no audio at all while
+    /// Privacy Lock is on.
+    private var recentlyRead = YapGhostRecentReads<YapCapturedUtterance>() {
+        didSet { scheduleRecentExpiry() }
+    }
+    private var recentExpiry: Task<Void, Never>?
     /// Brings Ambient and meeting capture up step by step, each step a wait on the
     /// system. Its generation goes up with every start and every stop: a start that
     /// was stopped while it was waiting finds that out after the wait, lets go of the
@@ -1686,6 +1692,7 @@ final class YapSpeechService: NSObject, ObservableObject {
     /// memory of the time before a dictation is wiped before this returns.
     func setPrivacyLocked(_ locked: Bool) {
         isPrivacyLocked = locked
+        if locked { recentlyRead.lock() }
         updatePreRoll()
     }
 
@@ -1899,16 +1906,14 @@ final class YapSpeechService: NSObject, ObservableObject {
     /// paired Mac gets.
     ///
     /// Returns the turns that go on past `cutoff`, which are to be deleted. What was said before it
-    /// in one that began earlier is read again, and handed over as a turn of its own.
+    /// in one that began earlier is read again, and handed over as a turn of its own, unless Privacy
+    /// Lock has had its audio go already.
     func dropAmbientWindow(from cutoff: Date) -> [UUID] {
         ambientBox.dropWindow(from: cutoff)
         ambientWindow.set(false)
-        let gone = recentlyRead.filter {
-            $0.captured.startedAt.addingTimeInterval($0.captured.utterance.duration) > cutoff
-        }
-        recentlyRead = []
-        for one in gone where one.captured.startedAt < cutoff { ambientBox.readAgain(one.captured) }
-        return gone.map(\.turn)
+        let gone = recentlyRead.take(from: cutoff)
+        gone.again.forEach(ambientBox.readAgain)
+        return gone.turns
     }
 
     func endAmbientWindow() {
@@ -2144,11 +2149,25 @@ final class YapSpeechService: NSObject, ObservableObject {
         }
     }
 
-    /// Keeps the audio of a turn, in memory, for as long as a window can still cut into it.
+    /// Keeps the audio of a turn, in memory, for as long as a window can still cut into it. Whether
+    /// Privacy Lock is on is read anew: when that cannot be told, it is.
     private func remember(_ captured: YapCapturedUtterance, as turn: UUID) {
-        let oldest = Date().addingTimeInterval(-YapGhostQuarantine.settleTime)
-        recentlyRead.removeAll { $0.captured.startedAt < oldest }
-        if isAmbientCapturing { recentlyRead.append((captured, turn)) }
+        guard isAmbientCapturing else { return }
+        recentlyRead.add(
+            captured, as: turn, startedAt: captured.startedAt, duration: captured.utterance.duration,
+            isLocked: isPrivacyLocked || YapSharedStore.shared.loadPrivacyLockEnabled(), at: Date())
+    }
+
+    /// It goes when its time is up, also when nobody says anything more.
+    private func scheduleRecentExpiry() {
+        recentExpiry?.cancel()
+        recentExpiry = nil
+        guard let next = recentlyRead.nextExpiry else { return }
+        recentExpiry = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(max(0.05, next.timeIntervalSinceNow)))
+            guard !Task.isCancelled else { return }
+            self?.recentlyRead.expire(at: Date())
+        }
     }
 
     /// Runs the sound tagger on one utterance, off the main thread. No sounds, and speech not
@@ -2210,7 +2229,7 @@ final class YapSpeechService: NSObject, ObservableObject {
         guard wasRunning || isAmbientCapturing else { return }
         isAmbientCapturing = false
         ambientInterruptions.captureEnded()
-        recentlyRead = []
+        recentlyRead.clear()
         yapLog(.audio, "ambient.capture_stopped")
         // Hands over whatever was being said and ends the stream `ambientTask` is
         // reading. The task is not cancelled: it reads the stream to its end, and

@@ -300,6 +300,7 @@ final class YapAppModel: ObservableObject {
     private(set) lazy var ghost = YapGhostService(
         store: store, keyring: { [weak self] in self?.sync.ghostKeyring() ?? YapGhostKeyring(roots: []) }, capture: self)
     private var ghostObservation: AnyCancellable?
+    private var ghostWatching: AnyCancellable?
     private let meetingStem = YapMeetingStem()
     /// `setMeetingPaused` is being called for a squeeze, and not for the Pause button.
     private var isAnsweringStem = false
@@ -835,6 +836,7 @@ final class YapAppModel: ObservableObject {
         // Yap may have been suspended while its keyboard wrote in them.
         notes.refresh()
         reviveMicrophoneIfLost()
+        ghost.refresh()
         sync.requestAutoSync(after: 0.4)
         // What the paired Macs are doing right now: their card, and their Live Activity.
         followRemoteMacSessions()
@@ -3458,9 +3460,11 @@ final class YapAppModel: ObservableObject {
     /// Beacons are only looked for while something is being recorded.
     private func setupGhostMode() {
         // Nothing waits for somebody who can never be noticed.
-        YapMeetingAudioRecorder.shared.setWriteDelay(ghost.isWatching ? YapMeetingAudioDelay.standard : 0)
-        sync.settleTime = ghost.isWatching ? YapGhostQuarantine.settleTime : 0
-        speechService.keepsAmbientAudioForGhost = ghost.isWatching
+        ghostWatching = ghost.$isWatching.removeDuplicates().sink { [weak self] isWatching in
+            YapMeetingAudioRecorder.shared.setWriteDelay(isWatching ? YapMeetingAudioDelay.standard : 0)
+            self?.sync.settleTime = isWatching ? YapGhostQuarantine.settleTime : 0
+            self?.speechService.keepsAmbientAudioForGhost = isWatching
+        }
         ghostObservation = Publishers.CombineLatest(
             $isAmbientListening.removeDuplicates(), $activeMeeting.map { $0 != nil }.removeDuplicates()
         )
@@ -4842,7 +4846,10 @@ final class YapAppModel: ObservableObject {
             await self?.runAmbientListening(action) ?? .appNotReady
         }
         YapLiveActivityActionCenter.shared.ghostSetter = { [weak self] isOn in
-            self?.ghost.set(isOn) ?? false
+            await self?.ghost.setFromControl(isOn) ?? false
+        }
+        YapLiveActivityActionCenter.shared.foregroundGhost = { [weak self] in
+            self?.ghost.set(true)
         }
         YapLiveActivityActionCenter.shared.foregroundAmbient = { [weak self] in
             self?.startAmbientInForeground()
@@ -5348,6 +5355,7 @@ final class YapAppModel: ObservableObject {
         people.setPrivacyLocked(settings.privacyLockEnabled)
         // The moment of audio a warm microphone keeps in memory is wiped in this same turn.
         speechService.setPrivacyLocked(settings.privacyLockEnabled)
+        ghost.refresh()
         // And every translation and subtitle, which are what was said in other words.
         YapOfflineTranslationService.shared.setPrivacyLocked(settings.privacyLockEnabled)
         // Nothing more is taken into a note, and none stays open. What was typed and said before

@@ -83,7 +83,7 @@ final class YapTraceExtensionLeakTests: XCTestCase {
             XCTAssertTrue(words.contains("Only the place's name is kept, never your position."), key)
             XCTAssertTrue(words.contains("blurred to about a kilometre"), key)
         }
-        XCTAssertEqual(app["UIBackgroundModes"] as? [String], ["audio", "processing"])
+        XCTAssertEqual(app["UIBackgroundModes"] as? [String], ["audio", "bluetooth-central", "bluetooth-peripheral", "processing"])
         // The Mac's two halves of the same.
         let build = try text("scripts/build-native.mjs")
         XCTAssertTrue(build.contains("<key>NSLocationUsageDescription</key>"))

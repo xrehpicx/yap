@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreBluetooth
 import CryptoKit
 import XCTest
 
@@ -43,15 +44,21 @@ final class GhostTests: XCTestCase {
         }
     }
 
-    /// The iPhone and the Mac have the same four files, but for the prefix and `public`.
+    /// The iPhone and the Mac have the same files, but for the prefix and `public`.
     func testBothSidesAreTheSame() throws {
         let root = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        for name in ["Frame", "Keyring", "WindowEngine", "Session"] {
-            let phone = try String(contentsOf: root.appendingPathComponent("ios/YapCore/Sources/YapCore/Ghost/YapGhost\(name).swift"), encoding: .utf8)
-            let mac = try String(contentsOf: root.appendingPathComponent("native/Sources/yap-helper/Ghost/Ghost\(name).swift"), encoding: .utf8)
+        let core = "ios/YapCore/Sources/YapCore/Ghost/YapGhost", helper = "native/Sources/yap-helper/Ghost/Ghost"
+        var files = ["Frame", "Keyring", "WindowEngine", "Session", "Radio"].map { ("\(core)\($0).swift", "\(helper)\($0).swift") }
+        files.append(("ios/Yap/Services/YapGhostBluetooth.swift", "\(helper)Bluetooth.swift"))
+        files.append(("ios/YapCore/Tests/YapCoreTests/YapGhostRadioTests.swift", "native/Tests/yap-helper-tests/GhostRadioTests.swift"))
+        for (name, other) in files {
+            let phone = try String(contentsOf: root.appendingPathComponent(name), encoding: .utf8)
+            let mac = try String(contentsOf: root.appendingPathComponent(other), encoding: .utf8)
             let same = phone.replacingOccurrences(of: "YapGhost", with: "Ghost")
                 .replacingOccurrences(of: #"\bpublic (?=[a-z@])"#, with: "", options: .regularExpression)
+                .replacingOccurrences(of: "@testable import YapCore", with: "@testable import yap_helper")
+                .replacingOccurrences(of: "import YapCore\n", with: "")
             XCTAssertTrue(same == mac, name)
         }
         func vectors(_ url: URL) throws -> Substring {
@@ -436,11 +443,73 @@ final class GhostTests: XCTestCase {
         let service = GhostService(
             ambient: makeController(), meeting: MeetingController(), transport: radio, tokenHashes: { [] },
             file: tmp.appendingPathComponent("ghost.json"))
-        XCTAssertFalse(service.isAvailable)
+        XCTAssertTrue(service.isOffered)
+        XCTAssertFalse(service.canSwitch)
         radio.isAvailable = true
-        XCTAssertTrue(service.isAvailable)
-        radio.isAvailable = false
-        XCTAssertFalse(service.isAvailable)
+        XCTAssertTrue(service.canSwitch)
+        service.set(true)
+        XCTAssertEqual(service.status?.hasPrefix(GhostCopy.announcing), true)
+        radio.reach = .denied
+        XCTAssertTrue(service.isOn)
+        XCTAssertTrue(service.canSwitch, "off always can")
+        XCTAssertEqual(service.status, GhostCopy.unheard)
+        service.set(false)
+        XCTAssertFalse(service.canSwitch)
+        radio.reach = .unsupported
+        XCTAssertFalse(service.isOffered)
+    }
+
+    /// macOS asks once there is a reason: something is being recorded, or it is turned on here.
+    @MainActor
+    func testNobodyIsAskedUntilSomethingIsRecorded() {
+        let controller = makeController(), radio = GhostFakeTransport()
+        wait("Ambient") { controller.snapshot.isEnabled }
+        radio.reach = .unknown
+        radio.needsAsking = true
+        let service = GhostService(
+            ambient: controller, meeting: MeetingController(), transport: radio, tokenHashes: { [] },
+            file: tmp.appendingPathComponent("ghost.json"))
+        XCTAssertEqual(radio.asked, [])
+        for _ in 0..<3 { service.recordingChanged(ambient: controller.snapshot, isMeetingRecording: false) }
+        XCTAssertEqual(radio.asked, [true])
+        service.set(true)
+        XCTAssertTrue(service.isTurningOn)
+        XCTAssertFalse(service.isOn)
+        XCTAssertEqual(service.status, GhostCopy.waiting)
+        radio.reach = .ready
+        XCTAssertTrue(service.isOn)
+        XCTAssertFalse(service.isTurningOn)
+    }
+
+    // MARK: Bluetooth
+
+    func testWhatBluetoothSaysIsUnderstood() {
+        let powers: [(CBManagerState, GhostRadioPower)] = [
+            (.poweredOn, .on), (.poweredOff, .off), (.unauthorized, .unauthorized), (.unsupported, .unsupported),
+            (.resetting, .resetting), (.unknown, .unknown),
+        ]
+        let permissions: [(CBManagerAuthorization, GhostRadioPermission)] = [
+            (.notDetermined, .unasked), (.allowedAlways, .granted), (.denied, .refused), (.restricted, .refused),
+        ]
+        MainActor.assumeIsolated {
+            for (state, power) in powers { XCTAssertEqual(GhostBluetooth.power(state), power) }
+            for (said, permission) in permissions { XCTAssertEqual(GhostBluetooth.permission(said), permission) }
+            XCTAssertEqual(Array(GhostBluetooth.advertisement.keys), [CBAdvertisementDataServiceUUIDsKey])
+            XCTAssertEqual(GhostBluetooth.advertisement[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID], [GhostBluetooth.service])
+            // Without managers, which a test may not have, it does nothing and does not fall over.
+            let radio = GhostBluetooth()
+            var lost: [GhostRadioEvent] = []
+            radio.onEvent = { lost.append($0) }
+            let beacon = UUID()
+            radio.publish()
+            radio.scan()
+            radio.read(beacon)
+            radio.cancel(beacon)
+            radio.keep(only: [])
+            radio.stopScanning()
+            radio.unpublish()
+            XCTAssertEqual(lost, [.lost(beacon)])
+        }
     }
 
     @MainActor
@@ -463,7 +532,7 @@ final class GhostTests: XCTestCase {
             service.recordingChanged(ambient: controller.snapshot, isMeetingRecording: false)
             XCTAssertTrue(radio.isListening)
 
-            XCTAssertTrue(service.isAvailable)
+            XCTAssertEqual(service.reach, .ready)
             service.set(true, for: .twoHours)
             XCTAssertTrue(service.isOn)
             let saved = try XCTUnwrap(JSONSerialization.jsonObject(
@@ -475,14 +544,15 @@ final class GhostTests: XCTestCase {
 
     @MainActor
     func testWithoutARadioThereIsNoSwitchAndNothingStops() {
-        XCTAssertNil(GhostService.makeTransport())
+        XCTAssertNil(GhostService.makeTransport(isLocked: { true }), "a test never uses the radio")
         let controller = makeController()
         let service = GhostService(
             ambient: controller, meeting: MeetingController(), transport: nil, tokenHashes: { [] },
             file: tmp.appendingPathComponent("ghost.json"))
         service.recordingChanged(ambient: controller.snapshot, isMeetingRecording: true)
         service.set(true)
-        XCTAssertFalse(service.isAvailable)
+        XCTAssertFalse(service.isOffered)
+        XCTAssertFalse(service.isTurningOn)
         XCTAssertFalse(service.isOn)
         XCTAssertFalse(service.isPausedNearby)
         XCTAssertFalse(FileManager.default.fileExists(atPath: tmp.appendingPathComponent("ghost.json").path))

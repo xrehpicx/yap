@@ -296,6 +296,76 @@ final class YapGhostTests: XCTestCase {
     }
 
     /// Turns are taken out of a meeting while its speakers are being worked out.
+    // MARK: What Has Just Been Read
+
+    /// Gone when no window reaches it any more, also when nobody says anything after it.
+    func testAudioThatWasReadGoesByItself() throws {
+        let life = YapGhostRecentReads<String>.lifetime
+        var reads = YapGhostRecentReads<String>()
+        reads.add("one", as: UUID(), startedAt: at(0), duration: 5, isLocked: false, at: at(6))
+        reads.add("two", as: UUID(), startedAt: at(10), duration: 5, isLocked: false, at: at(16))
+        reads.add("long ago", as: UUID(), startedAt: at(-life), duration: 5, isLocked: false, at: at(16))
+        XCTAssertEqual(reads.nextExpiry, at(life))
+        reads.expire(at: at(life))
+        XCTAssertEqual(reads.nextExpiry, at(10 + life))
+        // The clock was set back a day: it does not stay for one.
+        reads.expire(at: at(-86_400))
+        XCTAssertEqual(reads.nextExpiry, at(-86_400 + life))
+        reads.expire(at: at(-86_400 + life))
+        XCTAssertTrue(reads.isEmpty)
+        XCTAssertNil(reads.nextExpiry)
+        // And one from the future does not either.
+        reads.add("ahead", as: UUID(), startedAt: at(5_000), duration: 5, isLocked: false, at: at(0))
+        XCTAssertEqual(reads.nextExpiry, at(life))
+    }
+
+    func testAWindowTakesWhatGoesOnPastItsCutoff() {
+        var reads = YapGhostRecentReads<String>()
+        let ids = (0..<3).map { _ in UUID() }
+        for (index, id) in ids.enumerated() {
+            reads.add("\(index)", as: id, startedAt: at(Double(index) * 10), duration: 8, isLocked: false, at: at(29))
+        }
+        let taken = reads.take(from: at(14))
+        XCTAssertEqual(taken.turns, [ids[1], ids[2]])
+        XCTAssertEqual(taken.again, ["1"], "only that one began before it")
+        XCTAssertTrue(reads.isEmpty)
+    }
+
+    /// No sample is left the moment the lock goes on. A turn that a window cuts into still goes: it
+    /// cannot be read again, so all of it does.
+    func testPrivacyLockLeavesNoAudioAndLosesNoTurn() {
+        var reads = YapGhostRecentReads<String>()
+        let before = UUID(), under = UUID()
+        reads.add("before", as: before, startedAt: at(0), duration: 8, isLocked: false, at: at(9))
+        XCTAssertTrue(reads.holdsAudio)
+        reads.lock()
+        XCTAssertFalse(reads.holdsAudio)
+        reads.add("under", as: under, startedAt: at(10), duration: 8, isLocked: true, at: at(19))
+        XCTAssertFalse(reads.holdsAudio)
+        var other = reads
+        let taken = other.take(from: at(5))
+        XCTAssertEqual(taken.turns, [before, under])
+        XCTAssertEqual(taken.again, [])
+
+        // The app has yet to hear of the lock, which is read anew each time.
+        reads.clear()
+        reads.add("before", as: before, startedAt: at(0), duration: 8, isLocked: false, at: at(9))
+        reads.add("under", as: under, startedAt: at(10), duration: 8, isLocked: true, at: at(19))
+        XCTAssertFalse(reads.holdsAudio)
+    }
+
+    /// Settings that are there and cannot be read: the radio takes the lock to be on.
+    func testALockThatCannotBeReadIsOn() throws {
+        let store = try makeStore()
+        XCTAssertFalse(store.loadPrivacyLockEnabled())
+        store.saveSettings(YapSettings(privacyLockEnabled: false), explicitUnlock: true)
+        try Data("not json".utf8).write(to: store.containerURL.appendingPathComponent("yap.shared.settings.v1.json"))
+        XCTAssertTrue(store.loadPrivacyLockEnabled())
+        var reads = YapGhostRecentReads<String>()
+        reads.add("words", as: UUID(), startedAt: at(0), duration: 1, isLocked: store.loadPrivacyLockEnabled(), at: at(1))
+        XCTAssertFalse(reads.holdsAudio)
+    }
+
     func testNoVoiceIsWorkedOutWithATurnThatIsGone() async throws {
         let meeting = UUID(), kept = (0..<6).map { _ in UUID() }, late = [UUID(), UUID()]
         var session = YapMeetingSpeakerSession(meetingID: meeting)

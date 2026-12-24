@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- Ghost Mode, and only that. Without it macOS ends whoever uses Bluetooth. -->
+  <key>NSBluetoothAlwaysUsageDescription</key>
+  <string>Ghost Mode asks people nearby who use Yap not to record you, and lets this Mac notice when they ask the same. Yap uses Bluetooth for that and nothing else. It never sends your name or anything that says who you are.</string>
+</dict>
+</plist>

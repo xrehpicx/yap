@@ -5735,7 +5735,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     @MainActor
     private func setupGhostMode() {
         let ghost = GhostService(
-            ambient: ambientController, meeting: meetingController, transport: GhostService.makeTransport(),
+            ambient: ambientController, meeting: meetingController,
+            transport: GhostService.makeTransport(isLocked: { [ambientController] in ambientController.isPrivacyMutedOrAboutToBe }),
             tokenHashes: { PhoneSyncDeviceStore().devices.map(\.tokenHash) })
         self.ghost = ghost
         store?.ghost = ghost
@@ -5765,17 +5766,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 menu.addItem(paused)
                 menu.addItem(.separator())
             }
-            guard ghost.isAvailable else { return }
+            guard ghost.isOffered, ghost.canSwitch else { return }
             let root = menuItem(GhostCopy.title, symbol: ghost.isOn ? "eye.slash.fill" : "eye.slash")
-            root.state = ghost.isOn ? .on : .off
-            if #available(macOS 14.4, *), ghost.isOn { root.subtitle = GhostSettingsRow.status(ghost.state) }
+            root.state = !ghost.isOn ? .off : ghost.reach == .ready ? .on : .mixed
+            if #available(macOS 14.4, *) { root.subtitle = ghost.status }
             let sub = NSMenu()
             for duration in GhostDuration.allCases {
                 let item = menuItem(duration.label, symbol: nil, action: #selector(setGhostModeFromMenu(_:)))
                 item.representedObject = duration.rawValue
                 sub.addItem(item)
             }
-            if ghost.isOn {
+            if ghost.isOn || ghost.isTurningOn {
                 sub.addItem(.separator())
                 sub.addItem(menuItem("Turn Off", symbol: nil, action: #selector(setGhostModeFromMenu(_:))))
             }
