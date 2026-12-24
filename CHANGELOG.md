@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.91 · Dec 23, 2026
+
+- **Seamless E2EE People & Voiceprint Sync (macOS ↔ iOS):** Automatically syncs your Voice ID ("You") and named speaker voiceprints over end-to-end encrypted local sync between Mac and iPhone, with fail-closed Privacy Lock enforcement and clean forget/sync-history propagation.
+- **Catch-Up Overhaul & Apple Intelligence Default (macOS + iOS):** Faster, clearer Catch-Up summaries defaulting to on-device Apple Intelligence while strictly keeping forgotten and privacy-muted audio out of Catch-Up and Ambient voices.
+- **Expanded Mac Meetings Sync (Up to 200 Meetings):** Raises the synced Mac meeting list cap from 30 to 200 so busy Ambient days never crowd out your meetings, with direct pull-to-refresh on the iOS Meetings tab.
+- **Dictation Latency & Watchdog Safety:** Lower dictation turnaround latency and hardened audio/recognition watchdog recovery.
+- **Yap for iOS `0.1.87` (Build 21):**
+  - **Spacious 4-Row Emoji Picker & Sharp iOS 26 Emoji Search:** Expands the emoji grid to 4 full rows (9 across) with whole-row scroll snap, 2 clean bars, and disables iOS 26 scroll-edge blur so emoji search results stay sharp.
+  - **Camera Optics & Craft (Pack A):** Adds Natural optics mode, custom `.cube` 3D film recipes with live Metal viewfinder preview, and 4:3 / 16:9 / 1:1 / 65:24 framelines with fail-closed Privacy Lock enforcement.
+  - **Silent & Fast Typing Integrated:** Brings eyes-free reply pad, shorthand, murmur/whisper typing, and refined tactile keyboard controls.
+
 ## 0.1.90 · Dec 23, 2026
 
 - **People & Voices Hub, Quick Sort & Sync History (macOS + iOS):** Dedicated People & Voices workspace for managing recognized speakers, quick sorting, and auditing or safely reverting synced history changes.

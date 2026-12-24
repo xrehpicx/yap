@@ -210,6 +210,19 @@ public enum YapChangelog {
     public static let entries: [YapChangelogEntry] = [
         YapChangelogEntry(
             version: "0.1.87",
+            build: 21,
+            date: "2026-12-23",
+            headline: "Seamless Mac-to-iPhone People & Voiceprint sync, spacious 4-row Emoji Picker with sharp iOS 26 search, Camera Optics & .cube Film Recipes, Catch-Up on Apple Intelligence, Silent & Fast Typing, and up to 200 synced Mac meetings.",
+            highlights: [
+                YapChangelogHighlight("Seamless People & Voiceprint Sync", "Your Mac Voice ID (“You”) and named speakers now sync automatically over end-to-end encrypted local sync with fail-closed Privacy Lock enforcement.", category: .sync),
+                YapChangelogHighlight("Spacious 4-Row Emoji Picker & Crisp Search", "Four full rows of emoji (9 across) with whole-row scroll snap, cleaner two-bar layout, and sharp unblurred iOS 26 emoji search results.", category: .keyboard),
+                YapChangelogHighlight("Camera Optics & .cube Film Recipes", "Shoot with Natural optics, import custom .cube 3D LUT film recipes with live Metal viewfinder preview, and frame in 4:3, 16:9, 1:1, or 65:24.", category: .capture),
+                YapChangelogHighlight("Catch-Up on Apple Intelligence & Silent Typing", "Default on-device Apple Intelligence Catch-Up that strictly excludes forgotten or muted audio, plus integrated Silent & Fast Typing and lower dictation latency.", category: .ambient),
+                YapChangelogHighlight("Up to 200 Synced Mac Meetings", "Pull down directly on the Meetings tab to refresh up to 200 synced meetings from your paired Mac.", category: .meetings)
+            ]
+        ),
+        YapChangelogEntry(
+            version: "0.1.87",
             build: 20,
             date: "2026-12-23",
             headline: "Camera Themes, Live QR & UPI Launcher, Day Look 33³ LUTs, iOS Share Extension, People & Voices Hub, Ambient Trace, In-Keyboard Note Card, Custom Keyboard Haptics, and Sync Version Gate with Remote Mac Updates.",
