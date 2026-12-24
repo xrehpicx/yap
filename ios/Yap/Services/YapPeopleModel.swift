@@ -51,12 +51,17 @@ final class YapPeopleModel: ObservableObject {
     /// What the cards of the batch were made from.
     private var deck = YapPeopleContents()
     private var taps = 0
+    /// Goes up when Privacy Lock comes on: what a Mac was asked before that is not taken in after it.
+    private var lockCount = 0
     private var heard = Set<String>()
 
     /// The turns were changed: the app takes them over from the store.
     var onTurnsChanged: () -> Void = {}
     /// Somebody's voice was forgotten, or everybody's: who was recognized before that no longer counts.
     var onVoicesForgotten: () -> Void = {}
+    /// Voices were learned, forgotten or asked for: the paired Mac is to hear of it, or to be asked.
+    /// `true` when the user has just asked for it.
+    var onVoicesChanged: (_ asked: Bool) -> Void = { _ in }
     /// Words, transcripts or people were kept or taken back.
     var onSyncDecided: () -> Void = {}
     var recordingMeeting: () -> UUID? = { nil }
@@ -101,6 +106,7 @@ final class YapPeopleModel: ObservableObject {
     func setPrivacyLocked(_ locked: Bool) {
         lock.isLocked = locked
         if locked {
+            lockCount += 1
             player.unload()
             cancelBoost()
             batch = nil
@@ -305,7 +311,46 @@ final class YapPeopleModel: ObservableObject {
         _ = attempt { try library.setRemembersVoices(on) }
         // Also when a file could not be written: nobody is to be recognized from here on.
         if !on { onVoicesForgotten() }
+        if !on { forgetInHistory(nil) }
         reload()
+        // Those on the user's Mac come back. Turned off, the Mac is told nothing.
+        if on, contents.remembersVoices { onVoicesChanged(true) }
+    }
+
+    /// People & Voices was opened.
+    func opened() {
+        reload()
+        if !isLocked { onVoicesChanged(false) }
+    }
+
+    /// Brings the voices here and on the user's own Mac in step. Nothing is said when that does not
+    /// work: a Mac from before it could do this, or out of reach, changes nothing here.
+    func syncVoices(with mac: YapPairedMac, over client: YapMacParityClient, isCurrent: @escaping @MainActor () -> Bool) async {
+        guard !isLocked else { return }
+        let locks = lockCount
+        do {
+            let outcome = try await YapPeopleVoiceSync.run(
+                with: mac, over: client, library: library, journal: journal, isCurrent: { [weak self] in
+                    self?.isLocked == false && self?.lockCount == locks && isCurrent()
+                }
+            )
+            guard outcome.changedPeople else { return }
+            // Or a voice that was deleted on the Mac would go on being named in Ambient Listening.
+            if outcome.removed > 0 { onVoicesForgotten() }
+            reload()
+        } catch {
+            yapLog(.sync, "people.sync_failed", ["code": YapDiagnosticLog.code(for: error)])
+        }
+    }
+
+    /// A receipt has the voices of whoever a sync brought. `nil` is everybody.
+    private func forgetInHistory(_ ids: Set<String>?) {
+        do {
+            try journal.forgetPeople(ids)
+        } catch {
+            problem = "Some of it is still in Sync History. Try again."
+            yapLog(.app, "people.forget_history_failed", ["code": YapDiagnosticLog.code(for: error)])
+        }
     }
 
     func merge(_ person: YapPersonSummary, into other: YapPersonSummary) {
@@ -319,9 +364,11 @@ final class YapPeopleModel: ObservableObject {
     }
 
     func forget(_ person: YapPersonSummary) {
-        _ = attempt { try library.forget(person) }
+        let ids = library.voiceIDs(of: person)
+        if attempt({ try library.forget(person) }) != nil { forgetInHistory(ids) }
         onVoicesForgotten()
         changed()
+        onVoicesChanged(false)
     }
 
     // MARK: Ten Seconds of You
@@ -426,6 +473,7 @@ final class YapPeopleModel: ObservableObject {
             boost = .failed("That didn’t sound like the voice Yap knows as you, so nothing was changed.")
         } else {
             boost = .done
+            onVoicesChanged(false)
         }
         reload()
     }

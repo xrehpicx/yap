@@ -199,6 +199,13 @@ public final class YapSyncJournal: @unchecked Sendable {
         }
     }
 
+    /// The same, and who was deleted on the peer.
+    static func changes(of change: YapVoiceprintStore.MacChange) -> [YapSyncReceiptItem] {
+        changes(from: change.old, to: change.new) + change.removed.map {
+            YapSyncReceiptItem(id: "person-\($0.id)", kind: .person, change: .remove, status: .added, before: .person($0), after: nil)
+        }
+    }
+
     /// Whether an item from somebody else's device waits for the user: anything about a person, and
     /// any word that would change or remove one that is here. New words and transcripts do not.
     static func isHeld(_ item: YapSyncReceiptItem, from trust: YapSyncTrust) -> Bool {
@@ -299,6 +306,32 @@ public final class YapSyncJournal: @unchecked Sendable {
     /// written; this is for when it is not.
     public func removeExpired(now: Date = Date()) throws {
         _ = try lock.withLock { try settled(now: now) }
+    }
+
+    /// The user had Yap forget a voice, or with `nil` every voice. A receipt has what somebody
+    /// sounded like before and after a sync, so it goes from there too. Also under Privacy Lock.
+    public func forgetPeople(_ ids: Set<String>?) throws {
+        func isGone(_ value: YapSyncReceiptItem.Value?) -> Bool {
+            guard case .person(let person)? = value else { return false }
+            return ids.map { !person.origins.isDisjoint(with: $0) } ?? true
+        }
+        try lock.withLock {
+            var content: Content
+            do {
+                content = try read()
+            } catch is DecodingError {
+                // There may be voices in it all the same.
+                content = Content()
+                return try write(content)
+            }
+            let before = content
+            for index in content.receipts.indices {
+                content.receipts[index].items.removeAll { isGone($0.before) || isGone($0.after) }
+            }
+            content.receipts.removeAll(where: \.items.isEmpty)
+            content.unfinished?.people.removeAll { isGone($0.was.map { .person($0) }) || isGone($0.next.map { .person($0) }) }
+            if content != before { try write(content) }
+        }
     }
 
     // MARK: Reading

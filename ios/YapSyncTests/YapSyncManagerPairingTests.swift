@@ -238,7 +238,8 @@ final class YapSyncManagerPairingTests: XCTestCase {
             diagnosticLog: YapDiagnosticLog(directory: folder.appendingPathComponent("log")),
             telemetryStore: YapResourceTelemetryStore(directory: folder.appendingPathComponent("telemetry")),
             telemetryClient: YapResourceTelemetryClient(transport: transport),
-            compute: YapMacComputeClient(transport: transport), remoteAPI: YapRemoteMacAPI(transport: transport))
+            compute: YapMacComputeClient(transport: transport), remoteAPI: YapRemoteMacAPI(transport: transport),
+            parityTransport: transport)
         return (manager, transport)
     }
 
@@ -318,6 +319,42 @@ final class YapSyncManagerPairingTests: XCTestCase {
             try await tearDown()
             try await setUp()
         }
+    }
+
+    /// The voices of People & Voices follow a sync, sealed. A Mac that has never heard of them, and
+    /// Privacy Lock, cost the sync nothing.
+    func testVoicesFollowASyncAndAnOlderMacStillSyncs() async throws {
+        let path = "/v1/sync/voiceprints", store = store!
+        let voices = YapVoiceprintStore(directory: folder.appendingPathComponent("voices"))
+        let library = YapPeopleLibrary(
+            store: store, voiceprints: voices, memory: YapPeopleStore(directory: folder.appendingPathComponent("people")),
+            isLocked: { store.loadPrivacyLockEnabled() })
+        let manager = launch().manager
+        var failures: [YapMacParityExtraFailure?] = []
+        manager.onVoicesDue = { mac, client, isCurrent in
+            XCTAssertTrue(mac.isPrimarySync)
+            do {
+                _ = try await YapPeopleVoiceSync.run(with: mac, over: client, library: library, journal: nil, isCurrent: isCurrent)
+            } catch { failures.append(error as? YapMacParityExtraFailure) }
+        }
+        await manager.syncNow(full: false)
+        for _ in 0..<200 where failures.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(failures, [.unsupported])
+        XCTAssertEqual(manager.activity, .idle)
+        XCTAssertNil(store.loadSyncState().lastErrorMessage)
+        XCTAssertEqual(mac.syncs.count, 1)
+        assertPaired(manager, true)
+        XCTAssertFalse(voices.isOptedIn)
+        XCTAssertTrue(paths().contains(path), "and only ever sealed")
+        XCTAssertFalse(mac.requests.contains { $0.path == path && $0.headers["Authorization"]?.hasPrefix("Yap-E2EE ") != true })
+
+        var settings = store.loadSettings()
+        settings.privacyLockEnabled = true
+        XCTAssertTrue(store.saveSettings(settings))
+        let asked = paths().filter { $0 == path }.count
+        await manager.syncVoices()
+        XCTAssertEqual(paths().filter { $0 == path }.count, asked)
+        XCTAssertEqual(failures.count, 1)
     }
 
     func testARefusalInTheClearDoesNotUnpairAnEncryptedMac() async throws {

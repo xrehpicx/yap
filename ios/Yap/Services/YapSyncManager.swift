@@ -84,6 +84,9 @@ final class YapSyncManager: ObservableObject {
 
     /// Called after each sync that worked, for what goes to the Mac in a request of its own.
     var onSynced: ((SyncedRoute) async -> Void)?
+    /// People & Voices, which has the voices and takes them in: called with the Primary Sync Mac and
+    /// the way to it, and with whether it still is that Mac.
+    var onVoicesDue: ((YapPairedMac, YapMacParityClient, @escaping @MainActor () -> Bool) async -> Void)?
     /// Called with the Macs that are no longer paired.
     var onUnpaired: ((Set<UUID>) -> Void)?
     /// Whether automatic sync is switched on in Settings.
@@ -102,6 +105,9 @@ final class YapSyncManager: ObservableObject {
     private var awayHostRetry: Task<Void, Never>?
     private var isSyncing = false
     private var syncAgainWhenDone = false
+    private let parity: YapMacParityClient
+    private var isSyncingVoices = false
+    private var syncsVoicesAgain = false
     /// How far each paired Mac's clock is from this iPhone's, from the syncs since launch.
     private var clockSkew: [UUID: YapPeerClockSkewEstimator] = [:]
     private let diagnosticLog: YapDiagnosticLog
@@ -169,6 +175,7 @@ final class YapSyncManager: ObservableObject {
         artwork: YapArtworkCache = .shared,
         compute: YapMacComputeClient = YapMacComputeClient(),
         remoteAPI: YapRemoteMacAPI = YapRemoteMacAPI(transport: YapPhoneSyncE2EETransport.standard),
+        parityTransport: YapSyncTransport = YapPhoneSyncE2EETransport.standard,
         versions: YapMacVersionCheck = YapMacVersionCheck(gate: .lenient)
     ) {
         self.versions = versions
@@ -181,6 +188,9 @@ final class YapSyncManager: ObservableObject {
         self.artwork = artwork
         self.compute = compute
         self.remoteAPI = remoteAPI
+        // Read from the file each time: settings that cannot be read count as locked.
+        self.parity = YapMacParityClient(
+            transport: parityTransport, versions: versions, isPrivacyLocked: { store.loadPrivacyLockEnabled() })
         // A pairing made by a build that knew one Mac becomes the first paired Mac here.
         var loaded = store.loadSyncStateMigratingPairedMacs()
         // That build kept its one token under one name. It is copied to the Mac's own slot
@@ -812,6 +822,11 @@ final class YapSyncManager: ObservableObject {
             Task { @MainActor [weak self] in
                 await self?.fetchVibes(reason: .afterSync)
             }
+            // And the voices of People & Voices.
+            Task { @MainActor [weak self] in
+                guard let self, self.isPrimary(pairing) else { return }
+                await self.syncVoices()
+            }
             // So do this iPhone's resource samples, to the address that just answered.
             Task { @MainActor [weak self] in
                 // Another Mac's address by now, if there is another Mac.
@@ -842,6 +857,40 @@ final class YapSyncManager: ObservableObject {
             yapLog(.sync, "sync.failed", ["code": YapDiagnosticLog.code(for: error), "full": full])
             guard isStillPrimary(pairing) else { return }
             record(failure: "Sync failed.")
+        }
+    }
+
+    // MARK: - Voices
+
+    /// Voices changed here, were asked for, or are being looked at.
+    ///
+    /// - Parameter always: also with automatic sync off, when the user has just asked for it.
+    func requestVoiceSync(always: Bool = false) {
+        guard always || isAutoSyncEnabled() else { return }
+        Task { @MainActor [weak self] in await self?.syncVoices() }
+    }
+
+    /// Brings People & Voices in step with the Primary Sync Mac. It is a request of its own, and says
+    /// nothing when it fails: a Mac from before it could do this syncs everything else.
+    func syncVoices() async {
+        guard let onVoicesDue, state.isPaired, peerUpdateRequirement == nil, let token = primaryToken,
+              !parity.privacyLocked, let mac = pairedMacs.first(where: \.isPrimarySync) else { return }
+        guard !isSyncingVoices else {
+            syncsVoicesAgain = true
+            return
+        }
+        isSyncingVoices = true
+        let background = YapBackgroundHold(name: "YapVoiceSync")
+        let pairing = PrimaryPairing(macID: mac.id, token: token)
+        await onVoicesDue(mac, parity) { [weak self] in
+            guard let self else { return false }
+            return self.isPrimary(pairing) && self.peerUpdateRequirement == nil
+        }
+        background.end()
+        isSyncingVoices = false
+        if syncsVoicesAgain {
+            syncsVoicesAgain = false
+            await syncVoices()
         }
     }
 

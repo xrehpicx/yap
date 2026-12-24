@@ -24,10 +24,14 @@ public struct YapVoiceprintSyncRecord: Codable, Equatable, Identifiable, Sendabl
     public var syncVersion: Int
     /// The voiceprint was deleted. It stays deleted: enrolling the person again makes a new `id`.
     public var isDeleted: Bool
+    /// The voice of the user of both devices: "You" on the iPhone, their own Voice ID on the Mac.
+    /// Left out for everybody else, and by a Yap from before 0.1.91.
+    public var isSelfProfile: Bool?
 
     public init(
         id: String = UUID().uuidString, displayName: String, embedding: [Float], sampleCount: Int = 1,
-        updatedAt: Double = Date().timeIntervalSince1970, syncVersion: Int = 1, isDeleted: Bool = false
+        updatedAt: Double = Date().timeIntervalSince1970, syncVersion: Int = 1, isDeleted: Bool = false,
+        isSelfProfile: Bool? = nil
     ) {
         self.id = id
         self.displayName = displayName
@@ -36,6 +40,7 @@ public struct YapVoiceprintSyncRecord: Codable, Equatable, Identifiable, Sendabl
         self.updatedAt = updatedAt
         self.syncVersion = syncVersion
         self.isDeleted = isDeleted
+        self.isSelfProfile = isSelfProfile
     }
 
     /// The record as it may be stored, or nil when it may not be: an identifier that is not one,
@@ -52,6 +57,7 @@ public struct YapVoiceprintSyncRecord: Codable, Equatable, Identifiable, Sendabl
         record.id = id
         record.displayName = name
         record.embedding = unit
+        if isSelfProfile != true { record.isSelfProfile = nil }
         return record
     }
 
@@ -59,7 +65,7 @@ public struct YapVoiceprintSyncRecord: Codable, Equatable, Identifiable, Sendabl
     var tombstone: YapVoiceprintSyncRecord {
         YapVoiceprintSyncRecord(
             id: id, displayName: "", embedding: [], sampleCount: 0, updatedAt: updatedAt, syncVersion: syncVersion,
-            isDeleted: true)
+            isDeleted: true, isSelfProfile: isSelfProfile == true ? true : nil)
     }
 
     /// This voiceprint, deleted here and now.
@@ -91,8 +97,10 @@ public enum YapVoiceprintMerge {
     /// records of one version were changed apart, and are combined into the next version: the
     /// voices averaged by how many samples each was made from, under the newer name.
     public static func merge(_ a: YapVoiceprintSyncRecord, _ b: YapVoiceprintSyncRecord) -> YapVoiceprintSyncRecord {
+        let isSelf: Bool? = a.isSelfProfile == true || b.isSelfProfile == true ? true : nil
         if a.isDeleted || b.isDeleted {
             var gone = (a.isDeleted ? a : b).tombstone
+            gone.isSelfProfile = isSelf
             gone.updatedAt = max(a.updatedAt, b.updatedAt)
             gone.syncVersion = max(a.syncVersion, b.syncVersion)
             return gone
@@ -101,6 +109,7 @@ public enum YapVoiceprintMerge {
         if a == b { return a }
         let (newer, older) = precedes(a, b) ? (b, a) : (a, b)
         var merged = newer
+        merged.isSelfProfile = isSelf
         merged.syncVersion = min(YapVoiceprintSyncRecord.maxSyncVersion, newer.syncVersion + 1)
         guard newer.embedding != older.embedding, newer.embedding.count == older.embedding.count else {
             merged.sampleCount = max(newer.sampleCount, older.sampleCount)
@@ -164,13 +173,18 @@ public enum YapVoiceprintMerge {
 struct YapVoiceprintsRequest: Encodable {
     var requestId: String
     var records: [YapVoiceprintSyncRecord]
+    /// Asks the Mac whether it knows `isSelfProfile`. One that does not would take "You" for somebody
+    /// of that name, so it is not sent that record.
+    var selfProfiles: Bool?
 }
 
 struct YapVoiceprintsResponse: Decodable {
     var records: YapParityLossyList<YapVoiceprintSyncRecord>
+    var selfProfiles: Bool?
 }
 
-/// The voiceprints of this iPhone, in Yap's own folder.
+/// Records in a file of their own. People & Voices does not read it: what the app syncs is
+/// `YapVoiceprintStore`, through `YapPeopleVoiceSync`.
 public actor YapVoiceprintLibrary {
     /// The most that is ever kept or sent, tombstones included.
     public static let maxRecords = 500

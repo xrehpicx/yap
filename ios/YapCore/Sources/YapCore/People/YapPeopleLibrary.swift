@@ -556,7 +556,7 @@ public final class YapPeopleLibrary {
     /// Remember Voices on: a recording that was called off, or is not kept, leaves it as it was.
     public func boost(_ vector: [Float], speechSeconds: Double, now: Date = Date()) throws -> YapVoiceprintConfirmation {
         guard !isLocked() else { throw YapPeopleError.locked }
-        let wasOff = voiceprints.isKnownOptedOut
+        let wasOff = voiceprints.isKnownOptedOut, hadOptedOut = voiceprints.hasOptedOut
         if wasOff { try memory.forgetVoices() }
         let before = voiceprints.profiles(privacyLockEnabled: false).first { YapSpeakerPalette.isYou($0.displayName) }
         let result = try voiceprints.confirm(name: Self.selfName, embedding: vector, optingIn: true, now: now)
@@ -570,7 +570,7 @@ public final class YapPeopleLibrary {
             }
         } catch {
             if wasOff {
-                try? voiceprints.optOut()
+                try? voiceprints.takeBackOptIn(hadOptedOut: hadOptedOut)
             } else {
                 _ = try? voiceprints.restore(before, insteadOf: voiceprints.profile(id: result.profile.id) ?? result.profile, now: now)
             }
@@ -631,8 +631,12 @@ public final class YapPeopleLibrary {
     /// Deletes what Yap knows of a voice. The names in the transcripts stay.
     public func forget(_ person: YapPersonSummary) throws {
         guard let id = person.profileID else { return }
-        let ids = voiceprints.identities(of: id)
         // The clips it was made from first: from those it could be made again.
+        try forgetHeard(of: voiceprints.identities(of: id))
+        try voiceprints.delete(id: id)
+    }
+
+    private func forgetHeard(of ids: Set<String>) throws {
         try memory.change { content in
             content.voices.removeAll { $0.taughtTo.map(ids.contains) == true }
             for index in content.voices.indices where content.voices[index].recognizedAs.map(ids.contains) == true {
@@ -640,10 +644,36 @@ public final class YapPeopleLibrary {
             }
             content.answers = content.answers.filter { !ids.contains($0.value.personID) }
         }
-        try voiceprints.delete(id: id)
     }
 
-    /// Turns remembering voices on, or off: then every voice is deleted.
+    /// Every id a person's voice came under, on this iPhone and on any Mac.
+    public func voiceIDs(of person: YapPersonSummary) -> Set<String> {
+        person.profileID.map { voiceprints.profile(id: $0)?.origins ?? [$0] } ?? []
+    }
+
+    /// Takes in the voices a paired Mac answered with. `nil`, and nothing changed, when the user has
+    /// turned Remember Voices off, or never turned it on and the Mac has none.
+    ///
+    /// - Parameter willChange: writes the receipt. When it throws nothing is changed, and the next
+    ///   sync is offered the same again.
+    func take(
+        _ answer: [YapVoiceprintSyncRecord], from mac: String, sent: Set<String>,
+        willChange: (YapVoiceprintStore.MacChange) throws -> Void
+    ) throws -> YapVoiceprintStore.MacChange? {
+        guard !isLocked() else { throw YapPeopleError.locked }
+        guard let change = try voiceprints.change(from: mac, answer: answer, sent: sent) else { return nil }
+        guard !change.isEmpty else { return change }
+        if change.changesPeople { try willChange(change) }
+        guard !isLocked() else { throw YapPeopleError.locked }
+        // Not what may be left of the last time.
+        if change.optsIn { try memory.forgetVoices() }
+        if !change.removed.isEmpty { try forgetHeard(of: change.removed.reduce(into: []) { $0.formUnion($1.origins) }) }
+        guard try voiceprints.commit(change) else { throw YapPeopleError.changed }
+        return change
+    }
+
+    /// Turns remembering voices on, or off: then every voice is deleted from this iPhone, and none
+    /// from a paired Mac.
     ///
     /// Off, the voices heard in meetings go before the switch does. When that fails the switch is
     /// still on, which is the truth, and turning it off can be tried again.
