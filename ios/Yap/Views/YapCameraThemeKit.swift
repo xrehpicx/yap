@@ -100,6 +100,14 @@ struct YapCameraGrain: View {
 }
 
 extension View {
+    /// The controls of a housing as one picture, on the theme picker's stage: a few dozen layers of
+    /// gradients, shadows and masks that are not put together again as they move. Not with the housing's
+    /// own body in it, whose grain comes out lighter that way than it does in the camera.
+    @ViewBuilder
+    func yapCameraFlat(isOn: Bool) -> some View {
+        if isOn { drawingGroup() } else { self }
+    }
+
     /// The edge of a part that stands proud: lit from above, and in its own shade below.
     func yapMachinedEdge<S: InsettableShape>(_ shape: S, light: Double = 0.3, dark: Double = 0.5, width: CGFloat = 1) -> some View {
         overlay(

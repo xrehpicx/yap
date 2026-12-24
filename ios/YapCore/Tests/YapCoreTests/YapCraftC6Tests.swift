@@ -160,7 +160,7 @@ final class YapCraftC6Tests: XCTestCase {
     }
 
     func testTheFrameRateStepsDownWithTheHeat() {
-        XCTAssertEqual(YapCameraPressure.allCases.map { rate(60, $0, from: 60) }, [60, 30, 24, 24, 24])
+        XCTAssertEqual(YapCameraPressure.allCases.map { rate(60, $0, from: 60) }, [60, 60, 24, 24, 24])
         XCTAssertEqual(YapCameraPressure.allCases.map { rate(30, $0, from: 30) }, [30, 30, 24, 24, 24])
         // Never up from what the camera does by itself.
         XCTAssertEqual(rate(15, .serious, from: 15), 15)

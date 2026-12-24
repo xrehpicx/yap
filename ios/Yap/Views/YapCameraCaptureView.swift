@@ -89,8 +89,13 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
     @Published private(set) var device: AVCaptureDevice?
     /// The stops of the lens picker. Empty on the front camera, which has no picker.
     @Published private(set) var lensOptions: [YapCameraLensOption] = []
-    /// The camera's zoom right now, as the device counts it (`videoZoomFactor`).
-    @Published private(set) var currentRawZoom: CGFloat = 1.0
+    /// The camera's zoom right now, as the device counts it (`videoZoomFactor`). Not the camera's to
+    /// announce: a pinch would have the whole screen drawn again with every frame.
+    let zoom = YapCameraZoomLevel()
+    private(set) var currentRawZoom: CGFloat {
+        get { zoom.raw }
+        set { zoom.raw = newValue }
+    }
     /// The device zoom factor that is 1× to the user: 2.0 on a camera with an ultra-wide.
     @Published private(set) var wideRawZoom: CGFloat = 1.0
     /// As far as a pinch zooms in: ten times the main lens.
@@ -100,8 +105,17 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
     @Published private(set) var zoomSetup: YapCameraZoomSetup = .none
     /// The microphone is being added for the clips to come, or let go of.
     @Published private(set) var isSwitchingSound = false
-    /// The page the viewfinder has settled on, in the preview layer's own points.
-    @Published private(set) var pageOutline: YapPageQuad?
+    /// The page the viewfinder has settled on, in the preview layer's own points. Where it is, `page`
+    /// says to the edge that is drawn round it; the camera only announces that there is one.
+    private(set) var pageOutline: YapPageQuad? {
+        get { page.outline }
+        set {
+            if page.outline != newValue { page.outline = newValue }
+            if hasPage != (newValue != nil) { hasPage = newValue != nil }
+        }
+    }
+    let page = YapPageOutline()
+    @Published private(set) var hasPage = false
     /// A clip is being recorded, or is about to be.
     @Published private(set) var isRecording = false
     /// When the clip that is recording began. `nil` until the camera says it has.
@@ -199,7 +213,9 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
     /// Starting the session is not enough: its camera has to be taken out and put back.
     private var needsRebuild = false
     private var pressureObservation: NSKeyValueObservation?
-    /// The frame rate the format runs at by itself, and the one it is held to.
+    /// What the camera was set to for the viewfinder. `nil`: whatever the session picks.
+    private var smoothFormat: AVCaptureDevice.Format?
+    /// The frame rate the format runs at when nothing is wrong, and the one it is held to.
     private var baseFrameRate: Double = 0
     private var frameRate: Double = 0
 
@@ -333,7 +349,7 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
             // Opened, or "Try Again": all the tries there are.
             self.retries.reset()
             self.isRetryPending = false
-            if !self.isConfigured || self.needsRebuild {
+            if !self.isConfigured || self.needsRebuild || self.hasLostFormat {
                 if let problem = self.configure(position: self.wantedPosition) {
                     #if DEBUG && targetEnvironment(simulator)
                     if problem == .unavailable {
@@ -416,6 +432,7 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
         let zoom = CGFloat(setup.defaultRawFactor)
         setZoom(zoom, on: device)
         settlePhotoSize(for: device)
+        prepareForPhotos()
         observeZoom(of: device)
         observePressure(of: device)
         wantedPosition = position
@@ -465,7 +482,8 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
         }
         // One set-up for photos and clips: a format that films, whose photos are taken at the
         // sensor's size all the same (`settlePhotoSize`). The photo preset does not record.
-        let quality = applyVideoPreset()
+        smoothFormat = nil
+        let quality = applySmoothFormat(to: device) ?? applyVideoPreset()
         if let sounds = clips.attach(to: session, track: sessionTrack) {
             sessionTrack = sounds
         }
@@ -485,7 +503,34 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
 
     // MARK: One Set-Up for Both
 
-    /// The sharpest a clip can be on the camera in use: 4K, then 1080p, then what there
+    /// 60 frames a second at 1080p, for the viewfinder and for clips, on a camera that has them
+    /// without its photos being any smaller or plainer (`YapViewfinderFormatPolicy`). No session preset
+    /// is that. Inside a configuration, on the session queue. `nil` without such a format, and nothing
+    /// is changed then.
+    private func applySmoothFormat(to device: AVCaptureDevice) -> YapCameraReadout.VideoQuality? {
+        let formats = device.formats
+        let described = formats.map(YapViewfinderFormat.init)
+        guard let index = YapViewfinderFormatPolicy.smoothFormat(in: described),
+              // Whoever has Center Stage on keeps it.
+              !AVCaptureDevice.isCenterStageEnabled || formats[index].isCenterStageSupported
+                || !formats.contains(where: \.isCenterStageSupported),
+              (try? device.lockForConfiguration()) != nil else { return nil }
+        defer { device.unlockForConfiguration() }
+        // The session leaves the format alone from here on, until it is given a preset again.
+        device.activeFormat = formats[index]
+        smoothFormat = formats[index]
+        setFrameRate(YapViewfinderFormatPolicy.smoothRate, on: device, in: formats[index])
+        return YapCameraReadout.VideoQuality(shortSide: described[index].frame.shortEdge)
+    }
+
+    /// Scan and the page scanner have sessions of their own on the same camera, and leave it in the format
+    /// they had. A session with a preset puts its own back as it starts. This one has none.
+    private var hasLostFormat: Bool {
+        guard let smoothFormat, let device = input?.device else { return false }
+        return device.activeFormat != smoothFormat
+    }
+
+    /// The sharpest a clip can be on a camera without that: 4K, then 1080p, then what there
     /// is. Inside a configuration, on the session queue.
     private func applyVideoPreset() -> YapCameraReadout.VideoQuality {
         if session.canSetSessionPreset(.hd4K3840x2160) {
@@ -504,12 +549,17 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
     /// keeps and enough to lay a page flat from. Once the configuration is committed, since the
     /// camera's format is only settled then.
     private func settlePhotoSize(for device: AVCaptureDevice) {
-        let sizes = device.activeFormat.supportedMaxPhotoDimensions
-        func pixels(_ size: CMVideoDimensions) -> Int { Int(size.width) * Int(size.height) }
-        let fitting = sizes.filter { max($0.width, $0.height) <= 4_300 }
-        if let best = fitting.max(by: { pixels($0) < pixels($1) }) ?? sizes.min(by: { pixels($0) < pixels($1) }) {
-            output.maxPhotoDimensions = best
+        if let best = YapViewfinderFormatPolicy.photoSize(from: device.activeFormat.supportedMaxPhotoDimensions.map(YapViewfinderFormat.Size.init)) {
+            output.maxPhotoDimensions = CMVideoDimensions(width: Int32(best.width), height: Int32(best.height))
         }
+    }
+
+    /// What the first photo needs is made ready before the shutter, and not under it.
+    private func prepareForPhotos() {
+        let settings = AVCapturePhotoSettings()
+        settings.photoQualityPrioritization = .balanced
+        settings.maxPhotoDimensions = output.maxPhotoDimensions
+        output.setPreparedPhotoSettingsArray([settings], completionHandler: nil)
     }
 
     // MARK: Sound
@@ -723,7 +773,7 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
         DispatchQueue.main.async {
             guard self.lifecycle.isCurrent(ticket) else { return }
             self.isSimulated = true
-            self.videoQuality = .uhd4K
+            self.videoQuality = .hd1080
             self.adoptSimulatedLenses(for: .back)
         }
     }
@@ -956,7 +1006,7 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
             }
             return
         }
-        if needsRebuild || !isConfigured {
+        if needsRebuild || !isConfigured || hasLostFormat {
             guard configure(position: wantedPosition) == nil else {
                 retry(ticket, mediaServicesWereReset: false)
                 return
@@ -1096,13 +1146,42 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
     /// The camera or its format has changed: how fast it runs by itself is read again.
     private func settleFrameRate(of device: AVCaptureDevice) {
         guard (try? device.lockForConfiguration()) != nil else { return }
-        device.activeVideoMinFrameDuration = .invalid
-        device.activeVideoMaxFrameDuration = .invalid
-        let shortest = device.activeVideoMinFrameDuration.seconds
+        if smoothFormat != nil, let rate = setFrameRate(YapViewfinderFormatPolicy.smoothRate, on: device, in: device.activeFormat) {
+            baseFrameRate = rate
+        } else {
+            device.activeVideoMinFrameDuration = .invalid
+            device.activeVideoMaxFrameDuration = .invalid
+            let shortest = device.activeVideoMinFrameDuration.seconds
+            baseFrameRate = shortest.isFinite && shortest > 0 ? 1 / shortest : 0
+        }
         device.unlockForConfiguration()
-        baseFrameRate = shortest.isFinite && shortest > 0 ? 1 / shortest : 0
         frameRate = baseFrameRate
+        let frame = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
+        yapLog(.app, "camera.format", [
+            "width": Int(frame.width), "height": Int(frame.height), "fps": Int(baseFrameRate.rounded()),
+            "photo_width": Int(output.maxPhotoDimensions.width), "photo_height": Int(output.maxPhotoDimensions.height),
+            "is_smooth": smoothFormat != nil
+        ])
         adaptFrameRate()
+    }
+
+    /// Holds the camera, which is locked for it, to `rate`, or to the nearest it can be set to: in the
+    /// dark it may still go down to `YapViewfinderFormatPolicy.slowestRate`, for a picture that can be
+    /// seen. Returns what it was set to, or `nil` when it was left as it is.
+    @discardableResult
+    private func setFrameRate(_ rate: Double, on device: AVCaptureDevice, in format: AVCaptureDevice.Format) -> Double? {
+        let ranges = format.videoSupportedFrameRateRanges.map { $0.minFrameRate...$0.maxFrameRate }
+        let limits = Self.effectLimits(of: device, in: format)
+        guard let fastest = YapCameraResiliencePolicy.supportedFrameRate(rate, ranges: ranges, limits: limits),
+              let slowest = YapCameraResiliencePolicy.supportedFrameRate(
+                YapViewfinderFormatPolicy.slowestRate(for: fastest), ranges: ranges, limits: limits) else { return nil }
+        let shortest = CMTime(value: 1, timescale: CMTimeScale(fastest))
+        let longest = CMTime(value: 1, timescale: CMTimeScale(min(slowest, fastest)))
+        // Neither may be on the wrong side of the other at any time.
+        if device.activeVideoMaxFrameDuration < shortest { device.activeVideoMaxFrameDuration = longest }
+        device.activeVideoMinFrameDuration = shortest
+        device.activeVideoMaxFrameDuration = longest
+        return fastest
     }
 
     private func adaptFrameRate() {
@@ -1117,14 +1196,16 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
         if wanted >= baseFrameRate {
             guard (try? device.lockForConfiguration()) != nil else { return }
             defer { device.unlockForConfiguration() }
-            device.activeVideoMinFrameDuration = .invalid
-            device.activeVideoMaxFrameDuration = .invalid
+            if smoothFormat == nil || setFrameRate(baseFrameRate, on: device, in: device.activeFormat) == nil {
+                device.activeVideoMinFrameDuration = .invalid
+                device.activeVideoMaxFrameDuration = .invalid
+            }
             frameRate = baseFrameRate
         } else {
             guard let rate = YapCameraResiliencePolicy.supportedFrameRate(
                 wanted,
                 ranges: device.activeFormat.videoSupportedFrameRateRanges.map { $0.minFrameRate...$0.maxFrameRate },
-                limits: Self.effectLimits(of: device)
+                limits: Self.effectLimits(of: device, in: device.activeFormat)
             ), rate < frameRate || !clips.isRecording, (try? device.lockForConfiguration()) != nil else { return }
             defer { device.unlockForConfiguration() }
             let duration = CMTime(value: 1, timescale: CMTimeScale(rate))
@@ -1150,8 +1231,7 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
     }
 
     /// The frame rates the video effects that are on in Control Center allow.
-    private static func effectLimits(of device: AVCaptureDevice) -> [ClosedRange<Double>] {
-        let format = device.activeFormat
+    private static func effectLimits(of device: AVCaptureDevice, in format: AVCaptureDevice.Format) -> [ClosedRange<Double>] {
         var limits: [AVFrameRateRange?] = []
         if device.isCenterStageActive { limits.append(format.videoFrameRateRangeForCenterStage) }
         if device.isPortraitEffectActive { limits.append(format.videoFrameRateRangeForPortraitEffect) }
@@ -1344,10 +1424,41 @@ extension YapCameraController: AVCaptureSessionControlsDelegate {
     func sessionControlsDidBecomeInactive(_ session: AVCaptureSession) {}
 }
 
+// MARK: - Formats
+
+private extension YapViewfinderFormat.Size {
+    init(_ size: CMVideoDimensions) {
+        self.init(width: Int(size.width), height: Int(size.height))
+    }
+}
+
+private extension YapViewfinderFormat {
+    init(_ format: AVCaptureDevice.Format) {
+        let colour: Colour
+        switch format.formatDescription.mediaSubType.rawValue {
+        case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange: colour = .fullRange
+        case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange: colour = .videoRange
+        default: colour = .other
+        }
+        self.init(
+            frame: Size(CMVideoFormatDescriptionGetDimensions(format.formatDescription)),
+            frameRates: format.videoSupportedFrameRateRanges.map { $0.minFrameRate...$0.maxFrameRate },
+            photos: format.supportedMaxPhotoDimensions.map(Size.init),
+            hasHighPhotoQuality: format.isHighPhotoQualitySupported, isBinned: format.isVideoBinned,
+            fieldOfView: Double(format.videoFieldOfView), nativeZooms: format.secondaryNativeResolutionZoomFactors.count,
+            colour: colour
+        )
+    }
+}
+
 // MARK: - The Page in the Viewfinder
 
 /// Looks for a page in the camera's frames, a few times a second and small, and says when one
-/// has held still (`YapPageStability`). A frame that comes while it is looking is dropped.
+/// has held still (`YapPageStability`).
+///
+/// Frames come on one queue and are looked at on another. The first has nothing to do but pass them
+/// on, so the drawn viewfinder has all 60 of them, and the second is behind everything else there is
+/// to do. A frame that comes while the last is still being looked at is not looked at.
 final class YapPageWatcher: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
     /// The settled page, in the frame's own terms, or `nil` once there is none. On a queue of
     /// its own, and only when it has changed.
@@ -1356,14 +1467,17 @@ final class YapPageWatcher: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     let frames = YapCameraFrameTap()
 
     private let output = AVCaptureVideoDataOutput()
-    private let queue = DispatchQueue(label: "com.yap-dictate.ios.camera.page", qos: .utility)
+    private let queue = DispatchQueue(label: "com.yap-dictate.ios.camera.frames", qos: .userInteractive)
+    private let looking = DispatchQueue(label: "com.yap-dictate.ios.camera.page", qos: .utility)
     private let lock = NSLock()
+    private var isLooking = false
     private var paused = true
     private var held = false
     private var slowedDown = false
-    // Only touched on `queue`.
-    private var stability = YapPageStability()
+    /// Only touched on `queue`.
     private var lastLook: TimeInterval = 0
+    // Only touched on `looking`.
+    private var stability = YapPageStability()
     private var shown: YapPageQuad?
 
     /// Nothing is looked for: a clip is being recorded, or the viewfinder is gone.
@@ -1385,7 +1499,7 @@ final class YapPageWatcher: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     }
 
     private func forget() {
-        queue.async {
+        looking.async {
             self.stability.reset()
             self.show(nil)
         }
@@ -1423,10 +1537,23 @@ final class YapPageWatcher: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         frames.pass(sampleBuffer)
         let now = ProcessInfo.processInfo.systemUptime
-        guard !isPaused, now - lastLook >= (isSlowedDown ? 0.6 : 0.16),
-              let frame = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        guard YapViewfinderAnalysis.isDue(at: now, last: lastLook, isWarm: isSlowedDown), !isPaused,
+              let frame = CMSampleBufferGetImageBuffer(sampleBuffer),
+              lock.withLock({ () -> Bool in
+                  defer { isLooking = true }
+                  return !isLooking
+              }) else { return }
         lastLook = now
-        let settled = stability.see(YapPageVision.page(inFrame: frame), at: now)
+        looking.async { [self] in
+            // The one frame is let go of as soon as it has been looked at.
+            autoreleasepool { look(at: frame, taken: now) }
+            lock.withLock { isLooking = false }
+        }
+    }
+
+    private func look(at frame: CVPixelBuffer, taken: TimeInterval) {
+        guard !isPaused else { return }
+        let settled = stability.see(YapPageVision.page(inFrame: frame), at: taken)
         // A clip may have begun while this was looking.
         guard !isPaused else { return }
         show(settled)
@@ -1611,9 +1738,13 @@ private struct YapCameraPreview: UIViewRepresentable {
 
 extension View {
     /// Liquid Glass where there is any, the thin material before that. Always monochrome.
+    ///
+    /// - Parameter isPlain: as bright as the glass is, and nothing behind it is blurred.
     @ViewBuilder
-    func yapCameraGlass<S: Shape>(in shape: S) -> some View {
-        if #available(iOS 26.0, *) {
+    func yapCameraGlass<S: Shape>(in shape: S, isPlain: Bool = false) -> some View {
+        if isPlain {
+            background(Color(white: 0.42).opacity(0.5), in: shape)
+        } else if #available(iOS 26.0, *) {
             glassEffect(.regular, in: shape)
         } else {
             background(.ultraThinMaterial, in: shape)
@@ -1626,8 +1757,9 @@ extension View {
 struct YapCameraCaptureView: View {
     @EnvironmentObject private var model: YapAppModel
     @ObservedObject private var visual = YapVisualCaptureService.shared
-    /// The microphone's level while Yap is listening: the sampler's strip shows it.
-    @ObservedObject private var meter = YapDeckMeter.shared
+    /// The microphone's level while Yap is listening. The decks show it, and are told of it by
+    /// themselves (`YapCameraLevels`).
+    private let meter = YapDeckMeter.shared
     @StateObject private var camera = YapCameraController()
     @StateObject private var scan = YapScanModel()
     /// Natural, the shape and the film recipe.
@@ -1681,7 +1813,6 @@ struct YapCameraCaptureView: View {
     @State private var isHeldByPrivacyLock = false
     @State private var themes = YapCameraThemeBrowser()
     @State private var lookMemo = YapCameraLookMemo()
-    /// The stage's decks have a last capture too, which nothing opens out of.
 
     /// The lock as the app has it, or as the saved settings do: either is enough.
     private var isPrivacyLocked: Bool {
@@ -1783,10 +1914,11 @@ struct YapCameraCaptureView: View {
                         }
                     }
                     .padding(.bottom, 10)
-                    YapCameraDeck(
+                    YapCameraDeckView(
                         state: deckState(theme: theme, width: geo.size.width, bottomInset: geo.safeAreaInsets.bottom),
-                        actions: deckActions
+                        actions: deckActions, scenePhase: scenePhase
                     )
+                    .equatable()
                 }
                 // The deck goes down to the edge of the screen, under the home indicator.
                 .ignoresSafeArea(.container, edges: .bottom)
@@ -2005,24 +2137,6 @@ struct YapCameraCaptureView: View {
 
     // MARK: Deck
 
-    /// `24 mm`, `120 mm`: the lens the zoom is on, and how sharp a clip is while one runs.
-    private var readout: String {
-        // The back camera before it is running, or with one lens and no stops, is on 1×.
-        var factor: Double? = camera.position == .back ? 1 : nil
-        if camera.position == .back, !camera.lensOptions.isEmpty {
-            let raw = Double(camera.currentRawZoom)
-            // On a stop it is that lens's own focal length; between two it follows the zoom.
-            let onStop = camera.lensOptions.first { abs(raw - $0.rawZoomFactor) <= $0.rawZoomFactor * 0.01 }
-            factor = onStop?.displayFactor
-                ?? YapCameraLensPlanner.displayFactor(forRawZoom: raw, wideRawFactor: Double(camera.wideRawZoom))
-        }
-        return YapCameraReadout.line(
-            displayFactor: factor,
-            isVideo: camera.isRecording,
-            videoQuality: camera.videoQuality
-        )
-    }
-
     private func deckState(theme: YapCameraThemeID, width: CGFloat, bottomInset: CGFloat) -> YapCameraDeckState {
         YapCameraDeckState(
             theme: theme,
@@ -2037,12 +2151,11 @@ struct YapCameraCaptureView: View {
             isBackCamera: camera.position == .back,
             lenses: camera.position == .back ? camera.lensOptions : [],
             zoomSetup: camera.zoomSetup,
-            rawZoom: Double(camera.currentRawZoom),
-            readout: readout,
+            zoom: camera.zoom,
             last: YapPrivacyLock.storedMedia(visual.moments.first, isLocked: isPrivacyLocked),
             canScanPages: YapDocumentCamera.isSupported,
-            levels: visual.isMicrophoneInUse ? meter.history.levels : [],
-            quality: camera.videoQuality.rawValue,
+            isListening: visual.isMicrophoneInUse,
+            videoQuality: camera.videoQuality,
             look: lookState,
             canImport: !isSaving,
             isPrivacyLocked: isPrivacyLocked,
@@ -2112,6 +2225,7 @@ struct YapCameraCaptureView: View {
                         // Shown, and never the one a photo's page goes back into.
                         var state = deckState(theme: theme, width: screen.width, bottomInset: insets.bottom)
                         state.zoomGroup = "stage"
+                        state.isOnStage = true
                         return state
                     }
                 }
@@ -2197,7 +2311,7 @@ struct YapCameraCaptureView: View {
                     .overlay { craftPicture }
                     .modifier(YapViewfinderLook(look: viewfinderLook))
                     .overlay { framelines }
-                    .overlay { YapPageGlow(outline: camera.pageOutline) }
+                    .overlay { YapPageGlow(page: camera.page) }
                     .overlay { YapQRCodeReticle(outline: camera.codes.outline) }
             case .denied:
                 unavailable(
@@ -3094,11 +3208,18 @@ private struct YapPageOutlineShape: Shape {
     }
 }
 
+/// Where the page in the viewfinder is. Apart from the camera, so that following a page draws its edge
+/// again and not the whole screen.
+final class YapPageOutline: ObservableObject {
+    @Published fileprivate(set) var outline: YapPageQuad?
+}
+
 /// A quiet white edge round a page that has held still. Nothing at all otherwise.
 private struct YapPageGlow: View {
-    let outline: YapPageQuad?
+    @ObservedObject var page: YapPageOutline
 
     var body: some View {
+        let outline = page.outline
         ZStack {
             if let outline {
                 YapPageOutlineShape(outline: outline)

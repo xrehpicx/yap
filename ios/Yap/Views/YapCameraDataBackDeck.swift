@@ -23,6 +23,7 @@ struct YapCameraDataBackDeck: View {
         .padding(.bottom, max(state.bottomInset - 4, 12))
         .frame(width: width)
         .frame(maxWidth: .infinity)
+        .yapCameraFlat(isOn: state.isOnStage)
         .background(shell)
     }
 
@@ -50,14 +51,16 @@ struct YapCameraDataBackDeck: View {
                 .frame(width: 78)
             VStack(spacing: 6) {
                 HStack(spacing: 8) {
-                    Text(state.isBackCamera ? state.zoomLabel : "1×")
+                    YapCameraZoomed { Text(state.isBackCamera ? state.zoomLabel : "1×") }
                         .foregroundStyle(.black)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
                         .background(.white, in: RoundedRectangle(cornerRadius: 3.5, style: .continuous))
                     Text(state.quality)
                     Spacer(minLength: 0)
-                    pair("MM", state.isBackCamera ? state.readout.components(separatedBy: " ").first ?? "24" : "Front")
+                    YapCameraZoomed {
+                        pair("MM", state.isBackCamera ? state.readout.components(separatedBy: " ").first ?? "24" : "Front")
+                    }
                 }
                 HStack(spacing: 8) {
                     if state.isRecording {
@@ -113,8 +116,8 @@ struct YapCameraDataBackDeck: View {
     /// The microphone's level while Yap is listening, and otherwise the colours of the look.
     private var graph: some View {
         ZStack {
-            if !state.levels.isEmpty {
-                YapDeckLevelBars(levels: state.levels, color: .white, accent: .white, barWidth: 1.6, gap: 1.2)
+            if state.isListening {
+                YapCameraLevels { YapDeckLevelBars(levels: $0, color: .white, accent: .white, barWidth: 1.6, gap: 1.2) }
                     .padding(.horizontal, 3)
             } else if let palette = state.look?.palette, !palette.isEmpty {
                 VStack(spacing: 0) {
@@ -287,7 +290,9 @@ struct YapCameraDataBackDeck: View {
 
     private var zoomKnob: some View {
         VStack(spacing: 4) {
-            Text(state.isBackCamera ? (state.readout.components(separatedBy: " · ").first ?? "").replacingOccurrences(of: " ", with: "").uppercased() : "FRONT")
+            YapCameraZoomed {
+                Text(state.isBackCamera ? (state.readout.components(separatedBy: " · ").first ?? "").replacingOccurrences(of: " ", with: "").uppercased() : "FRONT")
+            }
                 .font(.system(size: 13, weight: .semibold).width(.condensed).monospacedDigit())
                 .foregroundStyle(state.deck.ink)
                 .fixedSize()

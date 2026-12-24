@@ -33,6 +33,7 @@ struct YapCameraLightMeterDeck: View {
         .padding(.bottom, max(state.bottomInset, 12))
         .frame(width: width)
         .frame(maxWidth: .infinity)
+        .yapCameraFlat(isOn: state.isOnStage)
         .background(sheet)
     }
 
@@ -57,8 +58,10 @@ struct YapCameraLightMeterDeck: View {
         let shape = RoundedRectangle(cornerRadius: 13, style: .continuous)
         return VStack(spacing: 7) {
             HStack(spacing: 0) {
-                value(state.isBackCamera ? state.zoomLabel : "1×", "Zoom")
-                value(state.isBackCamera ? state.readout.components(separatedBy: " ").first ?? "24" : "Front", state.isBackCamera ? "Millimeters" : "Camera")
+                YapCameraZoomed { value(state.isBackCamera ? state.zoomLabel : "1×", "Zoom") }
+                YapCameraZoomed {
+                    value(state.isBackCamera ? state.readout.components(separatedBy: " ").first ?? "24" : "Front", state.isBackCamera ? "Millimeters" : "Camera")
+                }
                 if state.isRecording {
                     YapCameraClipClock(since: state.recordingStartedAt) { clock in value(clock, "Recording") }
                         .frame(maxWidth: .infinity)
@@ -123,9 +126,17 @@ struct YapCameraLightMeterDeck: View {
     }
 
     /// The microphone's level while Yap is listening, and the zoom the rest of the time.
+    @ViewBuilder
     private var scale: some View {
+        if state.isListening {
+            YapCameraLevels { scale(levels: $0, angle: 0) }
+        } else {
+            YapCameraZoomed { scale(levels: [], angle: state.dial.angle(forRawZoom: state.rawZoom)) }
+        }
+    }
+
+    private func scale(levels: [Double], angle: Double) -> some View {
         let dial = state.dial
-        let angle = dial.angle(forRawZoom: state.rawZoom)
         return Canvas { ctx, size in
             let count = 21
             let pitch = size.width / CGFloat(count - 1)
@@ -135,9 +146,9 @@ struct YapCameraLightMeterDeck: View {
                     Path(CGRect(x: x - width / 2, y: (size.height - height) / 2, width: width, height: height)),
                     with: .color(ink.opacity(opacity)))
             }
-            if !state.levels.isEmpty {
+            if !levels.isEmpty {
                 for index in 0..<count {
-                    let level = YapDeckLevelBars.level(at: index, of: count, in: state.levels, live: true)
+                    let level = YapDeckLevelBars.level(at: index, of: count, in: levels, live: true)
                     bar(CGFloat(index) * pitch, max(2, CGFloat(level) * size.height), 0.85, 1.6)
                 }
                 return

@@ -29,8 +29,36 @@ struct YapCameraCraftActions {
 /// Natural by itself is not drawn: what it leaves out is done to photos and never to the viewfinder.
 struct YapFilmStage: YapViewfinderStage, Equatable {
     let grade: YapFilmGrade
+    private let cube: Cube
 
-    func draw(_ frame: CIImage) -> CIImage { YapFilmDeveloper.apply(grade, to: frame) }
+    init(grade: YapFilmGrade) {
+        self.grade = grade
+        cube = Cube(grade)
+    }
+
+    func draw(_ frame: CIImage) -> CIImage { cube.draw(frame) }
+
+    static func == (one: YapFilmStage, other: YapFilmStage) -> Bool { one.grade == other.grade }
+
+    /// The one filter for every frame, with the table in it, and not a new one 60 times a second. A
+    /// filter is for one thread at a time.
+    private final class Cube: @unchecked Sendable {
+        private let lock = NSLock()
+        private let filter: CIFilter
+
+        init(_ grade: YapFilmGrade) {
+            filter = YapFilmDeveloper.filter(for: grade)
+        }
+
+        func draw(_ frame: CIImage) -> CIImage {
+            lock.withLock {
+                filter.setValue(frame, forKey: kCIInputImageKey)
+                // The camera wants its frame back.
+                defer { filter.setValue(nil, forKey: kCIInputImageKey) }
+                return filter.outputImage ?? frame
+            }
+        }
+    }
 }
 
 @MainActor

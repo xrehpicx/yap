@@ -19,17 +19,38 @@ import YapCore
 
 // MARK: - Where the Swipe Is
 
-/// The page the stage is on, and how far it is on its way to the next. Only what reads `progress`
-/// is drawn again as a finger moves.
+/// Where one theme's page is.
+@MainActor
+@Observable
+final class YapCameraThemePlace {
+    /// How many pages it is from the middle: negative before it, and no further than one either way,
+    /// where nothing of it is to be seen.
+    fileprivate(set) var distance: Double
+
+    fileprivate init(_ distance: Double) {
+        self.distance = distance
+    }
+}
+
+/// The page the stage is on, and how far it is on its way to the next. As a finger moves, only what
+/// goes by the place of one of the two pages that are seen is drawn again, and what reads `progress`.
 @MainActor
 @Observable
 final class YapCameraThemeBrowser {
     static let themes = YapCameraThemeID.allCases
 
     /// In pages: 1.4 is on its way from the second to the third.
-    private(set) var progress = 0.0
+    private(set) var progress = 0.0 {
+        didSet { settlePlaces() }
+    }
     /// The page nearest to the middle.
     private(set) var page = 0
+    /// The last page that came to rest: the theme that was chosen, before it is saved.
+    private(set) var restedPage = 0
+    /// The pages whose housing is there to be seen. A housing takes longer to make than a frame is
+    /// shown, so one that is there stays.
+    private(set) var mounted: Set<Int> = [0]
+    @ObservationIgnored let places = themes.indices.map { YapCameraThemePlace(Double($0)) }
     /// Where the pages are scrolled to, and are sent to.
     var target: Int? = 0
 
@@ -52,6 +73,8 @@ final class YapCameraThemeBrowser {
     func open(on theme: YapCameraThemeID) {
         let index = Self.index(of: theme)
         page = index
+        restedPage = index
+        mounted = [index]
         progress = Double(index)
         target = index
         isSettledIn = false
@@ -74,6 +97,8 @@ final class YapCameraThemeBrowser {
         }
         guard next != progress else { return }
         progress = next
+        // Swiped to before its turn came.
+        mountWhatIsSeen()
         let nearest = YapCameraStageCurve.page(at: next, count: Self.themes.count)
         guard nearest != page else { return }
         page = nearest
@@ -91,49 +116,93 @@ final class YapCameraThemeBrowser {
         withAnimation(animated ? .snappy(duration: 0.36) : nil) { target = index }
     }
 
-    func distance(_ index: Int) -> Double { Double(index) - progress }
+    // MARK: Places
+
+    private func settlePlaces() {
+        for (index, place) in places.enumerated() {
+            let distance = min(max(Double(index) - progress, -1), 1)
+            if distance != place.distance { place.distance = distance }
+        }
+    }
+
+    /// How there the page at `index` is, 0 to 1.
+    func presence(_ index: Int) -> Double { YapCameraStageCurve.presence(places[index].distance) }
+
+    // MARK: Rest
+
+    /// Nobody is swiping.
+    var isAtRest: Bool { YapCameraStageCurve.isSettled(progress) }
+
+    /// The page shown is the theme.
+    func rest() {
+        if restedPage != page { restedPage = page }
+    }
+
+    // MARK: Housings
+
+    private func mountWhatIsSeen() {
+        let seen = places.indices.filter { abs(places[$0].distance) < 1 }
+        if !mounted.isSuperset(of: seen) { mounted.formUnion(seen) }
+    }
+
+    /// Makes the housings that are not there yet, the nearest first: one at a time, and only while
+    /// nothing moves.
+    func mountTheRest() async {
+        while let next = places.indices.filter({ !mounted.contains($0) }).min(by: { abs($0 - page) < abs($1 - page) }) {
+            try? await Task.sleep(for: .milliseconds(60))
+            if Task.isCancelled { return }
+            if isAtRest { mounted.insert(next) }
+        }
+    }
 }
 
 // MARK: - The Phone's Screen
 
-/// The housings of all themes inside the small screen, each a page of its own. Only the one shown
-/// and those beside it are there at all.
+/// The housings of all themes inside the small screen, each a page of its own. The one shown is there
+/// at once, and the others once the phone has come to rest (`YapCameraThemeBrowser.mounted`).
 struct YapCameraThemeDecks: View {
     let browser: YapCameraThemeBrowser
     let width: CGFloat
     let state: (YapCameraThemeID) -> YapCameraDeckState
 
     var body: some View {
-        let near = (browser.page - 1)...(browser.page + 1)
         ZStack(alignment: .bottom) {
             ForEach(Array(YapCameraThemeBrowser.themes.enumerated()), id: \.element) { index, theme in
-                if near.contains(index) {
-                    YapCameraStagePage(browser: browser, index: index, width: width) {
-                        YapCameraDeck(state: state(theme), actions: .none)
-                    }
-                    .transition(.identity)
+                if browser.mounted.contains(index) {
+                    YapCameraDeckView(state: state(theme), actions: .none)
+                        .equatable()
+                        .modifier(YapCameraStagePage(place: browser.places[index], width: width))
+                        .transition(.identity)
                 }
             }
         }
         .frame(width: width, alignment: .bottom)
+        .task {
+            // Not while the phone is on its way.
+            try? await Task.sleep(for: .milliseconds(550))
+            if !Task.isCancelled { await browser.mountTheRest() }
+        }
     }
 }
 
 /// One housing on its way in or out.
-private struct YapCameraStagePage<Content: View>: View {
-    let browser: YapCameraThemeBrowser
-    let index: Int
+///
+/// A modifier, as is everything else that goes by a place: what it moves is not even looked at again.
+/// With the housing inside a view of its own, all of it was at times made anew with every frame.
+private struct YapCameraStagePage: ViewModifier {
+    let place: YapCameraThemePlace
     let width: CGFloat
-    @ViewBuilder var content: Content
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    var body: some View {
-        let distance = browser.distance(index)
+    func body(content: Content) -> some View {
+        let distance = place.distance
+        // Out of the small screen it waits well off the large one, where nothing of it is drawn.
+        let isAway = abs(distance) >= 1
         content
             .scaleEffect(reduceMotion ? 1 : YapCameraStageCurve.deckScale(distance), anchor: .bottom)
-            .offset(x: reduceMotion ? 0 : distance * width)
-            .opacity(reduceMotion ? YapCameraStageCurve.presence(distance) : YapCameraStageCurve.deckOpacity(distance))
+            .offset(x: isAway ? distance * width * 6 : reduceMotion ? 0 : distance * width)
+            .opacity(reduceMotion && !isAway ? YapCameraStageCurve.presence(distance) : YapCameraStageCurve.deckOpacity(distance))
     }
 }
 
@@ -157,10 +226,8 @@ struct YapCameraThemeTopRow: View {
     }
 
     private func key(_ symbol: String, isShown: @escaping (YapCameraThemeSpec) -> Bool) -> some View {
-        let shown = YapCameraThemeBrowser.themes.enumerated()
-            .filter { isShown(.spec(for: $0.element, deck: deck)) }
-            .map { YapCameraStageCurve.presence(browser.distance($0.offset)) }
-        return glyph(symbol).opacity(min(1, shown.reduce(0, +)))
+        let pages = YapCameraThemeBrowser.themes.enumerated().filter { isShown(.spec(for: $0.element, deck: deck)) }.map(\.offset)
+        return glyph(symbol).modifier(YapCameraThemePresence(browser: browser, pages: pages))
     }
 
     private func glyph(_ symbol: String) -> some View {
@@ -168,7 +235,17 @@ struct YapCameraThemeTopRow: View {
             .font(.system(size: 16, weight: .semibold))
             .foregroundStyle(.white)
             .frame(width: 44, height: 44)
-            .yapCameraGlass(in: Circle())
+            .yapCameraGlass(in: Circle(), isPlain: true)
+    }
+}
+
+/// There as far as one of `pages` is.
+private struct YapCameraThemePresence: ViewModifier {
+    let browser: YapCameraThemeBrowser
+    let pages: [Int]
+
+    func body(content: Content) -> some View {
+        content.opacity(min(1, pages.reduce(0) { $0 + browser.presence($1) }))
     }
 }
 
@@ -319,14 +396,11 @@ private struct YapCameraStageLight: View {
             LinearGradient(colors: [Color(hex: 0x131315), Color(hex: 0x070708)], startPoint: .top, endPoint: .bottom)
             GeometryReader { geo in
                 ForEach(Array(YapCameraThemeBrowser.themes.enumerated()), id: \.element) { index, theme in
-                    let presence = YapCameraStageCurve.presence(browser.distance(index))
-                    if presence > 0 {
-                        RadialGradient(
-                            colors: [theme.stageLight.opacity(0.42), theme.stageLight.opacity(0.1), .clear],
-                            center: UnitPoint(x: layout.centreX / max(1, geo.size.width), y: layout.centreY / max(1, geo.size.height)),
-                            startRadius: 40, endRadius: max(280, layout.phoneHeight * 0.85))
-                        .opacity(presence)
-                    }
+                    RadialGradient(
+                        colors: [theme.stageLight.opacity(0.42), theme.stageLight.opacity(0.1), .clear],
+                        center: UnitPoint(x: layout.centreX / max(1, geo.size.width), y: layout.centreY / max(1, geo.size.height)),
+                        startRadius: 40, endRadius: max(280, layout.phoneHeight * 0.85))
+                    .modifier(YapCameraThemePresence(browser: browser, pages: [index]))
                 }
             }
         }
@@ -393,16 +467,7 @@ struct YapCameraThemeStage: View {
         .environment(\.colorScheme, .dark)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("camera_theme_stage")
-        // A page that has come to rest is the theme. One that is only passed is not.
-        .task(id: browser.page) {
-            let theme = browser.theme
-            guard theme != applied else { return }
-            repeat {
-                try? await Task.sleep(for: .milliseconds(160))
-                if Task.isCancelled { return }
-            } while !YapCameraStageCurve.isSettled(browser.progress)
-            apply(theme)
-        }
+        .modifier(YapCameraThemeRest(browser: browser, applied: applied, apply: apply))
     }
 
     private func header(_ done: @escaping () -> Void) -> some View {
@@ -437,33 +502,7 @@ struct YapCameraThemeStage: View {
     private var caption: some View {
         VStack(spacing: 10) {
             YapCameraThemeNames(browser: browser)
-            // The page on its way in is not the theme yet, for as long as that takes.
-            let isApplied = applied == browser.theme
-            Button {
-                YapHaptics.light()
-                apply(browser.theme)
-            } label: {
-                HStack(spacing: 5) {
-                    if isApplied { Image(systemName: "checkmark").font(.footnote.weight(.bold)) }
-                    Text(isApplied ? "Active" : "Apply")
-                }
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(isApplied ? Color.white.opacity(0.85) : Color.black)
-                .padding(.horizontal, 15)
-                .padding(.vertical, 6)
-                .frame(minWidth: 92)
-                .background(isApplied ? Color.white.opacity(0.13) : Color.white, in: Capsule())
-                .padding(.vertical, 6)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            // Not disabled, which would dim what it says.
-            .allowsHitTesting(!isApplied)
-            .accessibilityRemoveTraits(isApplied ? .isButton : [])
-            // One word or the other, and never both on the way.
-            .transaction { $0.animation = nil }
-            .accessibilityLabel(isApplied ? "\(browser.theme.displayName), active" : "Apply \(browser.theme.displayName)")
-            .accessibilityIdentifier("camera_theme_apply")
+            YapCameraThemeApplyKey(browser: browser, apply: apply)
         }
         .padding(.horizontal, 24)
         .padding(.bottom, 6)
@@ -477,6 +516,68 @@ struct YapCameraThemeStage: View {
     }
 }
 
+/// A page that has come to rest is the theme. One that is only passed is not.
+///
+/// The stage says so at once. The camera under it is given its new housing, and Yap its new setting, a
+/// moment later: whoever is still swiping is not held up by either.
+private struct YapCameraThemeRest: ViewModifier {
+    let browser: YapCameraThemeBrowser
+    let applied: YapCameraThemeID
+    let apply: (YapCameraThemeID) -> Void
+
+    func body(content: Content) -> some View {
+        content.task(id: browser.page) {
+            while !browser.isAtRest {
+                try? await Task.sleep(for: .milliseconds(30))
+                if Task.isCancelled { return }
+            }
+            browser.rest()
+            repeat {
+                try? await Task.sleep(for: .milliseconds(300))
+                if Task.isCancelled { return }
+            } while !browser.isAtRest
+            if browser.theme != applied { apply(browser.theme) }
+        }
+    }
+}
+
+/// `Active`, or `Apply` for a page that is still on its way in.
+private struct YapCameraThemeApplyKey: View {
+    let browser: YapCameraThemeBrowser
+    let apply: (YapCameraThemeID) -> Void
+
+    var body: some View {
+        // The page on its way in is not the theme yet, for as long as that takes.
+        let isApplied = browser.restedPage == browser.page
+        Button {
+            YapHaptics.light()
+            browser.rest()
+            apply(browser.theme)
+        } label: {
+            HStack(spacing: 5) {
+                if isApplied { Image(systemName: "checkmark").font(.footnote.weight(.bold)) }
+                Text(isApplied ? "Active" : "Apply")
+            }
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(isApplied ? Color.white.opacity(0.85) : Color.black)
+            .padding(.horizontal, 15)
+            .padding(.vertical, 6)
+            .frame(minWidth: 92)
+            .background(isApplied ? Color.white.opacity(0.13) : Color.white, in: Capsule())
+            .padding(.vertical, 6)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        // Not disabled, which would dim what it says.
+        .allowsHitTesting(!isApplied)
+        .accessibilityRemoveTraits(isApplied ? .isButton : [])
+        // One word or the other, and never both on the way.
+        .transaction { $0.animation = nil }
+        .accessibilityLabel(isApplied ? "\(browser.theme.displayName), active" : "Apply \(browser.theme.displayName)")
+        .accessibilityIdentifier("camera_theme_apply")
+    }
+}
+
 /// The names, each with its line, sliding past each other. As tall as the tallest of them.
 private struct YapCameraThemeNames: View {
     let browser: YapCameraThemeBrowser
@@ -486,7 +587,6 @@ private struct YapCameraThemeNames: View {
     var body: some View {
         ZStack {
             ForEach(Array(YapCameraThemeBrowser.themes.enumerated()), id: \.element) { index, theme in
-                let distance = browser.distance(index)
                 VStack(spacing: 3) {
                     Text(theme.displayName)
                         .font(.title2.weight(.bold))
@@ -497,8 +597,7 @@ private struct YapCameraThemeNames: View {
                         .multilineTextAlignment(.center)
                 }
                 .frame(maxWidth: .infinity)
-                .offset(x: reduceMotion ? 0 : min(max(distance, -1), 1) * 150)
-                .opacity(YapCameraStageCurve.captionOpacity(distance))
+                .modifier(YapCameraThemeNameSlide(place: browser.places[index], isSliding: !reduceMotion))
             }
         }
         .accessibilityElement(children: .ignore)
@@ -509,6 +608,17 @@ private struct YapCameraThemeNames: View {
             browser.go(to: browser.page + (direction == .increment ? 1 : -1), animated: !reduceMotion)
         }
         .accessibilityIdentifier("camera_theme_name")
+    }
+}
+
+private struct YapCameraThemeNameSlide: ViewModifier {
+    let place: YapCameraThemePlace
+    let isSliding: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .offset(x: isSliding ? place.distance * 150 : 0)
+            .opacity(YapCameraStageCurve.captionOpacity(place.distance))
     }
 }
 
@@ -629,9 +739,14 @@ struct YapCameraThemeRail: View {
                 .accessibilityHidden(true)
             ZStack {
                 ForEach(Array(YapCameraThemeBrowser.themes.enumerated()), id: \.element) { index, theme in
-                    icon(theme, at: index)
+                    YapCameraThemeRailIcon(theme: theme, place: browser.places[index], pitch: Self.pitch) {
+                        browser.go(to: index, animated: !reduceMotion)
+                    }
+                    .offset(x: CGFloat(index) * Self.pitch)
                 }
             }
+            // The row moves as one.
+            .modifier(YapCameraThemeRailSlide(browser: browser, pitch: Self.pitch))
             .frame(maxWidth: .infinity)
             // They come and go at the edges of the screen, not at a line.
             .mask(LinearGradient(
@@ -657,29 +772,71 @@ struct YapCameraThemeRail: View {
         .accessibilityIdentifier("camera_theme_rail")
     }
 
-    private func icon(_ theme: YapCameraThemeID, at index: Int) -> some View {
-        let distance = browser.distance(index)
-        let presence = YapCameraStageCurve.presence(distance)
-        let isShown = index == browser.page
-        return Button {
-            browser.go(to: index, animated: !reduceMotion)
-        } label: {
+}
+
+private struct YapCameraThemeRailSlide: ViewModifier {
+    let browser: YapCameraThemeBrowser
+    let pitch: CGFloat
+
+    func body(content: Content) -> some View {
+        content.offset(x: -browser.progress * pitch)
+    }
+}
+
+/// One theme on the rail.
+private struct YapCameraThemeRailIcon: View {
+    let theme: YapCameraThemeID
+    let place: YapCameraThemePlace
+    let pitch: CGFloat
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
             ZStack {
-                YapCameraThemeGlyph(theme: theme, ink: .white).opacity(1 - presence)
-                YapCameraThemeGlyph(theme: theme, ink: .black).opacity(presence)
+                YapCameraThemeGlyph(theme: theme, ink: .white).modifier(YapCameraThemeInk(place: place, isShown: false))
+                YapCameraThemeGlyph(theme: theme, ink: .black).modifier(YapCameraThemeInk(place: place, isShown: true))
             }
             .frame(width: 27, height: 27)
-            .scaleEffect(reduceMotion ? 1 : YapCameraStageCurve.railScale(distance))
-            .opacity(YapCameraStageCurve.railOpacity(distance))
-            .frame(width: Self.pitch, height: YapCameraStageLayout.railHeight)
+            .modifier(YapCameraThemeIconSize(place: place))
+            .frame(width: pitch, height: YapCameraStageLayout.railHeight)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .offset(x: distance * Self.pitch)
         .accessibilityLabel(theme.displayName)
         .accessibilityHint(theme.tagline)
-        .accessibilityAddTraits(isShown ? [.isSelected] : [])
+        .modifier(YapCameraThemeSelected(place: place))
         .accessibilityIdentifier("camera_theme_\(theme.rawValue)")
+    }
+}
+
+/// Black on the white disc, and white beside it.
+private struct YapCameraThemeInk: ViewModifier {
+    let place: YapCameraThemePlace
+    let isShown: Bool
+
+    func body(content: Content) -> some View {
+        let presence = YapCameraStageCurve.presence(place.distance)
+        content.opacity(isShown ? presence : 1 - presence)
+    }
+}
+
+private struct YapCameraThemeIconSize: ViewModifier {
+    let place: YapCameraThemePlace
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        content
+            .scaleEffect(reduceMotion ? 1 : YapCameraStageCurve.railScale(place.distance))
+            .opacity(YapCameraStageCurve.railOpacity(place.distance))
+    }
+}
+
+private struct YapCameraThemeSelected: ViewModifier {
+    let place: YapCameraThemePlace
+
+    func body(content: Content) -> some View {
+        content.accessibilityAddTraits(abs(place.distance) < 0.5 ? [.isSelected] : [])
     }
 }
 
@@ -834,7 +991,6 @@ private struct YapCameraShowcaseScene: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        let middle = Double(YapCameraThemeBrowser.themes.count - 1) / 2
         Color(hex: 0x14161C)
             .overlay {
                 if let image {
@@ -842,7 +998,7 @@ private struct YapCameraShowcaseScene: View {
                         .resizable()
                         .scaledToFill()
                         .scaleEffect(1.12)
-                        .offset(x: reduceMotion ? 0 : (middle - browser.progress) * 6)
+                        .modifier(YapCameraShowcaseDrift(browser: browser, isMoving: !reduceMotion))
                         .transition(.opacity)
                 }
             }
@@ -850,9 +1006,20 @@ private struct YapCameraShowcaseScene: View {
     }
 }
 
+private struct YapCameraShowcaseDrift: ViewModifier {
+    let browser: YapCameraThemeBrowser
+    let isMoving: Bool
+
+    func body(content: Content) -> some View {
+        let middle = Double(YapCameraThemeBrowser.themes.count - 1) / 2
+        content.offset(x: isMoving ? (middle - browser.progress) * 6 : 0)
+    }
+}
+
 /// What a camera nobody is holding shows.
 enum YapCameraShowcase {
     private static let zoom = YapCameraZoomSetup(hasUltraWide: true, switchOverZoomFactors: [2, 10], minZoom: 1, maxZoom: 60)
+    private static let level = YapCameraZoomLevel(zoom.wideRawFactor)
 
     @MainActor
     static func state(
@@ -862,10 +1029,9 @@ enum YapCameraShowcase {
             theme: theme, deck: YapDeck(camera: theme, base: base), surface: .capture,
             sound: YapClipSound(wantsSound: true, isMeetingActive: false, isMicrophoneInUse: false, isMicrophoneDenied: false),
             isRecording: false, isHandsFree: false, recordingStartedAt: nil, isBusy: false, isOperable: true, isBackCamera: true,
-            lenses: zoom.options, zoomSetup: zoom, rawZoom: zoom.wideRawFactor,
-            readout: YapCameraReadout.line(displayFactor: 1, isVideo: false, videoQuality: .uhd4K),
-            last: nil, sampleLast: sample, canScanPages: true, levels: [],
-            quality: YapCameraReadout.VideoQuality.uhd4K.rawValue, look: .showcase, width: width, bottomInset: bottomInset
+            lenses: zoom.options, zoomSetup: zoom, zoom: level,
+            last: nil, sampleLast: sample, isOnStage: true, canScanPages: true, isListening: false,
+            videoQuality: .hd1080, look: .showcase, width: width, bottomInset: bottomInset
         )
     }
 
