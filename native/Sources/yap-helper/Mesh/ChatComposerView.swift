@@ -72,7 +72,7 @@ struct ChatComposerView: View {
         // The first key and the last one that is taken out: Send and the microphone change places for the chat as well.
         guard Self.isBlank(text) == Self.isBlank(thread.draft) else { return settle() }
         // The other end goes on seeing that somebody types.
-        if canSend { thread.typed() }
+        if canSend, !thread.isLockedNow { thread.typed() }
         settling = Task { @MainActor in
             try? await Task.sleep(for: Self.rest)
             if !Task.isCancelled { settle() }
@@ -95,6 +95,8 @@ struct ChatComposerView: View {
     }
 
     private func sendText() {
+        // The lock as it is now: what the chat was last handed is not sent under it either, and the field is empty.
+        guard !thread.isLockedNow else { return (text, told) = ("", nil) }
         settle()
         thread.sendText()
         // Out of the field at once, as it is out of the chat's.

@@ -48,6 +48,9 @@ struct ChatFileCard: View {
     let model: ChatsModel
     let onOpen: (YapMeshMessage) -> Void
     @State private var saved: (id: String, isSaved: Bool, hasSound: Bool)?
+    /// `ChatsModel.keptRevision`, as this card last heard of it. The bubble around it is drawn again for nothing but
+    /// its message, so what was kept since is listened for here, and only that.
+    @State private var kept = 0
 
     private var attachment: YapMeshAttachment { media.attachment }
     private var isNear: Bool { message.isMine || model.desk.status.linked.contains(message.author) }
@@ -92,7 +95,8 @@ struct ChatFileCard: View {
                 .buttonStyle(QuietButtonStyle())
             }
         }
-        .task(id: "\(media.standing == .here)-\(model.keptRevision)") { saved = attachment.kind == .meeting ? await model.keeper.saved(message) : nil }
+        .onReceive(model.$keptRevision.dropFirst()) { if $0 != kept { kept = $0 } }
+        .task(id: "\(media.standing == .here)-\(kept)") { saved = attachment.kind == .meeting ? await model.keeper.saved(message) : nil }
     }
 
     private var title: String {

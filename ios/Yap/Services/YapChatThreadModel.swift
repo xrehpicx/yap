@@ -173,7 +173,9 @@ final class YapChatThreadModel: YapMeshThread, @unchecked Sendable {
         player.seek(message.id, to: (player.position + (isForward ? 5 : -5)) / media.attachment.duration)
     }
 
+    /// Nothing goes under Privacy Lock as it is saved, whatever the chats were last told.
     func sendText() {
+        guard !isLockedNow else { return }
         send()
         if lyla == nil { (chats as? YapChatsModel)?.askToNotify() }
     }

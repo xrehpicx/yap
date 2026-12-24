@@ -106,6 +106,8 @@ struct YapChatAttachFlow: ViewModifier {
     @ObservedObject private var visual = YapVisualCaptureService.shared
     @State private var picked: PhotosPickerItem?
     @State private var work: Task<Void, Never>?
+    /// Which of them `work` is: one that was called off says nothing of the one that came after it.
+    @State private var turn = 0
     /// When what was on the screen has gone from it. The look at a draft is another sheet, and waits for that.
     @State private var settled = Date.distantPast
 
@@ -153,25 +155,37 @@ struct YapChatAttachFlow: ViewModifier {
             .onDisappear(perform: stop)
     }
 
+    /// Nothing is being made any more, and the `+` says so: it is a button again when the page comes back.
     private func stop() {
+        turn += 1
         work?.cancel()
         work = nil
         picked = nil
+        if attaching.isWorking { attaching.isWorking = false }
     }
 
     private func make(_ body: @escaping (YapChatMediaService) async -> YapChatDraft?) {
-        guard !attaching.isWorking, !isLocked(), let media = chats.media else { return }
+        guard !attaching.isWorking, let media = chats.media else { return }
+        // Locked since the list was put up: it goes, and nothing is made.
+        guard !isLocked() else { return attaching.list = nil }
         attaching.list = nil
         attaching.isWorking = true
         settled = Date().addingTimeInterval(0.55)
+        turn += 1
+        let mine = turn
         work = Task {
             let draft = await body(media)
             // One sheet at a time: what was chosen from goes first.
             let wait = settled.timeIntervalSinceNow
             if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
-            // Called off by the lock or by leaving, while it was being made.
+            // Called off by the lock or by leaving, while it was being made. Whichever it was, the `+` does not go on
+            // turning for it, unless another one has begun since.
             guard !Task.isCancelled, attaching.isWorking, !isLocked() else {
                 draft?.discard()
+                if turn == mine {
+                    work = nil
+                    attaching.isWorking = false
+                }
                 return
             }
             work = nil

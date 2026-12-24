@@ -131,6 +131,8 @@ struct ChatStateGlyph: View {
     /// Beside the time of a message. Otherwise in a row of the list, on the window, where the orange of a bubble is
     /// under 3 to 1 in Light.
     var isInBubble = false
+    /// What the pointer is told over it, when a click does something.
+    var hint: String?
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
 
@@ -152,7 +154,7 @@ struct ChatStateGlyph: View {
             }
         }
         .frame(width: YapMeshTicks.width * unit, height: Self.size)
-        .help(YapMeshWords.state(state).word)
+        .help(hint ?? YapMeshWords.state(state).word)
         .accessibilityElement()
         .accessibilityLabel(YapMeshWords.state(state).word)
     }
@@ -299,7 +301,16 @@ struct ChatBubble: View, Equatable {
     private var footer: some View {
         HStack(spacing: 3) {
             Text(footerText).font(footerFont)
-            if let state = message.state { ChatStateGlyph(state: state, isInBubble: true) }
+            if let state = message.state {
+                if case .notSent = state {
+                    // A click says why, and puts the words back into the field to go again.
+                    Button { thread.again(message, name: name) } label: {
+                        ChatStateGlyph(state: state, isInBubble: true, hint: "Not sent. Click to see why.").padding(5).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain).padding(-5)
+                    .accessibilityHint("Says why, and puts it back in the field")
+                } else { ChatStateGlyph(state: state, isInBubble: true) }
+            }
         }
         .foregroundStyle(quiet).fixedSize()
     }

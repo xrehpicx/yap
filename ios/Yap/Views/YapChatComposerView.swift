@@ -87,7 +87,7 @@ struct YapChatComposerView: View {
         // and what was kept for this chat does not come into a field that somebody has begun to write in.
         guard Self.isBlank(text) == Self.isBlank(thread.draft) else { return settle() }
         // The other end goes on seeing that somebody types.
-        if canSend { thread.typed() }
+        if canSend, !thread.isLockedNow { thread.typed() }
         settling = Task {
             try? await Task.sleep(for: Self.rest)
             if !Task.isCancelled { settle() }
@@ -110,6 +110,8 @@ struct YapChatComposerView: View {
     }
 
     private func send() {
+        // Privacy Lock as it is saved: what the chat was last handed is not sent under it either, and the field is empty.
+        guard !thread.isLockedNow else { return (text, told) = ("", nil) }
         settle()
         thread.sendText()
         // Out of the field at once, as it is out of the chat's.

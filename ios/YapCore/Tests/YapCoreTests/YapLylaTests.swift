@@ -238,6 +238,37 @@ final class YapLylaTests: XCTestCase {
         XCTAssertEqual(YapLylaSource.lines(of: whole).map(\.text), ["Fourteen thousand, and not more."])
     }
 
+    /// The list of meetings is a pass behind the app. One that a Mac has just sent is found also when the list has
+    /// this iPhone's own meetings in it, and is not empty.
+    func testAMeetingAMacJustSentIsThereThoughTheListHasOthers() throws {
+        let own = YapMeetingSession(title: "Standup", startedAt: day(-1, 9), endedAt: day(-1, 9.5), isActive: false)
+        func vibes(_ id: String, _ title: String, _ hour: Double) -> YapVibesMeeting {
+            YapVibesMeeting(id: id, title: title, createdAt: YapVibesDates.iso(day(-1, hour)), durationSeconds: 4, speakerCount: 2, wordCount: 12)
+        }
+        let old = vibes("mac-1", "Launch Review", 11), new = vibes("mac-2", "Critique of Cardiac Meeting Performance", 15)
+        let listed = YapMeetingLibrary.entries(sessions: [own], vibes: [old], turns: [])
+        XCTAssertEqual(listed.count, 2)
+        XCTAssertFalse(YapLylaSource.lacks(listed, sessions: [own], vibes: [old]), "whole: nothing is made again for every question")
+        XCTAssertFalse(YapLylaSource.lacks(listed, sessions: [own], vibes: [old, old]))
+        XCTAssertTrue(YapLylaSource.lacks(listed, sessions: [own], vibes: [old, new]), "as many as were recorded here, and one of the Mac's short")
+        XCTAssertTrue(YapLylaSource.lacks([], sessions: [], vibes: [new]))
+        XCTAssertTrue(YapLylaSource.lacks(listed, sessions: [own, YapMeetingSession(title: "Retro", startedAt: day(0, 9))], vibes: [old]))
+        XCTAssertFalse(YapLylaSource.lacks([], sessions: [], vibes: []))
+        // What the list has stays as the list has it, and what it lacks comes in where it belongs.
+        var mine = listed
+        mine[0].notes = "kept as it was"
+        let whole = YapLylaSource.whole(mine, with: YapMeetingLibrary.entries(sessions: [own], vibes: [old, new], turns: []))
+        XCTAssertEqual(whole.map(\.id), ["mac-2", "mac-1", YapMeetingLibrary.localID(own.id)])
+        XCTAssertEqual(whole.first { $0.id == mine[0].id }?.notes, "kept as it was")
+        XCTAssertFalse(YapLylaSource.lacks(whole, sessions: [own], vibes: [old, new]))
+        let lines = whole.flatMap(YapLylaSource.lines(of:))
+        for text in ["Summarize yesterday", "summerize yesterday"] {
+            XCTAssertTrue(YapLylaSearch.find(ask(text), in: lines, limit: 20).contains { $0.session == "mac-2" }, text)
+        }
+        // Without it, she would have looked through a day that had the meeting in it and not seen it.
+        XCTAssertFalse(listed.flatMap(YapLylaSource.lines(of:)).contains { $0.session == "mac-2" })
+    }
+
     // MARK: - What to ask
 
     private func heard(_ offset: Int, _ hour: Double, _ speaker: String = "", isMeeting: Bool = false) -> YapLylaSuggestions.Heard {

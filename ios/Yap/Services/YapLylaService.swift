@@ -65,15 +65,16 @@ final class YapLylaService {
     }
 
     /// The days and the meetings as they are now. The library has them a pass after the app does: right after Yap
-    /// is opened, or a Mac has sent its meetings, it is asked of the app itself, and never an empty list searched in
-    /// the place of what there is.
+    /// is opened, or a Mac has sent its meetings, whatever it does not have yet is asked of the app itself, and never
+    /// a list searched that is short of what there is: an empty one, or one with older meetings in it and not the
+    /// one that has just come.
     private var record: (days: [YapAmbientDay], entries: [YapMeetingLibraryEntry]) {
         var days = app.library.ambient.days, entries = app.library.entries
         let fromMac = app.vibes.snapshot.meetings + app.sampleMacMeetings
-        if entries.count < app.meetings.count || (entries.isEmpty && !fromMac.isEmpty) {
-            entries = YapMeetingLibrary.entries(
+        if YapLylaSource.lacks(entries, sessions: app.meetings, vibes: fromMac) {
+            entries = YapLylaSource.whole(entries, with: YapMeetingLibrary.entries(
                 sessions: app.meetings, vibes: fromMac, turns: app.turns, annotations: app.meetingAnnotations, recordingMeeting: app.activeMeeting?.id,
-                privacyLockEnabled: lock.isLocked)
+                privacyLockEnabled: lock.isLocked))
         }
         if days.isEmpty, !app.turns.isEmpty {
             days = YapAmbientTimeline.days(

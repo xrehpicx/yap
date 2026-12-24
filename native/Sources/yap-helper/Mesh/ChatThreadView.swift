@@ -255,9 +255,11 @@ private struct ChatSeen: Equatable {
     var hasRecord: Bool
 }
 
+#if DEBUG
 /// The pictures of the window are made without a pointer: with this on, the buttons beside a bubble are shown as if
-/// it were over each of them.
+/// it were over each of them. Not in a Yap that is given to anybody.
 enum ChatHover { static var isShownForPictures = false }
+#endif
 
 /// A bubble with its buttons close beside it, in a pill that is there while the pointer is over the row. It takes no
 /// click while it is not.
@@ -268,7 +270,12 @@ private struct ChatHoverRow<Bubble: View, Tools: View>: View {
     @Environment(\.colorScheme) private var scheme
     @State private var isOver = false
 
-    private var isShown: Bool { isOver || ChatHover.isShownForPictures }
+    private var isShown: Bool {
+        #if DEBUG
+        if ChatHover.isShownForPictures { return true }
+        #endif
+        return isOver
+    }
 
     var body: some View {
         HStack(alignment: .center, spacing: 6) {

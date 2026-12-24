@@ -670,6 +670,105 @@ final class MeshChatsTests: XCTestCase {
         } catch { XCTAssertTrue(error is MeshKeeper.Problem) }
     }
 
+    /// The bubbles of a chat are drawn again for nothing but their messages. What was kept since is not in a message:
+    /// the card of a meeting listens for it, and says "In My Meetings" once it is.
+    func testTheCardOfAMeetingSaysThatItWasKept() async throws {
+        let mac = try await mac(), root = folder(), scratch = folder()
+        mac.chats.meetings = root
+        mac.desk.setNearby(true)
+        mac.chats.setShown(true)
+        await eventually("linked") { !mac.desk.status.linked.isEmpty }
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let id = try await mac.phone.send(meeting().named("Maya").outgoing(audio: nil, in: scratch), to: mac.me)
+        try await eventually("its words") { (try? await mac.desk.engine.head(of: id)) != nil }
+        mac.chats.open(mac.maya.card.yapperID)
+        let thread = try XCTUnwrap(mac.chats.thread)
+        await eventually("shown") { thread.messages.contains { $0.id == id } }
+        let message = try XCTUnwrap(thread.messages.first { $0.id == id })
+        XCTAssertNotNil(MeshKeeper.mayKeep(message))
+        // One bubble, as the list has it: the same for as long as its message is.
+        let size = CGSize(width: 420, height: 160)
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.appearance = NSAppearance(named: .aqua)
+        let host = NSHostingView(rootView: ChatBubble(
+            message: message, name: "Maya Rao", isFirst: true, isLast: true, maxWidth: 380, tint: .orange,
+            doing: ChatBubbleDoing(thread: thread, model: mac.chats, player: mac.chats.player)).equatable().frame(width: size.width, height: size.height))
+        host.sizingOptions = []
+        host.frame = NSRect(origin: .zero, size: size)
+        window.contentView = host
+        func picture() async throws -> Data {
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(nanoseconds: 700_000_000)
+            host.layoutSubtreeIfNeeded()
+            let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            return try XCTUnwrap(bitmap.tiffRepresentation)
+        }
+        let before = try await picture(), kept = mac.chats.keptRevision
+        let same = try await picture()
+        XCTAssertEqual(before, same, "it stands still while nothing is kept")
+        mac.chats.saveMeeting(message, from: "Maya Rao")
+        await eventually("kept") { mac.chats.keptRevision > kept }
+        XCTAssertEqual(MeetingStore.listSessions(root: root).count, 1)
+        XCTAssertEqual(thread.messages.first { $0.id == id }, message, "the message is what it was: nothing else draws the bubble again")
+        let after = try await picture()
+        XCTAssertNotEqual(after, before, "Save to My Meetings has become In My Meetings")
+        window.contentView = NSView()
+    }
+
+    // MARK: - The lock, before the chats have heard of it
+
+    /// Privacy Mute is asked where it is kept, on any thread, and the chats hear of it a turn later. In between,
+    /// nothing that was in the field goes, and nothing is put into it.
+    func testNothingIsSentOrPutBackUnderALockTheChatsHaveNotHeardOf() async throws {
+        let mac = try await mac()
+        mac.desk.setNearby(true)
+        mac.chats.setShown(true)
+        await eventually("linked") { !mac.desk.status.linked.isEmpty }
+        try await mac.phone.send("Are you coming tonight?", to: mac.me)
+        await eventually("listed") { mac.desk.conversations.count == 1 }
+        mac.chats.open(mac.maya.card.yapperID)
+        let thread = try XCTUnwrap(mac.chats.thread)
+        await eventually("shown") { thread.messages.count == 1 }
+        thread.draft = "Not under the lock"
+        mac.mute.set(true)
+        XCTAssertTrue(thread.isLockedNow)
+        XCTAssertFalse(mac.desk.isLocked, "nobody has told the desk yet")
+        thread.sendText()
+        XCTAssertEqual(thread.draft, "Not under the lock", "not taken out of the field to go")
+        XCTAssertNil(thread.problem)
+        // One that was not sent keeps its words to itself as well.
+        var failed = try XCTUnwrap(thread.messages.first)
+        failed.state = .notSent(.refused)
+        thread.draft = ""
+        thread.again(failed, name: "Maya Rao")
+        XCTAssertEqual(thread.draft, "")
+        XCTAssertNil(thread.toast)
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        let got = try await mac.phone.messages(with: mac.me)
+        XCTAssertEqual(got.count, 1, "nothing left this Mac")
+        XCTAssertEqual(thread.messages.count, 1)
+        // With the lock off again, both do what they are for.
+        mac.mute.set(false)
+        thread.again(failed, name: "Maya Rao")
+        XCTAssertEqual(thread.draft, "Are you coming tonight?", "back in the field, to go again")
+        XCTAssertEqual(thread.toast, YapMeshWords.detail(.notSent(.refused), name: "Maya Rao"))
+        // Not over words that somebody has begun to write, and nothing for one that went.
+        thread.draft = "Half a"
+        thread.again(failed, name: "Maya Rao")
+        XCTAssertEqual(thread.draft, "Half a")
+        failed.state = .read(at: Date())
+        thread.draft = ""
+        thread.again(failed, name: "Maya Rao")
+        XCTAssertEqual(thread.draft, "")
+        thread.draft = "On my way"
+        thread.sendText()
+        XCTAssertEqual(thread.draft, "")
+        await eventually("sent") { thread.messages.count == 2 }
+        try await eventually("there") { try await mac.phone.messages(with: mac.me).count == 2 }
+    }
+
     func testAPhotoGoesIntoAmbientWithWhoItIsFrom() async throws {
         let mac = try await mac()
         mac.desk.setNearby(true)
@@ -920,8 +1019,10 @@ final class MeshChatsTests: XCTestCase {
         XCTAssertLessThan(width("helo"), 130, "and not as wide as it may be")
         XCTAssertLessThan(width("helo"), width("Leaving at six, so be ready by then"))
         XCTAssertLessThanOrEqual(width("Leaving at six, so be ready by then"), 520.5)
+        #if DEBUG
         ChatHover.isShownForPictures = true
         defer { ChatHover.isShownForPictures = false }
+        #endif
         for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
             try await save(MainWindowView(store: store), CGSize(width: 900, height: 520), appearance, directory.appendingPathComponent("mac-thread-ticks-\(name).png"))
         }

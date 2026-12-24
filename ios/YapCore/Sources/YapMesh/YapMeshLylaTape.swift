@@ -480,5 +480,20 @@ public extension YapLylaSource {
         if let mood = entry.vibes?.dominantMoodLabel, !mood.isEmpty { words += ". Mood: \(mood)" }
         return [YapLylaSource(kind: .meeting, session: entry.id, item: "\(entry.id)#title", title: title, text: words + ".", at: entry.startedAt)]
     }
+
+    /// The list of meetings is made a pass after the app has them. With these in it, it is whole: what it has, as it
+    /// has it, and every meeting of `fresh` that it does not have yet. One a Mac has just sent is there also when
+    /// the list was not empty. The newest first, as the list is.
+    static func whole(_ entries: [YapMeetingLibraryEntry], with fresh: [YapMeetingLibraryEntry]) -> [YapMeetingLibraryEntry] {
+        var have = Set(entries.map(\.id))
+        let all = entries + fresh.filter { have.insert($0.id).inserted }
+        return all.sorted { $0.startedAt != $1.startedAt ? $0.startedAt > $1.startedAt : $0.id < $1.id }
+    }
+
+    /// Whether the list lacks a meeting that was recorded here, or one of Vibes: a Mac's, or this iPhone's own.
+    static func lacks(_ entries: [YapMeetingLibraryEntry], sessions: [YapMeetingSession], vibes: [YapVibesMeeting]) -> Bool {
+        let have = Set(entries.map(\.id))
+        return sessions.contains { !have.contains(YapMeetingLibrary.localID($0.id)) } || vibes.contains { !have.contains($0.id) }
+    }
 }
 #endif
