@@ -10,10 +10,11 @@ import Foundation
 // The numbers are the 256 the WeSpeaker model gives. Nothing said can be read back from
 // them, but they do identify a person, so:
 //
-//   - nothing is stored, learned or matched until the user opts in, and opting out deletes
-//     every voice;
+//   - nothing is stored, learned or matched until the user opts in, here or by having voices on
+//     their own paired Mac, and opting out deletes every voice on this iPhone and none on the Mac;
 //   - a voice that could be two people is nobody's: it stays unlabeled;
-//   - somebody who was deleted is not brought back by the next sync with the Mac;
+//   - somebody who was deleted is not brought back by the next sync with the Mac, and only
+//     somebody the user deleted one by one is deleted there too;
 //   - with Privacy Lock on every name reads "Speaker".
 //
 // The app is the only writer. The keyboard and the widgets have no use for this file.
@@ -528,6 +529,15 @@ public struct YapVoiceprintMergeResult: Equatable, Sendable {
 
     public init() {}
     public var changedAnything: Bool { added + updated > 0 }
+
+    mutating func add(_ other: YapVoiceprintMergeResult) {
+        added += other.added
+        updated += other.updated
+        unchanged += other.unchanged
+        skippedDeleted += other.skippedDeleted
+        conflicts += other.conflicts
+        overLimit += other.overLimit
+    }
 }
 
 public final class YapVoiceprintStore: @unchecked Sendable {
@@ -543,13 +553,20 @@ public final class YapVoiceprintStore: @unchecked Sendable {
 
     /// Every key has to be there and every profile whole: a file that is only partly what was
     /// written must not be taken for all there was, and then written over.
-    private struct State: Codable, Equatable {
+    fileprivate struct State: Codable, Equatable {
         var optedIn = false
         var profiles: [YapVoiceprintProfile] = []
         /// Ids of people who were deleted, oldest first. Ids only: not who they were.
         var deleted: [String] = []
         /// `nil` in a file from before what was merged here became one contribution.
         var format: Int? = 2
+        /// `true`: the user turned Remember Voices off, and a Mac does not turn it on again. `nil`
+        /// while they have never said either way.
+        var optedOut: Bool?
+        /// Ids of people the user deleted one by one, oldest first. Only these are deleted on a Mac.
+        var forgotten: [String]?
+        /// What was last agreed with each paired Mac, by the id a person has there.
+        var macs: [String: [String: MacMark]]?
 
         /// Brings what an earlier Yap wrote to what is written now.
         mutating func settleFormat() {
@@ -566,7 +583,7 @@ public final class YapVoiceprintStore: @unchecked Sendable {
     private var loaded: State?
 
     /// - Parameter directory: a folder of its own in Yap's container. It is kept out of
-    ///   backups, so the voices stay on this iPhone.
+    ///   backups, so the voices leave this iPhone only sealed, for the user's own paired Mac.
     public init(directory: URL, policy: YapVoiceprintMatchPolicy = .strict) {
         self.fileURL = directory.appendingPathComponent(Self.fileName, isDirectory: false)
         self.policy = policy
@@ -615,6 +632,12 @@ public final class YapVoiceprintStore: @unchecked Sendable {
         lock.withLock { (try? state())?.optedIn ?? false }
     }
 
+    /// The user turned Remember Voices off themselves. Also `true` when that cannot be read: a sync
+    /// may then not turn it on.
+    public var hasOptedOut: Bool {
+        lock.withLock { (try? state()).map { $0.optedOut == true } ?? true }
+    }
+
     /// The user does not want voices remembered, and the file says so. `false` also when it cannot
     /// be read: nothing is to be deleted on a guess.
     var isKnownOptedOut: Bool {
@@ -622,15 +645,32 @@ public final class YapVoiceprintStore: @unchecked Sendable {
     }
 
     public func optIn() throws {
-        try change { $0.optedIn = true }
+        try change { Self.turnOn(&$0) }
+    }
+
+    private static func turnOn(_ state: inout State) {
+        state.optedIn = true
+        state.optedOut = nil
     }
 
     /// Stops matching and learning, and deletes every voice unless told to keep them.
+    ///
+    /// Nobody is noted as deleted: this is about this iPhone. A Mac keeps its voices, and they come
+    /// back from it when the user opts in again.
     public func optOut(keepingProfiles: Bool = false) throws {
-        try change { state in
-            state.optedIn = false
-            if !keepingProfiles { Self.forgetEverybody(in: &state) }
-        }
+        try change { Self.turnOff(&$0, keepingProfiles: keepingProfiles, byUser: true) }
+    }
+
+    /// Takes back an opting in that came to nothing. Whether the user had said no before stands.
+    func takeBackOptIn(hadOptedOut: Bool) throws {
+        try change { Self.turnOff(&$0, keepingProfiles: false, byUser: hadOptedOut) }
+    }
+
+    private static func turnOff(_ state: inout State, keepingProfiles: Bool, byUser: Bool) {
+        state.optedIn = false
+        state.optedOut = byUser
+        state.macs = nil
+        if !keepingProfiles { state.profiles = [] }
     }
 
     // MARK: Reading
@@ -705,7 +745,7 @@ public final class YapVoiceprintStore: @unchecked Sendable {
                     displayName: name, centroid: unit, heardTopics: heardTopics, updatedAt: now
                 ) else { throw YapVoiceprintError.invalidName }
                 state.profiles.append(profile)
-                state.optedIn = true
+                Self.turnOn(&state)
                 return .created(profile)
             }
             let known = state.profiles[index]
@@ -715,7 +755,7 @@ public final class YapVoiceprintStore: @unchecked Sendable {
             Self.stamp(&profile, now: now)
             guard !isOutlier, profile.learn(unit, heardTopics: heardTopics) else { return .keptOut(known) }
             state.profiles[index] = profile
-            state.optedIn = true
+            Self.turnOn(&state)
             return .updated(profile)
         }
     }
@@ -746,7 +786,12 @@ public final class YapVoiceprintStore: @unchecked Sendable {
     /// changed, when more has been learned since.
     @discardableResult
     func restore(_ before: YapVoiceprintProfile?, insteadOf after: YapVoiceprintProfile, now: Date = Date()) throws -> Bool {
-        try change { Self.putBack(before, insteadOf: after, now: now, in: &$0) }
+        try change { state in
+            let there = state.profiles.first { $0.id == after.id }
+            guard Self.putBack(before, insteadOf: after, now: now, in: &state) else { return false }
+            if before == nil, let there { Self.keepOut(there, in: &state) }
+            return true
+        }
     }
 
     private static func putBack(
@@ -781,7 +826,10 @@ public final class YapVoiceprintStore: @unchecked Sendable {
         try change { state in
             for step in steps {
                 if let from = step.from {
-                    _ = Self.putBack(step.to, insteadOf: from, now: now, in: &state)
+                    let there = state.profiles.first { $0.id == from.id }
+                    if Self.putBack(step.to, insteadOf: from, now: now, in: &state), step.to == nil, let there {
+                        Self.keepOut(there, in: &state)
+                    }
                 } else if let to = step.to, !state.profiles.contains(where: { $0.id == to.id }) {
                     _ = try Self.takeIn([to], restoringDeleted: true, in: &state)
                 }
@@ -821,7 +869,7 @@ public final class YapVoiceprintStore: @unchecked Sendable {
                 }
             }
             guard !profile.contributions.isEmpty else {
-                state.profiles.remove(at: index)
+                Self.keepOut(state.profiles.remove(at: index), in: &state)
                 return
             }
             profile.settle()
@@ -855,7 +903,12 @@ public final class YapVoiceprintStore: @unchecked Sendable {
     public func delete(id: String) throws -> Bool {
         try change { state in
             guard let index = state.profiles.firstIndex(where: { $0.id == id }) else { return false }
-            Self.bury([state.profiles.remove(at: index)], in: &state)
+            let gone = state.profiles.remove(at: index)
+            Self.bury([gone], in: &state)
+            // The user said so, about this very person: their Mac is told.
+            let ids = gone.origins.sorted()
+            state.forgotten = ((state.forgotten ?? []).filter { !ids.contains($0) } + ids).suffix(Self.deletedLimit)
+            Self.dropMarks(of: gone.origins, in: &state)
             return true
         }
     }
@@ -898,6 +951,7 @@ public final class YapVoiceprintStore: @unchecked Sendable {
                     continue
                 }
                 state.deleted.removeAll(where: origins.contains)
+                state.forgotten?.removeAll(where: origins.contains)
             }
             incoming[profile.id] = incoming[profile.id].map { Self.joined($0, profile) } ?? profile
         }
@@ -1027,6 +1081,296 @@ public final class YapVoiceprintStore: @unchecked Sendable {
         return true
     }
 
+    // MARK: A paired Mac's voices
+
+    /// What was last agreed with a Mac about one person. No name and no voice: only numbers made
+    /// from them, to tell what has changed since.
+    struct MacMark: Codable, Equatable {
+        var version = 0
+        /// The Mac's record as it was last seen.
+        var seen: String?
+        /// The record this iPhone last sent, and what it had been made from (`ownDigest`). Written
+        /// before it is sent, so that it is known again when the answer never came.
+        var sent: String?
+        var sentOwn: String?
+        /// What was known here (`ownDigest`) when both sides last agreed.
+        var own: String?
+        /// It is the Mac's user's own voice.
+        var isSelf: Bool?
+        /// Deleted there.
+        var isDeleted: Bool?
+    }
+
+    /// What a Mac's answer comes to. Nothing has changed until `commit`.
+    struct MacChange {
+        fileprivate var before: State
+        fileprivate var after: State
+        var result = YapVoiceprintMergeResult()
+        /// People the Mac says are deleted.
+        var removed: [YapVoiceprintProfile] = []
+        /// To be deleted on the Mac: the user deleted them here one by one, and it still has them.
+        var tombstones: [YapVoiceprintSyncRecord] = []
+        /// The user has said nothing about Remember Voices, and their Mac has voices.
+        var optsIn: Bool { !before.optedIn && after.optedIn }
+        var changesPeople: Bool { before.profiles != after.profiles }
+        /// Nothing at all to write.
+        var isEmpty: Bool { before == after }
+        var old: [YapVoiceprintProfile] { before.profiles }
+        var new: [YapVoiceprintProfile] { after.profiles }
+    }
+
+    /// Numbers that change with everything given. FNV-1a: it only has to notice a change.
+    private static func digest(_ words: [String], _ vector: [Float]) -> String {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        func add(_ byte: UInt8) { hash = (hash ^ UInt64(byte)) &* 0x100_0000_01b3 }
+        for word in words {
+            word.utf8.forEach(add)
+            add(0xFF)
+        }
+        for value in vector { withUnsafeBytes(of: value.bitPattern.littleEndian) { $0.forEach(add) } }
+        return String(hash, radix: 16)
+    }
+
+    private static func digest(_ record: YapVoiceprintSyncRecord) -> String {
+        digest([
+            record.displayName, "\(record.sampleCount)", "\(record.updatedAt)", "\(record.syncVersion)",
+            "\(record.isDeleted)", "\(record.isSelfProfile == true)",
+        ], record.embedding)
+    }
+
+    /// What this iPhone itself knows of somebody: their name, and what it has learned of them. Not
+    /// what came from a Mac, or that would go back and forth for ever.
+    private static func ownDigest(_ profile: YapVoiceprintProfile) -> String {
+        let own = profile.contributions[profile.id]
+        return digest([profile.givenName, "\(own?.sampleCount ?? 0)"], own?.centroid ?? [])
+    }
+
+    /// Somebody was taken back here, and was not deleted by name. A Mac that has heard of them keeps
+    /// them, and does not bring them back.
+    private static func keepOut(_ profile: YapVoiceprintProfile, in state: inout State) {
+        let ids = profile.origins
+        let isKnown = state.macs?.values.contains { $0.keys.contains { ids.contains(YapVoiceprintProfile.opaqueID($0)) } } ?? false
+        if isKnown { bury([profile], in: &state) }
+    }
+
+    private static func dropMarks(of ids: Set<String>, in state: inout State) {
+        state.macs = state.macs?.mapValues { $0.filter { !ids.contains(YapVoiceprintProfile.opaqueID($0.key)) } }
+    }
+
+    /// What this iPhone has that the Mac should hear of: people it has learned more of since, or
+    /// renamed. Never a deletion: the Mac's answer says which of those it needs (`tombstones`).
+    ///
+    /// - Parameters:
+    ///   - includingNew: also people the Mac has never heard of. Only after its answer was taken in:
+    ///     it may know them by another id.
+    ///   - includingYou: the user's own voice as well. Only for a Mac that has none.
+    func outgoing(to mac: String, includingNew: Bool, includingYou: Bool) throws -> [YapVoiceprintSyncRecord] {
+        let state = try lock.withLock { try self.state() }
+        guard state.optedIn else { return [] }
+        let marks = state.macs?[mac] ?? [:]
+        return state.profiles.compactMap { profile in
+            let origins = profile.origins, isYou = YapSpeakerPalette.isYou(profile.givenName)
+            // Not under the id of somebody the user made part of them: the Mac may still have the two apart.
+            let ids = origins.subtracting(profile.absorbed)
+            let known = marks.filter { ids.contains(YapVoiceprintProfile.opaqueID($0.key)) && $0.value.seen != nil }
+            let id: String, version: Int
+            if known.isEmpty {
+                guard includingNew, profile.contributions[profile.id] != nil, !isYou || includingYou else { return nil }
+                (id, version) = (profile.id, max(1, (marks[profile.id]?.version ?? 0) + 1))
+            } else {
+                // The user's own voice is never changed on the Mac from here, and nobody is brought back.
+                guard !isYou, !known.values.contains(where: { $0.isSelf == true || $0.isDeleted == true }),
+                      let mark = known.first(where: { $0.key == profile.id }) ?? known.min(by: { $0.key < $1.key }),
+                      mark.value.own != Self.ownDigest(profile) else { return nil }
+                (id, version) = (mark.key, mark.value.version + 1)
+            }
+            return YapVoiceprintSyncRecord(
+                id: id, displayName: profile.givenName, embedding: profile.centroid,
+                sampleCount: min(YapVoiceprintSyncRecord.maxSampleCount, profile.sampleCount),
+                updatedAt: profile.updatedAt.timeIntervalSince1970,
+                syncVersion: min(YapVoiceprintSyncRecord.maxSyncVersion, version), isSelfProfile: isYou ? true : nil
+            ).validated()
+        }
+    }
+
+    /// Writes down what is about to be sent to a Mac. Call it right before.
+    func noteSending(_ records: [YapVoiceprintSyncRecord], to mac: String) throws {
+        try change { state in
+            for record in records where !record.isDeleted {
+                guard let profile = Self.holder(of: record.id, in: state) else { continue }
+                var mark = state.macs?[mac]?[record.id] ?? MacMark()
+                mark.sent = Self.digest(record)
+                mark.sentOwn = Self.ownDigest(profile)
+                state.macs = state.macs ?? [:]
+                state.macs?[mac, default: [:]][record.id] = mark
+            }
+        }
+    }
+
+    private static func holder(of id: String, in state: State) -> YapVoiceprintProfile? {
+        let id = YapVoiceprintProfile.opaqueID(id)
+        return state.profiles.first { $0.id == id } ?? state.profiles.first { $0.origins.contains(id) }
+    }
+
+    /// Works out what a Mac's answer changes here. `nil` when the user has turned Remember Voices
+    /// off, or has said nothing about it and the Mac has no voice to offer.
+    ///
+    /// - Parameter sent: the ids that were in the request this is the answer to.
+    func change(from mac: String, answer: [YapVoiceprintSyncRecord], sent: Set<String> = []) throws -> MacChange? {
+        let before = try lock.withLock { try state() }
+        var change = MacChange(before: before, after: before)
+        if !before.optedIn {
+            guard before.optedOut != true else { return nil }
+            Self.turnOn(&change.after)
+        }
+        var marks = before.macs?[mac] ?? [:]
+        let forgotten = Set(before.forgotten ?? [])
+        for record in answer {
+            Self.take(record, wasSent: sent.contains(record.id), forgotten, &marks, &change)
+        }
+        guard before.optedIn || !change.after.profiles.isEmpty else { return nil }
+        if marks != before.macs?[mac] ?? [:] {
+            change.after.macs = change.after.macs ?? [:]
+            change.after.macs?[mac] = marks
+        }
+        Self.nameEverybody(in: &change.after)
+        return change
+    }
+
+    private static func take(
+        _ record: YapVoiceprintSyncRecord, wasSent: Bool, _ forgotten: Set<String>, _ marks: inout [String: MacMark],
+        _ change: inout MacChange
+    ) {
+        let id = YapVoiceprintProfile.opaqueID(record.id), key = YapVoiceprintProfile.contributorKey(id, syncVersion: 0)
+        let current = digest(record), isSelf = record.isSelfProfile == true
+        if record.isDeleted {
+            // Seen before, so whoever is here was brought back by the user since.
+            guard marks[record.id]?.seen != current, let there = holder(of: record.id, in: change.after) else { return }
+            marks[record.id] = MacMark(version: record.syncVersion, seen: current, isDeleted: true)
+            guard let index = change.after.profiles.firstIndex(where: { $0.id == there.id }) else { return }
+            if YapSpeakerPalette.isYou(there.givenName) || there.absorbed.contains(id),
+               there.contributions.keys.contains(where: { $0 != key }) {
+                // What the user recorded of themselves on this iPhone stays, and so does whoever the
+                // user made this one part of.
+                guard there.contributions[key] != nil else { return }
+                change.after.profiles[index].contributions[key] = nil
+                change.after.profiles[index].settle()
+                change.result.updated += 1
+            } else {
+                change.removed.append(change.after.profiles.remove(at: index))
+                bury([there], in: &change.after)
+            }
+            return
+        }
+        if forgotten.contains(id) {
+            // The Mac's user's own voice is theirs to delete, there.
+            if !isSelf { change.tombstones.append(record.deleted()) }
+            change.result.skippedDeleted += 1
+            return
+        }
+        var mark = marks[record.id] ?? MacMark()
+        guard mark.seen != current else {
+            change.result.unchanged += 1
+            return
+        }
+        let known = holder(of: record.id, in: change.after)
+        if mark.sent == current {
+            mark.own = mark.sentOwn
+        } else {
+            // One named "You" that the Mac does not say is its user's would pass for the user here.
+            guard isSelf || !YapSpeakerPalette.isYou(record.displayName),
+                  let incoming = YapVoiceprintProfile(
+                      id: record.id, displayName: isSelf ? YapPeopleLibrary.selfName : record.displayName, centroid: record.embedding,
+                      sampleCount: record.sampleCount, updatedAt: Date(timeIntervalSince1970: record.updatedAt), syncVersion: 0
+                  ) else { return }
+            if isSelf {
+                takeYou(incoming, &change)
+            } else {
+                if mark.isSelf == true { separate(key, in: &change.after) }
+                // Still part of "You": what this iPhone recorded is kept as it is.
+                if let holder = holder(of: record.id, in: change.after), YapSpeakerPalette.isYou(holder.givenName) {
+                    change.result.conflicts += 1
+                    return
+                }
+                guard let result = try? takeIn([incoming], restoringDeleted: false, in: &change.after) else { return }
+                change.result.add(result)
+            }
+            // Somebody there was no place for is offered again the next time.
+            guard let holder = holder(of: record.id, in: change.after), holder.contributions[key] != nil else { return }
+            let agreed = wasSent ? mark.sentOwn : mark.own
+            let isPending = known.map { mark.seen == nil && !wasSent ? $0.contributions[$0.id] != nil : ownDigest($0) != agreed }
+                ?? (holder.contributions[holder.id] != nil)
+            mark.own = isPending ? agreed : ownDigest(holder)
+        }
+        mark.version = record.syncVersion
+        mark.seen = current
+        mark.isSelf = isSelf ? true : nil
+        mark.isDeleted = nil
+        marks[record.id] = mark
+    }
+
+    /// Takes a voice out of whoever has it, and them too when it was all there was.
+    private static func separate(_ key: String, in state: inout State) {
+        guard let index = state.profiles.firstIndex(where: { $0.contributions[key] != nil }) else { return }
+        state.profiles[index].contributions[key] = nil
+        if state.profiles[index].contributions.isEmpty {
+            state.profiles.remove(at: index)
+        } else {
+            state.profiles[index].settle()
+        }
+    }
+
+    /// The Mac's user's own voice is "You" here, whatever they are called there.
+    private static func takeYou(_ incoming: YapVoiceprintProfile, _ change: inout MacChange) {
+        guard !change.after.deleted.contains(where: incoming.origins.contains) else {
+            change.result.skippedDeleted += 1
+            return
+        }
+        func isYou(_ profile: YapVoiceprintProfile) -> Bool { YapSpeakerPalette.isYou(profile.givenName) }
+        let there = change.after.profiles.firstIndex { $0.origins.contains(incoming.id) }
+        guard let you = change.after.profiles.firstIndex(where: isYou) else {
+            if let there {
+                // Known under their name, from a Mac that did not say yet that it is the user.
+                change.after.profiles[there] = joined(change.after.profiles[there], incoming)
+                change.after.profiles[there].givenName = incoming.givenName
+                change.after.profiles[there].named = incoming.named
+                change.result.updated += 1
+            } else if change.after.profiles.count < profileLimit {
+                change.after.profiles.append(incoming)
+                change.result.added += 1
+            } else {
+                change.result.overLimit += 1
+            }
+            return
+        }
+        let isKnown = change.after.profiles[you].origins.contains(incoming.id)
+        // Not a voice that is nothing like what the user recorded here.
+        guard isKnown || change.after.profiles[you].ownContribution.map({
+            YapVoiceprintMath.similarity($0.centroid, incoming.centroid) >= outlierSimilarity
+        }) ?? true else {
+            change.result.conflicts += 1
+            return
+        }
+        var next = change.after.profiles[you]
+        if let there, there != you { next.absorb(change.after.profiles[there]) }
+        next.take(incoming.contributions)
+        next.settle()
+        next.updatedAt = max(next.updatedAt, incoming.updatedAt)
+        change.after.profiles[you] = next
+        change.result.updated += 1
+        if let there, there != you { change.after.profiles.remove(at: there) }
+    }
+
+    /// Makes a change that was worked out before. `false`, and nothing changed, when something else
+    /// has been since: the next sync works it out anew.
+    func commit(_ change: MacChange) throws -> Bool {
+        try self.change { state in
+            guard state == change.before else { return false }
+            state = change.after
+            return true
+        }
+    }
+
     // MARK: State
 
     private static func index(named name: String, in state: State) -> Int? {
@@ -1080,6 +1424,8 @@ public final class YapVoiceprintStore: @unchecked Sendable {
             if let data = try folder?.read(Self.fileName, protection: .unlessOpen) {
                 guard var read = try? JSONDecoder().decode(State.self, from: data) else { throw YapVoiceprintError.storageCorrupt }
                 read.settleFormat()
+                // Before it was written down who had turned it off, only the user could have.
+                if !read.optedIn, read.optedOut == nil { read.optedOut = true }
                 state = read
             }
             loaded = state

@@ -650,6 +650,10 @@ final class YapAppModel: ObservableObject {
         }
         // Or their name would go on being put to what is said in Ambient Listening.
         people.onVoicesForgotten = { [weak self] in self?.forgetAmbientVoices() }
+        people.onVoicesChanged = { [weak self] asked in self?.sync.requestVoiceSync(always: asked) }
+        sync.onVoicesDue = { [weak people] mac, client, isCurrent in
+            await people?.syncVoices(with: mac, over: client, isCurrent: isCurrent)
+        }
         people.onSyncDecided = { [weak self] in
             self?.reloadFromStore()
             self?.sync.requestAutoSync(after: 2)

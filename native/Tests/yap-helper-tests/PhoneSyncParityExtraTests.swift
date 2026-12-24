@@ -967,6 +967,96 @@ final class PhoneSyncParityExtraTests: XCTestCase {
         XCTAssertEqual(SpeakerVoiceprintStore.load(root: root).map(\.name), ["Me"])
     }
 
+    // MARK: The user's own voice
+
+    /// The iPhone's tests hold the same.
+    func testWhoseVoiceIsTheUsersOwnGoesBothWays() throws {
+        let old = #"{"id":"a","displayName":"Raj","embedding":[],"sampleCount":0,"updatedAt":1,"syncVersion":1,"isDeleted":true}"#
+        XCTAssertNil(try JSONDecoder().decode(YapVoiceprintSyncRecord.self, from: Data(old.utf8)).isSelfProfile)
+        let maya = record("m", name: "Maya")
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(maya), as: UTF8.self).contains("isSelfProfile"))
+        var raj = record("r", name: "Raj"), plain = raj
+        raj.isSelfProfile = true
+        plain.isSelfProfile = false
+        XCTAssertEqual(try JSONDecoder().decode(YapVoiceprintSyncRecord.self, from: JSONEncoder().encode(raj)), raj)
+        XCTAssertEqual(raj.validated(now: 1_000)?.isSelfProfile, true)
+        XCTAssertEqual(raj.tombstone.isSelfProfile, true)
+        XCTAssertNil(plain.validated(now: 1_000)?.isSelfProfile)
+        for (a, b) in [(raj, plain), (plain, raj)] { XCTAssertEqual(YapVoiceprintMerge.merge(a, b).isSelfProfile, true) }
+    }
+
+    func testAnIPhoneThatAsksIsToldThatItMaySendItsUsersVoice() async throws {
+        let handler = PhoneSyncParityHandler(host: openHost())
+        let asked: PhoneSyncVoiceprintsResponse = try decode(
+            await send(.voiceprints, ["records": [Any](), "selfProfiles": true], to: handler))
+        XCTAssertEqual(asked.selfProfiles, true)
+        let older = await send(.voiceprints, ["records": [Any]()], to: handler)
+        XCTAssertFalse(String(decoding: older.body, as: UTF8.self).contains("selfProfiles"))
+    }
+
+    private func ownVoiceLedger() -> PhoneSyncVoiceprintLedger {
+        let now = now
+        return PhoneSyncVoiceprintLedger(root: root, now: { now }, ownName: { " Raj Sharma " })
+    }
+
+    private func you(_ id: String = "phone-you", _ embedding: [Float]? = nil, version: Int = 1) -> YapVoiceprintSyncRecord {
+        var record = record(id, name: "You", embedding ?? voice(3), version: version)
+        record.isSelfProfile = true
+        return record
+    }
+
+    func testTheUsersOwnVoiceSaysSoAlsoWhenALedgerIsFromBefore() throws {
+        enroll("Raj", id: "me", voice(3), stamp: "2026-01-01T00:00:00Z", isSelf: true)
+        enroll("Maya", id: "m", voice(5), stamp: "2026-01-01T00:00:00Z")
+        let ledger = ownVoiceLedger()
+        let answer = try ledger.update(from: "P") { $0 }
+        XCTAssertEqual(answer.map(\.isSelfProfile), [nil, true])
+        // As 0.1.90 wrote it: nobody was said to be the user.
+        let file = root.appendingPathComponent(PhoneSyncVoiceprintLedger.fileName)
+        var items = try JSONDecoder().decode([PhoneSyncVoiceprintLedger.Item].self, from: Data(contentsOf: file))
+        for index in items.indices { items[index].record.isSelfProfile = nil }
+        try JSONEncoder().encode(items).write(to: file)
+        let next = try ledger.update(from: "P") { $0 }
+        XCTAssertEqual(next.map(\.isSelfProfile), [nil, true])
+        XCTAssertEqual(next.map(\.syncVersion), [1, 2], "so that the iPhone takes it for news")
+        XCTAssertEqual(try ledger.update(from: "P") { $0 }, next)
+    }
+
+    func testAMacWithoutAVoiceOfItsUserTakesTheOneFromTheIPhoneOnce() throws {
+        let ledger = ownVoiceLedger()
+        let answer = try ledger.update(from: "P") { YapVoiceprintMerge.merge($0, [self.you()]) }
+        XCTAssertEqual(answer, [you()])
+        let mine = try XCTUnwrap(SpeakerVoiceprintStore.selfEntry(in: SpeakerVoiceprintStore.load(root: root)))
+        XCTAssertEqual(mine.name, "Raj Sharma", "not \"You\", which other Macs would be told")
+        XCTAssertTrue(mine.hasVoiceprint)
+        // From then on it is this Mac's: not changed, not deleted, and no second one beside it.
+        for sent in [you(voiceprint: voice(9), version: 7), record("phone-you", version: 8, deleted: true), you("another")] {
+            _ = try ledger.update(from: "P") { YapVoiceprintMerge.merge($0, [sent]) }
+            XCTAssertEqual(SpeakerVoiceprintStore.load(root: root), [mine])
+        }
+    }
+
+    private func you(voiceprint: [Float], version: Int) -> YapVoiceprintSyncRecord { you("phone-you", voiceprint, version: version) }
+
+    func testTheUsersOwnVoiceIsNotPutBackOnAMacWhereItWasDeleted() throws {
+        enroll("Raj", id: "me", voice(3), stamp: "2026-01-01T00:00:00Z", isSelf: true)
+        let ledger = ownVoiceLedger()
+        _ = try ledger.update(from: "P") { $0 }
+        SpeakerVoiceprintStore.save([], root: root)
+        for _ in 0..<2 {
+            let answer = try ledger.update(from: "P") { YapVoiceprintMerge.merge($0, [self.you()]) }
+            XCTAssertTrue(answer.contains { $0.id == "me" && $0.isDeleted && $0.isSelfProfile == true })
+            XCTAssertTrue(SpeakerVoiceprintStore.load(root: root).isEmpty)
+        }
+    }
+
+    func testTheUsersOwnVoiceIsNotMixedIntoSomebodyOfTheirName() throws {
+        enroll("raj sharma", id: "r", voice(5), stamp: "2026-01-01T00:00:00Z")
+        let before = SpeakerVoiceprintStore.load(root: root)
+        _ = try ownVoiceLedger().update(from: "P") { YapVoiceprintMerge.merge($0, [self.you()]) }
+        XCTAssertEqual(SpeakerVoiceprintStore.load(root: root), before)
+    }
+
     private func written() throws -> [YapVoiceprintSyncRecord] {
         let file = root.appendingPathComponent(PhoneSyncVoiceprintLedger.fileName)
         return try JSONDecoder().decode([PhoneSyncVoiceprintLedger.Item].self, from: Data(contentsOf: file)).map(\.record)

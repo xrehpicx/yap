@@ -36,13 +36,13 @@ struct YapPeopleView: View {
         .yapEditorialCanvas()
         .navigationTitle("People & Voices")
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear { people.reload() }
+        .onAppear { people.opened() }
         .onChange(of: model.turns.count) { _, _ in people.reload() }
         .onDisappear { people.cancelBoost() }
         .confirmationDialog("Forget Every Voice?", isPresented: $isTurningOff, titleVisibility: .visible) {
             Button("Forget Every Voice", role: .destructive) { people.setRemembersVoices(false) }
         } message: {
-            Text("What people sound like is deleted from this iPhone. Names in your transcripts stay.")
+            Text("What people sound like is deleted from this iPhone. Voices on your Mac and names in your transcripts stay.")
         }
     }
 
@@ -94,7 +94,7 @@ struct YapPeopleView: View {
             .font(.yap(15, relativeTo: .subheadline))
             .accessibilityIdentifier("people_remember_voices")
             Text(people.canBoost
-                ? "Keeps what people sound like, as numbers, on this iPhone only. Yap can then name them in your next meetings. Turning it off deletes every voice."
+                ? "Keeps what people sound like, as numbers, on your own devices, and names them in your next meetings. Voices sync with your paired Mac, end-to-end encrypted. Turning it off deletes every voice from this iPhone."
                 : "Knowing a voice from one meeting to the next needs the Speaker Separation pack. Get it in Settings → Model Storage.")
                 .font(.yap(12, relativeTo: .caption1))
                 .foregroundStyle(.secondary)
@@ -394,7 +394,8 @@ struct YapPersonView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     YapEditorialSectionHeader(title: "Voice")
                     line("Last heard", person.lastHeard.map { YapPeopleFormat.day($0).capitalized } ?? "Not yet")
-                    line("Heard on", "This iPhone")
+                    // One that came from the Mac may never have been heard here.
+                    if person.lastHeard != nil { line("Heard on", "This iPhone") }
                     line("Recognition", person.record.line ?? "Not checked yet")
                 }
                 .padding(16)
@@ -453,7 +454,7 @@ struct YapPersonView: View {
                 dismiss()
             }
         } message: {
-            Text("Yap no longer knows what they sound like. Names already in your transcripts stay. This can’t be undone.")
+            Text("Yap forgets what they sound like, here and on your paired Mac if you have one. Names already in your transcripts stay. This can’t be undone.")
         }
     }
 
