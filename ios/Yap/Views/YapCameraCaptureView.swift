@@ -1635,7 +1635,6 @@ struct YapCameraCaptureView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Namespace private var zoom
 
     /// Clips with sound. Off until the user switches it on, and then until they switch it off.
     @AppStorage("yap.camera.clipSound") private var wantsClipSound = false
@@ -1683,7 +1682,6 @@ struct YapCameraCaptureView: View {
     @State private var themes = YapCameraThemeBrowser()
     @State private var lookMemo = YapCameraLookMemo()
     /// The stage's decks have a last capture too, which nothing opens out of.
-    @Namespace private var stageZoom
 
     /// The lock as the app has it, or as the saved settings do: either is enough.
     private var isPrivacyLocked: Bool {
@@ -1885,13 +1883,10 @@ struct YapCameraCaptureView: View {
         .onChange(of: visual.requestedSurface) { _, wanted in
             show(surface: wanted)
         }
-        .fullScreenCover(item: $viewing) { moment in
-            // Shows nothing of it under Privacy Lock, should the lock come on while it is up.
-            YapVisualMomentDetailView(momentID: moment.id)
-                .environmentObject(model)
-                .yapMomentZoom(from: zoomSource(moment), in: zoom)
-        }
-        .yapMomentPresenter(viewing)
+        // Shows nothing of it under Privacy Lock, should the lock come on while it is up.
+        .yapMediaViewer($viewing.viewerRequest("camera") { .single($0.id) }, model: model)
+        // Over the housing, which is dark or not as the theme has it. The pill is not.
+        .overlay(alignment: .bottom) { YapUndoDeletionPill(isInViewer: true).environment(\.colorScheme, .dark).padding(.bottom, 300) }
         .onChange(of: viewing) { closed, moment in
             // The page the pill opened is closed. What was done there is done, and the photo goes,
             // once the page is back in the pill it came out of.
@@ -2045,7 +2040,6 @@ struct YapCameraCaptureView: View {
             rawZoom: Double(camera.currentRawZoom),
             readout: readout,
             last: YapPrivacyLock.storedMedia(visual.moments.first, isLocked: isPrivacyLocked),
-            zoom: zoom,
             canScanPages: YapDocumentCamera.isSupported,
             levels: visual.isMicrophoneInUse ? meter.history.levels : [],
             quality: camera.videoQuality.rawValue,
@@ -2115,8 +2109,9 @@ struct YapCameraCaptureView: View {
                         .padding(.top, insets.top + 8)
                     Spacer(minLength: 0)
                     YapCameraThemeDecks(browser: themes, width: screen.width) { theme in
+                        // Shown, and never the one a photo's page goes back into.
                         var state = deckState(theme: theme, width: screen.width, bottomInset: insets.bottom)
-                        state.zoom = stageZoom
+                        state.zoomGroup = "stage"
                         return state
                     }
                 }
@@ -2177,11 +2172,6 @@ struct YapCameraCaptureView: View {
         // the lock still come before anything is sent.
         noticeDismissal?.cancel()
         visual.holdOpenCapture(moment.id)
-    }
-
-    /// Out of the pill's thumbnail while that is up for the photo, and out of the deck's otherwise.
-    private func zoomSource(_ moment: YapVisualMoment) -> String {
-        savedNotice?.moment.id == moment.id && !isPrivacyLocked ? "pill-\(moment.id)" : "last-\(moment.id)"
     }
 
     // MARK: Viewfinder
@@ -2694,7 +2684,6 @@ struct YapCameraCaptureView: View {
                 isLocked: isPrivacyLocked,
                 hasLockFailed: hasLockFailed,
                 isStuck: visual.hold.isBlocked && saved.moment.goesToMac,
-                zoom: zoom,
                 onThumbnailFrame: { pillThumbnailFrame = $0 },
                 onOpen: { open(saved.moment) },
                 onUndo: { undo(saved.moment) },
@@ -3219,7 +3208,6 @@ private struct YapCaptureUndoPill: View {
     let hasLockFailed: Bool
     /// That it is held could not be written down, so nothing is sent or copied to Photos.
     let isStuck: Bool
-    let zoom: Namespace.ID
     /// Where the thumbnail is on the screen, for the page that is on its way to it.
     let onThumbnailFrame: (CGRect) -> Void
     let onOpen: () -> Void
@@ -3236,9 +3224,10 @@ private struct YapCaptureUndoPill: View {
                 // The photo itself: a caption, the cover switch, its text and Delete are there.
                 Button(action: onOpen) {
                     YapVisualThumbnail(moment: moment, side: 38, cornerRadius: 9)
+                        // Its page goes back into the deck's once the pill is gone.
+                        .yapMediaZoomSource(moment.id, group: "camera", cornerRadius: 9)
                 }
                 .buttonStyle(.plain)
-                .yapMomentZoomSource("pill-\(moment.id)", in: zoom)
                 .background {
                     GeometryReader { geo in
                         Color.clear

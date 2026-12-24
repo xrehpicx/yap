@@ -260,7 +260,8 @@ public enum YapPhotosSavePolicy {
 ///     off stays called off; or
 ///   - Privacy Lock is on, as this gate was last told or as the settings say, read afresh;
 ///     or
-///   - "Save Snaps to Photos" is off in those settings; or
+///   - "Save Snaps to Photos" is off in those settings, unless the user asked for this photo by
+///     name (`beginExplicit`); or
 ///   - which photos are held is not on disk (`settleHold`).
 ///
 /// One lock is held across all of it. Asking whether a save may go on and making its
@@ -284,6 +285,8 @@ public final class YapPhotoSaveGate: @unchecked Sendable {
 
     private let lock = NSLock()
     private var pending: Set<UUID> = []
+    /// The saves the user asked for by name ("Save to Photos"), which the switch has no say over.
+    private var explicit: Set<UUID> = []
     /// The requests the library has and is not done with, and why the photo of each was not to be
     /// copied after all, once that is so.
     private var requested: [UUID: YapPhotosSavePolicy.Refusal?] = [:]
@@ -311,9 +314,12 @@ public final class YapPhotoSaveGate: @unchecked Sendable {
     }
 
     /// Why nothing is copied to Photos right now. Called with the lock held.
-    private func standingRefusal() -> YapPhotosSavePolicy.Refusal? {
+    private func standingRefusal(isExplicit: Bool = false) -> YapPhotosSavePolicy.Refusal? {
         if isLockedOut { return .privacyLock }
-        return YapPhotosSavePolicy.refusal(for: settings())
+        let settings = settings()
+        return YapPhotosSavePolicy.refusal(
+            saveSnapsToPhotos: isExplicit || settings.saveSnapsToPhotos, privacyLockEnabled: settings.privacyLockEnabled
+        )
     }
 
     /// A photo was taken. Returns the ticket its save carries from here on, or `nil` when
@@ -328,6 +334,19 @@ public final class YapPhotoSaveGate: @unchecked Sendable {
         return ticket
     }
 
+    /// The user asked for this one photo to be saved. "Save Snaps to Photos" is about the ones that
+    /// are saved by themselves and does not refuse it. Everything else does as ever: Privacy Lock,
+    /// being called off, and a hold that is not written down.
+    public func beginExplicit() -> Ticket? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard standingRefusal(isExplicit: true) == nil else { return nil }
+        let ticket = Ticket(id: UUID())
+        pending.insert(ticket.id)
+        explicit.insert(ticket.id)
+        return ticket
+    }
+
     /// Why this save must stop here, or `nil` when it may take its next step. This is for
     /// stopping early, before a wait. It does not allow the request to the Photos library
     /// to be made: only `performIfAuthorized` does.
@@ -335,7 +354,7 @@ public final class YapPhotoSaveGate: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard pending.contains(ticket.id) else { return .cancelled }
-        return standingRefusal() ?? holdRefusal()
+        return standingRefusal(isExplicit: explicit.contains(ticket.id)) ?? holdRefusal()
     }
 
     /// Asked of a save that is under way, and not as one begins: a photo taken meanwhile gets its
@@ -361,7 +380,7 @@ public final class YapPhotoSaveGate: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard pending.contains(ticket.id) else { return .cancelled }
-        if let refusal = standingRefusal() ?? holdRefusal() { return refusal }
+        if let refusal = standingRefusal(isExplicit: explicit.contains(ticket.id)) ?? holdRefusal() { return refusal }
         pending.remove(ticket.id)
         try request()
         requested.updateValue(nil, forKey: ticket.id)
@@ -427,9 +446,11 @@ public final class YapPhotoSaveGate: @unchecked Sendable {
             regret([ticket.id], because: .cancelled)
             return nil
         }
-        guard standingRefusal() == nil else { return nil }
+        let isExplicit = explicit.remove(ticket.id) != nil
+        guard standingRefusal(isExplicit: isExplicit) == nil else { return nil }
         let next = Ticket(id: UUID())
         pending.insert(next.id)
+        if isExplicit { explicit.insert(next.id) }
         return next
     }
 
@@ -438,6 +459,7 @@ public final class YapPhotoSaveGate: @unchecked Sendable {
     public func callOff(_ ticket: Ticket) {
         lock.lock()
         defer { lock.unlock() }
+        explicit.remove(ticket.id)
         if pending.remove(ticket.id) == nil { regret([ticket.id], because: .cancelled) }
     }
 
@@ -445,6 +467,7 @@ public final class YapPhotoSaveGate: @unchecked Sendable {
     public func finish(_ ticket: Ticket) {
         lock.lock()
         pending.remove(ticket.id)
+        explicit.remove(ticket.id)
         requested[ticket.id] = nil
         lock.unlock()
     }
@@ -470,6 +493,7 @@ public final class YapPhotoSaveGate: @unchecked Sendable {
         isLockedOut = true
         let count = pending.count
         pending.removeAll()
+        explicit.removeAll()
         regret(Array(requested.keys), because: .privacyLock)
         write()
         return count
@@ -482,6 +506,7 @@ public final class YapPhotoSaveGate: @unchecked Sendable {
         defer { lock.unlock() }
         let count = pending.count
         pending.removeAll()
+        explicit.removeAll()
         regret(Array(requested.keys), because: .cancelled)
         return count
     }

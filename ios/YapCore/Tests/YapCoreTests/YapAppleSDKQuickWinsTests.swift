@@ -327,8 +327,8 @@ final class YapAppleSDKQuickWinsTests: XCTestCase {
         let service = try source("Yap/Services/YapStickerCutoutService.swift")
         XCTAssertTrue(service.contains("{ Task.isCancelled || isPrivacyLocked() }"))
         XCTAssertTrue(service.contains("onCancel: { work.cancel() }"))
-        let page = try source("Yap/Views/YapVisualMomentViews.swift")
-        let evict = try XCTUnwrap(page.components(separatedBy: "    private func evict() {").last?.components(separatedBy: "\n    }").first)
+        let viewerModel = try source("Yap/Services/YapMediaViewerModel.swift")
+        let evict = try XCTUnwrap(viewerModel.components(separatedBy: "    private func evict() {").last?.components(separatedBy: "\n    }").first)
         XCTAssertTrue(evict.contains("letGoOfSticker()"), "which is what its own lock calls")
     }
 
@@ -954,8 +954,8 @@ final class YapAppleSDKQuickWinsTests: XCTestCase {
     }
 
     func testTheLockIsAskedWhereverSomethingIsShown() throws {
-        let page = try source("Yap/Views/YapVisualMomentViews.swift")
-        XCTAssertTrue(page.contains("if YapStickerLift.isOffered(for: moment, isPrivacyLocked: isPrivacyLocked) {"))
+        let chrome = try source("Yap/Views/YapMediaViewerChrome.swift")
+        XCTAssertTrue(chrome.contains("if YapStickerLift.isOffered(for: moment, isPrivacyLocked: model.isPrivacyLocked) {"))
         let camera = try source("Yap/Views/YapCameraCaptureView.swift")
         XCTAssertTrue(camera.contains("if locked { lens.purge() }"))
         XCTAssertTrue(camera.contains("lens.isShowing, !isPrivacyLocked"))

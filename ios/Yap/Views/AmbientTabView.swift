@@ -56,6 +56,9 @@ struct AmbientTabView: View {
     /// A link, a text, a picture or a PDF that was shared into Yap.
     @State private var openedSaved: OpenedSaved?
     @State private var isPickingPhotos = false
+    /// Every photo there is, on a page of its own.
+    @State private var isShowingAllPhotos = false
+    @StateObject private var selection = YapMomentSelection()
     @State private var toast: String?
     /// The line a search led to, while it is marked.
     @State private var foundTurn: UUID?
@@ -70,8 +73,21 @@ struct AmbientTabView: View {
     /// Without its lip. It changes with what is on the console, not as the page scrolls.
     @State private var deckHeight: CGFloat = 0
 
+    /// The day the viewer goes through is settled as it opens: the photo it was opened on may be
+    /// deleted in it, and the day is still there.
     private struct OpenedPhoto: Identifiable {
         let id: UUID
+        /// Which thumbnail it grows out of.
+        let group: String
+        let day: String
+
+        @MainActor init(id: UUID, group: String = "ambient") {
+            self.id = id
+            self.group = group
+            day = YapVibesDates.dayKey(
+                for: YapVisualCaptureService.shared.moment(id)?.capturedAt ?? Date(), calendar: .current
+            )
+        }
     }
 
     private struct OpenedSaved: Identifiable {
@@ -137,6 +153,7 @@ struct AmbientTabView: View {
                             if request.reset != before.reset {
                                 openedPhoto = nil
                                 openedSaved = nil
+                                isShowingAllPhotos = false
                             }
                             return
                         }
@@ -149,12 +166,12 @@ struct AmbientTabView: View {
                 if tab != .ambient {
                     openedPhoto = nil
                     openedSaved = nil
+                    selection.end()
                 }
             }
-            // The same sheet a photo's row opens.
-            .sheet(item: $openedPhoto) { photo in
-                YapVisualMomentDetailView(momentID: photo.id)
-                    .environmentObject(model)
+            .yapMediaViewer(photoRequest, model: model)
+            .navigationDestination(isPresented: $isShowingAllPhotos) {
+                YapMomentGalleryView()
             }
             .sheet(item: $openedSaved) { saved in
                 YapSavedMomentDetailView(itemID: saved.id)
@@ -178,6 +195,16 @@ struct AmbientTabView: View {
                 }
             }
         }
+    }
+
+    /// The viewer goes through the day of the photo it was opened on.
+    private var photoRequest: Binding<YapMediaViewerRequest?> {
+        Binding(
+            get: {
+                openedPhoto.map { YapMediaViewerRequest(id: $0.id, scope: .day($0.day), sourceGroup: $0.group) }
+            },
+            set: { if $0 == nil { openedPhoto = nil } }
+        )
     }
 
     /// Shows the photo a widget's link named. One that has been deleted since the widget
@@ -230,7 +257,7 @@ struct AmbientTabView: View {
                 } else {
                     // Edge to edge, and only as tall as what it says: the day begins under it.
                     YapAmbientDeckView(
-                        onOpenVisual: { openedPhoto = OpenedPhoto(id: $0.id) },
+                        onOpenVisual: { openedPhoto = OpenedPhoto(id: $0.id, group: "deck") },
                         onToast: show,
                         onHeight: { deckHeight = $0 }
                     )
@@ -313,14 +340,29 @@ struct AmbientTabView: View {
                                 .padding(.top, 14)
                         }
 
-                        let rows = library.ambient.rows(on: dayKey, filter: filter)
+                        let isWall = filter == .visuals && !isPrivacyLocked
+                        let wall = isWall ? visual.moments(onDay: dayKey, calendar: .current) : []
+                        if !wall.isEmpty {
+                            visualsHeader
+                            YapMomentDayGrid(moments: wall, selection: selection) { openedPhoto = OpenedPhoto(id: $0.id) }
+                                .yapFollowsViewer { scroller.scrollTo("grid-\($0)", anchor: .top) }
+                        }
+                        // The pictures shared into Yap follow the ones taken in it.
+                        let rows = library.ambient.rows(on: dayKey, filter: filter).filter { !isWall || !$0.isTakenInYap }
                         // A day with nothing but gaps is still an empty one. They say why, under it.
-                        if rows.allSatisfy(\.isAside), filter != .activity || rows.isEmpty {
+                        if wall.isEmpty, rows.allSatisfy(\.isAside), filter != .activity || rows.isEmpty {
                             emptyState(day)
                         }
                         if !rows.isEmpty {
                             rail(rows, on: dayKey, palette: vibesDay?.displayPalette)
                                 .padding(.top, 12)
+                                .yapFollowsViewer { id in
+                                    if let moment = visual.moment(id) { scroller.scrollTo(YapAmbientTimelineItem.visual(moment).id, anchor: .top) }
+                                }
+                        }
+                        if isWall, !visual.moments.isEmpty {
+                            YapAllPhotosRow(count: visual.moments.count) { isShowingAllPhotos = true }
+                                .padding(.top, 6)
                         }
                     }
                     // A day that is shorter than the page could not be scrolled to its date: a cut-off
@@ -377,7 +419,10 @@ struct AmbientTabView: View {
         // What the lock hides is not searched either.
         .onChange(of: isSearchLocked) { _, locked in
             if locked { endSearch() }
+            if locked { selection.end() }
         }
+        .onChange(of: filter) { _, _ in selection.end() }
+        .onChange(of: dayKey) { _, _ in selection.end() }
         // Its tab goes with the last of it, as it does with the lock.
         .onChange(of: showsActivity) { _, shows in
             if !shows, filter == .activity { filter = .all }
@@ -431,7 +476,13 @@ struct AmbientTabView: View {
         .overlay(alignment: .top) {
             // No height of its own at the dock's top edge, so it stands on it.
             VStack(spacing: 0) {
-                if let toast {
+                if selection.isActive {
+                    YapMomentSelectionBar(selection: selection)
+                        .fixedSize()
+                        .padding(.bottom, 10)
+                        .transition(.opacity)
+                }
+                if let toast = toast ?? selection.toast {
                     YapEditorialToast(message: toast)
                         .fixedSize()
                         .padding(.bottom, 10)
@@ -441,6 +492,8 @@ struct AmbientTabView: View {
             .frame(height: 0, alignment: .bottom)
         }
         .animation(.snappy(duration: 0.2), value: toast)
+        .animation(.snappy(duration: 0.2), value: selection.toast)
+        .animation(.snappy(duration: 0.2), value: selection.isActive)
     }
 
     // MARK: - Status
@@ -615,6 +668,25 @@ struct AmbientTabView: View {
                 .accessibilityIdentifier("ambient_filter_activity")
                 .id(YapAmbientFilter.activity)
             }
+        }
+    }
+
+    /// How many are selected, and the way in and out of selecting.
+    private var visualsHeader: some View {
+        HStack {
+            Text(selection.isActive ? (selection.ids.isEmpty ? "Select Items" : "\(selection.ids.count) Selected") : "")
+                .font(.yap(14, .semibold, relativeTo: .subheadline))
+                .foregroundStyle(YapEditorialPalette.ink)
+            Spacer(minLength: 0)
+            Button(selection.isActive ? "Cancel" : "Select") {
+                selection.isActive ? selection.end() : selection.begin()
+            }
+            .font(.yap(14, .medium, relativeTo: .subheadline))
+            .foregroundStyle(YapEditorialPalette.ink)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("ambient_visual_select")
         }
     }
 
@@ -1120,6 +1192,14 @@ private struct AmbientDayHeader: View {
         .disabled(key == nil)
         .accessibilityLabel(label)
         .accessibilityIdentifier(symbol == "chevron.left" ? "ambient_day_previous" : "ambient_day_next")
+    }
+}
+
+private extension YapAmbientTimelineRow {
+    /// A photo or a clip of Yap's own, which the wall of them has.
+    var isTakenInYap: Bool {
+        if case .item(.visual) = self { return true }
+        return false
     }
 }
 

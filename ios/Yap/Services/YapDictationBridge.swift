@@ -351,7 +351,8 @@ final class YapAppModel: ObservableObject {
                 }
             }
         )],
-        visualMomentSource: { YapSharedStore.shared.loadVisualMoments() }
+        // Not the ones that were deleted and can still be brought back.
+        visualMomentSource: { YapVisualCaptureService.deletions.visible { YapSharedStore.shared.loadVisualMoments() } }
     )
     let speechService = YapSpeechService()
     let sync: YapSyncManager

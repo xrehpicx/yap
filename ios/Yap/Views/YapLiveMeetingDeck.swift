@@ -227,6 +227,7 @@ struct YapLiveMeetingVisualTile: View {
                                 .strokeBorder(YapDeckInk.orange, lineWidth: 1.5)
                         }
                     }
+                    .yapMediaZoomSource(moment.id, group: "live", cornerRadius: 7)
                 YapDeckLegend("\(moment.kind.displayLabel) \(stamp)", size: 11, color: deck.ink2, weight: .regular, fitted: true)
                     .frame(width: Self.width, alignment: .leading)
             }

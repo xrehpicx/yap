@@ -265,7 +265,7 @@ final class YapWidgetsIntegrationTests: XCTestCase {
         XCTAssertTrue(ambient.contains(
             ".onChange(of: model.selectedTab) { _, tab in\n                if tab != .ambient {\n                    openedPhoto = nil"
         ))
-        XCTAssertTrue(ambient.contains("YapVisualMomentDetailView(momentID: photo.id)"))
+        XCTAssertTrue(ambient.contains(".yapMediaViewer(photoRequest, model: model)"))
         let settings = code(try source("Yap/Views/SettingsTabView.swift"))
         XCTAssertTrue(settings.contains(".navigationDestination(isPresented: $isShowingCompute) {\n                ComputeSettingsView()"))
     }

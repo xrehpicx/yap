@@ -1166,6 +1166,7 @@ struct YapDeckVisualThumb: View {
     var radius: CGFloat = 7
     var showsDuration = true
 
+    private let maxPixel: Int
     @State private var picture: YapDecodedPicture?
     @ObservedObject private var looks = YapLookSwitches.shared
 
@@ -1175,7 +1176,8 @@ struct YapDeckVisualThumb: View {
         self.height = height
         self.radius = radius
         self.showsDuration = showsDuration
-        _picture = State(initialValue: .ready(for: moment, maxPixel: YapVisualThumbnail.pixelSize))
+        maxPixel = YapThumbnailBucket.pixels(points: max(width ?? 0, height), scale: UITraitCollection.current.displayScale)
+        _picture = State(initialValue: .ready(for: moment, maxPixel: maxPixel))
     }
 
     var body: some View {
@@ -1200,6 +1202,9 @@ struct YapDeckVisualThumb: View {
         .frame(width: width, height: height)
         .frame(maxWidth: width == nil ? .infinity : nil)
         .clipShape(shape)
+        // What is cut off of a wide picture is not there for a finger either: it would take the taps
+        // of the one beside it.
+        .contentShape(shape)
         .overlay(alignment: .bottomTrailing) {
             if showsDuration, !moment.isLocked, let video = moment.video {
                 HStack(spacing: 3) {
@@ -1215,7 +1220,7 @@ struct YapDeckVisualThumb: View {
         }
         .accessibilityHidden(true)
         .task(id: YapDecodedPicture.key(of: moment, looks.rules)) {
-            let loaded = await YapDecodedPicture.load(for: moment, maxPixel: YapVisualThumbnail.pixelSize)
+            let loaded = await YapDecodedPicture.load(for: moment, maxPixel: maxPixel)
             guard !Task.isCancelled else { return }
             picture = loaded
         }

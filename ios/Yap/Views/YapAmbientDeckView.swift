@@ -809,6 +809,7 @@ private struct YapAmbientPane: View {
                 actions.openVisual(moment)
             } label: {
                 YapDeckVisualThumb(moment: moment, width: 40, height: 40, radius: 6, showsDuration: false)
+                    .yapMediaZoomSource(moment.id, group: "deck", cornerRadius: 6)
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }

@@ -287,7 +287,7 @@ final class YapPassE3PY2TrustSeamsEcosystemWiringTests: XCTestCase {
             ("Yap/Services/YapEarTape.swift", "YapLiftToEarSourceTapeEngine()"),
             ("Yap/Views/MeetingDetailView.swift", "earTape.pick("),
             ("Yap/Views/MeetingsTabView.swift", "YapWhisperBriefCard()"),
-            ("Yap/Views/YapVisualMomentViews.swift", "YapReceiptSplitView(receipt:"),
+            ("Yap/Views/YapMomentInspector.swift", "YapReceiptSplitView(receipt:"),
             ("Yap/Views/LiveMeetingView.swift", "knocks.listen("),
             ("Yap/Services/YapDictationBridge.swift", "privacyShutter.acceptResponse("),
             ("Yap/Intents/YapActionButtonIntents.swift", "YapGetLatestMeetingSummary().markdown(from: .shared)"),

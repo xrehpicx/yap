@@ -756,7 +756,6 @@ struct YapCameraThemeSettingsView: View {
     @State private var caption: CGFloat = 116
     @State private var hasOpened = false
     @State private var evening: UIImage?
-    @Namespace private var zoom
 
     /// The phone on the stage, whatever this is being looked at on.
     private static let screen = CGSize(width: 393, height: 852)
@@ -817,7 +816,7 @@ struct YapCameraThemeSettingsView: View {
                 Spacer(minLength: 0)
                 YapCameraThemeDecks(browser: browser, width: Self.screen.width) { theme in
                     YapCameraShowcase.state(
-                        theme: theme, base: model.deck, sample: evening, zoom: zoom, width: Self.screen.width, bottomInset: Self.bottomInset)
+                        theme: theme, base: model.deck, sample: evening, width: Self.screen.width, bottomInset: Self.bottomInset)
                 }
             }
         }
@@ -857,7 +856,7 @@ enum YapCameraShowcase {
 
     @MainActor
     static func state(
-        theme: YapCameraThemeID, base: YapDeck, sample: UIImage?, zoom namespace: Namespace.ID, width: CGFloat, bottomInset: CGFloat
+        theme: YapCameraThemeID, base: YapDeck, sample: UIImage?, width: CGFloat, bottomInset: CGFloat
     ) -> YapCameraDeckState {
         YapCameraDeckState(
             theme: theme, deck: YapDeck(camera: theme, base: base), surface: .capture,
@@ -865,7 +864,7 @@ enum YapCameraShowcase {
             isRecording: false, isHandsFree: false, recordingStartedAt: nil, isBusy: false, isOperable: true, isBackCamera: true,
             lenses: zoom.options, zoomSetup: zoom, rawZoom: zoom.wideRawFactor,
             readout: YapCameraReadout.line(displayFactor: 1, isVideo: false, videoQuality: .uhd4K),
-            last: nil, sampleLast: sample, zoom: namespace, canScanPages: true, levels: [],
+            last: nil, sampleLast: sample, canScanPages: true, levels: [],
             quality: YapCameraReadout.VideoQuality.uhd4K.rawValue, look: .showcase, width: width, bottomInset: bottomInset
         )
     }

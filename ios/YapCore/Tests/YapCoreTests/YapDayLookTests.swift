@@ -263,7 +263,7 @@ final class YapDayLookTests: XCTestCase {
         }
         // What Live Text and the lines are read from is the photo as it was taken.
         XCTAssertTrue(try source("Views/YapMomentViewer.swift").contains("let analyzer = Self.analyzer, let image = original else"))
-        XCTAssertTrue(try source("Views/YapVisualMomentViews.swift").contains("let picture = loaded?.cgImage else { return }"))
+        XCTAssertTrue(try source("Services/YapMediaViewerModel.swift").contains("let picture = loaded?.cgImage else { return }"))
     }
 
     // MARK: - Room Look
@@ -660,16 +660,21 @@ final class YapDayLookTests: XCTestCase {
         XCTAssertEqual(camera.components(separatedBy: "let looks = visual.looks\n        if !looks.isEmpty {").count - 1, 2)
         XCTAssertTrue(camera.contains("if locked { isChoosingLook = false }"))
         XCTAssertTrue(camera.contains("model.settings.privacyLockEnabled || visual.isPrivacyLocked"))
-        let page = try source("Views/YapVisualMomentViews.swift")
-        let lock = try XCTUnwrap(page.components(separatedBy: ".onChange(of: isPrivacyLocked, initial: true)").last?
-            .components(separatedBy: "\n        }").first)
-        XCTAssertTrue(lock.contains("dropLook()"))
-        XCTAssertTrue(lock.contains("dropStagedCopy()"))
+        // The viewer: the picture in its look goes with its page, and the clip's look with the clip.
+        let viewer = try source("Views/YapMediaViewerController.swift")
+        let lock = try XCTUnwrap(viewer.components(separatedBy: "func privacyLockChanged(isLocked: Bool) {").last?
+            .components(separatedBy: "\n    }\n").first)
+        XCTAssertTrue(lock.contains("model.letGoForPrivacyLock()"))
+        XCTAssertTrue(lock.contains("pager?.letGo()"))
+        XCTAssertTrue(try XCTUnwrap(source("Views/YapMomentViewer.swift").components(separatedBy: "    func letGo() {").last?
+            .components(separatedBy: "\n    }\n").first).contains("graded = nil"))
+        XCTAssertTrue(try XCTUnwrap(source("Services/YapClipPlayback.swift").components(separatedBy: "    func evict() {").last?
+            .components(separatedBy: "\n    }\n").first).contains("look = nil"))
     }
 
     func testTheDrawingIsTheAppsAloneAndTheExtensionsLinkNoneOfIt() throws {
         let project = try String(contentsOf: repository.appendingPathComponent("ios/Yap.xcodeproj/project.pbxproj"), encoding: .utf8)
-        for file in ["YapLookRenderer", "YapCameraFrameTap", "YapLookViews", "YapGlimpsePlayerView", "YapPostcardComposer", "YapSnapOfferSlot"] {
+        for file in ["YapLookRenderer", "YapCameraFrameTap", "YapLookViews", "YapPostcardComposer", "YapSnapOfferSlot"] {
             XCTAssertEqual(project.components(separatedBy: "/* \(file).swift in Sources */").count - 1, 2, file)
         }
         let core = repository.appendingPathComponent("ios/YapCore/Sources/YapCore")

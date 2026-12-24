@@ -96,7 +96,7 @@
 	<key>NSCameraUsageDescription</key>
 	<string>Yap uses the camera to snap whiteboards, slides and moments you choose to capture. Text in a photo is read on your iPhone, and photos sync only with your own paired Mac. Silent Lip-Reading uses the front camera to follow your lips: that happens on this iPhone, and no picture or video of your face is saved or sent.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
-	<string>With Save Snaps to Photos turned on, Yap adds the whiteboards, slides and moments you capture to your photo library. Yap never reads your library.</string>
+	<string>Yap adds the photos and clips you save to your photo library, and with Save Snaps to Photos turned on every snap you take. Yap never reads your library.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>With Save Snaps to Photos turned on, Yap saves whiteboards, slides and moments you capture to your photo library and can remove copies you undo or delete if you have granted library access. Yap only requests add-only permission.</string>
 	<key>NSMicrophoneUsageDescription</key>
