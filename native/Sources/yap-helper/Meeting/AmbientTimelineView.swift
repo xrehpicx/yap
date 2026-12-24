@@ -46,9 +46,7 @@ struct AmbientTimelineView: View {
     @State private var query: String
     @State private var searchOpen: Bool
     /// What was said, seen and saved on any day with the words looked for.
-    @State private var found: AmbientFound?
-    /// Goes up as the index takes in more.
-    @State private var indexRevision = 0
+    @StateObject private var finder: YapAmbientSearchModel
     @FocusState private var searchFocused: Bool
     @State private var docs: [String: MeetingTranscriptDocument]
     @State private var missingDocs: Set<String> = []
@@ -123,13 +121,14 @@ struct AmbientTimelineView: View {
     /// Leading edge of the content column.
     private static let railX: CGFloat = timeWidth + railColumnWidth
 
-    /// Tests bring a `playback` they can watch, and a `vaultBackend` that asks for no Touch ID.
+    /// Tests bring a `playback` and a `finder` they can watch, and a `vaultBackend` that asks for no Touch ID.
     init(
         store: AppStore, isActiveTab: Bool = true, playback: AmbientPlayback? = nil,
-        vaultBackend: AmbientVaultKeyBackend = SecureEnclaveVaultBackend.shared
+        vaultBackend: AmbientVaultKeyBackend = SecureEnclaveVaultBackend.shared, finder: YapAmbientSearchModel? = nil
     ) {
         _playback = StateObject(wrappedValue: playback ?? AmbientPlayback())
         self.vaultBackend = vaultBackend
+        _finder = StateObject(wrappedValue: finder ?? YapAmbientSearchModel(index: store.searchIndex))
         _store = ObservedObject(wrappedValue: store)
         _navigation = ObservedObject(wrappedValue: store.ambientNavigation)
         _attachmentsModel = ObservedObject(wrappedValue: store.attachments)
@@ -220,25 +219,6 @@ struct AmbientTimelineView: View {
     @State private var rowInfo: [String: RowInfo] = [:]
     private var allMoments: [AmbientTimelineMoment] { page.moments }
 
-    private struct AmbientFound: Equatable {
-        /// Until the next answer is here, the last one stays on screen.
-        var query: String
-        var results: YapGlobalSearchIndex.AmbientResults
-        /// Of `relatedGate`, when it was looked for.
-        var generation: Int
-    }
-
-    /// Something was sealed, forgotten or edited since they were found: only what may still be shown.
-    private var foundDays: [YapSearchDay] {
-        guard let found else { return [] }
-        guard found.generation != store.relatedGate.generation else { return found.results.days }
-        let kept = Set(store.searchIndex.readable(found.results.days.flatMap(\.hits)).map(\.uid))
-        return found.results.days.compactMap { day in
-            let left = day.hits.filter { kept.contains($0.uid) }
-            return left.isEmpty ? nil : YapSearchDay(day: day.day, hits: left)
-        }
-    }
-
     private var trimmedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var isSearching: Bool { searchOpen && !trimmedQuery.isEmpty }
     /// Search asks the index, turn by turn. A preview has none, and until every day has been read once
@@ -249,26 +229,16 @@ struct AmbientTimelineView: View {
 
     private var findKey: String {
         guard isSearching else { return "" }
-        return "\(trimmedQuery)|\(store.timelineRevision)|\(store.relatedGate.generation)|\(trace.snapshot.events.count)|\(indexRevision)"
+        return "\(trimmedQuery)|\(store.timelineRevision)|\(store.relatedGate.generation)|\(trace.snapshot.events.count)|\(finder.revision)"
     }
 
-    /// Every keystroke comes here, and it takes a few milliseconds. Nothing is read but the index.
-    @MainActor
     private func find() async {
-        guard isSearching, activity.isActive, searchesIndex else {
-            found = nil
-            return
-        }
-        let text = trimmedQuery, generation = store.relatedGate.generation
-        // This is the main thread: one that was cancelled never takes the place of the one after it.
-        guard !Task.isCancelled else { return }
-        let ticket = store.searchIndex.enter(.ambient)
+        guard isSearching, activity.isActive, searchesIndex else { return finder.clear() }
+        let text = trimmedQuery
         // `redaction at the office`: what was said about it while there, and the words as they are.
-        let during = AmbientTraceCoalescer.search(text, in: trace.snapshot.events)
-        guard let results = await store.searchIndex.searchAmbient(
-            text, during: during, calendar: calendar, ticket: ticket), !Task.isCancelled
-        else { return }
-        found = AmbientFound(query: text, results: results, generation: generation)
+        await finder.find(
+            text, during: AmbientTraceCoalescer.search(text, in: trace.snapshot.events), calendar: calendar,
+            generation: store.relatedGate.generation)
     }
 
     private func openHit(_ hit: YapSearchHit) {
@@ -459,6 +429,7 @@ struct AmbientTimelineView: View {
                         consumeJump()
                         consumeDayJump()
                         pushWindowBackdrop()
+                        if isSearching { finder.returned() }
                         if activity.isDirty {
                             activity.isDirty = false
                             docsReloadNonce &+= 1
@@ -482,10 +453,7 @@ struct AmbientTimelineView: View {
             )
         }
         .task(id: findKey) { await find() }
-        .onReceive(
-            NotificationCenter.default.publisher(for: YapGlobalSearchIndex.didChange, object: store.searchIndex)
-                .receive(on: DispatchQueue.main)
-        ) { _ in if isSearching { indexRevision &+= 1 } }
+        .onReceive(finder.left) { closeSearch() }
         .task(id: docsLoadKey) {
             if !showsRelated, page.relatedGeneration >= 0 { page.dropRelated() }
             if activity.isActive {
@@ -957,7 +925,7 @@ struct AmbientTimelineView: View {
             : sameYear ? monthDay : "\(monthDay), \(AmbientFormat.year.string(from: selectedDay))"
         var summaries: [String]
         if isSearching {
-            let found = found?.results.total ?? searchGroups.reduce(0) { $0 + $1.items.count }
+            let found = finder.shown(at: store.relatedGate.generation)?.total ?? searchGroups.reduce(0) { $0 + $1.items.count }
             let related = relatedGroups.reduce(0) { $0 + $1.items.count }
             summaries = [(found == 1 ? "1 result" : "\(found) results") + (related == 0 ? "" : ", \(related) related")]
         } else if saved {
@@ -1094,11 +1062,11 @@ struct AmbientTimelineView: View {
     /// about the same thing.
     @ViewBuilder
     private func foundSheet<Related: View>(margin: CGFloat, @ViewBuilder related: () -> Related) -> some View {
-        let days = foundDays
+        let days = finder.shown(at: store.relatedGate.generation)?.days ?? []
         let hasRelated = !relatedGroups.isEmpty
         if days.isEmpty, !hasRelated {
             // Before the first answer there is nothing to say yet.
-            if found?.query == trimmedQuery { emptyNote("No moments match “\(trimmedQuery)”.") } else { Color.clear }
+            if finder.found?.query == trimmedQuery { emptyNote("No moments match “\(trimmedQuery)”.") } else { Color.clear }
         } else {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 1) {

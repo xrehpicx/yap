@@ -59,7 +59,8 @@ final class YapGlobalSearchFeed {
             needsSessions = false
             index.reconcile(sessions)
         }
-        let locked = store.homeCoverVault().ambientVaultLocked
+        // By the switch as well, as the index answers (`setVaultLocked`): what is not found is not kept.
+        let locked = store.config.ambientEncryptWithSecureEnclave || store.homeCoverVault().ambientVaultLocked
         let ambientIDs = Set(sessions.lazy.filter(\.isAmbient).map(\.id)), known = Set(sessions.map(\.id))
         let ambientPhotos = locked ? [] : store.ambientSyncedMedia, meetingPhotos = store.meetingSyncedMedia
         let attachments = store.attachments.visible

@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 import XCTest
 
@@ -100,6 +101,46 @@ final class YapGlobalSearchTests: XCTestCase {
         XCTAssertEqual(bodies("near this").count, 1)
     }
 
+    /// A whole page pasted into the field: SQLite takes no more than 500 selects in one statement.
+    func testAPastedPageIsSearchedByItsFirstWords() throws {
+        let words = (0..<700).map { "word\($0)x" }
+        try save(doc("page", [turn("t", words.joined(separator: " "), at: 5)]))
+        try save(doc("other", [turn("t", "word0x and nothing else of it", at: 5)], on: "2026-12-12"))
+        let pasted = words.prefix(650).joined(separator: " ")
+        let query = try XCTUnwrap(YapFTSQueryBuilder(pasted))
+        XCTAssertEqual(query.clauses.count, YapFTSQueryBuilder.mostClauses)
+        XCTAssertEqual(index.searchNow(pasted).flatMap(\.hits).map(\.itemID), ["t"])
+        XCTAssertEqual(index.searchAmbientNow(pasted).total, 1)
+        XCTAssertEqual(index.sessionIDs(matching: pasted, limit: 10), ["page"])
+        // Found in no one turn, it is looked for across the turns of a session (`apart`).
+        try save(doc("apart", [
+            turn("a", (0..<16).map { "half\($0)x" }.joined(separator: " "), at: 5),
+            turn("b", (16..<700).map { "half\($0)x" }.joined(separator: " "), at: 60),
+        ], on: "2026-12-14"))
+        let halves = (0..<650).map { "half\($0)x" }.joined(separator: " ")
+        XCTAssertEqual(index.searchNow(halves).flatMap(\.hits).map(\.uid), ["mm:apart"])
+        XCTAssertEqual(index.sessionIDs(matching: halves, limit: 10), ["apart"])
+
+        // Said again and again it is one word, one endless word is cut, and quotes change none of it.
+        XCTAssertEqual(YapFTSQueryBuilder(String(repeating: "Spare spare ", count: 100))?.match, "{title speaker body} : \"Spare\"*")
+        XCTAssertEqual(YapFTSQueryBuilder("a a")?.isOneLetter, true)
+        XCTAssertLessThan(try XCTUnwrap(YapFTSQueryBuilder(String(repeating: "a", count: 100_000))).match.count, 2_200)
+        XCTAssertLessThan(try XCTUnwrap(YapFTSQueryBuilder("\"" + pasted + "\"")).match.count, 2_200)
+        XCTAssertEqual(YapFTSQueryBuilder(String(repeating: " ", count: 5_000) + "key")?.clauses, ["\"key\"*"])
+        XCTAssertEqual(index.sessionIDs(matching: "\"" + pasted + "\"", limit: 10), ["page"])
+    }
+
+    /// Each number of words is a statement of its own, and SQLite keeps what it is told to keep.
+    func testOnlyShortQueriesKeepTheirStatement() throws {
+        try save(doc("a", [turn("t", (0..<40).map { "word\($0)x" }.joined(separator: " "), at: 5)]))
+        func ask(_ count: Int) { XCTAssertEqual(index.sessionIDs(matching: (0..<count).map { "word\($0)x" }.joined(separator: " "), limit: 5), ["a"]) }
+        for count in 1...4 { ask(count) }
+        let kept = index.keptStatements
+        XCTAssertEqual(kept, 4)
+        for count in 5...32 { ask(count) }
+        XCTAssertEqual(index.keptStatements, kept)
+    }
+
     func testPrefixesAccentsAndSeveralWords() throws {
         try save(doc("a", [
             turn("t1", "The spare key is under the blue flower pot.", at: 10),
@@ -174,6 +215,15 @@ final class YapGlobalSearchTests: XCTestCase {
         XCTAssertEqual(all.map(\.itemID), ["t1"])
         XCTAssertEqual(all.first?.bodySnippet, "The redaction works")
         XCTAssertEqual(index.searchAmbientNow("office", during: ([], "")).total, 0)
+        // A visit that is not over, or has no beginning.
+        for (spans, found) in [
+            ([start...Double.infinity], ["t2", "t1"]), ([-Double.infinity...(start + 600)], ["t1"]),
+            ([-Double.infinity...Double.infinity], ["t2", "t1"]), ([Double.infinity...Double.infinity], []),
+        ] {
+            XCTAssertEqual(index.searchAmbientNow("office", during: (spans, "")).days.flatMap(\.hits).map(\.itemID), found, "\(spans)")
+            XCTAssertEqual(
+                index.searchAmbientNow("office", during: (spans, "redaction")).days.flatMap(\.hits).map(\.itemID), found, "\(spans)")
+        }
     }
 
     func testEveryKindIsFoundInItsOwnScope() throws {
@@ -349,6 +399,134 @@ final class YapGlobalSearchTests: XCTestCase {
         XCTAssertEqual(index.searchNow("xylophone").count, 2, "it could not be done, and is as readable as before")
     }
 
+    /// The library's list of sessions, and the search across turns, follow the rules of the rest.
+    func testSessionsFollowTheSameRules() throws {
+        let talk = try save(doc("a", [turn("t", "xylophone one", at: 5)]))
+        MeetingStore.saveMoments([MeetingMoment(id: "q", timestampSeconds: 5, userNote: "marimba")], in: talk)
+        let plan = try save(doc("b", [turn("t", "xylophone two", at: 5)], ambient: false))
+        MeetingStore.saveMoments([MeetingMoment(id: "q", timestampSeconds: 5, userNote: "marimba")], in: plan)
+        reconcile()
+        func sessions(_ text: String) -> Set<String> { Set(index.sessionIDs(matching: text, limit: 10)) }
+        XCTAssertEqual(sessions("xylophone"), ["a", "b"])
+        XCTAssertEqual(sessions("marimba"), ["a", "b"])
+
+        index.withhold(nil)
+        XCTAssertEqual(sessions("xylophone"), ["b"], "all of Ambient is being sealed")
+        XCTAssertEqual(sessions("marimba"), ["b"])
+        index.release(nil)
+        index.withhold(["b"])
+        XCTAssertEqual(sessions("xylophone"), ["a"])
+        index.release(["b"])
+
+        index.setVaultLocked(true)
+        XCTAssertEqual(sessions("marimba"), ["b"], "what was saved in Ambient is shut away")
+        XCTAssertEqual(sessions("xylophone marimba"), ["b"], "also as one word of several")
+        XCTAssertEqual(index.searchNow("one marimba"), [])
+        XCTAssertEqual(sessions("xylophone"), ["a", "b"])
+        index.setVaultLocked(false)
+        XCTAssertEqual(index.searchNow("one marimba").flatMap(\.hits).map(\.uid), ["mm:a"])
+
+        // Deleted behind the back of the index.
+        try fm.removeItem(at: talk)
+        XCTAssertEqual(sessions("xylophone"), ["b"])
+        XCTAssertEqual(sessions("marimba"), ["b"])
+    }
+
+    /// The list that was read may be a part of what there is.
+    func testASealedSessionThatIsNotOnTheListIsTakenOut() throws {
+        let sealed = try save(doc("sealed", [turn("t", "The xylophone merger", at: 5)]))
+        try save(doc("open", [turn("t", "The xylophone lesson", at: 5)]))
+        try Data("{}".utf8).write(to: AmbientVault.envelopeURL(in: sealed))
+        XCTAssertGreaterThan(index.rowCount(session: "sealed"), 0)
+        let done = expectation(description: "read")
+        index.reconcile([]) { done.fulfill() }
+        wait(for: [done], timeout: 10)
+        XCTAssertEqual(index.rowCount(session: "sealed"), 0)
+        XCTAssertGreaterThan(index.rowCount(session: "open"), 0, "only not on the list yet")
+        XCTAssertNil(bytes().range(of: Data("merger".utf8)))
+    }
+
+    /// Locked, covered or deleted: what is on screen has the old words, though nothing names a session.
+    func testAPictureThatIsWithdrawnLeavesTheScreen() throws {
+        index.write([picture("P", "xylophone board", session: nil), picture("Q", "xylophone poster", session: nil)], as: YapSearchItems.photos)
+        let shown = index.searchNow("xylophone").flatMap(\.hits)
+        XCTAssertEqual(shown.count, 2)
+        index.removeVisualsSync(ids: ["P"])
+        XCTAssertEqual(index.readable(shown).map(\.itemID), ["p-Q"])
+        XCTAssertEqual(index.searchNow("xylophone").flatMap(\.hits).map(\.itemID), ["p-Q"])
+        // What is left of its words is indexed again. That may be shown, and the old hit still not.
+        index.write([picture("P", "board", session: nil), picture("Q", "xylophone poster", session: nil)], as: YapSearchItems.photos)
+        XCTAssertEqual(index.readable(index.searchNow("board").flatMap(\.hits)).map(\.itemID), ["p-P"])
+        XCTAssertEqual(index.readable(shown).map(\.itemID), ["p-Q"])
+    }
+
+    /// "Forget the last hour": cues that name no session, and loops, go for when they were.
+    func testForgettingATimeTakesCuesAndLoopsOutAtOnce() throws {
+        let cues = root.appendingPathComponent("cues.json"), loops = root.appendingPathComponent("loops.json")
+        let now = Date()
+        func cue(_ title: String, secondsAgo: Double) {
+            AmbientTimelineStore.recordCue(
+                AmbientAlertEvent(kind: .roomSound, symbol: "bell", title: title, detail: "", at: now.addingTimeInterval(-secondsAgo)),
+                sessionId: nil, in: cues)
+        }
+        cue("xylophone lately", secondsAgo: 300)
+        cue("xylophone yesterday", secondsAgo: 86_400)
+        AmbientOpenLoopStore.save([300, 86_400].map { ago in
+            AmbientOpenLoop(
+                id: "l\(ago)", text: "Return the xylophone \(ago)", withSpeaker: nil, sessionId: "elsewhere", sessionTitle: "", timestampSeconds: 1,
+                createdAt: Self.iso.string(from: now.addingTimeInterval(-Double(ago))), completed: false)
+        }, to: loops)
+        // As the feed hands them over, and as it still would before it hears that they are gone.
+        let heard = YapSearchItems.cues(AmbientTimelineStore.loadCues(from: cues), moments: [], isClosed: { _ in false })
+        let open = YapSearchItems.loops(AmbientOpenLoopStore.load(from: loops), isAmbient: { _ in true }, isClosed: { _ in false })
+            .map { item in var item = item; item.sessionID = nil; return item }
+        XCTAssertEqual([heard.count, open.count], [2, 2])
+        func feed() {
+            index.write(heard, as: YapSearchItems.cues)
+            index.write(open, as: YapSearchItems.loops)
+        }
+        feed()
+        let shown = index.searchNow("xylophone").flatMap(\.hits)
+        XCTAssertEqual(shown.count, 4)
+
+        let controller = AmbientRecordingController(
+            hardwareEnabled: false, finalizeQueue: .global(qos: .userInitiated),
+            storage: .init(
+                meetingsRoot: root, cuesURL: cues, loopsURL: loops, mediaRoot: root.appendingPathComponent("media"),
+                homeCoversDir: root.appendingPathComponent("covers"), agentContextURL: root.appendingPathComponent("recent.md"),
+                attachmentsRoot: root.appendingPathComponent("attachments")))
+        let done = expectation(description: "forgotten")
+        controller.forget(.lastHour) { _ in done.fulfill() }
+        wait(for: [done], timeout: 20)
+        let left: Set = ["l-l86400", heard.first { $0.title.hasSuffix("yesterday") }!.itemID]
+        XCTAssertEqual(index.rowCount(), 2, "before anybody was told")
+        XCTAssertNil(bytes().range(of: Data("lately".utf8)))
+        XCTAssertEqual(Set(index.searchNow("xylophone").flatMap(\.hits).map(\.itemID)), left)
+        XCTAssertEqual(Set(index.readable(shown).map(\.itemID)), left, "nor on screen")
+        feed()
+        XCTAssertEqual(index.rowCount(), 2, "and a list from before does not bring them back")
+
+        // `yap ambient forget`, with no app running.
+        cue("xylophone again", secondsAgo: 60)
+        index.write(YapSearchItems.cues(AmbientTimelineStore.loadCues(from: cues), moments: [], isClosed: { _ in false }), as: YapSearchItems.cues)
+        XCTAssertEqual(index.rowCount(), 3)
+        AmbientOfflineForget.run(
+            window: .lastHour, root: root, loopsURL: loops, cuesURL: cues, agentContextURL: root.appendingPathComponent("recent.md"),
+            mediaRoot: root.appendingPathComponent("media"), homeCovers: root.appendingPathComponent("covers"),
+            attachmentsRoot: root.appendingPathComponent("attachments"))
+        XCTAssertEqual(index.rowCount(), 2)
+    }
+
+    /// The switch alone, whether or not this Mac has a Secure Enclave, as for the voices beside it.
+    func testTheSwitchAloneLocksTheSearch() throws {
+        let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Sources/yap-helper")
+        let app = try String(contentsOf: sources.appendingPathComponent("App.swift"), encoding: .utf8)
+        let tell = try XCTUnwrap(app.components(separatedBy: "private func tellSearchOfAmbientVault() {").last?.components(separatedBy: "\n    }").first)
+        XCTAssertTrue(tell.contains("setVaultLocked(config.ambientEncryptWithSecureEnclave)"))
+        XCTAssertFalse(tell.contains("isHardwareAvailable"))
+    }
+
     func testPicturesCuesAndLoopsOfASealedMomentAreLeftOut() throws {
         var sealed = MeetingStore.summaryRecord(for: doc("s", []), directoryPath: "/nonexistent/s")
         sealed.isEncrypted = true
@@ -485,14 +663,25 @@ final class YapGlobalSearchTests: XCTestCase {
         index.waitForWrites()
         XCTAssertEqual(index.searchNow("priyanka").first?.total, 1)
         XCTAssertEqual(index.rowCount(), 2)
+        // Somebody else after all: the same dictation, and the first name is off the disk too.
+        History.updateTags(at: at, text: "Call the plumber", speaker: "Nikhil", isYou: false, in: url)
+        index.waitForWrites()
+        XCTAssertEqual(index.searchNow("nikhil").first?.total, 1)
+        XCTAssertEqual(index.rowCount(), 2)
+        XCTAssertNil(bytes().range(of: Data("Priyanka".utf8)))
+        let shown = index.searchNow("xylophone").flatMap(\.hits)
         let entry = try XCTUnwrap(History.entries(from: url).last)
         XCTAssertEqual(index.searchNow("xylophone").first?.hits.first?.itemID, entry.id)
         History.delete(entry, at: url)
         XCTAssertEqual(index.searchNow("xylophone").count, 0, "before delete returns")
+        XCTAssertEqual(index.readable(shown), [], "nor on screen")
         XCTAssertNil(bytes().range(of: Data("xylophone".utf8)))
         index.waitForWrites()
         XCTAssertEqual(index.rowCount(), 1)
+        let last = index.searchNow("plumber").flatMap(\.hits)
+        XCTAssertEqual(index.readable(last).count, 1)
         History.clear(at: url)
+        XCTAssertEqual(index.readable(last), [])
         XCTAssertEqual(index.searchNow("plumber").count, 0)
         XCTAssertEqual(index.rowCount(), 0)
     }
@@ -526,6 +715,25 @@ final class YapGlobalSearchTests: XCTestCase {
         XCTAssertFalse(index.isComplete)
         reconcile()
         XCTAssertEqual(index.searchNow("xylophone").count, 1)
+    }
+
+    /// Damaged while it is in use: whoever reads first notices, also when it is the library.
+    func testDamageThatTheLibraryFindsIsRepaired() throws {
+        for number in 0..<30 { try save(doc("s\(number)", [turn("t", "The xylophone merger \(number)", at: 5)])) }
+        reconcile()
+        index.close()
+        XCTAssertGreaterThan(index.rowCount(), 0, "open to write, and nothing was read yet")
+        let file = try FileHandle(forWritingTo: index.databaseURL)
+        let size = try file.seekToEnd()
+        try file.seek(toOffset: 4_096)
+        try file.write(contentsOf: Data(repeating: 0xFF, count: Int(size) - 4_096))
+        try file.close()
+        let again = expectation(forNotification: YapGlobalSearchIndex.didStartOver, object: index)
+        XCTAssertEqual(index.sessionIDs(matching: "xylophone", limit: 10), [])
+        wait(for: [again], timeout: 10)
+        XCTAssertFalse(index.isComplete)
+        reconcile()
+        XCTAssertEqual(index.sessionIDs(matching: "xylophone", limit: 100).count, 30)
     }
 
     func testATestNeverOpensTheRealIndex() {
@@ -637,6 +845,106 @@ final class YapGlobalSearchTests: XCTestCase {
         XCTAssertFalse(model.isPresented)
     }
 
+    /// ⌘F: what may not be shown any more is off the screen in the same turn of the run loop.
+    @MainActor
+    func testTheAmbientSearchLetsGoAtOnce() throws {
+        try save(doc("a", [turn("t", "The xylophone", at: 5)]))
+        index.write([picture("P", "xylophone board", session: nil), picture("Q", "xylophone poster", session: nil)], as: YapSearchItems.photos)
+        index.write([YapSearchItem(
+            uid: "cue:1", kind: .bookmark, isAmbient: true, itemID: "c-1", timestamp: 1_765_357_200, title: "xylophone rang")],
+            as: YapSearchItems.cues)
+        let away = PassthroughSubject<Void, Never>()
+        let model = YapAmbientSearchModel(index: index, away: away.eraseToAnyPublisher())
+        func find() {
+            Task { await model.find("xylophone", during: nil, calendar: .current, generation: 0) }
+            eventually("an answer") { model.found != nil }
+        }
+        func shown() -> Set<String> { Set(model.shown(at: 0)?.days.flatMap(\.hits).map(\.itemID) ?? []) }
+        find()
+        XCTAssertEqual(shown(), ["t", "p-P", "p-Q", "c-1"])
+        var before = model.revision
+
+        // A picture is locked or covered: only that one, and the page asks again.
+        index.removeVisualsSync(ids: ["P"])
+        XCTAssertEqual(shown(), ["t", "p-Q", "c-1"])
+        XCTAssertEqual(model.found?.results.total, 3)
+        XCTAssertGreaterThan(model.revision, before)
+
+        // The vault is turned on: no picture, no cue, and no wait for another answer.
+        before = model.revision
+        index.setVaultLocked(true)
+        XCTAssertEqual(shown(), ["t"])
+        XCTAssertGreaterThan(model.revision, before)
+        index.setVaultLocked(false)
+
+        // Said on another thread, it goes as soon as this one is free.
+        DispatchQueue.global().async { [index] in index!.withhold(nil) }
+        eventually("all of it is gone") { shown().isEmpty }
+        index.release(nil)
+
+        // Nobody is in front of the Mac: the answer goes, and one that is on its way is not taken.
+        find()
+        var closed = 0
+        let watch = model.left.sink { closed += 1 }
+        let late = Task { await model.find("xylophone", during: nil, calendar: .current, generation: 0) }
+        away.send()
+        XCTAssertNil(model.found)
+        XCTAssertEqual(closed, 1)
+        late.cancel()
+        // With no search open nothing is asked again.
+        before = model.revision
+        index.removeVisualsSync(ids: ["Q"])
+        XCTAssertEqual(model.revision, before)
+        withExtendedLifetime(watch) {}
+    }
+
+    /// Asleep, locked, or somebody else's session.
+    func testWhenNobodyMayBeInFrontOfTheMac() {
+        let workspace = NotificationCenter(), distributed = NotificationCenter()
+        var count = 0
+        let watch = YapSearchAway.publisher(workspace: workspace, distributed: distributed).sink {
+            XCTAssertTrue(Thread.isMainThread)
+            count += 1
+        }
+        workspace.post(name: NSWorkspace.screensDidSleepNotification, object: nil)
+        workspace.post(name: NSWorkspace.willSleepNotification, object: nil)
+        workspace.post(name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
+        distributed.post(name: Notification.Name("com.apple.screenIsLocked"), object: nil)
+        workspace.post(name: NSWorkspace.didWakeNotification, object: nil)
+        let end = Date().addingTimeInterval(5)
+        while count < 4, Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        XCTAssertEqual(count, 4)
+        withExtendedLifetime(watch) {}
+    }
+
+    /// The Ambient tab itself: its search asks, lets go, and closes when the screen goes to sleep.
+    @MainActor
+    func testTheAmbientTabClosesItsSearchWhenTheScreenSleeps() throws {
+        try save(doc("a", [turn("t", "The xylophone", at: 5)]))
+        reconcile()
+        let store = AppStore(config: Config(), state: DaemonState())
+        store.searchIndex = index
+        store.selectedTab = .ambient
+        store.setPreviewAmbient(
+            sessions: records(), cues: [], loops: [], snapshot: .init(), timeline: AmbientTimelinePreview(searchQuery: "xylophone"))
+        let model = YapAmbientSearchModel(index: index)
+        let window = NSWindow(
+            contentRect: NSRect(x: -4_000, y: -4_000, width: 900, height: 640), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: AmbientTimelineView(store: store, finder: model).frame(width: 900, height: 640))
+        window.orderBack(nil)
+        defer { window.close() }
+        eventually("the page asked") { model.found?.results.total == 1 }
+        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.screensDidSleepNotification, object: nil)
+        eventually("the answer went") { model.found == nil }
+        // With the search still open this would bring it back.
+        for _ in 0..<5 {
+            model.returned()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        }
+        XCTAssertNil(model.found)
+    }
+
     /// A store that shows things is enough for them to be found, and for them to go again.
     @MainActor
     func testTheFeedFollowsTheStore() throws {
@@ -653,6 +961,16 @@ final class YapGlobalSearchTests: XCTestCase {
         eventually("everything was read") { self.index.isComplete }
         store.openLoops = []
         eventually("the loop is gone") { self.index.searchNow("xylophone").isEmpty }
+
+        // The vault's switch alone, on any Mac: nothing it shuts away is kept here at all.
+        func hear() {
+            store.ambientCues = [AmbientTimelineCue(
+                id: "c1", kind: "doorKnock", symbol: "door", title: "Marimba", detail: "", at: Date(), sessionId: nil, confidence: nil)]
+        }
+        hear()
+        eventually("the cue") { self.index.searchNow("marimba").first?.hits.first?.itemID == "c-c1" }
+        store.config.ambientEncryptWithSecureEnclave = true
+        eventually("the cue is off the disk") { self.bytes().range(of: Data("Marimba".utf8)) == nil }
         withExtendedLifetime(feed) {}
     }
 

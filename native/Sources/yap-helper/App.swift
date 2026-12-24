@@ -1000,8 +1000,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     private func tellSearchOfAmbientVault() {
-        YapGlobalSearchIndex.shared.setVaultLocked(
-            config.ambientEncryptWithSecureEnclave && AmbientVault.isHardwareAvailable)
+        YapGlobalSearchIndex.shared.setVaultLocked(config.ambientEncryptWithSecureEnclave)
     }
 
     private func setupStoreAndWindow() {

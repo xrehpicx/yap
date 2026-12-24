@@ -43,18 +43,10 @@ final class YapGlobalSearchModel: ObservableObject {
             .sink { [weak self] _ in if self?.isPresented == true { self?.search() } }.store(in: &watches)
         // Sealed, forgotten or deleted: it leaves the screen first, and then it is looked for again.
         center.publisher(for: YapGlobalSearchIndex.didWithhold, object: index)
-            .sink { [weak self] _ in
-                if Thread.isMainThread { self?.withdraw() } else { DispatchQueue.main.async { self?.withdraw() } }
-            }.store(in: &watches)
+            .sink { [weak self] _ in YapSearchAway.onMain { self?.withdraw() } }.store(in: &watches)
         store.$relatedGate.dropFirst().sink { [weak self] _ in self?.related = [] }.store(in: &watches)
 
-        let workspace = NSWorkspace.shared.notificationCenter
-        let away = [NSWorkspace.screensDidSleepNotification, NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification]
-        for name in away {
-            workspace.publisher(for: name).receive(on: DispatchQueue.main).sink { [weak self] _ in self?.leave() }.store(in: &watches)
-        }
-        DistributedNotificationCenter.default().publisher(for: .init("com.apple.screenIsLocked"))
-            .receive(on: DispatchQueue.main).sink { [weak self] _ in self?.leave() }.store(in: &watches)
+        YapSearchAway.publisher().sink { [weak self] in self?.leave() }.store(in: &watches)
     }
 
     // MARK: Open and close
@@ -176,6 +168,119 @@ final class YapGlobalSearchModel: ObservableObject {
         recent = Array(([text] + recent.filter { $0.caseInsensitiveCompare(text) != .orderedSame }).prefix(5))
         close()
         store.jump(to: hit)
+    }
+}
+
+// MARK: - ⌘F on the Ambient tab
+
+/// What the Ambient tab's own search found. The page has the words; this has the answer, and lets go of
+/// what may not be shown any more. Main thread.
+final class YapAmbientSearchModel: ObservableObject {
+    struct Found: Equatable {
+        /// Until the next answer is here, the last one stays on screen.
+        var query: String
+        var results: YapGlobalSearchIndex.AmbientResults
+        /// Of `AppStore.relatedGate`, when it was looked for.
+        var generation: Int
+    }
+
+    @Published private(set) var found: Found?
+    /// Goes up as the index takes something in or lets something go: the page asks again.
+    @Published private(set) var revision = 0
+    /// Nobody may be in front of the Mac any more. The page closes its search.
+    let left = PassthroughSubject<Void, Never>()
+
+    private let index: YapGlobalSearchIndex
+    private var watches: Set<AnyCancellable> = []
+    /// Goes up with every search and whenever one is dropped, so that a late answer is not taken.
+    private var asked = 0
+    private var isSearching = false
+
+    init(index: YapGlobalSearchIndex, away: AnyPublisher<Void, Never> = YapSearchAway.publisher()) {
+        self.index = index
+        let center = NotificationCenter.default
+        center.publisher(for: YapGlobalSearchIndex.didChange, object: index).receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in if self?.isSearching == true { self?.revision &+= 1 } }.store(in: &watches)
+        // The vault, a seal, a picture that was locked or covered: off the screen first, then looked for again.
+        center.publisher(for: YapGlobalSearchIndex.didWithhold, object: index)
+            .sink { [weak self] _ in YapSearchAway.onMain { self?.withdraw() } }.store(in: &watches)
+        away.sink { [weak self] in
+            self?.clear()
+            self?.left.send()
+        }.store(in: &watches)
+    }
+
+    /// The page is in front again: what was dropped while it was not is looked for once more.
+    func returned() { if found == nil { revision &+= 1 } }
+
+    func clear() {
+        asked &+= 1
+        isSearching = false
+        if found != nil { found = nil }
+    }
+
+    /// Every keystroke comes here, and it takes a few milliseconds. Nothing is read but the index.
+    @MainActor
+    func find(
+        _ text: String, during: (spans: [ClosedRange<Double>], rest: String)?, calendar: Calendar, generation: Int
+    ) async {
+        // This is the main thread: one that was cancelled never takes the place of the one after it.
+        guard !Task.isCancelled else { return }
+        asked &+= 1
+        isSearching = true
+        let mine = asked, ticket = index.enter(.ambient)
+        guard let results = await index.searchAmbient(text, during: during, calendar: calendar, ticket: ticket),
+              !Task.isCancelled, mine == asked
+        else { return }
+        // Something may have been sealed on the way here.
+        found = Found(query: text, results: readable(results), generation: generation)
+    }
+
+    /// What may be shown now that the gate is at `generation`. When something was sealed, forgotten or
+    /// edited since, that is looked at once more: not one frame has what is gone.
+    func shown(at generation: Int) -> YapGlobalSearchIndex.AmbientResults? {
+        guard let found else { return nil }
+        return found.generation == generation ? found.results : readable(found.results)
+    }
+
+    private func withdraw() {
+        guard isSearching else { return }
+        if let found {
+            let left = readable(found.results)
+            if left != found.results { self.found?.results = left }
+        }
+        revision &+= 1
+    }
+
+    private func readable(_ results: YapGlobalSearchIndex.AmbientResults) -> YapGlobalSearchIndex.AmbientResults {
+        let hits = results.days.flatMap(\.hits), kept = Set(index.readable(hits).map(\.uid))
+        guard kept.count < hits.count else { return results }
+        let days = results.days.compactMap { day -> YapSearchDay? in
+            let left = day.hits.filter { kept.contains($0.uid) }
+            return left.isEmpty ? nil : YapSearchDay(day: day.day, hits: left)
+        }
+        return YapGlobalSearchIndex.AmbientResults(days: days, total: max(0, results.total - (hits.count - kept.count)))
+    }
+}
+
+/// When somebody else may be in front of the Mac the next time its screen is on.
+enum YapSearchAway {
+    /// The screen or the Mac slept, the screen was locked, or another user was switched to. On the main thread.
+    static func publisher(
+        workspace: NotificationCenter = NSWorkspace.shared.notificationCenter,
+        distributed: NotificationCenter = DistributedNotificationCenter.default()
+    ) -> AnyPublisher<Void, Never> {
+        let names = [
+            NSWorkspace.screensDidSleepNotification, NSWorkspace.willSleepNotification,
+            NSWorkspace.sessionDidResignActiveNotification,
+        ]
+        let all = names.map { workspace.publisher(for: $0) } + [distributed.publisher(for: .init("com.apple.screenIsLocked"))]
+        return Publishers.MergeMany(all).map { _ in () }.receive(on: DispatchQueue.main).eraseToAnyPublisher()
+    }
+
+    /// Now when this is the main thread, and as soon as it is free when it is not.
+    static func onMain(_ body: @escaping () -> Void) {
+        if Thread.isMainThread { body() } else { DispatchQueue.main.async(execute: body) }
     }
 }
 

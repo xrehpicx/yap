@@ -80,6 +80,8 @@ struct YapSearchHit: Identifiable, Equatable, Sendable {
     var speakerSnippet: String
     /// The whole text of a turn, to tell whether it still says that. Never drawn.
     var turnText = ""
+    /// What had been withdrawn from the index when this was read (`YapGlobalSearchIndex.readable`).
+    var asOf = 0
 
     var id: String { uid }
     var date: Date { Date(timeIntervalSince1970: timestamp) }
@@ -114,21 +116,34 @@ struct YapFTSQueryBuilder: Equatable, Sendable {
     /// Only one letter so far: names and titles, and never every turn there is.
     let isOneLetter: Bool
 
+    /// Whole pages get pasted into a search field. The first words of one say what it is, and each more
+    /// costs a look at the index: SQLite takes no more than 500 in `sessionsSQL`.
+    static let mostClauses = 32
+    static let mostScalars = 2_048
+
     /// Nil when there is nothing to look for.
     init?(_ raw: String) {
+        let raw = String(String.UnicodeScalarView(
+            raw.unicodeScalars.drop { $0.properties.isWhitespace }.prefix(Self.mostScalars)))
         var clauses: [String] = []
         var bare: [String] = []
+        var seen = Set<String>()
+        /// Said twice it is looked for once.
+        func add(_ clause: String) -> Bool {
+            guard clauses.count < Self.mostClauses, seen.insert(clause.lowercased()).inserted else { return false }
+            clauses.append(clause)
+            return true
+        }
         let parts = raw.components(separatedBy: "\"")
         for (index, part) in parts.enumerated() {
             let words = part.split(whereSeparator: \.isWhitespace).compactMap(Self.word)
             guard !words.isEmpty else { continue }
             if index.isMultiple(of: 2) {
-                bare += words
-                clauses += words.map { "\"\($0)\"*" }
+                bare += words.filter { add("\"\($0)\"*") }
             } else {
                 // The quote is not closed yet: the last word may still be being typed.
                 let isOpen = index == parts.count - 1
-                clauses.append("\"\(words.joined(separator: " "))\"" + (isOpen ? "*" : ""))
+                _ = add("\"\(words.joined(separator: " "))\"" + (isOpen ? "*" : ""))
             }
         }
         guard !clauses.isEmpty else { return nil }
@@ -284,6 +299,8 @@ enum YapSearchItems {
             body: raw.isEmpty || raw == text ? text : "\(text) — \(raw)")
     }
 
+    static func cueUID(_ id: String) -> String { "cue:\(id)" }
+    static func loopUID(_ id: String) -> String { "loop:\(id)" }
     static func dictationUID(_ entry: HistoryEntry) -> String { "dic:\(entry.id)" }
 
     /// Pictures a paired iPhone took. `ambient` and `meetings` are what the pages may show; a picture
@@ -343,7 +360,7 @@ enum YapSearchItems {
             guard !(cue.sessionId.map(isClosed) ?? false) else { return nil }
             let at = cue.at.timeIntervalSince1970
             return YapSearchItem(
-                uid: "cue:\(cue.id)", kind: .bookmark, isAmbient: true, sessionID: cue.sessionId, itemID: "c-\(cue.id)",
+                uid: cueUID(cue.id), kind: .bookmark, isAmbient: true, sessionID: cue.sessionId, itemID: "c-\(cue.id)",
                 dayKey: dayKey(at, calendar: calendar), timestamp: at, offset: cue.timestampSeconds ?? 0,
                 title: clean(cue.title), subtitle: "Heard", body: clean(cue.detail))
         }
@@ -356,7 +373,7 @@ enum YapSearchItems {
             guard loop.isVisibleOnStrip, !isClosed(loop.sessionId) else { return nil }
             let at = loop.spokenAt?.timeIntervalSince1970 ?? 0
             return YapSearchItem(
-                uid: "loop:\(loop.id)", kind: .bookmark, isAmbient: isAmbient(loop.sessionId), sessionID: loop.sessionId,
+                uid: loopUID(loop.id), kind: .bookmark, isAmbient: isAmbient(loop.sessionId), sessionID: loop.sessionId,
                 itemID: "l-\(loop.id)", dayKey: dayKey(at, calendar: calendar), timestamp: at,
                 offset: loop.timestampSeconds, speaker: clean(loop.withSpeaker ?? ""), subtitle: "Open loop",
                 context: clean(loop.sessionTitle), body: clean(loop.text))

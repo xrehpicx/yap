@@ -81,8 +81,25 @@ final class YapGlobalSearchIndex: @unchecked Sendable {
         var backfill = 0
         /// How often something was taken out for good.
         var removals = 0
+        /// Goes up with every row that may not be shown as it was.
+        var withdrawals = 0
+        /// By `uid`, the last time that happened to it: a hit that was read before then says what it may
+        /// not say any more. `leaving` while its row is being deleted, and for good when it could not be.
+        /// `forgotten` is a cue or a loop that does not come back.
+        var withdrawn: [String: Int] = [:]
+        /// The last time every dictation went.
+        var historyWithdrawn = 0
+        var isStartingOver = false
         var announced: Double = 0
         var willAnnounce = false
+
+        static let leaving = Int.max - 1, forgotten = Int.max
+
+        /// The rows of `uids` are gone from the disk. What is read from here on is what may be shown.
+        mutating func withdrew(_ uids: [String]) {
+            withdrawals += 1
+            for uid in uids where withdrawn[uid] != Self.forgotten { withdrawn[uid] = withdrawals }
+        }
     }
 
     private let state = NSLock()
@@ -262,6 +279,7 @@ final class YapGlobalSearchIndex: @unchecked Sendable {
         reader.sync { readerDB?.close(); readerDB = nil }
         removeFiles(of: databaseURL)
         _ = openWriter()
+        state.withLock { shared.isStartingOver = false }
         NotificationCenter.default.post(name: Self.didStartOver, object: self)
     }
 
@@ -532,8 +550,11 @@ final class YapGlobalSearchIndex: @unchecked Sendable {
             let listed = Set(records.map(\.id))
             var gone = Set<String>()
             for id in known.keys where !listed.contains(id) {
-                // One that was made since the list was read is there, and stays.
-                if let sessionsRoot, Self.isThere(sessionsRoot.appendingPathComponent(id)) { continue }
+                // One that was made since the list was read is there, and stays. Not when it is sealed:
+                // the list may be a part of them all, and nobody else may ever ask about this one.
+                if let directory = sessionsRoot?.appendingPathComponent(id, isDirectory: true),
+                   Self.isThere(directory), !AmbientVault.isSessionEncrypted(in: directory)
+                { continue }
                 gone.insert(id)
             }
             var stale: [(record: MeetingSessionRecord, revision: String)] = []
@@ -611,12 +632,15 @@ final class YapGlobalSearchIndex: @unchecked Sendable {
             // Read before something was forgotten. The pages read it again after that, and come back.
             guard state.withLock({ shared.removals == removals }), let db = openWriter() else { return }
             var closed: [String: Bool] = [:]
-            let next = items { id in
+            var next = items { id in
                 if let known = closed[id] { return known }
                 let isClosed = self.isSealed(id) || self.isGone(id)
                 closed[id] = isClosed
                 return isClosed
             }
+            let withdrawn = state.withLock { shared.withdrawn }
+            // Whoever asks may not have heard yet that one of these was forgotten.
+            next.removeAll { withdrawn[$0.uid] == Shared.forgotten }
             guard lastWritten[source] != next else { return }
             if replace(source, with: next, revision: nil, in: db) { lastWritten[source] = next }
         }
@@ -651,7 +675,9 @@ final class YapGlobalSearchIndex: @unchecked Sendable {
                 // A line that was only tagged is a new line with the same dictation.
                 let gone = Set(historyLines.values).subtracting(lines.values)
                 done = write(db) {
-                    db.hasDeleted = !gone.isEmpty
+                    // A line that says something else now took the place of what it said, which is still
+                    // in the log until that is cut.
+                    db.hasDeleted = historyLines.keys.contains { lines[$0] == nil }
                     return gone.allSatisfy { db.execute("DELETE FROM search_items WHERE uid = ?;", [.text($0)]) }
                         && fresh.allSatisfy { put($0, source: YapSearchItems.history, in: db) }
                         && setRevision(revision, of: YapSearchItems.history, in: db)
@@ -668,30 +694,56 @@ final class YapGlobalSearchIndex: @unchecked Sendable {
     /// Pictures were deleted, covered or locked, by the names of their files. Gone when this returns.
     func removeVisualsSync(ids: [String]) {
         guard !ids.isEmpty else { return }
-        state.withLock { shared.removals += 1 }
+        let uids = ids.flatMap { ["vis:p-\($0)", "vis:a-\($0)"] }
+        state.withLock {
+            shared.removals += 1
+            for uid in uids { shared.withdrawn[uid] = Shared.leaving }
+        }
         cancelQueries()
+        delete(uids, of: [YapSearchItems.photos, YapSearchItems.attachments])
+        announce(now: true)
+        NotificationCenter.default.post(name: Self.didWithhold, object: self)
+    }
+
+    /// Cues and open loops that were forgotten for when they were, whether or not they name a session.
+    /// Not found from the first line of this on, off the disk when it returns, and not taken in again.
+    func removeForgottenSync(cues: Set<String>, loops: Set<String>) {
+        let uids = cues.map(YapSearchItems.cueUID) + loops.map(YapSearchItems.loopUID)
+        guard !uids.isEmpty else { return }
+        state.withLock {
+            shared.removals += 1
+            for uid in uids { shared.withdrawn[uid] = Shared.forgotten }
+        }
+        withdrew()
+        delete(uids, of: [YapSearchItems.cues, YapSearchItems.loops])
+        announce(now: true)
+    }
+
+    private func delete(_ uids: [String], of sources: [String]) {
         syncOnWriter {
             guard let db = openWriter() else { return }
-            write(db) {
-                for uid in ids.flatMap({ ["vis:p-\($0)", "vis:a-\($0)"] }) {
+            let done = write(db) {
+                for uid in uids {
                     guard db.execute("DELETE FROM search_items WHERE uid = ?;", [.text(uid)]) else { return false }
                     if db.changes > 0 { db.hasDeleted = true }
                 }
                 return true
             }
-            lastWritten[YapSearchItems.photos] = nil
-            lastWritten[YapSearchItems.attachments] = nil
+            for source in sources { lastWritten[source] = nil }
+            if done { state.withLock { shared.withdrew(uids) } }
         }
-        announce(now: true)
-        NotificationCenter.default.post(name: Self.didWithhold, object: self)
     }
 
     /// One dictation, or all of them, was deleted. Gone when this returns.
     func removeDictationsSync(_ entry: HistoryEntry?) {
+        state.withLock {
+            if let entry { shared.withdrawn[YapSearchItems.dictationUID(entry)] = Shared.leaving }
+            else { shared.historyWithdrawn = Shared.leaving }
+        }
         cancelQueries()
         syncOnWriter {
             guard let db = openWriter() else { return }
-            write(db) {
+            let done = write(db) {
                 db.hasDeleted = true
                 let deleted = if let entry {
                     db.execute("DELETE FROM search_items WHERE uid = ?;", [.text(YapSearchItems.dictationUID(entry))])
@@ -701,6 +753,11 @@ final class YapGlobalSearchIndex: @unchecked Sendable {
                 return deleted && db.execute("DELETE FROM source_revisions WHERE source_key = 'history';", [])
             }
             historyLines = [:]
+            guard done else { return }
+            state.withLock {
+                shared.withdrew(entry.map { [YapSearchItems.dictationUID($0)] } ?? [])
+                if entry == nil { shared.historyWithdrawn = shared.withdrawals }
+            }
         }
         announce(now: true)
         NotificationCenter.default.post(name: Self.didWithhold, object: self)
@@ -709,7 +766,8 @@ final class YapGlobalSearchIndex: @unchecked Sendable {
     // MARK: - What may be shown
 
     /// Whether the Ambient Vault is on. While it is, no picture, cue or loop of Ambient's is found, and
-    /// nobody Yap knows by voice: the page about them is shut then too.
+    /// nobody Yap knows by voice: the page about them is shut then too. The switch alone decides, as it
+    /// does for the voices: whether this Mac can open a vault says nothing about what is asked of it.
     func setVaultLocked(_ locked: Bool) {
         let changed = state.withLock {
             defer { shared.isVaultLocked = locked }
@@ -765,6 +823,8 @@ final class YapGlobalSearchIndex: @unchecked Sendable {
                 return false
             }
             if hit.isAmbient, now.withheldAmbient > 0 { return false }
+            if let last = now.withdrawn[hit.uid], hit.asOf < last { return false }
+            if hit.kind == .dictation, hit.asOf < now.historyWithdrawn { return false }
             guard let id = hit.sessionID else { return true }
             guard now.withheld[id] == nil, !now.forgotten.contains(id) else { return false }
             let folder = folders[id] ?? (isSealed(id), isGone(id))
@@ -813,23 +873,34 @@ final class YapGlobalSearchIndex: @unchecked Sendable {
     /// On `reader`. Nil when a newer query came, or when something was withheld meanwhile.
     private func answer<T>(_ lane: Lane, _ ticket: Int, _ body: (YapSearchDatabase) -> T?) -> T? {
         guard isCurrent(lane, ticket) else { return nil }
-        if readerDB == nil { readerDB = YapSearchDatabase(reading: databaseURL) }
-        guard let db = readerDB else { return nil }
-        let started = state.withLock { () -> Bool in
-            guard shared.generation[lane.rawValue] == ticket else { return false }
-            shared.running = (lane, db.handle)
-            return true
-        }
-        guard started else { return nil }
-        let result = body(db)
-        state.withLock { shared.running = nil }
-        if db.isDamaged {
-            db.close()
-            readerDB = nil
-            writer.async { self.startOver() }
-            return nil
+        let result = read { db -> T? in
+            let started = state.withLock { () -> Bool in
+                guard shared.generation[lane.rawValue] == ticket else { return false }
+                shared.running = (lane, db.handle)
+                return true
+            }
+            guard started else { return nil }
+            defer { state.withLock { shared.running = nil } }
+            return body(db)
         }
         return isCurrent(lane, ticket) ? result : nil
+    }
+
+    /// On `reader`. When the file turns out to be damaged the answer is nil, and the file is made again:
+    /// once, however many ask meanwhile.
+    private func read<T>(_ body: (YapSearchDatabase) -> T?) -> T? {
+        if readerDB == nil { readerDB = YapSearchDatabase(reading: databaseURL) }
+        guard let db = readerDB else { return nil }
+        let result = body(db)
+        guard db.isDamaged else { return result }
+        db.close()
+        readerDB = nil
+        let isFirst = state.withLock { () -> Bool in
+            defer { shared.isStartingOver = true }
+            return !shared.isStartingOver
+        }
+        if isFirst { writer.async { self.startOver() } }
+        return nil
     }
 
     private func ask<T: Sendable>(
@@ -893,34 +964,46 @@ final class YapGlobalSearchIndex: @unchecked Sendable {
     /// The sessions with every word of `text` somewhere in them, newest first.
     func sessionIDs(matching text: String, limit: Int) -> [String] {
         guard let query = YapFTSQueryBuilder(text), open() else { return [] }
-        let sql = Self.sessionsSQL(query)
         // Not in a lane: several of these are asked for at once, and each is wanted.
-        return reader.sync {
-            if readerDB == nil { readerDB = YapSearchDatabase(reading: databaseURL) }
-            return readerDB.flatMap { ids(sql, query.clauses, limit: limit, in: $0) } ?? []
-        }
+        return reader.sync { read { ids(query, limit: limit, in: $0) } } ?? []
     }
 
-    private static func sessionsSQL(_ query: YapFTSQueryBuilder) -> String {
+    /// `rule` holds for every row that says a session has a word, and for the session itself.
+    private static func sessionsSQL(_ query: YapFTSQueryBuilder, rule: String) -> String {
         let one = """
             SELECT i.session_id FROM search_fts JOIN search_items i ON i.rowid = search_fts.rowid
-            WHERE search_fts MATCH ? AND i.source_key >= 'session:' AND i.source_key < 'session;'
+            WHERE search_fts MATCH ? AND i.source_key >= 'session:' AND i.source_key < 'session;'\(rule)
             """
         return """
-            SELECT session_id FROM search_items
-            WHERE kind = 2 AND session_id IN (\(query.clauses.map { _ in one }.joined(separator: " INTERSECT ")))
-            ORDER BY timestamp_epoch DESC LIMIT ?;
+            SELECT i.session_id FROM search_items i
+            WHERE i.kind = 2\(rule) AND i.session_id IN (\(query.clauses.map { _ in one }.joined(separator: " INTERSECT ")))
+            ORDER BY i.timestamp_epoch DESC LIMIT ?;
             """
     }
 
-    private func ids(_ sql: String, _ clauses: [String], limit: Int, in db: YapSearchDatabase) -> [String]? {
-        var found: [String] = []
-        guard db.query(sql, clauses.map(YapSearchDatabase.Value.text) + [.int(Int64(max(1, limit)))], row: { row in
-            found.append(row.text(0))
-            return true
-        }) else { return nil }
-        let now = state.withLock { shared }
-        return found.filter { now.withheld[$0] == nil && !now.forgotten.contains($0) && !isSealed($0) }
+    private func ids(_ query: YapFTSQueryBuilder, limit: Int, in db: YapSearchDatabase) -> [String]? {
+        // An identifier does not say what it was found by. When the vault was locked, or Ambient withheld,
+        // while this was being looked for, it is looked for again.
+        for _ in 0..<3 {
+            let rule = allowed()
+            var found: [String] = []
+            guard db.query(
+                Self.sessionsSQL(query, rule: rule),
+                query.clauses.map(YapSearchDatabase.Value.text) + [.int(Int64(max(1, limit)))],
+                // Each number of words is a statement of its own: only the ones that are typed are kept.
+                keep: query.clauses.count <= 4,
+                row: { row in
+                    found.append(row.text(0))
+                    return true
+                })
+            else { return nil }
+            guard rule == allowed() else { continue }
+            let now = state.withLock { shared }
+            return found.filter {
+                now.withheld[$0] == nil && !now.forgotten.contains($0) && !isSealed($0) && !isGone($0)
+            }
+        }
+        return nil
     }
 
     // MARK: On the reader
@@ -963,17 +1046,17 @@ final class YapGlobalSearchIndex: @unchecked Sendable {
 
     /// How many there are of each kind.
     private func counts(_ match: String, scope: YapSearchScope, in db: YapSearchDatabase) -> [YapSearchScope: Int]? {
-        var counts: [YapSearchScope: Int] = [:]
+        var totals: [YapSearchScope: Int] = [:]
         let done = db.query("""
             SELECT i.kind, i.is_ambient, count(*) FROM search_fts JOIN search_items i ON i.rowid = search_fts.rowid
             WHERE search_fts MATCH ?\(condition(scope)) GROUP BY i.kind, i.is_ambient;
             """, [.text(match)]) { row in
             if let kind = YapSearchKind(rawValue: row.int(0)) {
-                counts[.section(of: kind, isAmbient: row.int(1) != 0), default: 0] += row.int(2)
+                totals[.section(of: kind, isAmbient: row.int(1) != 0), default: 0] += row.int(2)
             }
             return true
         }
-        return done ? counts : nil
+        return done ? totals : nil
     }
 
     /// Whether more is found than is worth ranking. Stops counting there.
@@ -1008,8 +1091,10 @@ final class YapGlobalSearchIndex: @unchecked Sendable {
 
     private static func within(_ spans: [ClosedRange<Double>]?) -> String {
         guard let spans else { return "" }
-        let each = spans.prefix(200).map {
-            "i.timestamp_epoch BETWEEN \($0.lowerBound) AND \(min($0.upperBound, 1e12))"
+        // One that has no end is written as one that ends long after everything: `inf` is no number to SQLite.
+        func number(_ bound: Double) -> Double { min(max(bound, -1e12), 1e12) }
+        let each = spans.filter { !$0.lowerBound.isNaN && !$0.upperBound.isNaN }.prefix(200).map {
+            "i.timestamp_epoch BETWEEN \(number($0.lowerBound)) AND \(number($0.upperBound))"
         }
         return " AND (\(each.isEmpty ? "0" : each.joined(separator: " OR ")))"
     }
@@ -1017,7 +1102,7 @@ final class YapGlobalSearchIndex: @unchecked Sendable {
     private func sections(
         _ query: YapFTSQueryBuilder, scope: YapSearchScope, perSection: Int, limit: Int, now: Date, in db: YapSearchDatabase
     ) -> [YapSearchSection]? {
-        guard let isBroad = isBroad(query.match, in: db) else { return nil }
+        guard let isEverywhere = isBroad(query.match, in: db) else { return nil }
         // A few more than are shown, for those that turn out to be sealed.
         let shown = scope == .all ? perSection : limit
         let scopes = scope == .all ? YapSearchScope.allCases.filter { $0 != .all } : [scope]
@@ -1032,13 +1117,13 @@ final class YapGlobalSearchIndex: @unchecked Sendable {
         guard let titled = matches(
             "{title} : (\(query.clauses.joined(separator: " ")))", scope: scope, newest: 100, in: db)
         else { return nil }
-        if isBroad {
+        if isEverywhere {
             // The newest of everything, what has it in its title, and the newest of the kinds that are
             // not among them.
-            guard let counts = counts(query.match, scope: scope, in: db),
+            guard let every = counts(query.match, scope: scope, in: db),
                   let newest = matches(query.match, scope: scope, newest: max(200, shown + 10), in: db)
             else { return nil }
-            totals = scope == .all ? counts : [scope: counts.values.reduce(0, +)]
+            totals = scope == .all ? every : [scope: every.values.reduce(0, +)]
             var seen = Set<Int64>()
             found = (newest + titled).filter { seen.insert($0.rowid).inserted }
             for (one, count) in totals where scope == .all && found.lazy.filter({ section($0) == one }).count < min(count, shown + 10) {
@@ -1067,9 +1152,9 @@ final class YapGlobalSearchIndex: @unchecked Sendable {
         let groups = Dictionary(grouping: found, by: section)
         let chosen = scopes.compactMap { one in groups[one].map { (scope: one, all: $0.prefix(shown + 10)) } }
         guard let hits = hydrate(chosen.flatMap { $0.all.map(\.rowid) }, match: query.match, in: db) else { return nil }
-        let readable = Dictionary(readable(Array(hits.values)).map { ($0.uid, $0) }, uniquingKeysWith: { a, _ in a })
+        let shownHits = Dictionary(readable(Array(hits.values)).map { ($0.uid, $0) }, uniquingKeysWith: { a, _ in a })
         return chosen.compactMap { group in
-            let kept = group.all.compactMap { hits[$0.rowid].flatMap { readable[$0.uid] } }
+            let kept = group.all.compactMap { hits[$0.rowid].flatMap { shownHits[$0.uid] } }
             guard !kept.isEmpty else { return nil }
             return YapSearchSection(
                 scope: group.scope, hits: Array(kept.prefix(shown)), total: (totals[group.scope] ?? kept.count) - (group.all.count - kept.count))
@@ -1081,7 +1166,7 @@ final class YapGlobalSearchIndex: @unchecked Sendable {
         _ query: YapFTSQueryBuilder, scope: YapSearchScope, limit: Int, in db: YapSearchDatabase
     ) -> [YapSearchSection]? {
         guard query.clauses.count > 1, [.all, .ambient, .meetings].contains(scope) else { return [] }
-        guard let sessions = ids(Self.sessionsSQL(query), query.clauses, limit: limit, in: db) else { return nil }
+        guard let sessions = ids(query, limit: limit, in: db) else { return nil }
         guard !sessions.isEmpty else { return [] }
         let holes = sessions.map { _ in "?" }.joined(separator: ",")
         guard let rows = collect(
@@ -1114,8 +1199,8 @@ final class YapGlobalSearchIndex: @unchecked Sendable {
             take(newest, query.match)
             total = newest.count
             if total == limit {
-                guard let counts = counts(query.match, scope: .ambient, in: db) else { return nil }
-                total = counts.values.reduce(0, +)
+                guard let every = counts(query.match, scope: .ambient, in: db) else { return nil }
+                total = every.values.reduce(0, +)
             }
         }
         if let during {
@@ -1165,6 +1250,8 @@ final class YapGlobalSearchIndex: @unchecked Sendable {
     /// The rows to show, with what matched marked. Only these get a snippet: it reads the whole text.
     private func hydrate(_ rowids: [Int64], match: String?, in db: YapSearchDatabase) -> [Int64: YapSearchHit]? {
         guard !rowids.isEmpty else { return [:] }
+        // Before the rows are read: one that is withdrawn from here on is turned away.
+        let asOf = state.withLock { shared.withdrawals }
         let list = rowids.map(String.init).joined(separator: ",")
         let columns = "i.rowid, i.uid, i.kind, i.is_ambient, i.session_id, i.item_id, i.day_key, i.timestamp_epoch, i.offset_seconds, i.speaker, i.title, i.subtitle, i.context"
         let turn = "CASE WHEN i.kind < 2 THEN i.body ELSE '' END"
@@ -1183,7 +1270,8 @@ final class YapGlobalSearchIndex: @unchecked Sendable {
                 uid: row.text(1), kind: kind, isAmbient: row.int(3) != 0, sessionID: row.optionalText(4),
                 itemID: row.text(5), dayKey: row.text(6), timestamp: row.double(7), offset: row.double(8),
                 speaker: row.text(9), title: row.text(10), subtitle: row.text(11), context: row.text(12),
-                bodySnippet: row.text(13), titleSnippet: row.text(14), speakerSnippet: row.text(15), turnText: row.text(16))
+                bodySnippet: row.text(13), titleSnippet: row.text(14), speakerSnippet: row.text(15), turnText: row.text(16),
+                asOf: asOf)
             return true
         }) else { return nil }
         return hits
@@ -1208,6 +1296,9 @@ final class YapGlobalSearchIndex: @unchecked Sendable {
 
     /// Returns once everything that was asked for before has been written.
     func waitForWrites() { writer.sync {} }
+
+    /// How many statements the connection that reads holds on to.
+    var keptStatements: Int { reader.sync { readerDB?.keptStatements ?? 0 } }
 
     func pragma(_ name: String) -> String? { syncOnWriter { openWriter()?.value("PRAGMA \(name);") } }
 }
@@ -1240,6 +1331,7 @@ final class YapSearchDatabase {
     var hasDeleted = false
     private(set) var isDamaged = false
     private var statements: [String: OpaquePointer] = [:]
+    var keptStatements: Int { statements.count }
     private var isClosed = false
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
