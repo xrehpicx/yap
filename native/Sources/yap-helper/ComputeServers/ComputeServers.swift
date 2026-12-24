@@ -29,15 +29,34 @@ final class ComputeServers: ObservableObject, @unchecked Sendable {
         self.client = client
     }
 
+    /// The two switches as they are saved. One that is missing is off. One that is there and is not
+    /// `true` or `false` (`1` is neither) is an error.
+    private struct SavedLock: Decodable {
+        let isVaultOn: Bool
+        let allowsServers: Bool
+
+        private enum CodingKeys: String, CodingKey { case ambientEncryptWithSecureEnclave, computeServersWhileLocked }
+
+        init(from decoder: Decoder) throws {
+            let saved = try decoder.container(keyedBy: CodingKeys.self)
+            func isOn(_ key: CodingKeys) throws -> Bool { try saved.contains(key) && saved.decode(Bool.self, forKey: key) }
+            isVaultOn = try isOn(.ambientEncryptWithSecureEnclave)
+            allowsServers = try isOn(.computeServersWhileLocked)
+        }
+    }
+
     /// Whether anything may be sent now: Privacy Lock is off, or "Allow Linux servers while locked" is
-    /// on in the settings as they are saved. Settings that are there and cannot be read are locked, and
-    /// allow nothing. So is a Vault switch that is neither on nor off.
+    /// on in the settings as they are saved. It is on as well when only the saved Vault switch says so.
+    /// Settings that are there and cannot be read, a link among them, are locked and allow nothing.
     static func maySend(isLocked: Bool, config url: URL = Paths.config) -> Bool {
-        guard FileManager.default.fileExists(atPath: url.path) else { return !isLocked }
-        guard let data = try? Data(contentsOf: url), let saved = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { return false }
-        if let vault = saved["ambientEncryptWithSecureEnclave"], vault as? Bool == nil { return false }
-        return !isLocked || saved["computeServersWhileLocked"] as? Bool == true
+        do {
+            guard let data = try PhoneSyncFiles.readPrivate(url, maxBytes: 8 * 1024 * 1024) else { return !isLocked }
+            guard StrictJSON.hasOneReading(data) else { return false }
+            let saved = try JSONDecoder().decode(SavedLock.self, from: data)
+            return saved.allowsServers || !(isLocked || saved.isVaultOn)
+        } catch {
+            return false
+        }
     }
 
     /// - Parameter maySend: whether Privacy Lock lets anything out at this moment. Any thread.

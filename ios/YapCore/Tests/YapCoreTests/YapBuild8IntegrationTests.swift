@@ -2624,7 +2624,14 @@ final class YapBuild8IntegrationTests: XCTestCase {
         let manager = code(try source("Yap/Services/YapSyncManager.swift"))
         let open = block(in: manager, from: "func openThinClientStream(mode: YapComputeStreamMode) -> YapThinClientStreamHandle? {")
         XCTAssertTrue(open.contains("guard let macID = plan.streamingMacID, thinClientBackoff.allows(macID: macID),"))
-        XCTAssertTrue(open.contains("transport: .remoteMac(mac, api: api, maySend: { store.loadComputeLockGate().allows(mac) })"))
+        // Ambient Listening and meetings are held back by the lock whatever is allowed, both as the
+        // stream is opened and before every piece of it.
+        XCTAssertTrue(open.contains("let plan = thinClientPlan(for: mode)"))
+        XCTAssertTrue(open.contains("transport: .remoteMac(mac, api: api, maySend: { reader.gate.allows(mac, streaming: mode) })"))
+        let plan = block(in: manager, from: "func thinClientPlan(for mode: YapComputeStreamMode) -> YapThinClientPlan {")
+        XCTAssertTrue(plan.contains("pairedMacs.filter { gate.allows($0, streaming: mode) }"))
+        XCTAssertTrue(block(in: manager, from: "func offloadDictation(").contains("gate: { reader.gate }"))
+        XCTAssertTrue(block(in: manager, from: "func setPrivacyLocked(_ isLocked: Bool) {").contains("gateReader.tell(isLocked)"))
         let ended = block(in: manager, from: "func thinClientStreamEnded(macID: UUID, failure: YapComputeFailure?) {")
         XCTAssertTrue(ended.contains("thinClientBackoff.noteFailure(failure, macID: macID)"))
         // What a Mac can do is checked again while it keeps answering, so a dictation

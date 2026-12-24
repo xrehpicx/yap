@@ -589,7 +589,7 @@ public struct YapSettings: Codable, Equatable, Sendable {
     /// waited asks for it: the lock may have gone on and off again meanwhile. Only
     /// `YapSharedStore.saveSettings` counts, whatever a copy that is saved says here.
     public internal(set) var privacyLockGeneration: UInt64 = 0
-    /// "While Locked, Allow Your Macs": send them what is said while Privacy Lock is on. Both of
+    /// "While Locked, Allow Your Macs": send them what is dictated while Privacy Lock is on. Both of
     /// these are off until somebody turns them on, and count for nothing when settings cannot be
     /// read (`YapSharedStore.loadComputeLockGate`).
     public var lockAllowsPairedMacs = false

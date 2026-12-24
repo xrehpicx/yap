@@ -148,7 +148,9 @@ final class YapSyncManager: ObservableObject {
     /// covers does not wait for the same timeout a dozen times over.
     private var artworkUnreachableUntil: Date?
     /// Privacy Lock, once the app has said (`setPrivacyLocked`).
-    private var isPrivacyLocked: Bool?
+    private var isPrivacyLocked: Bool? { gateReader.toldLocked }
+    /// What Privacy Lock lets out, for what is under way as well: it asks off the main actor.
+    private let gateReader: YapComputeGateReader
     /// Goes up when Privacy Lock comes on: what a Mac was asked before that is not kept after it.
     private var lockCount = 0
     /// Goes up with every question for the text selected on a Mac: only the last one is kept.
@@ -190,6 +192,7 @@ final class YapSyncManager: ObservableObject {
     ) {
         self.versions = versions
         self.store = store
+        self.gateReader = YapComputeGateReader(store: store)
         self.client = client
         self.tokens = tokens
         self.diagnosticLog = diagnosticLog
@@ -471,7 +474,7 @@ final class YapSyncManager: ObservableObject {
         return macID
     }
 
-    private static let notAServer = YapPeerSyncError.server(
+    static let notAServer = YapPeerSyncError.server(
         status: 0, message: "That address is a Mac. Pair it under Paired Computers & Sync.")
 
     /// Keeps a Linux server that was just paired with: where it is, and that it may be asked. It is
@@ -1580,7 +1583,7 @@ final class YapSyncManager: ObservableObject {
     /// first screen are fetched again; the others are when they are looked at.
     func setPrivacyLocked(_ isLocked: Bool) {
         let wasLocked = isPrivacyLocked == true
-        isPrivacyLocked = isLocked
+        gateReader.tell(isLocked)
         if isLocked { lockCount += 1 }
         // What was said and selected goes with the lock. Once more as it goes off, should the
         // first time not have worked.
@@ -1967,16 +1970,11 @@ extension YapSyncManager {
     }
 
     /// What Privacy Lock lets out right now, as it is saved and as this app was told.
-    var computeGate: YapComputeLockGate {
-        var gate = store.loadComputeLockGate()
-        // Switched on, and not saved yet.
-        if isPrivacyLocked == true { gate.isLocked = true }
-        return gate
-    }
+    var computeGate: YapComputeLockGate { gateReader.gate }
 
     /// Everything that `gate` lets a piece of work go to.
     private func nodes(for work: YapComputeWork, _ gate: YapComputeLockGate) -> [YapPairedMac] {
-        (pairedMacs + computeServers).filter { gate.allows($0) && $0.does(work) }
+        (pairedMacs + computeServers).filter { gate.allows($0, for: work) && $0.does(work) }
     }
 
     /// What the next dictation is offered to. Reads what is saved: see `shownComputeRoute`.
@@ -1991,7 +1989,8 @@ extension YapSyncManager {
     var shownComputeGate: YapComputeLockGate { computeGateInMemory?() ?? computeGate }
 
     /// Where a piece of work goes. Under Privacy Lock only where the user allowed it, and a chosen
-    /// Mac that is not allowed is no reason to refuse: this iPhone does it then.
+    /// Mac that is not allowed is no reason to refuse: this iPhone does it then. Nothing is ever named
+    /// elsewhere under it.
     func route(for work: YapComputeWork) -> YapComputeRoute {
         YapComputeRouter.route(preference: computePreference, pairedMacs: nodes(for: work, computeGate))
     }
@@ -2096,16 +2095,16 @@ extension YapSyncManager {
     /// Half of what the policy trusts, so a plan made now is still good when it is used.
     private static let thinClientCheckAge: TimeInterval = YapComputeTiming.knownRouteLifetime / 2
 
-    /// What a dictation or Ambient Listening does about a paired Mac right now: whether its
+    /// What a dictation, Ambient Listening or a meeting does about a paired Mac right now: whether its
     /// audio is streamed there, and whether this iPhone's speech model may stay unloaded.
     /// From the two switches in Settings → Compute & Streaming and the last check of each
     /// Mac (`supportsStreaming` from `GET /v1/compute/capabilities`).
     ///
     /// Only ever a Mac: Ambient Listening and meetings are streamed by it too, and none of that
-    /// goes to a server.
-    var thinClientPlan: YapThinClientPlan {
+    /// goes to a server. Under Privacy Lock only a dictation is, and only where that is allowed.
+    func thinClientPlan(for mode: YapComputeStreamMode) -> YapThinClientPlan {
         let gate = computeGate
-        let macs = pairedMacs.filter(gate.allows)
+        let macs = pairedMacs.filter { gate.allows($0, streaming: mode) }
         return YapThinClientPlan.make(
             preference: computePreference,
             pairedMacs: macs,
@@ -2117,7 +2116,7 @@ extension YapSyncManager {
     /// Mac is in reach, ready and takes streams, and both switches are on. `false` is the
     /// behaviour from before all this.
     var skipsEagerLocalModelLoad: Bool {
-        let plan = thinClientPlan
+        let plan = thinClientPlan(for: .dictation)
         guard let macID = plan.streamingMacID else { return false }
         return plan.skipsEagerLocalModelLoad && thinClientBackoff.allows(macID: macID)
     }
@@ -2128,9 +2127,9 @@ extension YapSyncManager {
         checkComputeIfStale(maxAge: Self.thinClientCheckAge)
     }
 
-    /// The Mac a live stream would go to right now, by name; `nil` when none would be opened.
+    /// The Mac Ambient Listening would be streamed to right now, by name; `nil` when none would be opened.
     var thinClientStreamTargetName: String? {
-        guard let macID = thinClientPlan.streamingMacID, thinClientBackoff.allows(macID: macID),
+        guard let macID = thinClientPlan(for: .ambient).streamingMacID, thinClientBackoff.allows(macID: macID),
               let mac = pairedMacs.first(where: { $0.id == macID }), !mac.token.isEmpty else {
             return nil
         }
@@ -2140,19 +2139,19 @@ extension YapSyncManager {
     /// Opens a live stream to the Mac the plan names. `nil` leaves everything as it was
     /// before streaming existed: the finished recording is offered to a Mac, or read here.
     func openThinClientStream(mode: YapComputeStreamMode) -> YapThinClientStreamHandle? {
-        let plan = thinClientPlan
+        let plan = thinClientPlan(for: mode)
         guard let macID = plan.streamingMacID, thinClientBackoff.allows(macID: macID),
               let mac = pairedMacs.first(where: { $0.id == macID }), !mac.token.isEmpty else {
             return nil
         }
-        let api = remoteAPI, store = store
+        let api = remoteAPI, reader = gateReader
         let stream = YapThinClientStream(
             macID: macID,
             mode: mode,
             // What that Mac said it holds, when it was last asked. A minute from an older one.
             maxDictationSeconds: (computeProbes[macID]?.capabilities ?? mac.capabilities)?.streamDictationLimit
                 ?? YapComputeTiming.oldestStreamLimit,
-            transport: .remoteMac(mac, api: api, maySend: { store.loadComputeLockGate().allows(mac) })
+            transport: .remoteMac(mac, api: api, maySend: { reader.gate.allows(mac, streaming: mode) })
         )
         yapLog(.sync, "stream.open", ["mode": mode.rawValue, "skips_load": plan.skipsEagerLocalModelLoad])
         return YapThinClientStreamHandle(
@@ -2265,7 +2264,7 @@ extension YapSyncManager {
         samples16k: [Float],
         deadline: TimeInterval = YapComputeTiming.foregroundDeadline
     ) async -> YapComputeOffloadOutcome {
-        let macs = nodes(for: .dictation, computeGate), store = store
+        let macs = nodes(for: .dictation, computeGate), reader = gateReader
         isOffloadingDictation = true
         let report = await compute.offload(
             samples16k: samples16k,
@@ -2273,7 +2272,7 @@ extension YapSyncManager {
             preference: computePreference,
             pairedMacs: macs,
             deadline: deadline,
-            gate: { store.loadComputeLockGate() }
+            gate: { reader.gate }
         )
         isOffloadingDictation = false
         // Called off from this side: nothing was learned about any Mac.

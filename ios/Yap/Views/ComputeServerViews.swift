@@ -281,7 +281,8 @@ struct AddLinuxServerSheet: View {
         var last: Error = YapPeerSyncError.invalidEndpoint
         for endpoint in endpoints {
             do {
-                _ = try await sync.probe(endpoint)
+                // Anybody can say this. It spares a Mac being asked, and the sealed pairing settles it.
+                guard try await sync.probe(endpoint).kind == .linuxServer else { throw YapSyncManager.notAServer }
                 return endpoint
             } catch {
                 last = error

@@ -3887,16 +3887,21 @@ final class YapAppModel: ObservableObject {
 
     private func macTitle(for excerpt: String, meeting id: UUID) async -> String? {
         let route = sync.route(for: .meetingTitle)
-        guard !settings.privacyLockEnabled, route.usesMac else { return nil }
+        guard mayAskForTitles, route.usesMac else { return nil }
         let compute = sync.compute
         let request = Task {
             await compute.meetingTitle(transcript: excerpt, route: route) { [weak self] in
-                await self?.settings.privacyLockEnabled == false
+                await self?.mayAskForTitles ?? false
             }
         }
         macTitleRequests[id] = request
         defer { macTitleRequests[id] = nil }
         return await request.value
+    }
+
+    /// Privacy Lock is off here and in what is saved, which another process may have changed.
+    private var mayAskForTitles: Bool {
+        !settings.privacyLockEnabled && !store.loadPrivacyLockEnabled() && !store.isPrivacyLockOnOrUnknown
     }
 
     /// Saves a meeting's notes. The meeting being recorded keeps them as it goes.

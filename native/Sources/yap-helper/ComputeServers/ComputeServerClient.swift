@@ -69,7 +69,10 @@ struct ComputeServerAddress: Equatable, Sendable {
     /// `192.168.1.20`, `rig.local:5000`, `[fd7a::1]:48391`.
     init?(_ text: String) {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !text.contains(where: { $0.isWhitespace || $0 == "/" || $0 == "@" }) else { return nil }
+        // The host goes into a header as it is, so nothing that could end a line, or be unseen, is taken.
+        guard !text.isEmpty, text.utf8.count <= 300, !text.unicodeScalars.contains(where: {
+            $0.properties.isWhitespace || [.control, .format].contains($0.properties.generalCategory) || $0 == "/" || $0 == "@"
+        }) else { return nil }
         var host = text, port = PhoneSyncProtocol.defaultPort
         if text.hasPrefix("[") {
             guard let close = text.firstIndex(of: "]") else { return nil }
@@ -93,6 +96,14 @@ struct ComputeServerAddress: Equatable, Sendable {
     init(host: String, port: UInt16) {
         self.host = host
         self.port = port
+    }
+
+    /// Where a server can be reached: the address that was typed, and those it reports for itself, each
+    /// once. One it reports that is not a plain host is left out.
+    static func hosts(typed: String, reported: [String?]) -> [String] {
+        reported.compactMap { $0 }.reduce(into: [typed]) { hosts, host in
+            if ComputeServerAddress(host)?.host == host, !hosts.contains(host) { hosts.append(host) }
+        }
     }
 }
 
@@ -197,10 +208,7 @@ final class ComputeServerClient: @unchecked Sendable {
               !grant.token.isEmpty, grant.kind == Self.kind, grant.macId == verified.macId,
               grant.macE2EEPubKey == verified.macE2EEPubKey
         else { throw ComputeServerFailure.badAnswer }
-        var hosts: [String] = []
-        for host in [address.host, grant.host, grant.tailscaleHost].compactMap({ $0 }) where !host.isEmpty && !hosts.contains(host) {
-            hosts.append(host)
-        }
+        let hosts = ComputeServerAddress.hosts(typed: address.host, reported: [grant.host, grant.tailscaleHost])
         let name = PhoneSyncText.clean(grant.macName ?? "", limit: 64)
         return ComputeServer(
             id: verified.macId, name: name.isEmpty ? "Linux server" : name, hosts: hosts, port: address.port,
@@ -221,8 +229,8 @@ final class ComputeServerClient: @unchecked Sendable {
 
     private struct ChatResponse: Decodable { var content: String }
 
-    /// The server's language model's answer. `maySend` is asked right before the messages go out, and
-    /// again before the answer is handed back.
+    /// The server's language model's answer. `maySend` is asked before each address is tried, right before
+    /// the messages go out, and again before the answer is handed back.
     func chat(
         _ messages: [[String: String]], maxTokens: Int, temperature: Double, on server: ComputeServer, timeout: TimeInterval,
         maySend: @Sendable () -> Bool
@@ -263,6 +271,7 @@ final class ComputeServerClient: @unchecked Sendable {
         }
         var last: Error = ComputeServerFailure.unreachable
         for host in server.hosts {
+            guard maySend() else { throw CancellationError() }
             let address = ComputeServerAddress(host: host, port: server.port)
             do {
                 // Nothing of the user's is in this. It shows that the server holds the key, and says its time.

@@ -42,7 +42,7 @@ struct YapPrivacyLockDetailView: View {
             } header: {
                 Text("Allow While Locked")
             } footer: {
-                Text("Only for what is being said, never for anything saved. With both off, no audio leaves this iPhone while Privacy Lock is on.\n\nIf Yap can’t read its settings, it acts as if Privacy Lock is on and both of these are off.")
+                Text("Only for what you dictate, never for Ambient Listening, meetings, or anything saved. With both off, no audio leaves this iPhone while Privacy Lock is on.\n\nIf Yap can’t read its settings, it acts as if Privacy Lock is on and both of these are off.")
             }
         }
         .yapSettingsPage()

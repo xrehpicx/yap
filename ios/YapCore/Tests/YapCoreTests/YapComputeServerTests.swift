@@ -125,12 +125,111 @@ final class YapComputeServerTests: XCTestCase {
             try Data(damage.utf8).write(to: file)
             XCTAssertEqual(store().loadComputeLockGate(), .closed, damage)
         }
-        // Locked by the user, then damaged in one of the two switches alone: that one is off.
-        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: whole) as? [String: Any])
-        object["privacyLockEnabled"] = true
-        object["lockAllowsComputeServers"] = "yes"
-        try JSONSerialization.data(withJSONObject: object).write(to: file)
-        XCTAssertFalse(store().loadComputeLockGate().allows(server))
+        try whole.write(to: file)
+        XCTAssertTrue(store().loadComputeLockGate().allows(server))
+    }
+
+    /// Locked, with both allowed. The file and the copy in the defaults each have to be there and sound,
+    /// and they have to agree, or neither is believed about what the lock lets out.
+    func testUnderTheLockEveryCopyHasToSayTheSame() throws {
+        var settings = YapSettings(privacyLockEnabled: true)
+        settings.lockAllowsPairedMacs = true
+        settings.lockAllowsComputeServers = true
+        XCTAssertTrue(store().saveSettings(settings))
+        let file = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+            .first { $0.lastPathComponent.contains("settings") && $0.pathExtension == "json" })
+        let whole = try Data(contentsOf: file)
+        let key = try XCTUnwrap(defaults.dictionaryRepresentation().first { $0.value as? Data == whole }?.key)
+        func gate(file saved: Data?, copy: Any?) throws -> YapComputeLockGate {
+            if let saved { try saved.write(to: file) } else { try FileManager.default.removeItem(at: file) }
+            defaults.set(copy, forKey: key)
+            return store().loadComputeLockGate()
+        }
+        func changed(_ change: (inout [String: Any]) -> Void) throws -> Data {
+            var object = try XCTUnwrap(JSONSerialization.jsonObject(with: whole) as? [String: Any])
+            change(&object)
+            return try JSONSerialization.data(withJSONObject: object)
+        }
+        let open = YapComputeLockGate(isLocked: true, allowsPairedMacs: true, allowsComputeServers: true)
+        XCTAssertEqual(try gate(file: whole, copy: whole), open)
+        XCTAssertEqual(try gate(file: whole, copy: nil), open, "the file is enough where there is no other")
+        XCTAssertEqual(try gate(file: whole, copy: changed { $0["defaultUPIApp"] = nil }), open, "about anything else they may differ")
+
+        for name in ["privacyLockEnabled", "lockAllowsPairedMacs", "lockAllowsComputeServers"] {
+            for wrong in [1, "true", NSNull()] as [Any] {
+                let damaged = try changed { $0[name] = wrong }
+                XCTAssertEqual(try gate(file: damaged, copy: damaged), .closed, "\(name): \(wrong)")
+                XCTAssertEqual(try gate(file: whole, copy: damaged), .closed, "\(name) in the copy: \(wrong)")
+            }
+            let other = try changed { $0[name] = false }
+            XCTAssertEqual(try gate(file: whole, copy: other), .closed, "\(name) in the copy alone")
+            XCTAssertEqual(try gate(file: other, copy: whole), .closed, "\(name) in the file alone")
+            let twice = Data(String(decoding: whole, as: UTF8.self).replacingOccurrences(of: "\"\(name)\"", with: "\"\(name)\":true,\"\(name)\"").utf8)
+            XCTAssertNotEqual(twice, whole)
+            XCTAssertEqual(try gate(file: twice, copy: twice), .closed, "\(name) said twice")
+        }
+        for copy in [Data("{".utf8), Data(), "not data", 1] as [Any] {
+            XCTAssertEqual(try gate(file: whole, copy: copy), .closed, "\(copy)")
+        }
+        XCTAssertEqual(try gate(file: nil, copy: whole), .closed, "the file was lost")
+        defaults.removeObject(forKey: key)
+        XCTAssertFalse(store().loadComputeLockGate().isLocked, "a new install")
+
+        // An older Yap has neither switch, and they are off.
+        let older = try changed { $0["lockAllowsPairedMacs"] = nil; $0["lockAllowsComputeServers"] = nil }
+        XCTAssertEqual(try gate(file: older, copy: older), .closed)
+    }
+
+    /// The switches are about dictation. What is heard around the user, and what was saved, stays.
+    func testNoSwitchLetsOutAmbientMeetingsOrTitles() {
+        let allowed = YapComputeLockGate(isLocked: true, allowsPairedMacs: true, allowsComputeServers: true)
+        let unlocked = YapComputeLockGate(isLocked: false, allowsPairedMacs: false, allowsComputeServers: false)
+        for node in [mac, server] {
+            XCTAssertTrue(allowed.allows(node, streaming: .dictation) && allowed.allows(node, for: .dictation))
+            XCTAssertFalse(allowed.allows(node, streaming: .ambient) || allowed.allows(node, streaming: .meeting))
+            XCTAssertFalse(allowed.allows(node, for: .meetingTitle))
+            XCTAssertTrue(YapComputeStreamMode.allCases.allSatisfy { unlocked.allows(node, streaming: $0) })
+            XCTAssertTrue(unlocked.allows(node, for: .meetingTitle))
+            XCTAssertFalse(YapComputeLockGate.closed.allows(node, streaming: .dictation) || YapComputeLockGate.closed.allows(node, for: .dictation))
+        }
+    }
+
+    /// The lock comes on in the app and is not saved, as when the disk is full: what is under way stops.
+    func testALockThatIsNotSavedStopsWhatIsUnderWay() async {
+        let store = store()
+        var settings = YapSettings()
+        settings.lockAllowsPairedMacs = true
+        XCTAssertTrue(store.saveSettings(settings))
+        let reader = YapComputeGateReader(store: store), mac = mac
+        XCTAssertNil(reader.toldLocked)
+        XCTAssertFalse(reader.gate.isLocked)
+
+        // Your Macs are allowed: a dictation goes on, and nothing else does.
+        for mode in YapComputeStreamMode.allCases {
+            reader.tell(false)
+            let transport = Answering()
+            let stream = YapThinClientStream(macID: mac.id, mode: mode, transport: .remoteMac(
+                mac, api: YapRemoteMacAPI(transport: transport), maySend: { reader.gate.allows(mac, streaming: mode) }))
+            await stream.append([Float](repeating: 0.1, count: 48_000))
+            await stream.drain()
+            let before = transport.paths.count
+            XCTAssertGreaterThan(before, 0)
+            reader.tell(true)
+            let outcome = await stream.finish(appending: [Float](repeating: 0.1, count: 16_000), applyPolish: false, within: 5)
+            if mode == .dictation {
+                guard case .text = outcome else { XCTFail("a dictation is allowed"); continue }
+            } else {
+                XCTAssertEqual(outcome, .fallBack(samples: [Float](repeating: 0.1, count: 64_000), failure: .privacyLocked), mode.rawValue)
+                XCTAssertFalse(transport.paths.contains(YapRemoteMacAPI.streamFinishPath), mode.rawValue)
+                XCTAssertEqual(transport.paths.filter { $0 == YapRemoteMacAPI.streamChunkPath }.count, before, "no further piece")
+            }
+        }
+
+        XCTAssertFalse(reader.gate.allows(server), "never allowed")
+        // Told that it is off, while what is saved says that it is on: that counts.
+        XCTAssertTrue(store.saveSettings(YapSettings(privacyLockEnabled: true)))
+        reader.tell(false)
+        XCTAssertEqual(reader.gate, .closed)
     }
 
     /// Settings saved by a build from before this are strict.
@@ -164,6 +263,24 @@ final class YapComputeServerTests: XCTestCase {
         let open = await offload { _ in true }
         XCTAssertEqual(open.outcome.result?.rawText, "heard")
         XCTAssertEqual(open.outcome.result?.needsLocalFormatting, true)
+    }
+
+    /// With no falling back, only a lock that was in the way of all of them is no error. Otherwise the one
+    /// that failed is named, and never one that was not asked.
+    func testAFailureIsNotHiddenByTheLockNorBlamedOnAnotherOne() async {
+        let offloader = YapComputeOffloader(api: YapMacComputeAPI(transport: Answering()))
+        func outcome(_ nodes: [YapPairedMac], away: [YapPairedMac], locked: [YapPairedMac]) async -> YapComputeOffloadOutcome {
+            await offloader.run(
+                route: YapComputeRoute(macs: nodes, fallsBackToDevice: false), audioSeconds: 1, settings: YapSettings(),
+                unreachable: Set(away.map(\.id)), maySend: { node in !locked.contains { $0.id == node.id } },
+                encode: { _ in Data(count: 32_000) }).outcome
+        }
+        let away = await outcome([mac, server], away: [server], locked: [mac])
+        XCTAssertEqual(away, .unavailable(macName: "Rig"))
+        let lockedLast = await outcome([server, mac], away: [server], locked: [mac])
+        XCTAssertEqual(lockedLast, .unavailable(macName: "Rig"), "the lock on the last one hides nothing")
+        let allLocked = await outcome([mac, server], away: [], locked: [mac, server])
+        XCTAssertEqual(allLocked, .runOnDevice)
     }
 
     func testAStreamEndsWhenTheLockComesOn() async {

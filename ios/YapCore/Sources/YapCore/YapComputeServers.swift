@@ -61,8 +61,8 @@ public extension YapSyncState {
 
 /// What Privacy Lock lets out of this iPhone to be transcribed, as things are at this moment.
 ///
-/// Off, everything the user paired and switched on. On, nothing, but for what they allowed. It is
-/// only ever about what is being said now: what was saved is never sent anywhere while it is on.
+/// Off, everything the user paired and switched on. On, nothing, but for what they allowed, and that
+/// is only ever a dictation: Ambient Listening, meetings and what was saved are never sent while it is on.
 public struct YapComputeLockGate: Equatable, Sendable {
     public var isLocked: Bool
     public var allowsPairedMacs: Bool
@@ -86,19 +86,58 @@ public struct YapComputeLockGate: Equatable, Sendable {
     }
 
     public func allows(_ node: YapPairedMac) -> Bool { allows(node.kind) }
+
+    /// A live stream. Nobody dictates what Ambient Listening and meetings hear, so no switch lets it out.
+    public func allows(_ node: YapPairedMac, streaming mode: YapComputeStreamMode) -> Bool {
+        allows(node) && (mode == .dictation || !isLocked)
+    }
+
+    /// A meeting to be named is one that was saved.
+    public func allows(_ node: YapPairedMac, for work: YapComputeWork) -> Bool {
+        allows(node) && (work == .dictation || !isLocked)
+    }
 }
 
-public extension YapSharedStore {
-    /// Read from what is saved, every time: right before audio goes out, and before what comes back is
-    /// used. Settings that are missing a part, damaged, or do not agree with each other are locked, and
-    /// allow nothing.
-    func loadComputeLockGate() -> YapComputeLockGate {
-        let stored = loadSettingsWithSource()
-        let isKnown = stored.source != .unreadable && (stored.settings.privacyLockEnabled || !isPrivacyLockOnOrUnknown)
-        guard isKnown else { return .closed }
-        return YapComputeLockGate(
-            isLocked: stored.settings.privacyLockEnabled, allowsPairedMacs: stored.settings.lockAllowsPairedMacs,
-            allowsComputeServers: stored.settings.lockAllowsComputeServers)
+extension YapComputeLockGate: Decodable {
+    private enum CodingKeys: String, CodingKey {
+        case privacyLockEnabled, lockAllowsPairedMacs, lockAllowsComputeServers
+    }
+
+    /// From one saved copy of the settings. The lock has to be there. The other two may be missing, as
+    /// they are from an older Yap, and are off then. Anything that is not `true` or `false` is an error.
+    public init(from decoder: Decoder) throws {
+        let saved = try decoder.container(keyedBy: CodingKeys.self)
+        func isOn(_ key: CodingKeys) throws -> Bool { try saved.contains(key) && saved.decode(Bool.self, forKey: key) }
+        self.init(
+            isLocked: try saved.decode(Bool.self, forKey: .privacyLockEnabled),
+            allowsPairedMacs: try isOn(.lockAllowsPairedMacs), allowsComputeServers: try isOn(.lockAllowsComputeServers))
+    }
+}
+
+/// The gate as it is saved and as the app was told, whichever is stricter. Any thread: a request under
+/// way asks it, and a lock that is not saved yet, or could not be, stops that all the same.
+public final class YapComputeGateReader: @unchecked Sendable {
+    private let store: YapSharedStore
+    private let lock = NSLock()
+    private var told: Bool?
+
+    public init(store: YapSharedStore) {
+        self.store = store
+    }
+
+    /// Privacy Lock as the app has it. `nil` before it has said.
+    public var toldLocked: Bool? { lock.withLock { told } }
+
+    /// Counts from the moment this returns.
+    public func tell(_ isLocked: Bool) {
+        lock.withLock { told = isLocked }
+    }
+
+    public var gate: YapComputeLockGate {
+        var gate = store.loadComputeLockGate()
+        // Looked at last: it may have come on while the settings were read.
+        if toldLocked == true { gate.isLocked = true }
+        return gate
     }
 }
 

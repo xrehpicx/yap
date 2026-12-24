@@ -104,10 +104,40 @@ final class ComputeServersTests: XCTestCase {
         let asked = Counter()
         do {
             _ = try await client.chat(
-                Self.question, maxTokens: 10, temperature: 0, on: server, timeout: 20, maySend: { asked.next() == 1 })
+                Self.question, maxTokens: 10, temperature: 0, on: server, timeout: 20, maySend: { asked.next() <= 2 })
             XCTFail("used under the lock")
         } catch { XCTAssertTrue(error is CancellationError) }
         XCTAssertTrue(rig.log.contains("POST /v1/compute/chat"))
+    }
+
+    /// The first address does not answer, and the lock comes on meanwhile: the next is not even greeted.
+    func testNoFurtherAddressIsTriedUnderTheLock() async throws {
+        let tried = Tried()
+        let client = ComputeServerClient { _, address, _ in
+            tried.add(address.host)
+            throw ComputeServerFailure.unreachable
+        }
+        let server = ComputeServer(
+            id: "rig", name: "Rig", hosts: ["10.0.0.9", "100.64.0.9"], port: 48391, publicKey: Data(count: 32), token: "t", pairedAt: Date())
+        func ask(_ maySend: @escaping @Sendable () -> Bool) async -> Error? {
+            do {
+                _ = try await client.chat(Self.question, maxTokens: 1, temperature: 0, on: server, timeout: 5, maySend: maySend)
+                return nil
+            } catch { return error }
+        }
+        let locked = await ask { tried.hosts.isEmpty }
+        XCTAssertTrue(locked is CancellationError)
+        XCTAssertEqual(tried.hosts, ["10.0.0.9"])
+        let open = await ask { true }
+        XCTAssertEqual(open as? ComputeServerFailure, .unreachable)
+        XCTAssertEqual(tried.hosts, ["10.0.0.9", "10.0.0.9", "100.64.0.9"])
+    }
+
+    private final class Tried: @unchecked Sendable {
+        private let lock = NSLock()
+        private var all: [String] = []
+        var hosts: [String] { lock.withLock { all } }
+        func add(_ host: String) { lock.withLock { all.append(host) } }
     }
 
     private final class Box: @unchecked Sendable { var server: ComputeServer? }
@@ -138,6 +168,25 @@ final class ComputeServersTests: XCTestCase {
         for damaged in ["", "{", "[]", #"{"ambientEncryptWithSecureEnclave":"?","computeServersWhileLocked":true}"#] {
             XCTAssertFalse(try maySend(damaged, isLocked: false), damaged)
         }
+        // A number is no switch, nor is one that is there twice.
+        for unclear in [
+            #"{"computeServersWhileLocked":1}"#, #"{"ambientEncryptWithSecureEnclave":0}"#, #"{"ambientEncryptWithSecureEnclave":null}"#,
+            #"{"ambientEncryptWithSecureEnclave":true,"ambientEncryptWithSecureEnclave":false}"#
+        ] {
+            for isLocked in [true, false] { XCTAssertFalse(try maySend(unclear, isLocked: isLocked), unclear) }
+        }
+        // The Vault is on in what is saved, and the app was not told yet.
+        XCTAssertFalse(try maySend(#"{"ambientEncryptWithSecureEnclave":true}"#, isLocked: false))
+        XCTAssertTrue(try maySend(#"{"ambientEncryptWithSecureEnclave":true,"computeServersWhileLocked":true}"#, isLocked: false))
+        XCTAssertTrue(try maySend(#"{"ambientEncryptWithSecureEnclave":false}"#, isLocked: false))
+
+        // A link, wherever it leads, is not the settings. One that leads nowhere is not a new install.
+        let elsewhere = folder.appendingPathComponent("elsewhere.json")
+        try FileManager.default.removeItem(at: config)
+        try FileManager.default.createSymbolicLink(at: config, withDestinationURL: elsewhere)
+        XCTAssertFalse(ComputeServers.maySend(isLocked: false, config: config))
+        try Data(#"{"computeServersWhileLocked":true}"#.utf8).write(to: elsewhere)
+        XCTAssertFalse(ComputeServers.maySend(isLocked: false, config: config))
         XCTAssertFalse(Config().computeServersWhileLocked)
     }
 
@@ -169,7 +218,19 @@ final class ComputeServersTests: XCTestCase {
         XCTAssertEqual(ComputeServerAddress("rig.local:5000"), ComputeServerAddress(host: "rig.local", port: 5000))
         XCTAssertEqual(ComputeServerAddress("[fd7a::1]:5000"), ComputeServerAddress(host: "fd7a::1", port: 5000))
         XCTAssertEqual(ComputeServerAddress("fd7a::1"), ComputeServerAddress(host: "fd7a::1", port: 48391))
-        for bad in ["", "a b", "http://rig", "rig:0", "rig:99999", ":5000", "[::1", "me@rig"] { XCTAssertNil(ComputeServerAddress(bad), bad) }
+        for bad in ["", "a b", "http://rig", "rig:0", "rig:99999", ":5000", "[::1", "me@rig", "rig\r\nX: y", "rig\u{0}", "rig\u{1B}[2J", "r\u{202E}ig"] {
+            XCTAssertNil(ComputeServerAddress(bad), bad)
+        }
+    }
+
+    /// What a server says of itself ends up in a request's header, so it is held to being an address.
+    func testKeepsOnlyRealAddressesOfAServer() {
+        XCTAssertEqual(
+            ComputeServerAddress.hosts(typed: "rig.local", reported: ["192.168.1.20", "fd7a::1"]), ["rig.local", "192.168.1.20", "fd7a::1"])
+        XCTAssertEqual(ComputeServerAddress.hosts(typed: "rig.local", reported: ["rig.local", nil]), ["rig.local"])
+        for bad in ["", " ", "a b", "10.0.0.1\r\nX-Evil: 1", "10.0.0.1\n", " 10.0.0.1", "\t10.0.0.1", "10.0.0.1\u{0}", "10.0.0.1:80", "me@rig", "http://rig"] {
+            XCTAssertEqual(ComputeServerAddress.hosts(typed: "rig.local", reported: [bad, "100.64.0.9"]), ["rig.local", "100.64.0.9"], bad)
+        }
     }
 
     func testReadsAnAnswerOnlyWhenItIsWhole() {

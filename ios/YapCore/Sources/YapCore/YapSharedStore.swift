@@ -437,6 +437,32 @@ public final class YapSharedStore: @unchecked Sendable {
         return .off(generation: generation)
     }
 
+    /// What Privacy Lock lets out, read from what is saved every time: right before audio goes out, and
+    /// before what comes back is used.
+    ///
+    /// Every copy there is has to be sound and has to say the same, and the file has to be one of them.
+    /// Otherwise it is locked and nothing is allowed, also where the lock itself is on in all of them:
+    /// a copy that is wrong about one switch is not believed about the others.
+    public func loadComputeLockGate() -> YapComputeLockGate {
+        lock.withLock {
+            let file = settingsFile()
+            let copies = savedSettingsCopiesUnlocked(file: file)
+            // Nothing was ever saved: a new install.
+            guard !copies.isEmpty else {
+                return YapComputeLockGate(isLocked: false, allowsPairedMacs: false, allowsComputeServers: false)
+            }
+            if case .missing = file { return .closed }
+            var agreed: YapComputeLockGate?
+            for copy in copies {
+                guard let data = copy, YapStrictJSON.hasOneReading(data), decodeSettings(data) != nil,
+                      let gate = try? decoder.decode(YapComputeLockGate.self, from: data),
+                      agreed == nil || agreed == gate else { return .closed }
+                agreed = gate
+            }
+            return agreed ?? .closed
+        }
+    }
+
     /// The settings file and its copy in the defaults, as they are: `nil` for one that is
     /// there and cannot be read.
     private func savedSettingsCopiesUnlocked(file: SettingsFile? = nil) -> Set<Data?> {

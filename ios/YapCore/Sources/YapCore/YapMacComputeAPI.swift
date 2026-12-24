@@ -1082,9 +1082,14 @@ public struct YapComputeOffloader: Sendable {
         }
 
         report.ms = elapsed()
-        // The lock is no fault of the Mac's: with it on, this iPhone does the work whatever was chosen.
-        if !route.fallsBackToDevice, report.attempts.last?.failure != .privacyLocked, let chosen = route.macs.first {
-            report.outcome = .unavailable(macName: chosen.macName)
+        // The lock is no fault of the Mac's: where nothing but the lock was in the way, this iPhone does
+        // the work whatever was chosen. Otherwise the first one that failed by itself is named.
+        let isOnlyLocked = !report.attempts.isEmpty && report.attempts.allSatisfy { $0.failure == .privacyLocked }
+        if !route.fallsBackToDevice, !isOnlyLocked {
+            let failed = report.attempts.first { $0.failure != .privacyLocked }
+            if let named = route.macs.first(where: { $0.id == failed?.macID }) ?? route.macs.first {
+                report.outcome = .unavailable(macName: named.macName)
+            }
         }
         return report
     }

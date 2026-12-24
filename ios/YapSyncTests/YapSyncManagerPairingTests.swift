@@ -1023,6 +1023,14 @@ final class YapSyncManagerPairingTests: XCTestCase {
         XCTAssertEqual(route { $0.privacyLockEnabled = true }, [])
         XCTAssertEqual(route { $0.privacyLockEnabled = true; $0.lockAllowsComputeServers = true }, [server])
         XCTAssertEqual(route { $0.privacyLockEnabled = true; $0.lockAllowsPairedMacs = true }, [macID])
+        XCTAssertFalse(manager.route(for: .meetingTitle).usesMac, "no switch lets a saved meeting out")
+
+        // On in the app and not saved yet: as good as saved.
+        XCTAssertEqual(route { _ in }, [macID, server])
+        XCTAssertTrue(manager.route(for: .meetingTitle).usesMac)
+        manager.setPrivacyLocked(true)
+        XCTAssertEqual(manager.computeRoute.macs.map(\.id), [])
+        XCTAssertFalse(manager.route(for: .meetingTitle).usesMac)
 
         // Nothing goes out, whoever was chosen, and that is no error.
         _ = route { $0.privacyLockEnabled = true }

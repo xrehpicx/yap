@@ -53,7 +53,7 @@ services:
     command:
       - >-
         exec whisper-server --host 0.0.0.0 --port 8080 --inference-path /v1/audio/transcriptions
-        --language $${LANGUAGE:-auto} --suppress-nst -m /models/ggml-$${MODEL}.bin
+        --language "$${LANGUAGE:-auto}" --suppress-nst -m "/models/ggml-$${MODEL}.bin"
     environment:
       MODEL: ${WHISPER_MODEL:-small}
       LANGUAGE: ${YAP_ASR_LANGUAGE:-}
@@ -78,7 +78,7 @@ services:
     image: ghcr.io/ggml-org/whisper.cpp:main
     entrypoint: [bash, -c]
     command:
-      - test -s /models/ggml-$${MODEL}.bin || download-ggml-model.sh $${MODEL} /models
+      - test -s "/models/ggml-$${MODEL}.bin" || download-ggml-model.sh "$${MODEL}" /models
     environment:
       MODEL: ${WHISPER_MODEL:-small}
     volumes:

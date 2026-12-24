@@ -46,7 +46,8 @@ public struct YapMeetingTitleOffloader: Sendable {
     ///   - knownEndpoints: where a Mac answered a moment ago.
     ///   - unreachable: Macs that were out of reach a moment ago. They are not waited for.
     ///   - maySend: asked right before the transcript goes to each Mac, and once a Mac was
-    ///     found: Privacy Lock may have been switched on since. `false` ends it.
+    ///     found: Privacy Lock may have been switched on since. `false` ends it. Asked once more
+    ///     when a title came back, which is not used then either.
     public func run(
         route: YapComputeRoute,
         transcript: String,
@@ -101,6 +102,10 @@ public struct YapMeetingTitleOffloader: Sendable {
             switch answer {
             case .success(let response):
                 report.reachedEndpoints[mac.id] = endpoint
+                guard await maySend() else {
+                    failed(.privacyLocked, over: transport)
+                    return report
+                }
                 report.transport = transport
                 report.title = response.title
                 // One that had no title for it is not asked about by another Mac.

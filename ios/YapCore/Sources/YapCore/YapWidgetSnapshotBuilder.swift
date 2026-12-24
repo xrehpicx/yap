@@ -920,7 +920,8 @@ public enum YapWidgetSnapshotBuilder {
             YapWidgetComputerRow(
                 id: computer.id,
                 name: privacyLockEnabled ? lockedName(index: index, of: computers.count) : name(of: computer),
-                isPrimary: computer.id == primary?.id,
+                // Not merely the first: a Linux server is never synced with.
+                isPrimary: computer.isPrimarySync,
                 computeEnabled: computer.computeEnabled,
                 modelSummary: privacyLockEnabled ? YapWidgetPrivacy.protectedModels : modelSummary(of: computer),
                 symbolName: symbolName(of: computer, privacyLockEnabled: privacyLockEnabled)
