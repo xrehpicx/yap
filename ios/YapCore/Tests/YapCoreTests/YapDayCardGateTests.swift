@@ -73,6 +73,41 @@ final class YapGlimpsePostcardDaySheetGateTests: XCTestCase {
         XCTAssertFalse("\(sheet)".contains("Hitesh"))
     }
 
+    /// The lines a Glimpse or a Postcard offers go by the rules of the Day Sheet.
+    func testAPhotoCardOffersNothingThatWasSaidWhilePausedOrCanStillBeTakenBack() {
+        let photo = YapVisualMoment(capturedAt: at(10, 0, 10), kind: .ambientPhoto)
+        let turns = [
+            turn("The lens ring stays on the deck.", at(10)), turn("We sell the boat to Hitesh.", at(10, 0, 12)),
+            turn("Shall we go to the harbour?", at(10, 0, 20)), turn("Bring the spare film too.", at(10, 0, 30))
+        ]
+        let paused = YapTimelineGapSpan(startDate: at(10, 0, 5), endDate: at(10, 0, 20), reason: .user)
+        let call = YapTimelineGapSpan(startDate: at(10, 0, 25), endDate: at(10, 0, 40), reason: .interruption)
+        let timeline = day(turns, photos: [photo], gaps: [paused, call])
+        XCTAssertEqual(
+            timeline.cardQuotes(around: photo, turns: turns).map(\.text),
+            ["The lens ring stays on the deck.", "Shall we go to the harbour?", "Bring the spare film too."])
+        XCTAssertEqual(
+            timeline.cardQuotes(around: photo, turns: turns, settledBefore: at(10, 0, 25)).map(\.text),
+            ["The lens ring stays on the deck.", "Shall we go to the harbour?"])
+        XCTAssertEqual(day(turns, photos: [photo], isPrivacyLocked: true).cardQuotes(around: photo, turns: turns), [])
+        var locked = photo
+        locked.protection = YapVisualProtection(isLocked: true)
+        XCTAssertEqual(timeline.cardQuotes(around: locked, turns: turns), [])
+    }
+
+    /// A gap is kept with the day it began on.
+    func testAPauseThatWentOnPastMidnightHidesWhatWasAfterItToo() throws {
+        let paused = YapTimelineGapSpan(startDate: at(-1), endDate: at(1), reason: .user)
+        let photos = [at(0, 30), at(9)].map { YapVisualMoment(capturedAt: $0, kind: .ambientPhoto) }
+        let turns = [turn("We sell the boat to Hitesh.", at(0, 30, 5)), turn("Shall we go to the harbour?", at(9, 0, 5))]
+        let timeline = day(turns, photos: photos, gaps: [paused])
+        XCTAssertTrue(timeline.gaps(on: key).isEmpty)
+        let source = try XCTUnwrap(timeline.cardSource(on: key))
+        XCTAssertEqual(source.moments.map(\.id), [photos[1].id])
+        XCTAssertEqual(source.episodes.flatMap(\.turns).map(\.text), ["Shall we go to the harbour?"])
+        XCTAssertEqual(timeline.cardQuotes(around: photos[0], turns: turns), [])
+    }
+
     /// Somebody in Ghost Mode who is near can have the last minute or so taken back: it is on no card
     /// before that can no longer happen.
     func testWhatCanStillBeTakenBackForAGhostWaits() throws {
@@ -178,6 +213,16 @@ final class YapGlimpsePostcardDaySheetGateTests: XCTestCase {
         XCTAssertEqual(make.components(separatedBy: "mayGoOn").count - 1, 2)
         let share = try body("func share(as kind:")
         XCTAssertTrue(share.contains("session.mayGoOn") && share.contains("copies.forEach { $0.remove() }"))
+        // Asked before each side of a postcard: the lock can come on between the two.
+        let save = try body("func saveToPhotos() {")
+        let sides = try XCTUnwrap(save.components(separatedBy: "for one in data {").last?.components(separatedBy: "session.visual.saveToPhotos(card: one)").first)
+        XCTAssertTrue(sides.contains("guard !Task.isCancelled, session.mayGoOn else { return }"))
+        // Every private word goes with the pictures.
+        let letGo = try body("override func letGo() {")
+        for step in ["faces = []", "photo = nil", "picked = nil", "words = \"\"", "place = \"\"", "lines = []", "knownPlace = nil"] {
+            XCTAssertTrue(letGo.contains(step), step)
+        }
+        XCTAssertTrue(session.contains("app.library.ambient.cardQuotes(around: moment, turns: app.turns, settledBefore: app.settledBefore)"))
         // The lock ends the page, its pictures and its files in one turn.
         XCTAssertTrue(session.contains("lock = visual.$isPrivacyLocked.filter { $0 }.sink { [weak self] _ in self?.end() }"))
         let end = try body("final func end() {")

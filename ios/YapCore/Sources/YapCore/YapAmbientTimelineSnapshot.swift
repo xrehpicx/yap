@@ -222,6 +222,12 @@ public struct YapAmbientTimelineSnapshot: Equatable, Sendable {
     /// When nothing was recorded on a day, and why. None under Privacy Lock.
     func gaps(on key: String) -> [YapTimelineGapSpan] { gaps[key] ?? [] }
 
+    /// When Yap was not to record between two times: paused by hand, or for somebody in Ghost Mode. Of whichever
+    /// day it began on: a pause that went on past midnight is only among the gaps of the day before.
+    func pauses(from start: Date, to end: Date) -> [YapTimelineGapSpan] {
+        gaps.values.joined().filter { $0.reason == .user && $0.startDate <= end && $0.endDate > start }
+    }
+
     /// What Trace has of a day. None under Privacy Lock.
     public func traceEvents(on key: String) -> [YapTraceEvent] { trace[key]?.events ?? [] }
 

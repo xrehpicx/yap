@@ -80,7 +80,6 @@ final class MediaViewerController: NSObject, NSWindowDelegate {
         Task { [weak store] in
             let changed = await Task.detached(priority: .utility) {
                 MediaStaging.removeLeftovers()
-                DayCardStaging.removeLeftovers()
                 return MediaMomentStore.finishAttachmentLocks()
             }.value
             if changed { store?.attachments.reload() }

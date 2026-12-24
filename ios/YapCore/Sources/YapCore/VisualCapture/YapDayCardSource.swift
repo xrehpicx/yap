@@ -17,7 +17,7 @@ public struct YapDayCardSource: Equatable, Sendable {
     public let marks: [YapMomentBookmark]
 
     /// - Parameters:
-    ///   - gaps: when nothing was recorded on that day, and why.
+    ///   - gaps: when nothing was recorded, and why. More than that day's own do no harm.
     ///   - settledBefore: what was said after this can still be taken back, for somebody in Ghost Mode.
     ///     `nil` when nobody can be noticed.
     public init(_ day: YapAmbientDay, gaps: [YapTimelineGapSpan], settledBefore: Date? = nil) {
@@ -127,6 +127,28 @@ public extension YapAmbientTimelineSnapshot {
     /// `nil` under Privacy Lock, which hides that there was anything at all.
     func cardSource(on key: String, settledBefore: Date? = nil) -> YapDayCardSource? {
         guard !isPrivacyLocked else { return nil }
-        return YapDayCardSource(day(key), gaps: gaps(on: key), settledBefore: settledBefore)
+        let day = day(key)
+        let ends = day.items.map { item -> Date in
+            if case .episode(let episode) = item { return max(episode.start, episode.end) }
+            return item.start
+        }
+        let paused = day.items.map(\.start).min().map { pauses(from: $0, to: ends.max() ?? $0) } ?? []
+        return YapDayCardSource(day, gaps: paused, settledBefore: settledBefore)
+    }
+
+    /// What was being said around a photo, for the user to put one line of it on its card: the last few, and
+    /// by the rules of a Day Sheet, without what was said while Yap was paused or can still be taken back.
+    func cardQuotes(around moment: YapVisualMoment, turns: [YapTranscriptTurn], settledBefore: Date? = nil) -> [YapCardWords] {
+        guard let said = YapMomentTranscript.around(moment, turns: turns, privacyLockEnabled: isPrivacyLocked)?.lines,
+              let first = said.map(\.timestamp).min(), let last = said.map(\.timestamp).max() else { return [] }
+        let paused = pauses(from: first, to: last)
+        var seen = Set<String>()
+        return said.filter { line in
+            settledBefore.map { line.timestamp < $0 } ?? true
+                && !paused.contains { line.timestamp >= $0.startDate && line.timestamp < $0.endDate }
+        }
+        .compactMap { YapCardWords(quote: $0.text, speaker: $0.speaker) }
+        .filter { $0.text.count >= 8 && seen.insert($0.text).inserted }
+        .suffix(6)
     }
 }

@@ -32,13 +32,15 @@ struct DayCardSource: Sendable {
             isDocument = attachment.source == .screenGrab || attachment.source == .slide
         }
 
+        /// Locked by itself, as its folder has it now.
+        var isLocked: Bool { MediaMomentFiles(id: id, media: file).isLocked }
+
         /// The picture in its look, off the main thread. Nil when it is locked by itself, before it is
         /// read or by the time it was: what its file has then is a placeholder, and no picture of the day.
         func read(maxPixels: Int) -> CGImage? {
-            let files = MediaMomentFiles(id: id, media: file)
-            guard !files.isLocked, let photo = MediaImages.read(file).flatMap({ MediaImages.decode($0, maxPixels: maxPixels) }) else { return nil }
+            guard !isLocked, let photo = MediaImages.read(file).flatMap({ MediaImages.decode($0, maxPixels: maxPixels) }) else { return nil }
             let drawn = YapLookRenderer.image(photo, in: look)
-            return files.isLocked ? nil : drawn
+            return isLocked ? nil : drawn
         }
     }
 
@@ -97,6 +99,8 @@ struct DayCardSource: Sendable {
                 break
             }
         }
+        // One that is locked by itself is not counted either, and nothing says when it was taken.
+        pictures.removeAll(where: \.isLocked)
         pictures.sort { $0.capturedAt != $1.capturedAt ? $0.capturedAt < $1.capturedAt : $0.id < $1.id }
         marks.sort { $0.at < $1.at }
     }
@@ -162,6 +166,8 @@ struct DayCardSource: Sendable {
         var samples: [[UInt8]] = []
         for picture in picked {
             guard isAllowed() else { return nil }
+            // Locked since the day was read: not from a preview either.
+            guard !picture.isLocked else { continue }
             if let photo = previews[picture.id]?.image ?? picture.read(maxPixels: 160) { samples.append(YapCardRenderer.samples(photo)) }
         }
         return isAllowed() ? YapDayChord(samples: samples, events: events, on: day, calendar: calendar) : nil

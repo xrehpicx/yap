@@ -119,6 +119,8 @@ class YapCardSession: ObservableObject {
         make(.png) { session, data in
             var outcome = YapPhotosSaveOutcome.failed
             for one in data {
+                // The lock can have come on while the front of a postcard was being saved.
+                guard !Task.isCancelled, session.mayGoOn else { return }
                 outcome = await session.visual.saveToPhotos(card: one)
                 guard outcome == .saved else { break }
             }
@@ -184,9 +186,9 @@ final class YapPhotoCardSession: YapCardSession {
     @Published private(set) var isFailed = false
 
     /// Where it was, when Trace knows, for the button that fills it in.
-    let knownPlace: String?
+    private(set) var knownPlace: String?
     /// What was being said, for the user to put one line of it on the card.
-    let lines: [YapCardWords]
+    private(set) var lines: [YapCardWords]
     private let moment: YapVisualMoment
     private let look: YapLookRecipe?
     /// The quote that was picked, for as long as it is what is in the field.
@@ -205,13 +207,13 @@ final class YapPhotoCardSession: YapCardSession {
         let known = isLocked ? nil : day.flatMap { YapCardPlace(at: moment.capturedAt, events: app.library.ambient.traceEvents(on: $0)) }
         knownPlace = known?.label
         place = known?.isOnByDefault == true ? known?.label ?? "" : ""
-        let said = YapMomentTranscript.around(moment, turns: app.turns, privacyLockEnabled: isLocked)?.lines ?? []
-        let settled = app.settledBefore
-        var seen = Set<String>()
-        lines = said.filter { line in settled.map { line.timestamp < $0 } ?? true }
-            .compactMap { YapCardWords(quote: $0.text, speaker: $0.speaker) }
-            .filter { $0.text.count >= 8 && seen.insert($0.text).inserted }.suffix(6).map { $0 }
+        lines = isLocked ? [] : app.library.ambient.cardQuotes(around: moment, turns: app.turns, settledBefore: app.settledBefore)
         super.init()
+        // Without leave from the start there is nothing to end, and nothing to keep.
+        guard !isOver else {
+            letGo()
+            return
+        }
         gone = visual.$moments.dropFirst().sink { [weak self] _ in
             Task { @MainActor in _ = self?.mayGoOn }
         }
@@ -233,6 +235,8 @@ final class YapPhotoCardSession: YapCardSession {
         picked = nil
         words = ""
         place = ""
+        lines = []
+        knownPlace = nil
     }
 
     func pick(_ line: YapCardWords) {

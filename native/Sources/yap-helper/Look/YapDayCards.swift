@@ -245,6 +245,8 @@ public struct YapDaySheet: Equatable, Sendable {
     private static func isSame(_ one: String, _ other: String) -> Bool {
         func key(_ text: String) -> String { text.lowercased().filter { $0.isLetter || $0.isNumber } }
         let first = key(one), second = key(other)
+        // Every text begins with nothing: without a letter or a number in it, only the very same is the same.
+        guard !first.isEmpty, !second.isEmpty else { return one == other }
         return first.hasPrefix(second) || second.hasPrefix(first)
     }
 

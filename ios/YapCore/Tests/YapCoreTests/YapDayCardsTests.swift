@@ -116,6 +116,16 @@ final class YapGlimpsePostcardDaySheetTests: XCTestCase {
         XCTAssertTrue(YapDaySheet(date: date()).isEmpty)
     }
 
+    /// Without a letter in it a text is the beginning of every other one.
+    func testWordsWithoutALetterAreOnlyTheSameAsThemselves() throws {
+        func marks(beside quote: String, _ texts: [String]) throws -> [String] {
+            let words = try XCTUnwrap(YapCardWords(quote: quote, speaker: nil))
+            return YapDaySheet(date: date(), quote: words, marks: texts.compactMap { YapDaySheet.Mark(time: "5:00 PM", text: $0) }).marks.map(\.text)
+        }
+        XCTAssertEqual(try marks(beside: "🎉🎉", ["Call the harbour", "🎉🎉", "!!"]), ["Call the harbour", "!!"])
+        XCTAssertEqual(try marks(beside: "The lighthouse closes at six.", ["🎉", "the lighthouse closes"]), ["🎉"])
+    }
+
     // MARK: - Layout
 
     func testPicturesFillThePageWithoutOverlappingWhateverTheirShapes() {

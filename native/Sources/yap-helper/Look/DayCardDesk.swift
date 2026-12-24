@@ -113,7 +113,7 @@ final class DayCardModel: ObservableObject {
     @Published private(set) var notice: String?
     var onEnd: (() -> Void)?
 
-    let knownPlace: String?
+    private(set) var knownPlace: String?
     let hasWords: Bool
     private let pass: MacPrivacyPass
     private var subject: Subject?
@@ -170,19 +170,31 @@ final class DayCardModel: ObservableObject {
             ids = Set(source.pictures.map(\.id))
         }
         // A photo that is locked, redacted or forgotten while it is on a card takes the card with it.
-        NotificationCenter.default.publisher(for: AmbientPhotoImageCache.withdrawn)
-            .sink { [weak self] note in
-                guard let gone = note.object as? Set<String>, !gone.isDisjoint(with: ids) else { return }
-                MainActor.assumeIsolated { self?.end() }
-            }
-            .store(in: &watching)
+        // A picture attached on this Mac is told of by its own name.
+        for name in [AmbientPhotoImageCache.withdrawn, AmbientAttachmentThumbnailCache.withdrawn] {
+            NotificationCenter.default.publisher(for: name)
+                .sink { @Sendable [weak self] note in
+                    guard let gone = note.object as? Set<String>, !gone.isDisjoint(with: ids) else { return }
+                    Self.onMain { [weak self] in self?.end() }
+                }
+                .store(in: &watching)
+        }
         // So does a moment that is sealed or deleted.
-        store?.$meetingSessions.dropFirst().sink { [weak self] next in
+        store?.$meetingSessions.dropFirst().sink { @Sendable [weak self] next in
             let open = Set(next.lazy.filter { !$0.isEncrypted }.map(\.id))
-            MainActor.assumeIsolated { if !sessions.isSubset(of: open) { self?.end() } }
+            if !sessions.isSubset(of: open) { Self.onMain { [weak self] in self?.end() } }
         }
         .store(in: &watching)
         redraw()
+    }
+
+    /// At once on the main thread, so that nothing is drawn in between, and as soon as it can be from another.
+    private nonisolated static func onMain(_ work: @escaping @MainActor @Sendable () -> Void) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { work() }
+        } else {
+            DispatchQueue.main.async { MainActor.assumeIsolated { work() } }
+        }
     }
 
     private var mayGoOn: Bool {
@@ -207,6 +219,7 @@ final class DayCardModel: ObservableObject {
         faces = []
         words = ""
         place = ""
+        knownPlace = nil
         notice = nil
         onEnd?()
     }
@@ -224,7 +237,7 @@ final class DayCardModel: ObservableObject {
             guard !Task.isCancelled else { return }
             let result = await Task.detached(priority: .userInitiated) { () -> (Made, [YapCardImage])? in
                 func read(_ picture: DayCardSource.Picture) -> YapCardImage? {
-                    guard pass.isValid else { return nil }
+                    guard pass.isValid, !picture.isLocked else { return nil }
                     return previews[picture.id] ?? picture.read(maxPixels: 2_048).map(YapCardImage.init(image:))
                 }
                 let made: Made

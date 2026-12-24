@@ -67,6 +67,14 @@ final class GlimpsePostcardDaySheetTests: XCTestCase {
             ocrText: nil, attachedTo: "ambient", sessionId: session, imageURL: url, bytes: 1)
     }
 
+    private func attachment(_ id: String, _ date: Date) throws -> AmbientLocalAttachment {
+        let url = tmp.appendingPathComponent("\(id).jpg")
+        try XCTUnwrap(MediaImages.encode(picture(0.3), as: "jpg")).data.write(to: url)
+        return AmbientLocalAttachment(
+            id: id, source: .droppedFile, media: .image, displayName: "Harbour", fileExtension: "jpg", bytes: 1, capturedAt: date, sessionId: nil,
+            meetingId: nil, timestampSeconds: nil, fileURL: url)
+    }
+
     private func quote(_ text: String, _ seconds: Double, note: String? = nil) -> MeetingMoment {
         MeetingMoment(id: text, timestampSeconds: seconds, windowStart: 0, windowEnd: 0, userNote: note, sourceQuote: text, speakerNames: ["Priya"])
     }
@@ -115,11 +123,28 @@ final class GlimpsePostcardDaySheetTests: XCTestCase {
 
     func testAPhotoWithALockOfItsOwnIsNotReadAndGivesNoColour() throws {
         let photo = try photo("LOCKED", at(12)), picture = DayCardSource.Picture(photo)
+        let attached = try attachment("LOCKED-TOO", at(13)), open = try self.photo("BESIDE", at(9))
+        let items: [AmbientTimelineItem] = [.photo(photo), .attachment(attached)]
+        let previews = [photo.id: YapCardImage(image: try self.picture(0.1)), attached.id: YapCardImage(image: try self.picture(0.1))]
         XCTAssertNotNil(picture.read(maxPixels: 64))
-        try Data("{}".utf8).write(to: MediaMomentFiles(id: photo.id, media: photo.imageURL).vault)
+        let before = DayCardSource(day: start, items: items)
+        XCTAssertEqual(before.pictures.map(\.id), ["LOCKED", "LOCKED-TOO"])
+        for (id, file) in [(photo.id, photo.imageURL), (attached.id, attached.fileURL)] {
+            try Data("{}".utf8).write(to: MediaMomentFiles(id: id, media: file).vault)
+        }
         XCTAssertNil(picture.read(maxPixels: 64))
-        let chord = DayCardSource(day: start, items: [.photo(photo)]).chord { true }
-        XCTAssertEqual(chord?.tones, [])
+        let source = DayCardSource(day: start, items: items)
+        XCTAssertTrue(source.isEmpty, "a day with nothing else has no chord and no sheet")
+        XCTAssertNil(source.chord(previews: previews) { true })
+        let mixed = DayCardSource(day: start, items: items + [.photo(open)])
+        XCTAssertEqual(mixed.picked.map(\.id), ["BESIDE"])
+        XCTAssertEqual(mixed.events.map(\.start), [at(9)], "not even that there was one")
+        XCTAssertEqual(mixed.sheet(chord: nil, hasQuote: true).photoCount, 1)
+        // Locked after the day was read: what is decoded of it already is no way round.
+        XCTAssertEqual(before.chord(previews: previews) { true }?.tones, [])
+        let model = DayCardModel(.photo(picture, as: .glimpse, place: nil), pass: try XCTUnwrap(Locks().pass()), previews: previews)
+        wait(model) { $0.isFailed }
+        XCTAssertEqual(model.faces, [])
         XCTAssertNil(DayCardSource(day: start, items: [.photo(try self.photo("OPEN", at(12)))]).chord { false }, "nothing once it is locked")
     }
 
@@ -162,7 +187,7 @@ final class GlimpsePostcardDaySheetTests: XCTestCase {
             wait(model) { $0.isOver }
             XCTAssertTrue(isClosed, how)
             XCTAssertEqual(model.faces, [], how)
-            XCTAssertEqual(model.words + model.place, "", how)
+            XCTAssertEqual(model.words + model.place + (model.knownPlace ?? ""), "", how)
             RunLoop.main.run(until: Date().addingTimeInterval(0.2))
             XCTAssertNil(NSPasteboard.general.data(forType: .png), how)
         }
@@ -174,6 +199,51 @@ final class GlimpsePostcardDaySheetTests: XCTestCase {
         DayCardDesk.shared.privacyClosed()
         XCTAssertEqual(DayCardDesk.shared.closings, count + 1)
         for url in urls { XCTAssertFalse(FileManager.default.fileExists(atPath: url.path)) }
+    }
+
+    /// Locked, redacted or removed: a picture attached on this Mac is told of under another name than a photo,
+    /// and either may be told of on any thread.
+    func testAWithdrawnPictureTakesItsCardAndItsDayWhicheverThreadSaysSo() throws {
+        let attached = try attachment("A", at(12)), picture = try XCTUnwrap(DayCardSource.Picture(attached))
+        let day = DayCardSource(day: start, items: [.attachment(attached), .photo(try photo("P", at(9)))])
+        let pass = try XCTUnwrap(Locks().pass())
+        for (name, id) in [(AmbientAttachmentThumbnailCache.withdrawn, "A"), (AmbientPhotoImageCache.withdrawn, "P")] {
+            for isOnMain in [true, false] {
+                let subjects: [DayCardModel.Subject] = id == "A" ? [.photo(picture, as: .glimpse, place: nil), .day(day)] : [.day(day)]
+                for subject in subjects {
+                    let model = DayCardModel(subject, pass: pass)
+                    wait(model) { !$0.faces.isEmpty }
+                    NotificationCenter.default.post(name: name, object: Set(["SOMETHING-ELSE"]))
+                    XCTAssertFalse(model.isOver)
+                    if isOnMain {
+                        NotificationCenter.default.post(name: name, object: Set([id]))
+                        XCTAssertTrue(model.isOver, "before anything else is drawn")
+                    } else {
+                        DispatchQueue.global().async { NotificationCenter.default.post(name: name, object: Set([id])) }
+                        wait(model) { $0.isOver }
+                    }
+                    XCTAssertEqual(model.faces, [])
+                }
+            }
+        }
+    }
+
+    func testWhatACrashLeftGoesWhenYapStartsAndNothingOfAYapThatRuns() throws {
+        let ended = Process()
+        ended.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+        try ended.run()
+        ended.waitUntilExit()
+        let left = FileManager.default.temporaryDirectory.appendingPathComponent("yap-cards-\(ended.processIdentifier)", isDirectory: true)
+        try FileManager.default.createDirectory(at: left, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: left) }
+        let mine = try XCTUnwrap(DayCardStaging.stage([Data("a".utf8)], name: "Glimpse-2026-12-22", ext: "png")?.first)
+        DayCardStaging.removeLeftovers()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: left.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: mine.path))
+        let root = (0..<4).reduce(URL(fileURLWithPath: #filePath)) { url, _ in url.deletingLastPathComponent() }
+        let app = try String(contentsOf: root.appendingPathComponent("native/Sources/yap-helper/App.swift"), encoding: .utf8)
+        let launch = app.components(separatedBy: "func applicationDidFinishLaunching(").last?.components(separatedBy: "\n    }\n").first
+        XCTAssertTrue(try XCTUnwrap(launch).contains("DayCardStaging.removeLeftovers()"))
     }
 
     func testTheAppAsksTheRealLocksAndTellsTheDeskOfEveryOne() throws {

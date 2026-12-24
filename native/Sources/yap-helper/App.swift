@@ -367,6 +367,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         ResourceUsageMonitor.shared.start()
         CallAudioGuard.startWatching()
         DictationAudioStore.startRetention()
+        // Cards that were being shared when Yap crashed, whether or not a photo is looked at this time.
+        Task.detached(priority: .utility) { DayCardStaging.removeLeftovers() }
         NSApp.mainMenu = Self.makeMainMenu(target: self)
         installSignalHandlers()
         // Writing to a hook that already exited must never take the daemon down.
