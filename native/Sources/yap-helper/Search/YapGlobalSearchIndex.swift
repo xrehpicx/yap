@@ -30,11 +30,14 @@ final class YapGlobalSearchIndex: @unchecked Sendable {
     static let didChange = Notification.Name("yap.globalSearch.didChange")
     /// Something may not be shown any more. Posted at once, on whatever thread it happened on.
     static let didWithhold = Notification.Name("yap.globalSearch.didWithhold")
+    /// Pictures were deleted, covered or locked. Posted with what they are called here, a `Set<String>` of
+    /// `itemID`s. Any thread.
+    static let didRemoveVisuals = Notification.Name("yap.globalSearch.didRemoveVisuals")
     /// The file was damaged and is empty now. Whoever fills it has to do so again.
     static let didStartOver = Notification.Name("yap.globalSearch.didStartOver")
 
     /// Who is asking. A new query interrupts the last one of the same lane and no other.
-    enum Lane: Int, CaseIterable, Sendable { case overlay, ambient, sessions }
+    enum Lane: Int, CaseIterable, Sendable { case overlay, ambient, sessions, lyla }
 
     struct AmbientResults: Equatable, Sendable {
         var days: [YapSearchDay] = []
@@ -694,7 +697,7 @@ final class YapGlobalSearchIndex: @unchecked Sendable {
     /// Pictures were deleted, covered or locked, by the names of their files. Gone when this returns.
     func removeVisualsSync(ids: [String]) {
         guard !ids.isEmpty else { return }
-        let uids = ids.flatMap { ["vis:p-\($0)", "vis:a-\($0)"] }
+        let items = Set(ids.flatMap { ["p-\($0)", "a-\($0)"] }), uids = items.map { "vis:\($0)" }
         state.withLock {
             shared.removals += 1
             for uid in uids { shared.withdrawn[uid] = Shared.leaving }
@@ -703,6 +706,7 @@ final class YapGlobalSearchIndex: @unchecked Sendable {
         delete(uids, of: [YapSearchItems.photos, YapSearchItems.attachments])
         announce(now: true)
         NotificationCenter.default.post(name: Self.didWithhold, object: self)
+        NotificationCenter.default.post(name: Self.didRemoveVisuals, object: items)
     }
 
     /// Cues and open loops that were forgotten for when they were, whether or not they name a session.
@@ -1275,6 +1279,34 @@ final class YapGlobalSearchIndex: @unchecked Sendable {
             return true
         }) else { return nil }
         return hits
+    }
+
+    // MARK: - For Lyla
+
+    /// Whole rows, the newest first: turns, what was noted of a session, pictures and marks. Nil when something was
+    /// withheld meanwhile. `rule` is one more condition, with its `values`.
+    func lylaHits(
+        _ rule: String, _ values: [YapSearchDatabase.Value], _ spans: [ClosedRange<Double>]?, limit: Int
+    ) async -> [YapSearchHit]? {
+        await ask(.lyla, nil) { [self] db in
+            let asOf = state.withLock { shared.withdrawals }
+            var hits: [YapSearchHit] = []
+            guard db.query("""
+                SELECT i.uid, i.kind, i.is_ambient, i.session_id, i.item_id, i.day_key, i.timestamp_epoch, i.offset_seconds, i.speaker, i.title,
+                       i.subtitle, i.context, i.body
+                FROM search_items i WHERE i.kind IN (0, 1, 2, 3, 4)\(rule)\(allowed())\(Self.within(spans))
+                ORDER BY i.timestamp_epoch DESC LIMIT \(limit);
+                """, values, keep: false, row: { row in
+                    guard let kind = YapSearchKind(rawValue: row.int(1)) else { return true }
+                    hits.append(YapSearchHit(
+                        uid: row.text(0), kind: kind, isAmbient: row.int(2) != 0, sessionID: row.optionalText(3), itemID: row.text(4),
+                        dayKey: row.text(5), timestamp: row.double(6), offset: row.double(7), speaker: row.text(8), title: row.text(9),
+                        subtitle: row.text(10), context: row.text(11), bodySnippet: row.text(12), titleSnippet: "", speakerSnippet: "",
+                        turnText: kind.isTurn ? row.text(12) : "", asOf: asOf))
+                    return true
+                }) else { return nil }
+            return readable(hits)
+        }
     }
 
     // MARK: - For tests

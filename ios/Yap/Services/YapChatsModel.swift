@@ -18,8 +18,9 @@ enum YapChatsRoute: Hashable {
 /// who was near and who writes to whom is nobody's to know.
 @MainActor
 final class YapChatsModel: YapMeshChats, @unchecked Sendable {
-    /// There is a tab. Saved: see `YapMeshTab`.
-    @Published private(set) var isTabShown: Bool
+    /// There are chats with people: this iPhone has a Yapper ID. Without one the tab has Lyla in it. Saved: see
+    /// `YapMeshTab`.
+    @Published private(set) var hasIdentity: Bool
     /// The person's own switch. Off until they turn it on.
     @Published private(set) var isNearbyOn: Bool
     /// "Not Now" on the card that asks for it: it is one row from then on.
@@ -30,6 +31,8 @@ final class YapChatsModel: YapMeshChats, @unchecked Sendable {
 
     let voice: YapChatVoiceService
     let player: YapChatPlayer
+    /// A chat like the others, that never leaves this iPhone.
+    let lyla: YapLylaService
     private(set) var media: YapChatMediaService!
 
     private unowned let app: YapAppModel
@@ -65,7 +68,8 @@ final class YapChatsModel: YapMeshChats, @unchecked Sendable {
         player = YapChatPlayer(app: app)
         notifier = YapChatNotifier()
         let defaults = UserDefaults.standard
-        isTabShown = tab.isShown
+        hasIdentity = tab.isShown
+        lyla = YapLylaService(app: app)
         isNearbyOn = defaults.bool(forKey: key)
         hasAnsweredNearby = defaults.bool(forKey: Self.answeredKey)
         // The app's own container: the keyboard and the share sheet must find nothing of Chats.
@@ -115,18 +119,17 @@ final class YapChatsModel: YapMeshChats, @unchecked Sendable {
         guard !yapper.isLocked, yapper.hasLoaded, yapper.problem == nil else { return }
         let hasIdentity = yapper.snapshot.card != nil
         tab.learn(hasIdentity: hasIdentity)
-        if isTabShown != tab.isShown { isTabShown = tab.isShown }
-        if !hasIdentity, app.selectedTab == .chats { app.selectedTab = .settings }
+        if self.hasIdentity != tab.isShown { self.hasIdentity = tab.isShown }
         refresh()
     }
 
     /// Somebody who had a Yapper ID before there were Chats, or who left Nearby on.
     func appBecameActive() {
-        if !isLockedNow, tab.isUnknown || (isTabShown && isNearbyOn && !app.yapper.hasLoaded) { app.yapper.reload() }
+        if !isLockedNow, tab.isUnknown || (hasIdentity && isNearbyOn && !app.yapper.hasLoaded) { app.yapper.reload() }
         #if DEBUG && targetEnvironment(simulator)
         YapChatSamples.addIfAsked(to: app, self)
         #endif
-        if isTabShown, isNearbyOn { wake() }
+        if hasIdentity, isNearbyOn { wake() }
         if isAwake { engine.resume() }
     }
 
@@ -145,7 +148,14 @@ final class YapChatsModel: YapMeshChats, @unchecked Sendable {
     /// When this returns with the lock on, nothing is seen, heard, open or in memory.
     override func setLocked(_ locked: Bool) {
         // Everybody who calls it is on the main thread, where the class it comes from is held to as well.
+        MainActor.assumeIsolated { lyla.setLocked(locked) }
         if locked || MainActor.assumeIsolated({ isAwake }) { super.setLocked(locked) }
+    }
+
+    /// The tab is in front.
+    func opened() {
+        wake()
+        lyla.chat.open()
     }
 
     /// The tab was opened, or Nearby is on.
@@ -199,12 +209,12 @@ final class YapChatsModel: YapMeshChats, @unchecked Sendable {
     func contact(_ id: String) -> YapperContact? { app.yapper.snapshot.book.contact(id) }
 
     /// Their card as the contacts have it now, or as it was when they last wrote.
-    func card(_ id: String) -> YapperCard? { contact(id)?.card ?? conversation(id)?.card }
+    func card(_ id: String) -> YapperCard? { id == YapLyla.id ? YapLyla.card : contact(id)?.card ?? conversation(id)?.card }
 
     /// The same one as long as it is on the screen, or under another page of the same chat.
     func thread(_ card: YapperCard) -> YapChatThreadModel {
         if let known = kept[card.yapperID] { return known }
-        let made = YapChatThreadModel(contact: card, chats: self, app: app)
+        let made = YapChatThreadModel(contact: card, chats: self, app: app, lyla: card.yapperID == YapLyla.id ? lyla.chat : nil)
         kept[card.yapperID] = made
         return made
     }
@@ -220,6 +230,14 @@ final class YapChatsModel: YapMeshChats, @unchecked Sendable {
         guard !isLockedNow else { return }
         wake()
         app.chatsNavigation.show(.thread(id))
+    }
+
+    /// Her chat, from anywhere: with a question it is asked, and with a draft it waits in the field.
+    func showLyla(asking question: String, draft: String) {
+        guard !isLockedNow else { return }
+        opened()
+        show(YapLyla.id)
+        if !question.isEmpty { lyla.chat.ask(question) } else if !draft.isEmpty { thread(YapLyla.card).draft = draft }
     }
 
     /// Under the lock the tab opens on its locked page, and says no more.
@@ -245,7 +263,7 @@ final class YapChatsModel: YapMeshChats, @unchecked Sendable {
     // MARK: - Sending from another tab
 
     func share(_ make: @escaping (YapChatMediaService) async -> YapChatDraft?) {
-        guard isTabShown, !isLockedNow, let media else { return }
+        guard hasIdentity, !isLockedNow, let media else { return }
         wake()
         Task { @MainActor [weak self] in
             let draft = await make(media)

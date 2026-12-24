@@ -258,6 +258,33 @@ final class YapMacComputeClient: @unchecked Sendable {
         return report.title
     }
 
+    // MARK: - Lyla
+
+    /// Has the first Mac or server of a route that answers write something, and says which it was. `nil` when none
+    /// did: this iPhone then does it itself. The log hears how long it took, and never a word.
+    ///
+    /// - Parameter gate: Privacy Lock as it is saved. Read again before anything is sent, and before what comes
+    ///   back is used.
+    func chat(
+        _ messages: [[String: String]], maxTokens: Int, route: YapComputeRoute, gate: @escaping @Sendable () -> YapComputeLockGate
+    ) async -> (text: String, by: String)? {
+        guard route.usesMac else { return nil }
+        let routes = knownRoutes(), api = api, body = YapComputeChatRequest(messages: messages, maxTokens: maxTokens)
+        let report = await YapComputeTextWalk(api: api).run(
+            route: route, knownEndpoints: routes.endpoints, unreachable: routes.unreachable, deadline: YapComputeTiming.lylaDeadline,
+            maySend: { route.macs.allSatisfy { gate().allows($0, for: .lyla) } }
+        ) { await api.chat($0, token: $1, request: body, timeout: $2, connectTimeout: $3) }
+        for (id, endpoint) in report.reachedEndpoints { remember(id, endpoint: endpoint) }
+        for attempt in report.attempts where attempt.failure == .unreachable && !routes.unreachable.contains(attempt.macID) {
+            remember(attempt.macID, endpoint: nil)
+        }
+        yapLog(.sync, "compute.lyla", [
+            "transport": report.transport?.rawValue, "result": report.answer == nil ? report.attempts.last?.failure.logValue ?? "skipped" : "ok",
+            "ms": report.ms
+        ])
+        return report.answer.flatMap { answer in report.node.map { (answer.content, $0.macName) } }
+    }
+
     // MARK: - Audio
 
     /// Packs the audio off the main actor. `YapComputeAudio.detached` cancels the packing

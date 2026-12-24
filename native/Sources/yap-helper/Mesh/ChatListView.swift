@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// All chats of this Mac's person: search and New Chat at the top, the pinned ones first.
+/// All chats of this Mac's person: search and New Chat at the top, then Lyla, then the people, the pinned ones first.
 struct ChatListView: View {
     @ObservedObject var model: ChatsModel
     @ObservedObject var desk: MeshDesk
@@ -17,16 +17,17 @@ struct ChatListView: View {
                 }
                 .padding(.horizontal, 8).frame(height: 26)
                 .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Surface.stage(scheme)))
-                Button { model.isStarting = true } label: { Image(systemName: "square.and.pencil").font(.system(size: 13)).frame(width: 28, height: 26) }
+                if desk.hasIdentity { Button { model.isStarting = true } label: { Image(systemName: "square.and.pencil").font(.system(size: 13)).frame(width: 28, height: 26) }
                     .buttonStyle(.plain).keyboardShortcut("n", modifiers: .command).help("New Chat").accessibilityLabel("New Chat")
-                    .popover(isPresented: $model.isStarting, arrowEdge: .bottom) { ChatNewList(model: model) }
+                    .popover(isPresented: $model.isStarting, arrowEdge: .bottom) { ChatNewList(model: model) } }
             }
             .padding(.horizontal, 10)
             .padding(.top, 10)
-            notices.padding(.horizontal, 10)
+            if desk.hasIdentity { notices.padding(.horizontal, 10) }
             ScrollView {
+                if model.search.isEmpty { ChatLylaRow(lyla: desk.lyla, model: model).padding(.horizontal, 6) }
                 LazyVStack(spacing: 1) { ForEach(model.shown) { row($0) } }.padding(.horizontal, 6)
-                if model.desk.hasLoaded, model.desk.conversations.isEmpty { empty }
+                if !desk.hasIdentity || (desk.hasLoaded && desk.conversations.isEmpty) { empty }
             }
         }
         .frame(maxHeight: .infinity, alignment: .top)
@@ -43,9 +44,10 @@ struct ChatListView: View {
 
     private var empty: some View {
         VStack(spacing: 6) {
-            Text(desk.yapper.snapshot.book.contacts.isEmpty ? "Add Somebody First" : "Nobody Here Yet").font(.system(size: 13, weight: .semibold))
+            Text(!desk.hasIdentity ? "Chat With People Too" : desk.yapper.snapshot.book.contacts.isEmpty ? "Add Somebody First" : "Nobody Here Yet").font(.system(size: 13, weight: .semibold))
             Text("Chats travel between devices that are near each other. No account, no server.").font(.system(size: 11.5))
                 .foregroundStyle(.secondary).multilineTextAlignment(.center)
+            if !desk.hasIdentity { YapperHint("Make your Yapper ID in People → My Yapper ID.").multilineTextAlignment(.center) }
         }
         .padding(24)
     }
@@ -130,11 +132,13 @@ struct ChatAvatar: View {
     }
 }
 
-private struct ChatRow: View {
+struct ChatRow: View {
     let chat: YapMeshConversation
     let contact: YapperContact?
     let isNearby: Bool
     let isSelected: Bool
+    /// Where nothing has been said yet.
+    var invitation = ""
     @Environment(\.colorScheme) private var scheme
 
     private var name: String { contact?.name ?? chat.title }
@@ -148,7 +152,7 @@ private struct ChatRow: View {
                     if contact?.trust == .verifiedInPerson { Image(systemName: "checkmark.seal").font(.system(size: 10)).foregroundStyle(.secondary) }
                     if chat.isMuted { Image(systemName: "bell.slash.fill").font(.system(size: 9)).foregroundStyle(.secondary) }
                     Spacer(minLength: 4)
-                    Text(YapMeshWords.row(YapMeshClock.date(chat.sortTime))).font(.system(size: 10.5, design: .monospaced)).foregroundStyle(.secondary)
+                    Text(chat.sortTime == 0 ? "" : YapMeshWords.row(YapMeshClock.date(chat.sortTime))).font(.system(size: 10.5, design: .monospaced)).foregroundStyle(.secondary)
                 }
                 HStack(spacing: 4) {
                     preview.font(.system(size: 12)).lineLimit(1)
@@ -174,7 +178,7 @@ private struct ChatRow: View {
 
     private var preview: Text {
         if !chat.draft.isEmpty { return Text("Draft: \(chat.draft)").foregroundColor(ChatInk.ochre) }
-        guard let last = chat.lastMessage else { return Text("") }
+        guard let last = chat.lastMessage else { return Text(invitation).foregroundColor(.secondary) }
         let line = YapMeshWords.line(last.body, isMine: last.isMine, name: name).text
         if case .removed = last.body { return Text(line).foregroundColor(.secondary) }
         return Text(last.isMine ? "You: \(line)" : line).foregroundColor(.secondary)

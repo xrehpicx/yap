@@ -765,6 +765,55 @@ final class YapPhoneSyncE2EETests: XCTestCase {
         XCTAssertEqual(plain, "plain:private words")
     }
 
+    // MARK: - Lyla
+
+    /// What Lyla sends and asks is sealed from the first request, also to a Mac this iPhone was paired with before
+    /// either of them could, and is not sent to one that cannot. Only the ping has nothing to hide.
+    func testLylasRequestsAreNeverSentInTheClear() async throws {
+        struct Words: Codable { var words = "private words" }
+        let paired = YapPairedMac(macName: "Studio", token: token, lastHost: "192.168.1.20"), chat = "/v1/compute/chat", lyla = "/v1/remote/lyla"
+        let question = YapComputeChatRequest(messages: [["role": "user", "content": "private words"]], maxTokens: 10)
+        func parity(_ mac: FakeMac) -> YapMacParityAPI {
+            YapMacParityAPI(transport: transport(mac), versions: YapMacVersionCheck(gate: .lenient))
+        }
+        func post(_ api: YapMacParityAPI) async -> Result<Words, YapMacParityFailure> {
+            await api.postOnce(
+                lyla, body: Words(), to: paired, at: mac, privacy: { .unlocked }, timeout: 5, maxResponseBytes: 1_000, as: Words.self)
+        }
+
+        let studio = FakeMac(token: token, sealing: true, now: at)
+        let found = await parity(studio).reach(paired, preferring: nil)
+        XCTAssertNotNil(try? found.get())
+        XCTAssertEqual(studio.requests.map(\.path), ["/v1/ping"], "asked without a token, so it goes as it is")
+        // Each on its own: none leans on what another has found out.
+        for path in ["/v1/compute/capabilities", lyla, chat] {
+            let mac = FakeMac(token: token, sealing: true, now: at)
+            switch path {
+            case lyla: _ = await post(parity(mac))
+            case chat: _ = await YapMacComputeAPI(transport: transport(mac)).chat(self.mac, token: token, request: question, timeout: 5, connectTimeout: 5)
+            default: _ = await parity(mac).status(of: paired)
+            }
+            XCTAssertEqual(mac.requests.map(\.path), [E2EE.helloPath, path])
+            XCTAssertEqual(mac.acted, [path])
+            assertNothingWasSentInTheClear(mac.requests)
+        }
+
+        let old = FakeMac(token: token, sealing: false, now: at), api = parity(old)
+        let status = await api.status(of: paired)
+        XCTAssertEqual(status.refusal, YapMacParityFailure.updateMac)
+        XCTAssertEqual(status.unavailability(for: .lylaRemote), YapMacParityFailure.updateMac, "it is there, and too old")
+        let sent = await post(api)
+        XCTAssertNil(try? sent.get())
+        let compute = YapMacComputeAPI(transport: transport(old))
+        let answer = await compute.chat(mac, token: token, request: question, timeout: 5, connectTimeout: 5)
+        XCTAssertEqual(answer, .failure(.server(426)))
+        XCTAssertEqual(old.acted, [])
+        assertNothingWasSentInTheClear(old.requests)
+        // A dictation still goes to such a Mac, as before.
+        _ = await compute.capabilities(mac, token: token, timeout: 5)
+        XCTAssertEqual(old.acted, ["/v1/compute/capabilities"])
+    }
+
     func testAForgedHintDoesNotLockOutABuild12Mac() async throws {
         let old = FakeMac(token: token, sealing: false, now: at)
         old.tamper = { _, answer in

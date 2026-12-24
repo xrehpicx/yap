@@ -5,8 +5,9 @@ import Foundation
 /// who may see this Mac. Main thread. Nothing here is logged: who was near and who writes to whom is nobody's
 /// to know.
 final class MeshDesk: YapMeshChats, @unchecked Sendable {
-    /// There is a tab. Saved: see `YapMeshTab`.
-    @Published private(set) var isTabShown: Bool
+    /// There are chats with people: this Mac has a Yapper ID. Without one the tab has Lyla in it. Saved: see
+    /// `YapMeshTab`.
+    @Published private(set) var hasIdentity: Bool
     /// The person's own switch. Off until they turn it on.
     @Published private(set) var isNearbyOn: Bool
     @Published private(set) var hasAnsweredNearby: Bool
@@ -29,6 +30,8 @@ final class MeshDesk: YapMeshChats, @unchecked Sendable {
 
     let gate: PeoplePrivacyGate
     let yapper: YapperModel
+    /// A chat like the others, that never leaves this Mac.
+    let lyla: YapLylaChat
     private let defaults: UserDefaults
     private let tab: YapMeshTab
     private let mute: Mute
@@ -43,7 +46,8 @@ final class MeshDesk: YapMeshChats, @unchecked Sendable {
 
     /// - Parameter isMuted: Privacy Mute, on any thread. Without it the desk is shut until `follow(mute:)`.
     init(
-        gate: PeoplePrivacyGate, yapper: YapperModel, folder: YapMeshFolderProviding = MeshFolder(), secrets: YapperSecretStoring? = nil,
+        gate: PeoplePrivacyGate, yapper: YapperModel, folder: YapMeshFolderProviding = MeshFolder(),
+        lylaFolder: YapMeshFolderProviding = MeshFolder(directory: Paths.support.appendingPathComponent("Lyla", isDirectory: true)), secrets: YapperSecretStoring? = nil,
         transport: YapMeshTransport = YapMeshNetworkTransport(), defaults: UserDefaults = .standard,
         ghostFile: URL = Paths.support.appendingPathComponent("ghost.json"), isMuted: (@Sendable () -> Bool)? = nil
     ) {
@@ -53,10 +57,16 @@ final class MeshDesk: YapMeshChats, @unchecked Sendable {
         let mute = Mute(isMuted)
         self.mute = mute
         tab = YapMeshTab(defaults: defaults)
-        isTabShown = tab.isShown
+        hasIdentity = tab.isShown
         isNearbyOn = defaults.bool(forKey: Self.nearbyKey)
         hasAnsweredNearby = defaults.bool(forKey: Self.answeredKey)
-        let isShut = isShut, isGhost = isGhostMode, vault = yapper.vault, key = Self.nearbyKey, saved = Saved(defaults: defaults)
+        let isShut = isShut
+        let lylaGate = YapMeshGate { isShut.isOn || mute.isOn }
+        lyla = YapLylaChat(store: YapLylaStore(
+            folder: lylaFolder, secrets: secrets ?? (TestDataGuard.isRunningUnderXCTest
+                ? YapperMemorySecrets() : YapperKeychain(service: YapLylaStore.keychainService) as YapperSecretStoring),
+            gate: lylaGate), gate: lylaGate)
+        let isGhost = isGhostMode, vault = yapper.vault, key = Self.nearbyKey, saved = Saved(defaults: defaults)
         super.init(engine: YapMeshEngine(
             gate: YapMeshGate { isShut.isOn || mute.isOn }, folder: folder,
             // A test must never read or change the Keychain of the user of this Mac.
@@ -79,6 +89,12 @@ final class MeshDesk: YapMeshChats, @unchecked Sendable {
         isShut.set(gate.isShut)
         // The contacts, and who may see this Mac. Published before it is set, so a turn later.
         yapper.$snapshot.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in self?.identityChanged() }.store(in: &observations)
+        // What Lyla said from it goes with it.
+        NotificationCenter.default.publisher(for: MeetingSearchIndex.didDelete).compactMap { $0.object as? String }.receive(on: DispatchQueue.main)
+            .sink { [weak self] id in self?.lyla.forget { $0.session == id } }.store(in: &observations)
+        NotificationCenter.default.publisher(for: YapGlobalSearchIndex.didRemoveVisuals).compactMap { $0.object as? Set<String> }
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] gone in self?.lyla.forget { $0.kind == .visual && gone.contains($0.item) } }.store(in: &observations)
         if isNearbyOn { wake() }
     }
 
@@ -104,6 +120,7 @@ final class MeshDesk: YapMeshChats, @unchecked Sendable {
 
     private func settle() {
         let locked = isLockedNow
+        lyla.setLocked(locked)
         if locked { return setLocked(true) }
         if isAwake, isLocked { setLocked(false) }
     }
@@ -118,7 +135,7 @@ final class MeshDesk: YapMeshChats, @unchecked Sendable {
     private func identityChanged() {
         guard !yapper.isLocked, yapper.hasLoaded, yapper.problem == nil else { return }
         tab.learn(hasIdentity: yapper.snapshot.card != nil)
-        if isTabShown != tab.isShown { isTabShown = tab.isShown }
+        if hasIdentity != tab.isShown { hasIdentity = tab.isShown }
         refresh()
     }
 
@@ -162,12 +179,15 @@ final class MeshDesk: YapMeshChats, @unchecked Sendable {
     }
 
     /// Yap is quitting.
-    func stop() { engine.lock() }
+    func stop() {
+        engine.lock()
+        lyla.setLocked(true)
+    }
 
     // MARK: People
 
     func contact(_ id: String) -> YapperContact? { yapper.snapshot.book.contact(id) }
-    func card(_ id: String) -> YapperCard? { contact(id)?.card ?? conversation(id)?.card }
+    func card(_ id: String) -> YapperCard? { id == YapLyla.id ? YapLyla.card : contact(id)?.card ?? conversation(id)?.card }
 
     func messages(with contact: YapperCard) async throws -> [YapMeshMessage] {
         let messages = try await engine.messages(with: contact)

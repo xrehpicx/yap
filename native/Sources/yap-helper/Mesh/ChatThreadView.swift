@@ -22,6 +22,7 @@ struct ChatThreadView: View {
     @State private var isFinding = false
     @State private var isDropping = false
     @State private var isPicking = false
+    @State private var isClearing = false
     @State private var isOnScreen = false
     @State private var page = UUID()
     @FocusState private var isFindFocused: Bool
@@ -41,7 +42,7 @@ struct ChatThreadView: View {
             messages
             if let toast = thread.toast { Text(toast).font(.system(size: 12, weight: .medium)).padding(.horizontal, 12).padding(.vertical, 6).chatGlass(in: Capsule()).padding(4) }
             if let problem = thread.problem { PeopleNote(symbol: "exclamationmark.circle", text: problem, tint: .orange).padding(.horizontal, 14) }
-            if contact == nil {
+            if contact == nil, thread.lyla == nil {
                 YapperHint("\(name) isn’t in your contacts any more.").padding(14)
             } else { ChatComposerView(thread: thread, recorder: thread.recorder, voice: model.voice, player: model.player, name: name, store: store, isPicking: $isPicking) }
         }
@@ -69,7 +70,9 @@ struct ChatThreadView: View {
             .font(.system(size: 12.5)).padding(18).frame(width: 320)
         }
         .confirmationDialog(question, isPresented: Binding(get: { asking != nil }, set: { if !$0 { asking = nil } }), presenting: asking) { message in
-            if case .media = message.body, message.isMine {
+            if let lyla = thread.lyla {
+                Button("Delete", role: .destructive) { lyla.delete(message.id) }
+            } else if case .media = message.body, message.isMine {
                 Button("Take Back", role: .destructive) { thread.attempt { try await $0.delete(message.id) } }
             } else {
                 if message.isMine, isText(message) {
@@ -78,7 +81,7 @@ struct ChatThreadView: View {
                 Button("Delete for Me", role: .destructive) { thread.attempt { try await $0.hide(message.id) } }
             }
         } message: { message in
-            if case .media = message.body, message.isMine {
+            if thread.lyla == nil, case .media = message.body, message.isMine {
                 Text("It will be removed from their devices when they’re next in reach. Yap can’t stop a screenshot.")
             }
         }
@@ -102,15 +105,19 @@ struct ChatThreadView: View {
                     if contact?.trust == .verifiedInPerson { Image(systemName: "checkmark.seal").font(.system(size: 10)).foregroundStyle(.secondary) }
                 }
                 HStack(spacing: 4) {
-                    if standing.isNear { Circle().fill(Palette.accent).frame(width: 6, height: 6) }
-                    Text(standing.text).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                    if standing.isNear, thread.lyla == nil { Circle().fill(Palette.accent).frame(width: 6, height: 6) }
+                    Text(thread.lyla == nil ? standing.text : "On this Mac").font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
             Spacer(minLength: 0)
             Button { isFinding.toggle(); isFindFocused = isFinding } label: { Image(systemName: "magnifyingglass").frame(width: 28, height: 26) }
                 .buttonStyle(.plain).keyboardShortcut("f", modifiers: .command).help("Search in This Chat").accessibilityLabel("Search in This Chat")
-            Button { model.showsInfo.toggle() } label: { Image(systemName: "info.circle").frame(width: 28, height: 26) }
-                .buttonStyle(.plain).keyboardShortcut("i", modifiers: .command).help("Chat Info").accessibilityLabel("Chat Info")
+            if let lyla = thread.lyla {
+                Button { isClearing = true } label: { Image(systemName: "trash").frame(width: 28, height: 26) }
+                    .buttonStyle(.plain).disabled(lyla.turns.isEmpty).help("Clear Chat…").accessibilityLabel("Clear Chat")
+                    .modifier(ChatLylaClearing(lyla: lyla, isAsking: $isClearing))
+            } else { Button { model.showsInfo.toggle() } label: { Image(systemName: "info.circle").frame(width: 28, height: 26) }
+                .buttonStyle(.plain).keyboardShortcut("i", modifiers: .command).help("Chat Info").accessibilityLabel("Chat Info") }
         }
         .padding(.horizontal, 12).frame(height: 46)
     }
@@ -156,9 +163,13 @@ struct ChatThreadView: View {
                 ScrollView {
                     LazyVStack(spacing: 0) {
                         if thread.hasMore { Button("Earlier Messages") { thread.loadOlder() }.buttonStyle(QuietButtonStyle()).padding(8) }
-                        if thread.hasLoaded, thread.messages.isEmpty { YapperHint("Say something. It goes when you’re near each other.").padding(40) }
+                        if thread.hasLoaded, thread.messages.isEmpty {
+                            if let lyla = thread.lyla { ChatLylaStart(lyla: lyla) } else {
+                                YapperHint("Say something. It goes when you’re near each other.").padding(40)
+                            }
+                        }
                         ForEach(YapMeshRow.rows(shown, firstNew: thread.firstNew)) { row($0, min(place.size.width * 0.72, 520)) }
-                        if let live = desk.status.live[id] {
+                        if let live = desk.status.live[id] ?? (thread.lyla?.isAnswering == true ? .typing : nil) {
                             Text(live == .recording ? "recording…" : "typing…").font(.system(size: 12)).foregroundStyle(.secondary)
                                 .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 8)
                         }
@@ -203,6 +214,9 @@ struct ChatThreadView: View {
             .accessibilityElement(children: .contain)
             .accessibilityLabel(YapMeshWords.spoken(message, name: name))
             .accessibilityActions { menu(message) }
+            if let lyla = thread.lyla, !message.isMine, let turn = lyla.turn(message.id) {
+                ChatLylaSources(turn: turn, lyla: lyla, maxWidth: width) { if !store.open($0) { thread.show("That isn’t there any more.") } }
+            }
         }
     }
 
@@ -215,10 +229,10 @@ struct ChatThreadView: View {
             HStack(spacing: 0) {
                 Button { thread.answering = message } label: { Image(systemName: "arrowshape.turn.up.left").frame(width: 24, height: 24) }
                     .buttonStyle(.plain).help("Reply").accessibilityHidden(true)
-                Menu {
+                if thread.lyla == nil { Menu {
                     ForEach(ChatInk.emoji, id: \.emoji) { one in Button("\(one.emoji)  \(one.name)") { thread.react(message, one.emoji) } }
                 } label: { Image(systemName: "face.smiling") }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden).tint(.secondary).frame(width: 24, height: 24).help("React").accessibilityHidden(true)
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).tint(.secondary).frame(width: 24, height: 24).help("React").accessibilityHidden(true) }
             }
             .font(.system(size: 11.5)).foregroundStyle(.secondary).opacity(hovered == message.id ? 1 : 0)
         }
@@ -227,18 +241,18 @@ struct ChatThreadView: View {
     @ViewBuilder private func menu(_ message: YapMeshMessage) -> some View {
         if !isRemoved(message) {
             Button("Reply") { thread.answering = message }
-            Menu("React") { ForEach(ChatInk.emoji, id: \.emoji) { one in Button("\(one.emoji)  \(one.name)") { thread.react(message, one.emoji) } } }
+            if thread.lyla == nil { Menu("React") { ForEach(ChatInk.emoji, id: \.emoji) { one in Button("\(one.emoji)  \(one.name)") { thread.react(message, one.emoji) } } } }
             if isText(message) { Button("Copy") { thread.copy(message) } }
-            Button("Info") { details = message }
-            if message.isMine, isText(message) { Button("Edit") { thread.edit(message) } }
+            if thread.lyla == nil { Button("Info") { details = message } }
+            if thread.lyla == nil, message.isMine, isText(message) { Button("Edit") { thread.edit(message) } }
             Divider()
         }
-        if message.isMine, case .media = message.body { Button("Take Back…") { asking = message } } else { Button("Delete…") { asking = message } }
+        if thread.lyla == nil, message.isMine, case .media = message.body { Button("Take Back…") { asking = message } } else { Button("Delete…") { asking = message } }
     }
 
     private var question: String {
         guard let asking else { return "" }
-        if asking.isMine, case .media(let media) = asking.body { return "Take back this \(YapMeshWords.name(media.attachment.kind))?" }
+        if thread.lyla == nil, asking.isMine, case .media(let media) = asking.body { return "Take back this \(YapMeshWords.name(media.attachment.kind))?" }
         return "Delete this message?"
     }
 

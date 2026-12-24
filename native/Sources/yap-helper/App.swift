@@ -1043,6 +1043,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private func setUpChats(_ store: AppStore) {
         store.mesh.follow(mute: { [ambientController] in ambientController.isPrivacyMutedOrAboutToBe })
         chatsObservation = store.mesh.$unreadChats.removeDuplicates().dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in self?.refresh() }
+        let writers = LylaChatWriters.live(
+            keepsModelWarm: { [weak self] in self?.config.localPolish ?? false }, isOpen: { [weak desk = store.mesh] in desk?.isLockedNow == false })
+        let actions = LylaChatActions(
+            commands: { [weak store] in store?.lylaCommands.activeLylaCommands ?? [] },
+            run: { [weak self] in self?.lylaEngine.emitLyla($0, matching: $1, permit: LylaRunPermit()) }, engine: { [weak self] in self?.lylaControlEngine })
+        var means = YapLylaMeans(
+            known: { [weak store] in
+                guard let store, !store.mesh.isLockedNow else { return [] }
+                return Array(Set(store.meetingSessions.lazy.flatMap(\.speakerNames)).union(store.yapper.model.snapshot.book.contacts.map(\.name)))
+            },
+            gather: { await YapGlobalSearchIndex.shared.sources(for: $0).map { ($0, [:]) } }, writers: writers,
+            // On the main actor, where the lock comes on. It may have since somebody asked.
+            act: { [weak self, weak store] text in
+                guard let self, store?.mesh.isLockedNow == false else { return nil }
+                self.tellLylaWhereYapIs()
+                return actions.act(text)
+            },
+            confirm: { [weak store] isYes in
+                guard store?.mesh.isLockedNow == false else { return .init("Nothing was done.") }
+                return actions.confirm(isYes)
+            })
+        means.isCommand = { actions.command($0) != nil }
+        store.mesh.lyla.means = means
         let voice = store.chats.voice
         voice.obstacle = { [weak self] in
             guard let self else { return "Yap isn’t ready to record yet." }
@@ -2554,6 +2577,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             },
             compute: phoneSyncComputeHost(),
             parity: phoneSyncParityHost(),
+            lyla: phoneSyncLylaHost(),
             remote: phoneSyncRemoteHost(),
             meetingAudio: phoneSyncMeetingAudioHost(),
             selectionEnvironment: .live(),
@@ -2679,6 +2703,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         })
     }
 
+    /// What an iPhone may have Lyla do here: what she may do when she is asked on this Mac, and only with
+    /// computer control on, the screen unlocked, and Privacy Mute and the Vault off. Her safety rules decide each
+    /// step, and what they want confirmed is confirmed on the iPhone.
+    private func phoneSyncLylaHost() -> PhoneSyncLylaHost {
+        let ambient = ambientController
+        return .live(
+            state: { [weak self] in
+                guard let self else { return PhoneSyncParityState() }
+                return await MainActor.run {
+                    PhoneSyncParityState.make(
+                        config: self.config, liveVaultLocked: ambient.liveRecapInput().isVaultLocked,
+                        privacyMuted: ambient.isPrivacyMutedOrAboutToBe,
+                        session: CGSessionCopyCurrentDictionary() as? [String: Any], dictating: !self.phase.isIdle)
+                }
+            },
+            engine: { [weak self] in self?.lylaControlEngine },
+            mode: { [weak self] in self?.config.lylaComputerControlMode ?? .assist },
+            snapshot: { [weak self] in
+                self?.tellLylaWhereYapIs()
+                return LylaAXLiveCache.shared.snapshotFrontmost(excludedBundleIDs: self?.config.ambientExcludedApps ?? [])
+            })
+    }
+
+    /// Yap's own windows, which nothing of hers may click through.
+    private func tellLylaWhereYapIs() {
+        let height = NSScreen.screens.first?.frame.height ?? 900
+        lylaControlEngine?.safetyGate.updateOverlayFrames(NSApp.windows.filter(\.isVisible).map { window in
+            let frame = window.frame
+            return LylaScreenRect(x: frame.origin.x, y: height - frame.origin.y - frame.height, width: frame.width, height: frame.height)
+        })
+    }
+
     /// This Mac's speech model and local LLM, as a paired iPhone may borrow them.
     private func phoneSyncComputeHost() -> PhoneSyncComputeHost {
         PhoneSyncComputeHost(
@@ -2723,6 +2779,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 // Without it the LLM is let go of again once the title is made.
                 let keepWarm = await MainActor.run { self.config.localPolish || self.speaker.isSpeaking }
                 return try await PhoneSyncComputePipeline.meetingTitle(job, keepServerWarm: keepWarm)
+            },
+            chat: { [weak self] job in
+                guard let self else { throw PhoneSyncComputeFailure.unavailable }
+                let keepWarm = await MainActor.run { self.config.localPolish || self.speaker.isSpeaking }
+                return try await PhoneSyncComputePipeline.chat(job, keepServerWarm: keepWarm)
             },
             prewarmPolish: { [weak self] in
                 // A dictation begun here since the iPhone's first piece has this Mac to itself.
@@ -5731,19 +5792,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             await self?.lylaEngine.authorizeLylaNarration(hook, matching: commands, permit: permit, step: step) ?? false
         }
         if let engine = lylaControlEngine {
-            assistant.handleComputerControl = { [weak engine] transcript in
+            assistant.handleComputerControl = { [weak self, weak engine] transcript in
                 guard let engine else { return false }
-                let mainHeight = NSScreen.screens.first?.frame.height ?? 900
-                let selfFrames = NSApp.windows.filter(\.isVisible).map { win in
-                    let f = win.frame
-                    return LylaScreenRect(
-                        x: f.origin.x,
-                        y: mainHeight - f.origin.y - f.height,
-                        width: f.width,
-                        height: f.height
-                    )
-                }
-                engine.safetyGate.updateOverlayFrames(selfFrames)
+                self?.tellLylaWhereYapIs()
                 return engine.handleUtterance(transcript) != nil
             }
             assistant.onComputerControlReset = { [weak engine] in

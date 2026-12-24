@@ -63,6 +63,8 @@ public enum YapMeshWords {
     /// Under a photo, a moment or a clip: whose it is, where it is from, and how long it stays.
     public static func strip(_ attachment: YapMeshAttachment, isMine: Bool, name: String, now: Date = Date()) -> String {
         let from = attachment.attribution
+        // Said to Lyla: nobody else has it, and there is nothing to take back.
+        guard !from.owner.isEmpty else { return "" }
         var parts: [String] = []
         switch attachment.kind {
         case _ where isMine: parts.append("Yours to take back")

@@ -2,7 +2,7 @@ import SwiftUI
 import YapCore
 import YapMesh
 
-/// All chats: the pinned ones first, and above them who is nearby.
+/// All chats: Lyla, then who is nearby, and then the people, the pinned ones first.
 struct YapChatListView: View {
     @ObservedObject var chats: YapChatsModel
     /// The one that is open beside it, where there is room for both.
@@ -29,7 +29,6 @@ struct YapChatListView: View {
 
     var body: some View {
         list
-            .overlay { if chats.conversations.isEmpty, chats.hasLoaded, chats.status.trouble == nil { empty } }
             .yapEditorialCanvas()
             .navigationTitle(isPicking ? "\(picked.count) Selected" : "Chats")
             .navigationBarTitleDisplayMode(.inline)
@@ -64,11 +63,19 @@ struct YapChatListView: View {
 
     private var list: some View {
         List(selection: $picked) {
+            if !isPicking, filter.isEmpty {
+                YapChatLylaRow(lyla: chats.lyla.chat, isSelected: selected == YapLyla.id) { chats.show(YapLyla.id) }
+                    .selectionDisabled()
+                    .listRowInsets(EdgeInsets(top: 0, leading: YapEditorialPalette.margin, bottom: 0, trailing: YapEditorialPalette.margin))
+                    .listRowBackground(selected == YapLyla.id ? YapEditorialPalette.control : Color.clear)
+                    .listRowSeparatorTint(YapEditorialPalette.hairline)
+                    .alignmentGuide(.listRowSeparatorLeading) { _ in 64 }
+            }
             Group {
                 if let problem = chats.problem { YapPeopleProblem(text: problem) }
                 trouble
                 if !isPicking {
-                    nearby
+                    if chats.hasIdentity { nearby }
                     if chats.conversations.count > 12 {
                         TextField("Search names", text: $filter).textInputAutocapitalization(.never).autocorrectionDisabled()
                             .padding(.horizontal, 12).frame(minHeight: 44)
@@ -82,6 +89,9 @@ struct YapChatListView: View {
             .listRowBackground(Color.clear)
             .listRowInsets(insets)
             ForEach(shown) { row($0) }
+            if !chats.hasIdentity || (chats.conversations.isEmpty && chats.hasLoaded && chats.status.trouble == nil) {
+                empty.selectionDisabled().listRowSeparator(.hidden).listRowBackground(Color.clear)
+            }
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
@@ -233,25 +243,28 @@ struct YapChatListView: View {
         }
     }
 
+    /// Nobody to write to yet.
     private var empty: some View {
-        ScrollView {
-            VStack(spacing: 14) {
-                YapEditorialCoverSleeve(seed: "chats", style: .heroMedium, glyph: "bubble.left.and.bubble.right")
-                Text(book.contacts.isEmpty ? "Add Somebody First" : "Nobody Here Yet").font(.yap(20, .bold, relativeTo: .title3, limit: 2.4))
-                Text("Chats travel between devices that are near each other. No account, no server.")
-                    .font(.yap(15, relativeTo: .subheadline, limit: 2.6)).foregroundStyle(.secondary).multilineTextAlignment(.center)
+        VStack(spacing: 14) {
+            Text(!chats.hasIdentity ? "Chat With People Too" : book.contacts.isEmpty ? "Add Somebody First" : "Nobody Here Yet")
+                .font(.yap(20, .bold, relativeTo: .title3, limit: 2.4))
+            Text("Chats travel between devices that are near each other. No account, no server.")
+                .font(.yap(15, relativeTo: .subheadline, limit: 2.6)).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+            if chats.hasIdentity {
                 Button("Scan or Show a Code") { isSwapping = true }.buttonStyle(YapMatteButtonStyle(height: 44)).accessibilityIdentifier("chats_scan")
                 if !book.contacts.isEmpty {
                     Button("Start a Chat") { isStarting = true }.buttonStyle(YapMatteButtonStyle(height: 44)).accessibilityIdentifier("chats_start")
                 }
+            } else {
+                Button("Make My Yapper ID") { model.openSettings(.yapperID) }.buttonStyle(YapMatteButtonStyle(height: 44))
+                    .accessibilityIdentifier("chats_make_id")
             }
-            .padding(.horizontal, 32)
-            .padding(.vertical, 24)
-            .frame(maxWidth: .infinity)
         }
-        .scrollBounceBehavior(.basedOnSize)
-        // Under the card that asks about Nearby.
-        .padding(.top, chats.isNearbyOn || chats.isGhost ? 60 : chats.hasAnsweredNearby ? 90 : 210)
+        .padding(.horizontal, 24)
+        .padding(.vertical, 40)
+        .frame(maxWidth: .infinity)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("chats_empty")
     }
 
@@ -266,11 +279,13 @@ struct YapChatListView: View {
                     .accessibilityLabel("My Yapper ID")
                     .accessibilityIdentifier("chats_my_id")
             }
-            ToolbarItem(placement: .topBarTrailing) {
-                Button { isStarting = true } label: { Image(systemName: "square.and.pencil") }
-                    .accessibilityLabel("New Chat")
-                    .accessibilityIdentifier("chats_new")
-                    .keyboardShortcut("n", modifiers: .command)
+            if chats.hasIdentity {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { isStarting = true } label: { Image(systemName: "square.and.pencil") }
+                        .accessibilityLabel("New Chat")
+                        .accessibilityIdentifier("chats_new")
+                        .keyboardShortcut("n", modifiers: .command)
+                }
             }
         }
     }

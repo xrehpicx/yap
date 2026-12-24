@@ -1,5 +1,6 @@
 import SwiftUI
 import YapCore
+import YapMesh
 
 private struct YapTakesLinkedPlaceKey: EnvironmentKey {
     static let defaultValue = false
@@ -89,7 +90,7 @@ struct MeetingDetailView: View {
     /// The five seconds of a picked turn, at the ear.
     @StateObject private var earTape = YapEarTape()
     @State private var openedAt = Date()
-    /// On its way to the turn an answer of Ask the Tape led to.
+    /// On its way to the turn a card of Lyla's led to.
     @State private var tapeJump: Task<Void, Never>?
     /// What a paired Mac does for this meeting.
     @StateObject private var studio = YapMacStudio()
@@ -225,7 +226,7 @@ struct MeetingDetailView: View {
             .scrollDismissesKeyboard(.interactively)
             }
             .onChange(of: model.tapeDestination, initial: true) { _, citation in
-                if citation?.documentID == entry.id { play(from: citation, of: entry, scroller: scroller) }
+                if citation?.session == entry.id { play(from: citation, of: entry, scroller: scroller) }
             }
             .task { await showFocusTurn(of: entry, scroller: scroller) }
         }
@@ -876,6 +877,10 @@ struct MeetingDetailView: View {
                         Label("Copy Brief", systemImage: "doc.on.doc")
                     }
                 }
+                if entry.hasTranscript, !entry.isRecording {
+                    // The question is still to be written: this only says what it is about.
+                    Button { model.askLyla(draft: "“\(entry.title)” ") } label: { Label("Ask Lyla About This", systemImage: "bubble.left") }
+                }
                 if entry.hasTranscript {
                     Button {
                         model.copyToClipboard(entry.transcriptText)
@@ -1451,16 +1456,16 @@ struct MeetingDetailView: View {
         }
     }
 
-    /// A line of an answer from Ask the Tape led here: the playhead goes to its turn, and plays from its
+    /// A card of Lyla's led here: the playhead goes to its turn, and plays from its
     /// first word when the meeting's audio is on this iPhone.
-    private func play(from citation: YapTapeCitation?, of entry: YapMeetingLibraryEntry, scroller: ScrollViewProxy) {
+    private func play(from citation: YapLylaSource?, of entry: YapMeetingLibraryEntry, scroller: ScrollViewProxy) {
         model.tapeDestination = nil
         tapeJump?.cancel()
         // Asked again after each wait, of the saved settings too: they may have been locked elsewhere.
         func mayPlay() -> Bool {
             !Task.isCancelled && !isPrivacyLocked && model.store.isPrivacyLockConfirmedOff() && library.entry(entry.id)?.isLocked == false
         }
-        guard mayPlay(), let citation, let id = citation.turnID,
+        guard mayPlay(), let citation, let id = UUID(uuidString: citation.item),
               let turn = entry.turns.first(where: { $0.id == id }) else { return }
         speakerFilter = nil
         query = ""

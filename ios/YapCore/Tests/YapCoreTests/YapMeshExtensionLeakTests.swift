@@ -43,7 +43,7 @@ final class YapMeshExtensionLeakTests: XCTestCase {
         }
         // The app's own files of Chats are in the app and nowhere else.
         let files = try Self.chatFiles(root)
-        XCTAssertEqual(files.count, 18)
+        XCTAssertEqual(files.count, 19)
         for file in files.map({ $0.components(separatedBy: "/").last! }) {
             XCTAssertEqual(project.components(separatedBy: "/* \(file) in Sources */,").count - 1, 1, file)
         }
@@ -106,7 +106,7 @@ final class YapMeshExtensionLeakTests: XCTestCase {
         }
         let model = try text("ios/Yap/Services/YapChatsModel.swift")
         XCTAssertTrue(model.contains("guard !isAwake else { return }"))
-        XCTAssertTrue(model.contains("if isTabShown, isNearbyOn { wake() }"))
+        XCTAssertTrue(model.contains("if hasIdentity, isNearbyOn { wake() }"))
         XCTAssertTrue(model.contains("guard isAwake, !isRecording else { return }"))
         let info = try text("ios/Yap/Info.plist")
         XCTAssertTrue(info.contains("<string>_yap-mesh._tcp</string>") && info.contains("<string>_yap-sync._tcp</string>"))

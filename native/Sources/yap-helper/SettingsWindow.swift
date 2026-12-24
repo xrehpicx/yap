@@ -91,9 +91,8 @@ final class AppStore: ObservableObject {
         var id: String { rawValue }
 
         /// Tabs drawn by the segmented `TabSwitcher`; `.ambient` sits after it.
-        static let primary: [Tab] = [.home, .vibes, .people, .history, .settings]
-
-        static func primary(hasChats: Bool) -> [Tab] { hasChats ? [.home, .vibes, .chats, .people, .history, .settings] : primary }
+        /// Chats is there for everybody: Lyla is in it.
+        static let primary: [Tab] = [.home, .vibes, .chats, .people, .history, .settings]
 
         var showsNearbyAmbientRail: Bool { self == .home || self == .ambient }
     }
@@ -3930,7 +3929,7 @@ private struct TabSwitcher: View {
 
     var body: some View {
         HStack(spacing: 1) {
-            ForEach(AppStore.Tab.primary(hasChats: desk.isTabShown)) { tab in
+            ForEach(AppStore.Tab.primary) { tab in
                 let active = selection == tab
                 Button {
                     withAnimation(.snappy(duration: 0.24)) { selection = tab }
@@ -3941,7 +3940,7 @@ private struct TabSwitcher: View {
                         .foregroundStyle(
                             active ? Color.primary : hovered == tab ? Color.primary.opacity(0.8) : Color.secondary
                         )
-                        .frame(width: desk.isTabShown ? 53 : 60, height: 22)
+                        .frame(width: 53, height: 22)
                         .overlay(alignment: .topTrailing) {
                             if tab == .chats, desk.unreadChats > 0 {
                                 Circle().fill(Palette.accent).frame(width: 5, height: 5).padding(4)

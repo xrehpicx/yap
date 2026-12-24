@@ -5,6 +5,7 @@ import UIKit
 import UniformTypeIdentifiers
 import WidgetKit
 import YapCore
+import YapMesh
 import YapSearch
 import YapTelemetry
 
@@ -15,7 +16,7 @@ import YapTelemetry
 enum YapTab: Int, Hashable, CaseIterable {
     case meetings = 0
     case ambient = 1
-    /// Only for somebody with a Yapper ID (`YapChatsModel.isTabShown`).
+    /// Lyla, and the people of somebody with a Yapper ID (`YapChatsModel.hasIdentity`).
     case chats = 5
     case vibes = 4
     case settings = 3
@@ -338,8 +339,8 @@ final class YapAppModel: ObservableObject {
     // Widgets
     /// The place a widget's link asked for, until the tab that shows it has taken it.
     @Published var widgetDestination: YapWidgetLink.Destination? = nil
-    /// The place on the tape a line of an answer leads to, until the page that shows it has taken it.
-    @Published var tapeDestination: YapTapeCitation? = nil
+    /// The place in a meeting a card of Lyla's leads to, until the page that shows it has taken it.
+    @Published var tapeDestination: YapLylaSource? = nil
     /// The place in a meeting a link asked for, until that meeting's page has taken it.
     @Published var linkedPlace: YapSpotlightLink.Destination? = nil
     /// The row of the Ambient timeline a link asked for, until the tab has taken it.
@@ -677,6 +678,7 @@ final class YapAppModel: ObservableObject {
             .sink { [weak self] mode in
                 self?.meetingStem.setMode(mode)
             }
+        notes.onForgotten = { [weak self] in self?.chats.lyla.forget(item: $0) }
         notes.onDictationLost = { [weak self] in
             self?.cancelNoteDictation()
         }
@@ -796,7 +798,6 @@ final class YapAppModel: ObservableObject {
         search.attach(to: self)
         library.attach(to: self)
         YapShelfTaggerService.shared.attach(to: self)
-        YapAskTheTapeService.shared.attach(to: self)
         YapHeadphoneMotionService.shared.attach(to: self)
         // After the library, whose meetings it goes by.
         YapSpotlightService.shared.attach(to: self)
@@ -1494,18 +1495,6 @@ final class YapAppModel: ObservableObject {
         selectedTab = .meetings
         meetingsSegment = segment
         meetingsNavigation.show(route)
-    }
-
-    /// Goes to the moment a line of an answer comes from: the meeting's page, which plays it from
-    /// there when its audio was kept, or the moment in its day. Ambient Listening keeps no audio.
-    func openTape(at citation: YapTapeCitation) {
-        guard !settings.privacyLockEnabled, store.isPrivacyLockConfirmedOff() else { return }
-        isShowingCatchUpSheet = false
-        tapeDestination = citation
-        switch citation.kind {
-        case .meeting: showMeetingsTab(.meetings, route: .meeting(citation.documentID))
-        case .moment: showAmbientTab()
-        }
     }
 
     /// The wall of notes, over Dictation, whatever was open on the tab.

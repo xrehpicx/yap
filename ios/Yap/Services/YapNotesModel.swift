@@ -53,6 +53,9 @@ final class YapNotesModel: ObservableObject {
     /// The microphone is to close now, and not at the next word.
     var onDictationLost: (() -> Void)?
 
+    /// A note was deleted, and can no longer be put back.
+    var onForgotten: ((UUID) -> Void)?
+
     private var desk = YapNotesDesk()
     private let writer: YapNotesWriter
     /// Somebody has looked at the notes since Yap was opened. Before that they are not read.
@@ -218,6 +221,8 @@ final class YapNotesModel: ObservableObject {
             page.dictation = nil
         }
         guard let note = desk.remove(id) else { return publish() }
+        // The one before it had its chance.
+        if let before = removed { onForgotten?(before.id) }
         // Emptied first and then deleted: there is nothing to put back.
         removed = note.isBlank ? nil : note
         publish()
@@ -227,6 +232,7 @@ final class YapNotesModel: ObservableObject {
             try? await Task.sleep(for: Self.putBackTime)
             guard !Task.isCancelled else { return }
             self?.removed = nil
+            self?.onForgotten?(id)
         }
     }
 

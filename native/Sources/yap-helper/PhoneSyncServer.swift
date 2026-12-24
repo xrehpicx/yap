@@ -653,6 +653,7 @@ final class YapPhoneSyncServer: @unchecked Sendable {
         let isLong = PhoneSyncComputeRoute.isWork(path) || PhoneSyncParityExtraRoute.isServed(path)
             || PhoneSyncRemoteRoute.isRemote(path) || path == PhoneSyncPairV2.finishPath
             || path == YapperHandoff.path
+            || path == PhoneSyncParityRoute.lyla
             // An older recording may have to be put together before it can be listened to.
             || PhoneSyncMeetingAudio.handles(path)
         return isLong ? computeResponseTimeout : responseTimeout
@@ -777,7 +778,7 @@ final class YapPhoneSyncServer: @unchecked Sendable {
                 PhoneSyncParityExtraRoute.served.contains($0) && $0.needsCompute
             } == true
         // Watching or steering this Mac's session: someone is looking at an iPhone, waiting.
-        let isRemote = PhoneSyncRemoteRoute.isRemote(request.path)
+        let isRemote = PhoneSyncRemoteRoute.isRemote(request.path) || request.path == PhoneSyncParityRoute.lyla
         setDeadline(session, after: Self.responseTimeout(for: request.path)) { [weak self, weak session] in
             guard let self, let session else { return }
             self.close(session)

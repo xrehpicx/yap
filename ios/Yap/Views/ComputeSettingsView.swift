@@ -312,7 +312,7 @@ struct ComputeSettingsView: View {
         } header: {
             Text("Linux Servers")
         } footer: {
-            Text("Your own Linux machine, running yap server, can transcribe and title meetings too. It keeps nothing, and your history, notes, and photos are never sent to it.")
+            Text("Your own Linux machine, running yap server, can transcribe, title meetings, and write Lyla’s answers too. For those it gets the lines that fit your question. It keeps nothing, and your photos and history are never sent to it.")
         }
     }
 

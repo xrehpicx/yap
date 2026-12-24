@@ -208,16 +208,21 @@ public extension YapPeerSyncClient {
 public enum YapComputeWork: Sendable {
     case dictation
     case meetingTitle
+    /// A question to Lyla, with the lines that were found for it. Never under Privacy Lock.
+    case lyla
 }
 
 public extension YapPairedMac {
     /// Whether it is worth asking. A server that was set up without a speech model, or without a
     /// language model, says so; one that has not said yet is asked.
     func does(_ work: YapComputeWork) -> Bool {
-        guard kind == .linuxServer, let capabilities else { return true }
+        guard let capabilities else { return true }
+        // A Mac from before it could says nothing about it.
+        if work == .lyla { return capabilities.supportsChat == true }
+        guard kind == .linuxServer else { return true }
         switch work {
         case .dictation: return capabilities.asrModel?.isEmpty == false
-        case .meetingTitle: return capabilities.polishModel != nil
+        case .meetingTitle, .lyla: return capabilities.polishModel != nil
         }
     }
 }

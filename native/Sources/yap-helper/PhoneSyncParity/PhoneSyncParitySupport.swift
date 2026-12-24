@@ -1,7 +1,8 @@
 import Foundation
 
-// Compute parity: what this Mac's local models can do, for a paired iPhone. The handlers in this
-// folder are complete but not yet reachable: `PhoneSyncEngine.respond` has to route to them.
+// Compute parity: what this Mac's local models can do, for a paired iPhone. Of the handlers in this
+// folder only Lyla's is reachable (`PhoneSyncParityRoute.lyla`): `PhoneSyncEngine.respond` has to route
+// to the others first.
 //
 // What every handler here keeps to:
 // - It takes a `PhoneSyncDevice`, which only `authenticate` hands out, so an unpaired caller

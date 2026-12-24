@@ -2,7 +2,7 @@ import SwiftUI
 import YapCore
 import YapMesh
 
-/// The Chats tab. There only for somebody with a Yapper ID, and nothing but the locked page under Privacy Lock.
+/// The Chats tab: Lyla, and the people of somebody with a Yapper ID. Nothing but the locked page under Privacy Lock.
 struct YapChatsTabView: View {
     @ObservedObject var chats: YapChatsModel
     @EnvironmentObject private var model: YapAppModel
@@ -46,7 +46,7 @@ struct YapChatsTabView: View {
                 }
             }
         }
-        .onAppear { chats.wake() }
+        .onAppear { chats.opened() }
     }
 
     @ViewBuilder private func page(_ route: YapChatsRoute) -> some View {
