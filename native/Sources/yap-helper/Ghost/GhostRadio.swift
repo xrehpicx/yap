@@ -7,7 +7,7 @@ import Foundation
 //   beacon   an advertisement with one service in it, which is the same for every device with Yap,
 //            and nothing else: no name, no number, nothing that is about this one
 //   frame    read from the beacon's one characteristic (`GhostFrame`). Made for that reading, and
-//            never handed out twice. It does not fit in an advertisement, and an iPhone may put
+//            never handed to anybody else. It does not fit in an advertisement, and an iPhone may put
 //            nothing of its own in one
 //   address  the system's, which changes it every quarter of an hour or so
 //
@@ -81,6 +81,11 @@ final class GhostRadio: GhostTransport {
     static let memory: TimeInterval = 30
     static let readsAtOnce = 4
     static let beaconLimit = 64
+    /// Going on the air takes the system a moment. Longer than this, it could not.
+    static let publishLimit: TimeInterval = 10
+    /// Whoever asks again sooner is given the one they have: making one takes work, and a stranger could
+    /// have this device do nothing else.
+    static let freshFrameAfter: TimeInterval = 0.25
     /// How long somebody may take over reading one frame, and how many may at once.
     private static let servingLimit: TimeInterval = 5
     private static let readerLimit = 16
@@ -111,6 +116,11 @@ final class GhostRadio: GhostTransport {
     private var serve: (@MainActor () -> Data)?
     private var isPublished = false
     private var couldNotPublish = false
+    /// When the system was asked to go on the air, until it has answered.
+    private var publishingSince: TimeInterval?
+    /// How often in a row it could not, and when it is asked again.
+    private var publishFailures = 0
+    private var publishAgainAt: TimeInterval = 0
     private var isListening = false
     private var scannedAt: TimeInterval = 0
     private var beacons: [UUID: Beacon] = [:]
@@ -208,10 +218,7 @@ final class GhostRadio: GhostTransport {
         case .power(let next): powerChanged(to: next)
         case .published(let isOnTheAir):
             guard serve != nil, power == .on else { return }
-            isPublished = isOnTheAir
-            couldNotPublish = !isOnTheAir
-            updateReach()
-            updateClock()
+            published(isOnTheAir)
         case .sighted(let beacon, let rssi): sighted(beacon, rssi: rssi)
         case .frame(let beacon, let data): answered(beacon, data)
         case .lost(let beacon): lost(beacon)
@@ -230,7 +237,7 @@ final class GhostRadio: GhostTransport {
             if isListening { scan() }
         } else {
             // All of it ended with the radio.
-            (isPublished, couldNotPublish) = (false, false)
+            clearPublishing()
             served = [:]
             clearBeacons()
         }
@@ -241,11 +248,48 @@ final class GhostRadio: GhostTransport {
     private func publishOrNot(isAnew: Bool = false) {
         guard power == .on else { return }
         if serve != nil {
-            if !isPublished || isAnew { hardware.publish() }
-            isPublished = true
+            if isAnew || (!isPublished && publishingSince == nil) { publish() }
         } else {
-            if isPublished || couldNotPublish || isAnew { hardware.unpublish() }
-            (isPublished, couldNotPublish) = (false, false)
+            if isPublished || couldNotPublish || publishingSince != nil || isAnew { hardware.unpublish() }
+            clearPublishing()
+        }
+    }
+
+    /// The system may answer before this returns: what it had kept going is on the air already.
+    private func publish() {
+        isPublished = false
+        publishingSince = now()
+        hardware.publish()
+    }
+
+    private func published(_ isOnTheAir: Bool) {
+        // It took too long, and was given up on already.
+        guard isOnTheAir || publishingSince != nil || isPublished else { return }
+        publishingSince = nil
+        isPublished = isOnTheAir
+        couldNotPublish = !isOnTheAir
+        publishFailures = isOnTheAir ? 0 : publishFailures + 1
+        publishAgainAt = now() + Self.publishAgain(after: publishFailures)
+        updateReach()
+        updateClock()
+    }
+
+    /// 2, 4 and 8 seconds, and 15 from then on.
+    static func publishAgain(after failures: Int) -> TimeInterval {
+        failures < 1 ? 0 : min(15, pow(2, Double(min(failures, 4))))
+    }
+
+    private func clearPublishing() {
+        (isPublished, couldNotPublish) = (false, false)
+        (publishingSince, publishFailures, publishAgainAt) = (nil, 0, 0)
+    }
+
+    private func publishIfDue(at now: TimeInterval) {
+        guard serve != nil, power == .on, !isPublished else { return }
+        if let since = publishingSince {
+            if now - since >= Self.publishLimit { published(false) }
+        } else if now >= publishAgainAt {
+            publish()
         }
     }
 
@@ -261,7 +305,9 @@ final class GhostRadio: GhostTransport {
         let now = now()
         served = served.filter { now - $0.value.at < Self.servingLimit }
         guard offset > 0 else {
-            guard offset == 0, let frame = serve?() else { return nil }
+            guard offset == 0, let serve else { return nil }
+            if let last = served[reader], now - last.at < Self.freshFrameAfter { return last.frame }
+            let frame = serve()
             if served[reader] == nil, served.count >= Self.readerLimit,
                let oldest = served.min(by: { $0.value.at < $1.value.at }) { served[oldest.key] = nil }
             served[reader] = (frame, now)
@@ -340,10 +386,10 @@ final class GhostRadio: GhostTransport {
 
     // MARK: The Clock
 
-    /// Once a second while something is looked for, or cannot be announced.
+    /// Once a second while something is looked for, or is to go on the air and has not.
     func tick() {
         let now = now()
-        if couldNotPublish, serve != nil, power == .on { hardware.publish() }
+        publishIfDue(at: now)
         guard isListening, power == .on else { return }
         for (id, beacon) in beacons {
             guard let asked = beacon.askedAt, now - asked >= Self.readLimit else { continue }
@@ -356,7 +402,7 @@ final class GhostRadio: GhostTransport {
     }
 
     private func updateClock() {
-        guard power == .on, isListening || (couldNotPublish && serve != nil) else {
+        guard power == .on, isListening || (serve != nil && !isPublished) else {
             clock?.cancel()
             clock = nil
             return

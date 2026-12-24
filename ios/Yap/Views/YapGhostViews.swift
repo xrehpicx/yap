@@ -72,6 +72,7 @@ struct YapGhostPill: View {
                         .accessibilityHidden(true)
                     Text(label)
                         .lineLimit(1)
+                        .minimumScaleFactor(0.75)
                 }
                 .font(.yap(13, .medium, relativeTo: .footnote, limit: 1.4))
                 .foregroundStyle(isAnnouncing ? YapEditorialPalette.accent : YapEditorialPalette.ink)
@@ -91,7 +92,8 @@ struct YapGhostPill: View {
     private var isAnnouncing: Bool { ghost.isOn && ghost.reach == .ready }
 
     private var label: String {
-        guard isAnnouncing else { return "\(YapGhostCopy.title): \(YapGhostCopy.waiting)" }
+        // The same words as in Settings: it only waits while Bluetooth has yet to answer.
+        guard isAnnouncing else { return "\(YapGhostCopy.title): \(ghost.status ?? YapGhostCopy.waiting)" }
         return ghost.state.expiresAt.map { "\(YapGhostCopy.title) until \(Self.time($0))" } ?? "\(YapGhostCopy.title) on"
     }
 

@@ -103,7 +103,8 @@ struct YapAmbientDeckData {
         switch phase {
         case .standby: return "Nothing heard yet today"
         case .meeting(let isPaused): return isPaused ? "Meeting paused" : "Recording meeting"
-        case .listening, .paused: return "Listening for the first words"
+        case .listening: return "Listening for the first words"
+        case .paused: return "Paused"
         }
     }
 

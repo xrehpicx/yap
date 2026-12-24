@@ -28,6 +28,9 @@ final class YapGhostBluetooth: NSObject, YapGhostRadioHardware {
     private var beacons: [UUID: CBPeripheral] = [:]
     private var reading: Set<UUID> = []
     private var isWanted = false
+    /// iOS went on announcing for a Yap that is no longer running, and somebody may be reading right
+    /// now. Until Bluetooth is turned off, or it has been taken over or ended.
+    private var isStillOnTheAir = false
 
     static func permission(_ authorization: CBManagerAuthorization) -> YapGhostRadioPermission {
         switch authorization {
@@ -57,6 +60,7 @@ final class YapGhostBluetooth: NSObject, YapGhostRadioHardware {
     func powerUp() {
         beacons = [:]
         reading = []
+        isStillOnTheAir = false
         // That Bluetooth is off is said next to the switch, not by the system in an alert.
         central = CBCentralManager(delegate: self, queue: nil, options: [CBCentralManagerOptionShowPowerAlertKey: false])
         var options: [String: Any] = [CBPeripheralManagerOptionShowPowerAlertKey: false]
@@ -70,6 +74,12 @@ final class YapGhostBluetooth: NSObject, YapGhostRadioHardware {
     func publish() {
         guard let peripheral, peripheral.state == .poweredOn else { return }
         isWanted = true
+        if isStillOnTheAir {
+            // Taking it down and putting it up again would cut off whoever is reading.
+            isStillOnTheAir = false
+            if peripheral.isAdvertising { onEvent?(.published(true)) } else { peripheral.startAdvertising(Self.advertisement) }
+            return
+        }
         peripheral.stopAdvertising()
         peripheral.removeAllServices()
         let service = CBMutableService(type: Self.service, primary: true)
@@ -82,6 +92,7 @@ final class YapGhostBluetooth: NSObject, YapGhostRadioHardware {
 
     func unpublish() {
         isWanted = false
+        isStillOnTheAir = false
         guard let peripheral, peripheral.state == .poweredOn else { return }
         peripheral.stopAdvertising()
         peripheral.removeAllServices()
@@ -116,6 +127,16 @@ final class YapGhostBluetooth: NSObject, YapGhostRadioHardware {
 
     func keep(only beacons: Set<UUID>) {
         self.beacons = self.beacons.filter { beacons.contains($0.key) }
+    }
+
+    /// What iOS says it kept going is all of what `publish` puts on the air, and nothing else.
+    static func isWhole(restored state: [String: Any]) -> Bool {
+        guard let services = state[CBPeripheralManagerRestoredStateServicesKey] as? [CBService], services.count == 1,
+              let restored = services.first, restored.uuid == service,
+              restored.characteristics?.map(\.uuid) == [frame], restored.characteristics?.first?.value == nil,
+              let advertised = state[CBPeripheralManagerRestoredStateAdvertisementDataKey] as? [String: Any]
+        else { return false }
+        return advertised[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] == [service]
     }
 
     /// The reading is over, one way or the other, and so is the connection.
@@ -203,13 +224,18 @@ extension YapGhostBluetooth: @preconcurrency CBPeripheralDelegate {
 extension YapGhostBluetooth: @preconcurrency CBPeripheralManagerDelegate {
     func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
         guard peripheral === self.peripheral else { return }
+        // Whatever was on the air ended with the radio.
+        if peripheral.state != .poweredOn { isStillOnTheAir = false }
         powerChanged()
     }
 
     #if os(iOS)
-    /// Nothing is taken over from before: as soon as Bluetooth is on, `YapGhostRadio` begins anew or
-    /// has all of it end.
-    func peripheralManager(_ peripheral: CBPeripheralManager, willRestoreState dict: [String: Any]) {}
+    /// iOS started Yap again, perhaps because somebody is reading. As soon as Bluetooth is on,
+    /// `YapGhostRadio` takes over what is still on the air, or has it end. Anything but the whole of
+    /// it is begun anew.
+    func peripheralManager(_ peripheral: CBPeripheralManager, willRestoreState dict: [String: Any]) {
+        isStillOnTheAir = Self.isWhole(restored: dict)
+    }
     #endif
 
     func peripheralManager(_ peripheral: CBPeripheralManager, didAdd service: CBService, error: Error?) {

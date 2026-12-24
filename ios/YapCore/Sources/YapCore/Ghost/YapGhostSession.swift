@@ -114,8 +114,8 @@ public protocol YapGhostTransport: AnyObject {
     /// `reach` may be another now.
     var onAvailabilityChange: (() -> Void)? { get set }
     var onSignal: ((YapGhostSignal) -> Void)? { get set }
-    /// `serve` makes one frame, and is called again for every one that is read or written: none
-    /// is ever used twice. Nil stops announcing.
+    /// `serve` makes one frame, and is called again for every one that is read or written: no
+    /// two readers get the same. Nil stops announcing.
     func announce(_ serve: (@MainActor () -> Data)?)
     func listen(_ isListening: Bool)
     /// The user has yet to be asked whether Yap may use Bluetooth. The system can only do that while

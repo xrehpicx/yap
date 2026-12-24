@@ -481,7 +481,124 @@ final class GhostTests: XCTestCase {
         XCTAssertFalse(service.isTurningOn)
     }
 
+    /// Privacy Mute is read anew at the click, before the microphone has closed, and again however it
+    /// went on or off.
+    @MainActor
+    func testPrivacyMuteIsHeardOfAtOnce() throws {
+        let controller = makeController(), radio = GhostFakeTransport()
+        wait("Ambient") { controller.snapshot.isEnabled }
+        let service = GhostService(
+            ambient: controller, meeting: MeetingController(), transport: radio, tokenHashes: { [] },
+            file: tmp.appendingPathComponent("ghost.json"))
+        // As in the app: `onPrivacyClosing` runs `systemPrivacyClosed`.
+        var wasLocked: [Bool] = []
+        controller.onPrivacyClosing = {
+            MainActor.assumeIsolated {
+                service.refresh()
+                wasLocked.append(controller.isPrivacyMutedOrAboutToBe)
+            }
+        }
+        controller.setPrivacyMuted(true)
+        XCTAssertEqual(radio.refreshes, 1, "before the click is over")
+        XCTAssertEqual(wasLocked, [true])
+        wait("muted") { controller.snapshot.isPrivacyMuted }
+        for _ in 0..<3 { service.recordingChanged(ambient: controller.snapshot, isMeetingRecording: false) }
+        XCTAssertEqual(radio.refreshes, 2)
+        controller.setPrivacyMuted(false)
+        wait("unmuted") { !controller.snapshot.isPrivacyMuted }
+        for _ in 0..<3 { service.recordingChanged(ambient: controller.snapshot, isMeetingRecording: false) }
+        XCTAssertEqual(radio.refreshes, 3)
+
+        let app = try source("App.swift")
+        let start = try XCTUnwrap(app.range(of: "    private func systemPrivacyClosed() {")).lowerBound
+        let end = try XCTUnwrap(app.range(of: "\n    }\n", range: start..<app.endIndex)).lowerBound
+        XCTAssertTrue(app[start..<end].contains("self.ghost?.refresh()"))
+    }
+
+    /// With the radio itself: half a frame that was still to be had is gone at the click.
+    @MainActor
+    func testPrivacyMuteLeavesNothingToRead() {
+        final class Hardware: GhostRadioHardware {
+            let permission = GhostRadioPermission.granted
+            var onEvent: ((GhostRadioEvent) -> Void)?
+            var onRequest: ((UUID, Int) -> Data?)?
+            func powerUp() {}
+            func publish() { onEvent?(.published(true)) }
+            func unpublish() {}
+            func scan() {}
+            func stopScanning() {}
+            func read(_ beacon: UUID) {}
+            func cancel(_ beacon: UUID) {}
+            func keep(only beacons: Set<UUID>) {}
+        }
+        let controller = makeController(), hardware = Hardware(), reader = UUID()
+        wait("Ambient") { controller.snapshot.isEnabled }
+        let service = GhostService(
+            ambient: controller, meeting: MeetingController(),
+            transport: GhostRadio(hardware: hardware, isLocked: { controller.isPrivacyMutedOrAboutToBe }),
+            tokenHashes: { [] }, file: tmp.appendingPathComponent("ghost.json"))
+        controller.onPrivacyClosing = { MainActor.assumeIsolated { service.refresh() } }
+        hardware.onEvent?(.power(.on))
+        service.set(true)
+        XCTAssertNotNil(hardware.onRequest?(reader, 0))
+        XCTAssertNotNil(hardware.onRequest?(reader, 22))
+        controller.setPrivacyMuted(true)
+        XCTAssertNil(hardware.onRequest?(reader, 22))
+        XCTAssertTrue(service.isOn, "it goes on: less is recorded that way")
+    }
+
+    /// Every reading asks whose the paired iPhones are. That is not read from the disk each time.
+    func testThePairedIPhonesAreReadFromTheDiskOnce() throws {
+        let app = try source("App.swift")
+        XCTAssertEqual(app.components(separatedBy: "PhoneSyncDeviceStore()").count, 2, "one list for all of Yap")
+        XCTAssertTrue(app.contains("private let pairedPhones = PhoneSyncDeviceStore()"))
+        XCTAssertTrue(app.contains("PhoneSyncService(host: host, model: store.phoneSync, devices: pairedPhones)"))
+        XCTAssertTrue(app.contains("tokenHashes: { [pairedPhones] in pairedPhones.devices.map(\\.tokenHash) }"))
+        // One that is paired or let go of later is known at once.
+        let store = PhoneSyncDeviceStore(url: tmp.appendingPathComponent("devices.json"))
+        XCTAssertEqual(store.devices.count, 0)
+        _ = try store.pair(deviceId: "one", deviceName: "iPhone")
+        XCTAssertEqual(store.devices.map(\.deviceId), ["one"])
+        store.unpair(deviceId: "one")
+        XCTAssertEqual(store.devices.count, 0)
+    }
+
+    private func source(_ name: String) throws -> String {
+        try String(contentsOf: URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/yap-helper/\(name)"), encoding: .utf8)
+    }
+
     // MARK: Bluetooth
+
+    /// Only the whole of what Yap puts on the air is taken over when iOS starts it again.
+    @MainActor
+    func testOnlyAWholeBeaconIsTakenOver() {
+        func service(_ id: CBUUID = GhostBluetooth.service, _ frames: [CBUUID] = [GhostBluetooth.frame], value: Data? = nil) -> CBMutableService {
+            let service = CBMutableService(type: id, primary: true)
+            service.characteristics = frames.map {
+                CBMutableCharacteristic(type: $0, properties: .read, value: value, permissions: .readable)
+            }
+            return service
+        }
+        func isWhole(_ services: [CBMutableService]?, _ advertised: [String: Any]?) -> Bool {
+            var state: [String: Any] = [:]
+            state[CBPeripheralManagerRestoredStateServicesKey] = services
+            state[CBPeripheralManagerRestoredStateAdvertisementDataKey] = advertised
+            return GhostBluetooth.isWhole(restored: state)
+        }
+        let other = CBUUID(string: "180F"), ours = GhostBluetooth.advertisement
+        XCTAssertTrue(isWhole([service()], ours))
+        XCTAssertFalse(isWhole(nil, ours))
+        XCTAssertFalse(isWhole([], ours))
+        XCTAssertFalse(isWhole([service()], nil), "nobody could find it")
+        XCTAssertFalse(isWhole([service()], [CBAdvertisementDataServiceUUIDsKey: [other]]))
+        XCTAssertFalse(isWhole([service(other)], ours))
+        XCTAssertFalse(isWhole([service(), service(other)], ours))
+        XCTAssertFalse(isWhole([service(GhostBluetooth.service, [])], ours))
+        XCTAssertFalse(isWhole([service(GhostBluetooth.service, [other])], ours))
+        XCTAssertFalse(isWhole([service(value: Data([1]))], ours), "the same for everybody")
+    }
 
     func testWhatBluetoothSaysIsUnderstood() {
         let powers: [(CBManagerState, GhostRadioPower)] = [

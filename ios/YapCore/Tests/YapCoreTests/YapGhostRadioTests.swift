@@ -13,11 +13,16 @@ final class YapGhostRadioTests: XCTestCase {
         var steps: [String] = []
         var reading: [UUID] = []
         var kept: Set<UUID>?
+        /// The system had gone on announcing for a Yap that was no longer running.
+        var isStillOnTheAir = false
 
         init(_ permission: YapGhostRadioPermission = .granted) { self.permission = permission }
 
         func powerUp() { steps.append("powerUp") }
-        func publish() { steps.append("publish") }
+        func publish() {
+            steps.append("publish")
+            if isStillOnTheAir { say(.published(true)) }
+        }
         func unpublish() { steps.append("unpublish") }
         func scan() { steps.append("scan") }
         func stopScanning() { steps.append("stopScanning") }
@@ -99,6 +104,7 @@ final class YapGhostRadioTests: XCTestCase {
         XCTAssertTrue(frame.isActive)
         XCTAssertTrue(keyring.recognises(frame))
 
+        clock.seconds += 1
         let again = try XCTUnwrap(hardware.onRequest?(one, 0))
         XCTAssertNotEqual(again, first)
         clock.seconds += 6
@@ -113,9 +119,32 @@ final class YapGhostRadioTests: XCTestCase {
         radio.announce { keyring.frame(isActive: true).data }
         var seen = Set<Data>()
         for index in 0..<400 {
+            clock.seconds += YapGhostRadio.freshFrameAfter
             let frame = try XCTUnwrap(YapGhostFrame(XCTUnwrap(hardware.onRequest?(index % 2 == 0 ? reader : UUID(), 0))))
             for part in [frame.nonce] + frame.tags { XCTAssertTrue(seen.insert(part).inserted) }
         }
+    }
+
+    /// Asked over and over, it does not make a frame each time. Nobody is refused for it: a reading that
+    /// was cut off may be tried again at once, and somebody else is not kept waiting.
+    func testAskingFasterGetsTheSameFrame() throws {
+        let (radio, hardware) = ready(), reader = UUID(), other = UUID()
+        var made = 0
+        radio.announce {
+            made += 1
+            return Data(repeating: UInt8(made), count: 50)
+        }
+        let first = try XCTUnwrap(hardware.onRequest?(reader, 0))
+        for _ in 0..<100 { XCTAssertEqual(hardware.onRequest?(reader, 0), first) }
+        XCTAssertEqual(made, 1)
+        XCTAssertNotEqual(hardware.onRequest?(other, 0), first)
+        XCTAssertEqual(made, 2)
+        clock.seconds += YapGhostRadio.freshFrameAfter / 2
+        XCTAssertEqual(hardware.onRequest?(reader, 0), first, "asking does not put it off")
+        clock.seconds += YapGhostRadio.freshFrameAfter / 2
+        XCTAssertNotEqual(hardware.onRequest?(reader, 0), first)
+        XCTAssertEqual(made, 3)
+        XCTAssertLessThan(YapGhostRadio.freshFrameAfter, YapGhostRadio.readAgainAfter)
     }
 
     // MARK: Bluetooth Coming And Going
@@ -179,6 +208,8 @@ final class YapGhostRadioTests: XCTestCase {
         hardware.say(.published(false))
         XCTAssertEqual(radio.reach, .unknown)
         pass(1, radio)
+        XCTAssertEqual(hardware.since(), [], "not every second")
+        pass(1, radio)
         XCTAssertEqual(hardware.since(), ["publish"])
         hardware.say(.published(true))
         XCTAssertEqual(radio.reach, .ready)
@@ -187,6 +218,74 @@ final class YapGhostRadioTests: XCTestCase {
         XCTAssertEqual(hardware.since(), [])
         radio.announce(nil)
         XCTAssertEqual(hardware.since(), ["unpublish"])
+    }
+
+    /// It waits longer each time, and is not asked again while it has yet to answer.
+    func testItWaitsLongerEachTimeItCannotAnnounce() {
+        XCTAssertEqual((0...7).map(YapGhostRadio.publishAgain), [0, 2, 4, 8, 15, 15, 15, 15])
+        let (radio, hardware) = ready()
+        radio.announce { Data() }
+        XCTAssertEqual(hardware.since(), ["publish"])
+        for wait in [2, 4, 8, 15, 15] {
+            hardware.say(.published(false))
+            hardware.say(.published(false))
+            pass(wait - 1, radio)
+            XCTAssertEqual(hardware.since(), [], "\(wait)")
+            pass(1, radio)
+            XCTAssertEqual(hardware.since(), ["publish"], "\(wait)")
+            radio.announce { Data([1]) }
+            pass(5, radio)
+            XCTAssertEqual(hardware.since(), [], "it has yet to answer")
+        }
+        // Once it could, it begins with the shortest again.
+        hardware.say(.published(true))
+        hardware.say(.published(false))
+        XCTAssertEqual(radio.reach, .unknown)
+        pass(2, radio)
+        XCTAssertEqual(hardware.since(), ["publish"])
+        // Bluetooth went and came back: there is nothing to wait for.
+        hardware.say(.published(false))
+        hardware.say(.power(.off))
+        hardware.say(.power(.on))
+        XCTAssertEqual(hardware.since(), ["publish"])
+        radio.announce(nil)
+        XCTAssertEqual(hardware.since(), ["unpublish"], "also while it has yet to answer")
+        pass(60, radio)
+        XCTAssertEqual(hardware.since(), [])
+    }
+
+    /// Bluetooth never says whether it could.
+    func testAnAnswerThatDoesNotComeIsNotWaitedForForever() {
+        let (radio, hardware) = ready(), limit = Int(YapGhostRadio.publishLimit)
+        radio.announce { Data() }
+        pass(limit - 1, radio)
+        XCTAssertEqual(radio.reach, .ready)
+        pass(1, radio)
+        XCTAssertEqual(radio.reach, .unknown, "nobody is told, and it says so")
+        XCTAssertEqual(hardware.since(), ["publish"])
+        pass(2, radio)
+        XCTAssertEqual(hardware.since(), ["publish"])
+        hardware.say(.published(true))
+        XCTAssertEqual(radio.reach, .ready)
+        pass(60, radio)
+        XCTAssertEqual(hardware.since(), [])
+    }
+
+    /// iOS started Yap again because somebody reads what it went on announcing. That goes on, and
+    /// nothing of it is taken down first. With Ghost Mode off meanwhile, it ends.
+    func testWhatTheSystemKeptOnTheAirIsGoneOnWith() {
+        for isOn in [true, false] {
+            let hardware = Hardware(), radio = radio(hardware), reader = UUID()
+            hardware.isStillOnTheAir = true
+            if isOn { radio.announce { Data(repeating: 7, count: 50) } }
+            _ = hardware.since()
+            hardware.say(.power(.on))
+            XCTAssertEqual(hardware.since(), [isOn ? "publish" : "unpublish"])
+            XCTAssertEqual(radio.reach, .ready)
+            XCTAssertEqual(hardware.onRequest?(reader, 0)?.count, isOn ? 50 : nil)
+            pass(60, radio)
+            XCTAssertEqual(hardware.since(), [], "it is on the air already")
+        }
     }
 
     /// The user is asked when they turn it on or something is recorded, and never by Yap being opened.

@@ -24,6 +24,7 @@ final class GhostService: ObservableObject {
     private let capture: Capture
     private var timer: Timer?
     private var isCapturing = false
+    private var isPrivacyMuted: Bool
     private var frontObserver: NSObjectProtocol?
 
     /// Bluetooth. Not in a test, and not where using it would have macOS end Yap: it looks for the
@@ -44,6 +45,7 @@ final class GhostService: ObservableObject {
     ) {
         let capture = Capture(ambient: ambient, meeting: meeting)
         self.capture = capture
+        isPrivacyMuted = ambient.snapshot.isPrivacyMuted
         self.transport = transport
         let keyring = { @MainActor in GhostKeyring(tokenHashes: tokenHashes()) }
         session = GhostSession(
@@ -73,7 +75,7 @@ final class GhostService: ObservableObject {
         frontObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.transport?.refresh() }
+            MainActor.assumeIsolated { self?.refresh() }
         }
         schedule()
     }
@@ -96,10 +98,19 @@ final class GhostService: ObservableObject {
         schedule()
     }
 
+    /// Yap came to the front, or something was locked or unlocked: Privacy Mute is read anew, and with
+    /// it on, what is kept of who was near goes before this returns.
+    func refresh() { transport?.refresh() }
+
     // MARK: - The Recording
 
     /// What is being recorded on this Mac changed. Beacons are only looked for while something is.
     func recordingChanged(ambient: AmbientRecordingController.Snapshot, isMeetingRecording: Bool) {
+        // Also when it goes off by itself.
+        if ambient.isPrivacyMuted != isPrivacyMuted {
+            isPrivacyMuted = ambient.isPrivacyMuted
+            refresh()
+        }
         let isAmbientOn = ambient.isEnabled && !ambient.isPrivacyMuted && ambient.phase != .sleeping
         let isCapturing = isAmbientOn || isMeetingRecording
         if isCapturing != self.isCapturing {

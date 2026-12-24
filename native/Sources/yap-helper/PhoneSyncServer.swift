@@ -922,8 +922,8 @@ final class PhoneSyncService {
     private var expiry: DispatchWorkItem?
     private let work = DispatchQueue(label: "yap.phone-sync.service", qos: .utility)
 
-    init(host: PhoneSyncEngine.Host, model: PhoneSyncModel) {
-        engine = PhoneSyncEngine(host: host)
+    init(host: PhoneSyncEngine.Host, model: PhoneSyncModel, devices: PhoneSyncDeviceStore = PhoneSyncDeviceStore()) {
+        engine = PhoneSyncEngine(host: host, devices: devices)
         server = YapPhoneSyncServer(engine: engine)
         self.model = model
         engine.onChange = { [weak self] in self?.refresh() }

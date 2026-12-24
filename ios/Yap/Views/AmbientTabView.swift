@@ -822,6 +822,11 @@ struct AmbientTabView: View {
         model.isAmbientListening || model.activeMeeting != nil
     }
 
+    /// Whoever or whatever paused it: somebody's Ghost Mode, the Pause button, a call.
+    private var isCapturePaused: Bool {
+        isCapturing && (model.isAmbientPaused || (model.activeMeeting != nil && model.isMeetingPaused))
+    }
+
     @ViewBuilder
     private func emptyState(_ day: YapAmbientDay) -> some View {
         VStack(spacing: 8) {
@@ -842,9 +847,9 @@ struct AmbientTabView: View {
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
             } else if dayKey == todayKey {
-                Text(isCapturing ? "Listening" : "Nothing Saved Yet Today")
+                Text(isCapturePaused ? "Paused" : isCapturing ? "Listening" : "Nothing Saved Yet Today")
                     .font(.yap(17, .semibold, relativeTo: .headline))
-                Text(isCapturing
+                Text(isCapturePaused ? "Nothing is recorded while paused." : isCapturing
                     ? "What's said shows up here, a moment at a time."
                     : "Tap Listen and leave the iPhone out. Yap keeps what is said as moments you can come back to.")
                     .font(.yap(14, relativeTo: .subheadline))

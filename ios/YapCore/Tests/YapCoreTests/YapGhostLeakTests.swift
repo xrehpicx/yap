@@ -1,4 +1,5 @@
 import XCTest
+import YapCore
 
 /// Where Ghost Mode may reach, read from the sources. `otool -L` on the built extensions is the
 /// other half of the first.
@@ -76,8 +77,8 @@ final class YapGhostLeakTests: XCTestCase {
         let file = try text("ios/Yap/Services/YapGhostBluetooth.swift")
         XCTAssertTrue(file.contains(
             "static var advertisement: [String: Any] { [CBAdvertisementDataServiceUUIDsKey: [service]] }"))
-        XCTAssertEqual(file.components(separatedBy: "startAdvertising(").count, 2)
-        XCTAssertTrue(file.contains("startAdvertising(Self.advertisement)"))
+        XCTAssertEqual(file.components(separatedBy: "startAdvertising(").count, 3)
+        XCTAssertEqual(file.components(separatedBy: "startAdvertising(Self.advertisement)").count, 3)
         for word in [
             "LocalNameKey", "ManufacturerData", "ServiceDataKey", ".name", "UIDevice", "Host.current", "identifierForVendor",
             "UUID()", "Yapper", "UserDefaults", "FileManager", "advertisementData[",
@@ -250,6 +251,37 @@ final class YapGhostLeakTests: XCTestCase {
         }
         XCTAssertFalse(views.contains(".alert("))
         XCTAssertTrue(try text("ios/YapLiveActivity/YapLiveActivityWidget.swift").contains("YapGhostControl()"))
+    }
+
+    /// What iOS kept on the air is taken over before anything is taken down: somebody may be reading.
+    func testWhatIOSKeptOnTheAirIsNotTakenDownFirst() throws {
+        let file = try text("ios/Yap/Services/YapGhostBluetooth.swift")
+        XCTAssertTrue(file.contains("isStillOnTheAir = Self.isWhole(restored: dict)"))
+        let publish = try body("    func publish() {", in: file)
+        let taken = try XCTUnwrap(publish.range(of: "if isStillOnTheAir {")).lowerBound
+        XCTAssertLessThan(taken, try XCTUnwrap(publish.range(of: "stopAdvertising()")).lowerBound)
+        XCTAssertLessThan(taken, try XCTUnwrap(publish.range(of: "removeAllServices()")).lowerBound)
+        let unpublish = try body("    func unpublish() {", in: file)
+        for step in ["isStillOnTheAir = false", "stopAdvertising()", "removeAllServices()"] { XCTAssertTrue(unpublish.contains(step), step) }
+    }
+
+    /// Nothing on the Ambient tab says that it listens while it does not, nor that Bluetooth is waited
+    /// for when it is off or not allowed.
+    func testTheAmbientTabSaysWhatIsSo() throws {
+        let tab = try text("ios/Yap/Views/AmbientTabView.swift")
+        let empty = try body("    private func emptyState(_ day: YapAmbientDay) -> some View {", in: tab)
+        XCTAssertTrue(empty.contains(#"Text(isCapturePaused ? "Paused" : isCapturing ? "Listening""#))
+        XCTAssertTrue(empty.contains(#"Text(isCapturePaused ? "Nothing is recorded while paused." : isCapturing"#))
+        XCTAssertTrue(try body("    private var isCapturePaused: Bool {", in: tab).contains("model.isAmbientPaused"))
+        let deck = try body("    var placeholder: String {", in: try text("ios/Yap/Views/YapAmbientDeckView.swift"))
+        XCTAssertTrue(deck.contains(#"case .paused: return "Paused""#))
+        let pill = try body("struct YapGhostPill: View {", in: try text("ios/Yap/Views/YapGhostViews.swift"))
+        XCTAssertTrue(try body("    private var label: String {", in: pill).contains("ghost.status ??"))
+        for (reach, words) in [
+            (YapGhostReach.unknown, YapGhostCopy.waiting), (.off, YapGhostCopy.unheard), (.denied, YapGhostCopy.unheard),
+        ] {
+            XCTAssertEqual(YapGhostCopy.status(YapGhostState(active: true), reach: reach, at: Date()) { _ in "" }, words)
+        }
     }
 
     /// Privacy Lock has the audio of what was just read go in the turn it is switched on in, and none
