@@ -48,9 +48,6 @@ final class YapCameraCraft: ObservableObject {
     @Published private(set) var stage: YapFilmStage?
     /// Where the camera's picture is on the screen.
     var viewport = YapFramelineViewport(width: 0, height: 0, isLandscape: false)
-    /// Takes the shutter for something that is not one photo, and says whether it has. It is asked once
-    /// Privacy Lock is known to be off, and asks again itself before it keeps anything.
-    var takeover: ((YapCaptureLook) -> Bool)?
 
     let store: YapFilmRecipeStore
     private var subscription: AnyCancellable?
@@ -104,8 +101,6 @@ final class YapCameraCraft: ObservableObject {
             recipe: isBypassed ? nil : recipe, isNatural: isNatural && !isBypassed, ratio: hasPage ? .native : ratio, viewport: viewport)
         return order.isAnything ? order : nil
     }
-
-    func takesOver(_ look: YapCaptureLook) -> Bool { takeover?(look) ?? false }
 
     private func recipesChanged() {
         if !recipeID.isEmpty, recipe == nil { recipeID = "" }

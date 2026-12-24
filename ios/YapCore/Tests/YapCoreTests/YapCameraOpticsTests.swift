@@ -644,7 +644,7 @@ final class YapCameraOpticsTests: XCTestCase {
         let camera = try code("Yap/Views/YapCameraCaptureView.swift")
         let shoot = try block("private func shoot() {", in: camera)
         assertInOrder([
-            "let look = visual.lookAtShutter()", "camera.craft = craft.atShutter(", "craft.takesOver(look)", "camera.capturePhoto {"
+            "let look = visual.lookAtShutter()", "camera.craft = craft.atShutter(", "camera.exposureLength = assist.exposure", "camera.capturePhoto {"
         ], in: shoot)
         // Only a photo from the shutter is developed: not a page, a photo of Scan's, an import or a clip.
         XCTAssertEqual(camera.components(separatedBy: "craft.atShutter(").count - 1, 1)
