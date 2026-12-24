@@ -48,6 +48,7 @@ struct PeopleHubView: View {
         .modifier(PeopleTabWatch(visibility: visibility) { isShown in
             if isShown {
                 model.reload()
+                openWantedPerson()
                 if store.wantsQuickSort { startWantedSort() }
             } else {
                 // Off the page nothing plays, and the vault is shut again.
@@ -57,6 +58,7 @@ struct PeopleHubView: View {
         })
         .onChange(of: store.meetingsRevision) { _, _ in if model.hasLoaded, visibility.isActive { model.reload() } }
         .onChange(of: store.speakerProfiles) { _, _ in if model.hasLoaded, visibility.isActive { model.reload() } }
+        .onChange(of: store.pendingPersonJump) { _, _ in if visibility.isActive { openWantedPerson() } }
         .onChange(of: store.wantsQuickSort) { _, wanted in if wanted, visibility.isActive { startWantedSort() } }
         .onReceive(store.yapper.$wantsPage) { wanted in
             guard wanted else { return }
@@ -76,6 +78,13 @@ struct PeopleHubView: View {
         }
         .sheet(isPresented: $showsSyncHistory) { SyncHistorySheet(model: store.syncHistory) }
         .sheet(isPresented: $showsNearbySync) { VoiceprintSyncSheet(store: store) { showsNearbySync = false } }
+    }
+
+    /// Found with ⌘K. Their page opens as soon as they have been read, and not while the page is locked.
+    private func openWantedPerson() {
+        guard let id = store.pendingPersonJump else { return }
+        store.pendingPersonJump = nil
+        if !gate.isShut { openPersonId = id }
     }
 
     /// Asked for from the reminder or from under a meeting.

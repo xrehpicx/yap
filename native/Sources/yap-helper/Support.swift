@@ -1071,6 +1071,13 @@ enum History {
         }
     }
 
+    /// The dictations changed. A command that is about to end leaves it to the app, which looks at the
+    /// file whenever it starts.
+    private static func tellSearch(_ url: URL) {
+        guard let index = YapGlobalSearchIndex.holding(history: url), index.writesInBackground else { return }
+        index.historyChanged(at: url)
+    }
+
     private static func readTailLines(limit: Int, from url: URL) -> [String] {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return [] }
         defer { try? handle.close() }
@@ -1109,6 +1116,7 @@ enum History {
         }
         // Outside `ioQueue`: a clip that is still being written may be waiting to update its line.
         DictationAudioStore.removeAll(historyURL: url)
+        YapGlobalSearchIndex.holding(history: url)?.removeDictationsSync(nil)
     }
 
     /// Deletes a single matching dictation entry from `history.jsonl`, and its audio clip.
@@ -1134,6 +1142,8 @@ enum History {
             return removed.audioFile
         }
         DictationAudioStore.remove(file: clip, historyURL: url)
+        YapGlobalSearchIndex.holding(history: url)?.removeDictationsSync(entry)
+        tellSearch(url)
     }
 
     /// Points a dictation's history line at the clip that was actually saved: another name when
@@ -1210,6 +1220,7 @@ enum History {
             let out = lines.joined(separator: "\n") + "\n"
             try? Data(out.utf8).write(to: url, options: .atomic)
         }
+        tellSearch(url)
     }
 
     /// Adds dictations that arrived from a paired device, each at its place in time. Entries whose
@@ -1219,6 +1230,7 @@ enum History {
     static func importSynced(_ incoming: [HistoryEntry], to url: URL = Paths.history) -> Int {
         let candidates = incoming.filter { $0.syncId?.isEmpty == false }
         guard !candidates.isEmpty else { return 0 }
+        defer { tellSearch(url) }
         return ioQueue.sync {
             let contents = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
             var lines = contents.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
@@ -1352,6 +1364,7 @@ enum History {
                 try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
             }
         }
+        tellSearch(url)
         return at
     }
 }

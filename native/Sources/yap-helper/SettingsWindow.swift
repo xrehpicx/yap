@@ -199,12 +199,23 @@ final class AppStore: ObservableObject {
     /// hidden tabs.
     final class AmbientNavigationModel: ObservableObject {
         @Published var pendingAmbientJump: AmbientJumpTarget? = nil
+        @Published var pendingDayJump: AmbientDayJump? = nil
     }
 
     let tabSelection = TabSelectionModel()
     let settingsNavigation = SettingsNavigationModel()
     let coverBackdrops = CoverBackdropModel()
     let ambientNavigation = AmbientNavigationModel()
+    /// ⌘K. An object of its own, so typing in it redraws nothing behind it.
+    let globalSearch = YapGlobalSearchModel()
+    /// What ⌘F on the Ambient tab asks. Tests bring their own.
+    var searchIndex = YapGlobalSearchIndex.shared
+    /// A dictation found with ⌘K, for History to show.
+    @Published var pendingHistoryJump: String?
+    /// Somebody found with ⌘K, for People to open.
+    @Published var pendingPersonJump: String?
+    /// How many dictations History lists. All of them once an older one was asked for.
+    private var historyLimit: Int? = 200
     /// Ambient Trace. An object of its own, so a new span redraws only what shows it.
     let trace = AmbientTraceModel()
 
@@ -607,6 +618,8 @@ final class AppStore: ObservableObject {
     private(set) var timelineRevision = 0
     private var cachedOpenLoopGroups: (revision: Int, groups: [AmbientOpenLoopGroup])?
     @Published private(set) var homeLibrary = HomeLibrarySnapshot()
+    /// Whether the sessions have been read from disk since launch. An empty list says nothing before.
+    private(set) var hasReadLibrary = false
     @Published private(set) var meetingSessions: [MeetingSessionRecord] = [] {
         didSet {
             timelineRevision &+= 1
@@ -633,11 +646,13 @@ final class AppStore: ObservableObject {
     /// shown from before this, and none of them until `releaseRelated` says it is over.
     func withholdRelated(_ ids: Set<String>?) {
         relatedGate.withhold(ids)
+        YapGlobalSearchIndex.shared.withhold(ids)
         MeetingSearchIndex.shared.semantics?.evict(ids ?? Set(meetingSessions.lazy.filter(\.isAmbient).map(\.id)))
     }
 
     func releaseRelated(_ ids: Set<String>?) {
         relatedGate.release(ids)
+        YapGlobalSearchIndex.shared.release(ids)
     }
 
     /// A moment was sealed, unsealed or forgotten: what was attached while it was heard follows
@@ -897,11 +912,12 @@ final class AppStore: ObservableObject {
     /// conversation around `timestampSeconds`, playing from there unless `autoplay` is off.
     /// Leaves `selectedMeetingId` alone.
     func openAmbientMoment(
-        id: String, at timestampSeconds: Double? = nil, focused: Bool = false, autoplay: Bool = true
+        id: String, at timestampSeconds: Double? = nil, focused: Bool = false, autoplay: Bool = true,
+        segmentId: String? = nil
     ) {
         pendingAmbientJump = AmbientJumpTarget(
             sessionId: id, timestampSeconds: timestampSeconds.map { max(0, $0) }, openFocusedView: focused,
-            autoplay: autoplay)
+            autoplay: autoplay, segmentId: segmentId)
         showingSpeakerProfiles = false
         selectedTab = .ambient
     }
@@ -925,9 +941,9 @@ final class AppStore: ObservableObject {
     /// Queues a jump to `seconds` in a saved session: it fires as soon as that session's
     /// transcript is open, and again to start playback once its audio has loaded. Select the
     /// session after calling this. Without `autoplay` the playhead goes there and waits.
-    func prepareMeetingJump(id: String, at seconds: Double, autoplay: Bool = true) {
+    func prepareMeetingJump(id: String, at seconds: Double, segmentId: String? = nil, autoplay: Bool = true) {
         let jump = MeetingMomentJump(
-            meetingId: id, timestampSeconds: max(0, seconds), segmentId: nil, autoplay: autoplay)
+            meetingId: id, timestampSeconds: max(0, seconds), segmentId: segmentId, autoplay: autoplay)
         if selectedMeetingDocument?.id == id {
             // The meeting can be open with its audio let go of (another tab was showing). A jump
             // that only moves the playhead then waits for the audio: see `handleMomentJump`.
@@ -1518,6 +1534,7 @@ final class AppStore: ObservableObject {
         self.state = state
         self.showOnboarding = !UserDefaults.standard.bool(forKey: "yap.completedOnboarding")
         relatedWatch = MeetingRelatedWatch(.shared) { [weak self] in self?.relatedGate.withdraw() }
+        globalSearch.attach(to: self)
         reloadHistory()
     }
 
@@ -1536,11 +1553,23 @@ final class AppStore: ObservableObject {
         }
     }
 
+    /// Shows the dictation `id` (`HistoryEntry.id`) in History, however old it is.
+    func openDictation(id: String) {
+        showingSpeakerProfiles = false
+        selectedTab = .history
+        pendingHistoryJump = id
+        if !historyEntries.contains(where: { $0.id == id }) {
+            historyLimit = nil
+            reloadHistory()
+        }
+    }
+
     func reloadHistory() {
         historyTask?.cancel()
         historyTask = Task { @MainActor [weak self] in
             guard !Task.isCancelled else { return }
-            let snapshot = await PageLoading.run { HistorySnapshot(History.entries(limit: 200)) }
+            let limit = self?.historyLimit
+            let snapshot = await PageLoading.run { HistorySnapshot(History.entries(limit: limit)) }
             guard !Task.isCancelled, let self else { return }
             self.applyHistory(snapshot)
             self.historyRevision &+= 1
@@ -1713,6 +1742,7 @@ final class AppStore: ObservableObject {
             let storageStats = MeetingRetentionManager.storageStats(sessions: sessions)
             DispatchQueue.main.async {
                 guard let self, self.libraryLoadGeneration == libraryGen else { return }
+                self.hasReadLibrary = true
                 self.homeLibrary = library
                 if sessionsChanged {
                     self.takeMeetingSessions(sessions, readable: readable)
@@ -1790,6 +1820,10 @@ final class AppStore: ObservableObject {
         homeCoverTask?.cancel()
         lastVibeReport = nil
         vibeTranscripts.clear()
+        globalSearch.close()
+        pendingHistoryJump = nil
+        pendingPersonJump = nil
+        historyLimit = 200
         setHistory([])
         BlurredCoverBackdropCache.removeAll()
         LocalImageGenerator.clearDecodedImageCache()
@@ -2858,7 +2892,7 @@ private final class YapMainWindow: NSWindow {
 
 // MARK: - Materials and tokens
 
-private struct VisualEffectSurface: NSViewRepresentable {
+struct VisualEffectSurface: NSViewRepresentable {
     var material: NSVisualEffectView.Material = .hudWindow
     var blendingMode: NSVisualEffectView.BlendingMode = .behindWindow
 
@@ -3245,6 +3279,8 @@ struct MainWindowView: View {
                 }
                 .animation(.easeOut(duration: 0.2), value: store.showsUpdateBanner)
                 .transition(.opacity)
+
+                YapGlobalSearchOverlay(model: store.globalSearch)
             }
         }
         .onAppear { store.refreshModelAvailability() }
@@ -3556,6 +3592,7 @@ private struct TopBar: View {
     @State private var hoveringHomeCoverTrigger = false
     @State private var showHomeHeaderLayoutPopover = false
     @State private var hoveringHomeHeaderLayout = false
+    @State private var hoveringSearch = false
 
     private var showsTransientStatus: Bool {
         store.isRecordingDictation || store.isTranscribing || store.config.paused
@@ -3619,13 +3656,10 @@ private struct TopBar: View {
                         cornerStatus(chipCompact: true, status: .dot)
                     }
                 }
-                if store.showsHomeHeaderChrome {
-                    HStack(spacing: 4) {
-                        homeHeaderLayoutButton
-                        if store.hasActiveHomeCover {
-                            homeCoverTriggerButton
-                        }
-                    }
+                // The narrowest window has no room for it beside Home's own two. ⌘K is always there.
+                ViewThatFits(in: .horizontal) {
+                    cornerButtons(withSearch: !showsTransientStatus)
+                    cornerButtons(withSearch: false)
                 }
             }
             .padding(.leading, 8)
@@ -3649,6 +3683,34 @@ private struct TopBar: View {
                 .animation(.easeOut(duration: 0.14), value: selectedTab)
                 .animation(.easeOut(duration: 0.25), value: store.activeWindowCoverBackdrop != nil)
         }
+    }
+
+    private func cornerButtons(withSearch: Bool) -> some View {
+        HStack(spacing: 4) {
+            if withSearch { searchButton }
+            if store.showsHomeHeaderChrome {
+                homeHeaderLayoutButton
+                if store.hasActiveHomeCover { homeCoverTriggerButton }
+            }
+        }
+    }
+
+    private var searchButton: some View {
+        Button { store.globalSearch.toggle() } label: {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 11.5, weight: .regular))
+                .foregroundStyle(Color.primary.opacity(
+                    hoveringSearch ? (scheme == .dark ? 0.88 : 0.82) : (scheme == .dark ? 0.56 : 0.48)))
+                .frame(width: 24, height: 24)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color.primary.opacity(hoveringSearch ? (scheme == .dark ? 0.10 : 0.07) : 0)))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hoveringSearch = $0 }
+        .help("Search everything (⌘K)")
+        .accessibilityLabel("Search everything")
     }
 
     private func cornerStatus(chipCompact: Bool, status: StatusLabel.Detail) -> some View {
@@ -5526,6 +5588,8 @@ private struct HistoryView: View {
     @State private var moodFilter: MeetingEmotion? = nil
     @State private var onlyNotMe = false
     @State private var confirmClear = false
+    /// The dictation ⌘K found, marked for a moment.
+    @State private var marked: String?
     @FocusState private var searchFocused: Bool
 
     private var trimmedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -5589,30 +5653,38 @@ private struct HistoryView: View {
             } else if days.isEmpty {
                 emptyState
             } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 1, pinnedViews: [.sectionHeaders]) {
-                        ForEach(days) { day in
-                            Section {
-                                ForEach(day.items) { item in
-                                    HistoryRow(
-                                        item: item,
-                                        onCopy: { store.onCopyText?($0) },
-                                        onDelete: { store.onDeleteHistoryEntry?(item.entry) }
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 1, pinnedViews: [.sectionHeaders]) {
+                            ForEach(days) { day in
+                                Section {
+                                    ForEach(day.items) { item in
+                                        HistoryRow(
+                                            item: item,
+                                            onCopy: { store.onCopyText?($0) },
+                                            onDelete: { store.onDeleteHistoryEntry?(item.entry) }
+                                        )
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                                .fill(Palette.accent.opacity(marked == item.id ? 0.14 : 0)))
+                                    }
+                                } header: {
+                                    HistoryDaySectionHeader(
+                                        day: day,
+                                        isFirst: day.id == days.first?.id,
+                                        store: store
                                     )
                                 }
-                            } header: {
-                                HistoryDaySectionHeader(
-                                    day: day,
-                                    isFirst: day.id == days.first?.id,
-                                    store: store
-                                )
                             }
                         }
+                        .padding(.horizontal, 10)
+                        .padding(.bottom, 12)
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.bottom, 12)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .onChange(of: "\(store.pendingHistoryJump ?? "")|\(store.historyRevision)|\(searching)", initial: true) { _, _ in
+                        show(store.pendingHistoryJump, with: proxy)
+                    }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .background {
@@ -5629,6 +5701,13 @@ private struct HistoryView: View {
                 if !active { searchFocused = false }
             }
         }
+        // A filter left on here may hide the one that was found, or leave no list to scroll.
+        .onChange(of: store.pendingHistoryJump, initial: true) { _, id in
+            guard id != nil else { return }
+            query = ""
+            moodFilter = nil
+            onlyNotMe = false
+        }
         .task(id: filter) {
             guard searching else { filtered = nil; return }
             let source = store.historyDays
@@ -5640,6 +5719,18 @@ private struct HistoryView: View {
             Button("Clear History", role: .destructive) { store.clearHistory() }
         } message: {
             Text("Every saved dictation and its recording is deleted from this Mac. This can’t be undone.")
+        }
+    }
+
+    /// Scrolls to the dictation ⌘K found once it is listed: an older one is still being read.
+    private func show(_ id: String?, with proxy: ScrollViewProxy) {
+        guard let id, trimmedQuery.isEmpty, !hasActiveFilter else { return }
+        guard store.historyEntries.contains(where: { $0.id == id }) else { return }
+        store.pendingHistoryJump = nil
+        marked = id
+        DispatchQueue.main.async { proxy.scrollTo(id, anchor: .center) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) {
+            withAnimation(.easeOut(duration: 0.4)) { if marked == id { marked = nil } }
         }
     }
 

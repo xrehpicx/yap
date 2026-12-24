@@ -1674,11 +1674,15 @@ final class AmbientRecordingController: @unchecked Sendable {
                 BilingualSubtitles.engine.endForgetting(idsToScrub)
                 let loopsBefore = Set(AmbientOpenLoopStore.load(from: storage.loopsURL).map(\.id))
                 let updatedLoops = AmbientOpenLoopStore.prune(sessionIds: idsToScrub, since: cutoff, in: storage.loopsURL)
+                let goneLoops = loopsBefore.subtracting(updatedLoops.map(\.id))
                 let receipt = ForgetReceipt(
-                    sessionIds: Array(idsToScrub), loopIds: Array(loopsBefore.subtracting(updatedLoops.map(\.id))),
-                    window: window.rawValue, at: Date())
+                    sessionIds: Array(idsToScrub), loopIds: Array(goneLoops), window: window.rawValue, at: Date())
+                let cuesBefore = Set(AmbientTimelineStore.loadCues(from: storage.cuesURL).map(\.id))
                 let updatedCues = AmbientTimelineStore.pruneCues(
                     sessionIds: idsToScrub, since: cueSince, in: storage.cuesURL)
+                // Those that name no session did not leave the search index with one.
+                MeetingSearchIndex.holding(storage.meetingsRoot)?.index.removeForgottenSync(
+                    cues: cuesBefore.subtracting(updatedCues.map(\.id)), loops: goneLoops)
                 // Photos a paired iPhone sent for those episodes, or in that time, go with them.
                 var media = PhoneSyncMediaFiles.prune(
                     sessionIds: idsToScrub, since: mediaSince, environment: storage.mediaEnvironment)
@@ -2086,6 +2090,8 @@ final class AmbientRecordingController: @unchecked Sendable {
                         sessionIds: Set(deletedIds), root: storage.attachmentsRoot)
                 }
 
+                // What was erased is out of the search index, and off the disk, before this says so.
+                YapGlobalSearchIndex.shared.waitForWrites()
                 Log.info("ambient: retroactive peer erase (\(Int(clampedSeconds)) s) removed \(finalErased) segment(s)")
                 let resultCount = finalErased
                 let notifyIds = Array(Set(touchedIds))

@@ -10,6 +10,8 @@ struct AmbientConversationFocus: Equatable {
     let timestampSeconds: Double?
     /// Whether it plays from that time. When not, the playhead goes there and waits.
     var autoplay = true
+    /// The turn to mark, when it is known. Otherwise the one nearest to the time.
+    var segmentId: String? = nil
     var nonce = UUID()
     var epoch = PlaybackHandoff.epoch
 
@@ -165,12 +167,14 @@ struct AmbientConversationView: View {
         guard let doc else { cache = nil; return }
         let key = derivedKey
         let moment = moment, cues = cues, allCues = allCues, quotes = quotes, revision = revision
-        let timestamp = focus.timestampSeconds
+        let timestamp = focus.timestampSeconds, segmentId = focus.segmentId
         let photos = photos, attachments = attachments
         let result = await PageLoading.run {
             var prepared = Self.makeDerived(doc: doc, key: key, moment: moment, cues: cues, allCues: allCues,
                              quotes: quotes, revision: revision, photos: photos, attachments: attachments)
-            if let timestamp, let id = AmbientTimelineStore.segmentId(nearest: timestamp, in: doc.segments) {
+            prepared.focusSegment = segmentId.flatMap { id in doc.segments.first { $0.id == id } }
+            if prepared.focusSegment == nil, let timestamp,
+               let id = AmbientTimelineStore.segmentId(nearest: timestamp, in: doc.segments) {
                 prepared.focusSegment = doc.segments.first { $0.id == id }
             }
             return prepared

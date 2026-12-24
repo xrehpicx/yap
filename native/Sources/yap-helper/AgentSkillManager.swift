@@ -169,7 +169,7 @@ struct AgentSkillConfig: Codable, Equatable {
 
 /// Manages coding-agent detection and global `SKILL.md` installation.
 struct AgentSkillManager {
-    static let skillVersion = "1.5.0"
+    static let skillVersion = "1.5.1"
     static let versionMarkerPrefix = "<!-- yap-skill-version: "
     static let versionMarkerSuffix = " -->"
 
@@ -1045,8 +1045,8 @@ struct AgentSkillManager {
 
         ### Full-text search across all meetings (SQLite FTS5)
         ```bash
-        sqlite3 "$HOME/Library/Application Support/yap/Meetings/meetings.sqlite" \\
-          "SELECT id, title, speaker_names, snippet(sessions_fts, 4, '[', ']', '…', 18) FROM sessions_fts WHERE sessions_fts MATCH 'roadmap' LIMIT 20;"
+        sqlite3 -readonly "$HOME/Library/Application Support/yap/Meetings/global-search.sqlite" \\
+          "SELECT i.session_id, coalesce(nullif(i.title, ''), i.context) AS title, i.speaker, i.offset_seconds, snippet(search_fts, 2, '[', ']', '…', 18) FROM search_fts JOIN search_items i ON i.rowid = search_fts.rowid WHERE search_fts MATCH 'roadmap' AND i.kind < 3 ORDER BY i.timestamp_epoch DESC LIMIT 20;"
         ```
 
         ### Rename a speaker in a meeting

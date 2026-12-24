@@ -705,9 +705,10 @@ enum AmbientVault {
         for name in plaintext {
             do { try folder.remove(name) } catch { allRemoved = false }
         }
-        if isNewlySealed, isInMeetings {
-            // Its words were searchable while it was readable.
-            MeetingSearchIndex.shared.remove(id: sessionId)
+        if isNewlySealed, let index = MeetingSearchIndex.holding(dir.deletingLastPathComponent()) {
+            // Its words were searchable while it was readable, turn by turn, and so was what was seen,
+            // heard and saved in it. All of it is gone when this returns.
+            index.remove(ids: [sessionId, dir.lastPathComponent])
         }
         if isNewlySealed, forgettingVoices {
             AmbientVoiceTraces.sweep(root: dir.deletingLastPathComponent(), also: [sessionId, dir.lastPathComponent])

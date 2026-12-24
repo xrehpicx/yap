@@ -751,6 +751,10 @@ enum PhoneSyncMediaFiles {
             unlink(directory.appendingPathComponent("\(record.id).json").path)
             unlink(directory.appendingPathComponent(record.fileName).path)
             MediaMomentFiles.removeHidden(of: record.id, in: directory)
+            // Its caption and the words read in it were searchable.
+            if environment.root.standardizedFileURL == PhoneSyncMedia.rootDirectory.standardizedFileURL {
+                YapGlobalSearchIndex.shared.removeVisualsSync(ids: [record.id])
+            }
             let wasCover = record.dayCoverFileName.map {
                 PhoneSyncMediaDayCover.withdraw(fileName: $0, dayKey: record.dateKey, environment: environment)
             } ?? false

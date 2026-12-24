@@ -656,9 +656,14 @@ enum AmbientOfflineForget {
         for id in target.ids {
             MeetingRetentionManager.permanentlyDeleteSession(id: id, root: root)
         }
-        AmbientOpenLoopStore.prune(sessionIds: target.ids, since: target.cutoff, in: loopsURL)
-        AmbientTimelineStore.pruneCues(
+        let loopsBefore = Set(AmbientOpenLoopStore.load(from: loopsURL).map(\.id))
+        let loops = AmbientOpenLoopStore.prune(sessionIds: target.ids, since: target.cutoff, in: loopsURL)
+        let cuesBefore = Set(AmbientTimelineStore.loadCues(from: cuesURL).map(\.id))
+        let cues = AmbientTimelineStore.pruneCues(
             sessionIds: target.ids, since: target.cutoff ?? target.episodeStart, in: cuesURL)
+        // Those that name no session did not leave the search index with one.
+        MeetingSearchIndex.holding(root)?.index.removeForgottenSync(
+            cues: cuesBefore.subtracting(cues.map(\.id)), loops: loopsBefore.subtracting(loops.map(\.id)))
         // Photos a paired iPhone sent for those episodes, or in that time, with their day covers.
         var environment = PhoneSyncMediaEnvironment()
         environment.root = mediaRoot

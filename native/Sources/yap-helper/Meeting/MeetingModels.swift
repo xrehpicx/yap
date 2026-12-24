@@ -1370,9 +1370,7 @@ enum MeetingStore {
         try folder.write(jsonData, to: "transcript.json")
         let summary = summaryRecord(for: doc, directoryPath: sessionDir.path)
         try saveSummary(summary, in: sessionDir)
-        if sessionDir.deletingLastPathComponent().standardizedFileURL == rootDirectory.standardizedFileURL {
-            MeetingSearchIndex.shared.upsert(summary)
-        }
+        MeetingSearchIndex.holding(sessionDir.deletingLastPathComponent())?.upsert(summary, doc: doc, in: sessionDir)
         try folder.write(Data(doc.renderMarkdown().utf8), to: "transcript.md")
         try folder.write(Data(doc.renderRTTM().utf8), to: "transcript.rttm")
     }
@@ -1450,9 +1448,7 @@ enum MeetingStore {
         guard let doc = loadTranscript(in: sessionDir) else { return }
         let summary = summaryRecord(for: doc, directoryPath: sessionDir.path)
         try? saveSummary(summary, in: sessionDir)
-        if sessionDir.deletingLastPathComponent().standardizedFileURL == rootDirectory.standardizedFileURL {
-            MeetingSearchIndex.shared.upsert(summary)
-        }
+        MeetingSearchIndex.holding(sessionDir.deletingLastPathComponent())?.upsert(summary, doc: doc, in: sessionDir)
     }
 
     struct SearchMatch: Equatable, Sendable {
@@ -1692,9 +1688,7 @@ enum MeetingStore {
             }
         }
         SpeakerAdaptationStore(root: root).forget(sessionIds: [id])
-        if root.standardizedFileURL == rootDirectory.standardizedFileURL {
-            MeetingSearchIndex.shared.remove(id: id)
-        }
+        MeetingSearchIndex.holding(root)?.remove(id: id)
     }
 
     /// Returns `true` when a finalized transcript captured no speech AND has no user-written notes
