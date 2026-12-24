@@ -36,7 +36,7 @@ final class YapQRCodeAndUPITests: XCTestCase {
     }
 
     func testAPersonsCodeNeedsNoMoreThanTheID() throws {
-        let code = try payload(" UPI://PAY/?pa=merchant%40okaxis\n")
+        let code = try payload(" UPI://PAY/?pa=merchant%40okaxis ")
         XCTAssertEqual(code.payeeAddress, "merchant@okaxis")
         XCTAssertNil(code.payeeName)
         XCTAssertNil(code.amount)
@@ -50,6 +50,7 @@ final class YapQRCodeAndUPITests: XCTestCase {
             "upi://pay", "upi://pay?", "upi://pay?pn=Cafe", "upi://pay?pa=", "upi://pay?pa=cafe", "upi://pay?pa=@okaxis",
             "upi://pay?pa=cafe@", "upi://pay?pa=a@b@c", "upi://pay?pa=ca fe@okaxis", "upi://pay?pa=cafe@ok%0Aaxis",
             "upi://pay?pa=caf\u{0435}@okaxis", "upi://collect?pa=cafe@okaxis", "upi://?pa=cafe@okaxis",
+            "upi:pay?pa=a@b", "UPI:PAY?pa=a@b", "upi:/pay?pa=a@b", "upi:///pay?pa=a@b", "upi:mandate?pa=a@b",
             "https://pay?pa=cafe@okaxis", "tez://upi/pay?pa=cafe@okaxis", "pa=cafe@okaxis", ""
         ] {
             XCTAssertNil(YapUPIPayload(text), text)
@@ -72,8 +73,22 @@ final class YapQRCodeAndUPITests: XCTestCase {
         XCTAssertEqual(try name("100%"), "100%", "badly escaped, and still a name")
         XCTAssertEqual(try name("%E0%A4%B0%E0%A4%BE%E0%A4%9C"), "राज")
         XCTAssertEqual(try name("%E0%A4%95%E0%A5%8D%E2%80%8D%E0%A4%B7"), "क्‍ष", "a joiner is part of the word")
+        XCTAssertEqual(try name("%E0%A4%95%E0%A5%8D%E2%80%8C%E0%A4%B7"), "क्\u{200C}ष")
         XCTAssertNil(try name("%20+"))
         XCTAssertEqual(try name(String(repeating: "a", count: 200))?.count, 40)
+    }
+
+    /// `Pay  · ₹5` would say nothing of who is paid.
+    func testANameThatIsNotSeenIsNone() throws {
+        for blank in [
+            "%E2%80%8D", "%E2%80%8C", "\u{200D}", "%20%E2%80%8D+%E2%80%8C%20", "%E3%85%A4", "%E2%A0%80", "%EF%B8%8F",
+            String(repeating: "%E3%85%A4", count: 100) + "x"
+        ] {
+            let code = try payload("upi://pay?pa=a@b&pn=\(blank)&tn=\(blank)&am=5")
+            XCTAssertNil(code.payeeName, blank)
+            XCTAssertNil(code.note, blank)
+            XCTAssertEqual(YapQRCodeAction.upi(code).title, "Pay a@b · ₹5", blank)
+        }
     }
 
     func testAmountsAreShownAsTheyArePassedOn() throws {
@@ -133,8 +148,21 @@ final class YapQRCodeAndUPITests: XCTestCase {
                 assertRefused("upi://pay?\(place)")
             }
         }
+        // At the ends of the code, where trimming would lose it.
+        for mark in ["\n", "\r\n", "\t", "\u{0}", "\u{85}", "\u{2028}", "\u{200B}", "\u{202E}", "\u{FEFF}"] {
+            assertRefused("upi://pay?pa=a@b&am=5\(mark)")
+            assertRefused("upi://pay?pa=a@b&am=5 \(mark) ")
+            assertRefused("\(mark)upi://pay?pa=a@b&am=5")
+        }
         // Bytes that are no text could be anything: `%C0%8A` is a line break to a careless reader.
         for broken in ["%C0%8A", "%FF", "%E0%A4"] { assertRefused("upi://pay?pa=a@b&tr=\(broken)") }
+    }
+
+    func testAnItemIsCalledSomethingPlain() throws {
+        for name in ["p\u{200D}a", "pa%E2%80%8D", "%E2%80%8Cam", "x\u{200C}", "%E2%80%8D", "\u{0440}a", "x\u{301}", "x%20", ""] {
+            assertRefused("upi://pay?pa=a@b&\(name)=1")
+        }
+        XCTAssertNotNil(YapUPIPayload("upi://pay?pa=a@b&QRexpire=1&x_1.a-b=2"))
     }
 
     /// To Swift, `&` or `=` with an accent after it is one character and no longer a mark between two
@@ -148,19 +176,21 @@ final class YapQRCodeAndUPITests: XCTestCase {
             assertRefused("upi://pay?pa=cafe@okaxis&am=\(accent)")
             assertRefused("upi://pay?\(accent)pa=cafe@okaxis")
 
-            let code = try payload("upi://pay?pa=cafe@okaxis&\(accent)x=1&am=5&tr=\(accent)2")
+            assertRefused("upi://pay?pa=cafe@okaxis&\(accent)x=1&am=5")
+
+            let code = try payload("upi://pay?pa=cafe@okaxis&am=5&tr=\(accent)2")
             XCTAssertEqual(code.payeeAddress, "cafe@okaxis")
             XCTAssertEqual(code.amount, 5)
             let escaped = accent.utf8.map { String(format: "%%%02X", $0) }.joined()
-            XCTAssertEqual(YapUPIApp.phonePe.url(for: code)?.absoluteString, "phonepe://pay?pa=cafe@okaxis&\(escaped)x=1&am=5&tr=\(escaped)2")
+            XCTAssertEqual(YapUPIApp.phonePe.url(for: code)?.absoluteString, "phonepe://pay?pa=cafe@okaxis&am=5&tr=\(escaped)2")
         }
     }
 
     /// What is passed on, read again by somebody else's reader, says what the pill said.
     func testWhatIsPassedOnIsWhatWasRead() throws {
         for text in [
-            merchant, "upi://pay?&&pa=a@b&&am=5&", "upi://pay?pa=a@b&pn=Cafe%26am%3D9000&tn=a=b=c", "upi://pay?%70a=a%40b&%61m=5&x&=y",
-            "upi://pay?pa=a@b&pn=Shop #4 100%&am=5", "upi://pay?PA=a@b&AM=5.50&CU=inr&\u{301}am=7&tn=\u{301}"
+            merchant, "upi://pay?&&pa=a@b&&am=5&", "upi://pay?pa=a@b&pn=Cafe%26am%3D9000&tn=a=b=c", "upi://pay?%70a=a%40b&%61m=5&x&y=",
+            "upi://pay?pa=a@b&pn=Shop #4 100%&am=5", "upi://pay?PA=a@b&AM=5.50&CU=inr&tn=\u{301}"
         ] {
             let code = try payload(text)
             for app in YapUPIApp.priority {
@@ -506,6 +536,35 @@ final class YapQRCodeAndUPITests: XCTestCase {
                 XCTAssertEqual(tracker.shown?.payload, merchant, "still in the picture, it is read anew")
             }
         }
+    }
+
+    /// It waited behind the purge, or was taken under whatever lay over the viewfinder.
+    func testAFrameCountsFromWhenItWasTaken() throws {
+        var tracker = YapQRCodeTracker()
+        tracker.purge(at: 10)
+        for taken in [9.9, 9.999, 10] {
+            tracker.see([sighting(merchant)], at: taken)
+            XCTAssertNil(tracker.shown, "\(taken)")
+        }
+        tracker.see([sighting(merchant)], at: 10.001)
+        XCTAssertNotNil(tracker.shown)
+        tracker.suppress(true, at: 11)
+        tracker.suppress(false, at: 12)
+        tracker.see([sighting(merchant)], at: 11.9)
+        XCTAssertNil(tracker.shown)
+        tracker.see([sighting(merchant)], at: 12.1)
+        XCTAssertNotNil(tracker.shown)
+
+        // And the camera says when that was, on the clock of the purge.
+        let watcher = try source("Yap/Services/YapQRCodeWatcher.swift")
+        for part in [
+            "taken(object.time), taken <= now else { return }", "CMSyncConvertTime(time, from: clock, to: CMClockGetHostTimeClock())",
+            "onSee?(sightings, frame)", "static var now: TimeInterval { CMClockGetTime(CMClockGetHostTimeClock()).seconds }",
+            "static var now: TimeInterval { YapQRCodeWatcher.now }"
+        ] {
+            XCTAssertTrue(watcher.contains(part), part)
+        }
+        for clock in ["systemUptime", "Date()", "CACurrentMediaTime"] { XCTAssertFalse(watcher.contains(clock), clock) }
     }
 
     // MARK: - Settings

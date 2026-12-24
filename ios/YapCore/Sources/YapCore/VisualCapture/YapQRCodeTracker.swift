@@ -62,7 +62,8 @@ public struct YapQRCodeTracker: Sendable {
 
     public init() {}
 
-    /// The codes in the frame of `now`, which may be none.
+    /// The codes in the frame of `now`, which may be none. `now` is when the camera took it, on the
+    /// clock of every other time here, and not when word of it came.
     public mutating func see(_ sightings: [YapQRCodeSighting], at now: TimeInterval) {
         guard !isSuppressed, choosing == nil, now > purged else { return }
         if let gone = dismissed {
@@ -127,8 +128,9 @@ public struct YapQRCodeTracker: Sendable {
         purged = now
     }
 
+    /// Forgets every code either way: a frame from meanwhile may come only once codes are offered again.
     public mutating func suppress(_ isSuppressed: Bool, at now: TimeInterval) {
         self.isSuppressed = isSuppressed
-        if isSuppressed { purge(at: now) }
+        purge(at: now)
     }
 }

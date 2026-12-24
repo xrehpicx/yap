@@ -12,8 +12,8 @@ import YapCore
 /// It is the last thing the session is given, and one that will not take it is left as it is: photos,
 /// clips and the page's edge come first.
 final class YapQRCodeWatcher: NSObject, AVCaptureMetadataOutputObjectsDelegate, @unchecked Sendable {
-    /// On a queue of its own, with the time of the frame. The bounds are the camera's, and not the
-    /// viewfinder's.
+    /// On a queue of its own, with the time the frame was taken (`now`'s clock). The bounds are the
+    /// camera's, and not the viewfinder's.
     var onSee: (([YapQRCodeSighting], TimeInterval) -> Void)?
 
     private let output = AVCaptureMetadataOutput()
@@ -21,6 +21,7 @@ final class YapQRCodeWatcher: NSObject, AVCaptureMetadataOutputObjectsDelegate, 
     private let lock = NSLock()
     private var paused = true
     private var enabled = false
+    private weak var session: AVCaptureSession?
     // Only touched on `queue`.
     private var lastCodes: [String] = []
     private var lastTold: TimeInterval = 0
@@ -38,6 +39,17 @@ final class YapQRCodeWatcher: NSObject, AVCaptureMetadataOutputObjectsDelegate, 
         set { lock.withLock { enabled = newValue } }
     }
 
+    /// The iPhone's own clock. Frames are put on it, and what they are compared with is read from it.
+    static var now: TimeInterval { CMClockGetTime(CMClockGetHostTimeClock()).seconds }
+
+    /// When something in a frame was taken. The session may keep another clock, such as the
+    /// microphone's. `nil` when it cannot be told.
+    private func taken(_ time: CMTime) -> TimeInterval? {
+        guard time.isNumeric, let clock = lock.withLock({ session })?.synchronizationClock else { return nil }
+        let taken = CMSyncConvertTime(time, from: clock, to: CMClockGetHostTimeClock())
+        return taken.isNumeric ? taken.seconds : nil
+    }
+
     /// Lets go of the codes of the last frame.
     func forget() {
         queue.async { self.lastCodes = [] }
@@ -50,6 +62,7 @@ final class YapQRCodeWatcher: NSObject, AVCaptureMetadataOutputObjectsDelegate, 
             session.addOutput(output)
             output.setMetadataObjectsDelegate(self, queue: queue)
         }
+        lock.withLock { self.session = session }
         // Asking for a type that this camera does not have is an exception.
         output.metadataObjectTypes = isEnabled && output.availableMetadataObjectTypes.contains(.qr) ? [.qr] : []
     }
@@ -57,8 +70,15 @@ final class YapQRCodeWatcher: NSObject, AVCaptureMetadataOutputObjectsDelegate, 
     func metadataOutput(
         _ output: AVCaptureMetadataOutput, didOutput metadataObjects: [AVMetadataObject], from connection: AVCaptureConnection
     ) {
-        let now = ProcessInfo.processInfo.systemUptime
         guard !isPaused else { return }
+        let now = Self.now
+        // The frame may have waited here while every code was forgotten, so it counts from when it was
+        // taken. One that cannot say when is dropped. Without a code it has no time, and nothing to offer.
+        var frame = now
+        for object in metadataObjects {
+            guard let taken = taken(object.time), taken <= now else { return }
+            frame = min(frame, taken)
+        }
         let sightings = metadataObjects.compactMap { object -> YapQRCodeSighting? in
             guard let code = object as? AVMetadataMachineReadableCodeObject, let text = code.stringValue else { return nil }
             let box = code.bounds
@@ -71,7 +91,7 @@ final class YapQRCodeWatcher: NSObject, AVCaptureMetadataOutputObjectsDelegate, 
         guard codes != lastCodes || now - lastTold >= 0.08 else { return }
         lastCodes = codes
         lastTold = now
-        onSee?(sightings, now)
+        onSee?(sightings, frame)
     }
 }
 
@@ -106,7 +126,7 @@ final class YapLiveQRCode: ObservableObject {
         }
     }
 
-    private static var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
+    private static var now: TimeInterval { YapQRCodeWatcher.now }
 
     /// Codes are offered. Off, the one that is shown goes at once, and so does the list of apps.
     func setActive(_ isActive: Bool) {

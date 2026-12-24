@@ -155,16 +155,17 @@ public struct YapUPIPayload: Equatable, Sendable {
     /// `nil` for everything that is not a UPI payment or mandate to somebody. Refused as well, since
     /// Yap could show one thing and the payment app take another: a code that says twice whom to pay
     /// or how much, one with an amount or a currency that is none, and one with a mark in it that is
-    /// not seen.
+    /// not seen, at its very end too.
     public init?(_ scanned: String) {
+        // Before anything is trimmed, or a line break at the end would be gone and not refused.
+        guard !scanned.unicodeScalars.contains(where: YapQRCodeAction.isHiddenMark) else { return nil }
         // In bytes, as the payment app reads it. To Swift an `&` with an accent after it is one
         // character, and no `&`.
-        let bytes = Array(scanned.trimmingCharacters(in: .whitespacesAndNewlines).utf8)
+        let bytes = Array(scanned.trimmingCharacters(in: .whitespaces).utf8)
         guard let mark = bytes.firstIndex(of: UInt8(ascii: "?")) else { return nil }
         let start = String(decoding: bytes[..<mark], as: UTF8.self).lowercased()
-        guard start.hasPrefix("upi:") else { return nil }
-        var verb = start.dropFirst(4)
-        if verb.hasPrefix("//") { verb = verb.dropFirst(2) }
+        guard start.hasPrefix("upi://") else { return nil }
+        var verb = start.dropFirst(6)
         if verb.hasSuffix("/") { verb = verb.dropLast() }
         guard let kind = Kind(rawValue: String(verb)) else { return nil }
 
@@ -172,7 +173,7 @@ public struct YapUPIPayload: Equatable, Sendable {
         var read: [String: (raw: String, plain: String)] = [:]
         for item in items {
             let raw = item.value ?? ""
-            guard let name = Self.plain(item.name)?.lowercased(), let value = Self.plain(raw) else { return nil }
+            guard let name = Self.plain(item.name)?.lowercased(), Self.isName(name), let value = Self.plain(raw) else { return nil }
             guard Self.readNames.contains(name) else { continue }
             guard read.updateValue((raw, value), forKey: name) == nil else { return nil }
         }
@@ -236,6 +237,11 @@ public struct YapUPIPayload: Equatable, Sendable {
         guard let plain = text.removingPercentEncoding,
               !plain.unicodeScalars.contains(where: YapQRCodeAction.isHiddenMark) else { return nil }
         return plain
+    }
+
+    /// What an item may be called: `pa`, `tr`, `QRexpire`. No joiner, and no letter that looks like another.
+    private static func isName(_ text: String) -> Bool {
+        text.range(of: "^[A-Za-z0-9._-]+\\z", options: .regularExpression) != nil
     }
 
     /// `name@bank`: one `@`, with letters, digits, dots, dashes and underscores round it.

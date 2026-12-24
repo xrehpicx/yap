@@ -50,7 +50,8 @@ public enum YapQRCodeAction: Equatable, Sendable {
         let scheme = text.prefix { $0 != ":" }.lowercased()
         let found: YapQRCodeAction?
         switch scheme {
-        case "upi": found = YapUPIPayload(text).map(YapQRCodeAction.upi)
+        // Untrimmed: what is at its ends is looked at as well.
+        case "upi": found = YapUPIPayload(scanned).map(YapQRCodeAction.upi)
         case "http", "https": found = Self.web(text)
         case "wifi": found = Self.wifi(text)
         case "mailto", "tel", "sms", "smsto", "facetime", "facetime-audio":
@@ -278,7 +279,8 @@ public enum YapQRCodeAction: Equatable, Sendable {
         return ["otpauth:", "otpauth-migration:", "fido:"].contains { text.hasPrefix($0) } ? "Sign-in code" : nil
     }
 
-    /// `text` in one line, without the marks that are not seen, or that turn the rest around.
+    /// `text` in one line, without the marks that are not seen, or that turn the rest around. Empty
+    /// when nothing of it would be seen.
     static func oneLine(_ text: String, limit: Int) -> String {
         var visible = String.UnicodeScalarView()
         for scalar in text.unicodeScalars
@@ -287,7 +289,16 @@ public enum YapQRCodeAction: Equatable, Sendable {
             visible.append(scalar.properties.isWhitespace ? " " : scalar)
         }
         let line = String(visible).split(separator: " ").joined(separator: " ")
-        return line.count <= limit ? line : line.prefix(limit - 1).trimmingCharacters(in: .whitespaces) + "…"
+        let start = line.count <= limit ? line : line.prefix(limit - 1).trimmingCharacters(in: .whitespaces)
+        guard start.unicodeScalars.contains(where: isSeen) else { return "" }
+        return line.count <= limit ? start : start + "…"
+    }
+
+    /// Not a space, a joiner or a filler. The blank Braille pattern is a symbol to Unicode, and nothing
+    /// to the eye.
+    private static func isSeen(_ scalar: UnicodeScalar) -> Bool {
+        !isInvisible(scalar) && !scalar.properties.isWhitespace && !scalar.properties.isDefaultIgnorableCodePoint
+            && scalar != "\u{2800}"
     }
 
     /// A control, a line break, or a mark that is not seen or turns the text around it. Not the
