@@ -210,6 +210,20 @@ public enum YapChangelog {
     public static let entries: [YapChangelogEntry] = [
         YapChangelogEntry(
             version: "0.1.87",
+            build: 20,
+            date: "2026-12-23",
+            headline: "Camera Themes, Live QR & UPI Launcher, Day Look 33³ LUTs, iOS Share Extension, People & Voices Hub, Ambient Trace, In-Keyboard Note Card, Custom Keyboard Haptics, and Sync Version Gate with Remote Mac Updates.",
+            highlights: [
+                YapChangelogHighlight("Yap Camera Themes", "Switch between Plate, Light Meter, Grid, Glass, and Data Back camera decks with an interactive Theme Selector and fail-closed Privacy Lock protection.", category: .capture),
+                YapChangelogHighlight("Live QR Scanner & Fast UPI Launcher", "Instant in-viewfinder QR code detection with one-tap native app opening and configurable default UPI payment app launching, strictly paused under Privacy Lock.", category: .capture),
+                YapChangelogHighlight("Day Look, Room Look & Original Peek", "Apply 33³ color LUTs across captured moments, peek at the original with a hold, and automatically disable looks on scanned documents.", category: .capture),
+                YapChangelogHighlight("Share Extension & Gallery Upload", "Send photos and snippets straight into Yap from the iOS Share Sheet or pick existing gallery photos into your timeline.", category: .capture),
+                YapChangelogHighlight("People & Voices Hub & Sync History", "Organize recognized speakers with Quick Sort, inspect encrypted Sync History with revert protection, and verify peer compatibility with automatic version gating and one-tap Remote Mac Updates.", category: .sync),
+                YapChangelogHighlight("Ambient Trace, Note Card & Keyboard Haptics", "Opt into private local place context for your day, jot quick notes straight from the keyboard Note Card, and feel crisp custom keyboard haptics.", category: .keyboard)
+            ]
+        ),
+        YapChangelogEntry(
+            version: "0.1.87",
             build: 19,
             date: "2026-12-23",
             headline: "Best-in-class emoji picker with an always-on Recent tab, Mobile Vibes 2.0 with synced desktop cover art, Yap Notes with checklists, speed-adaptive swipe delete, and opt-in Raise-to-Talk.",

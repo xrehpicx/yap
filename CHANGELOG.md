@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.90 · Dec 23, 2026
+
+- **People & Voices Hub, Quick Sort & Sync History (macOS + iOS):** Dedicated People & Voices workspace for managing recognized speakers, quick sorting, and auditing or safely reverting synced history changes.
+- **macOS System APIs Packs 1–3:** Adds Apple `FoundationModels` local polish, macOS `NSServices`, Force Touch triggers, Personal Voice support, Spotlight & Shortcuts integration, and a bundled `YapQuickLook.appex` preview extension.
+- **Yap Visual Suite Pack A (`Day Look` 33³ LUTs & `Room Look`):** Editorial 33³ LUT looks for captured moments with hold-to-peek Original comparison and automatic Look Off for scanned documents.
+- **Ambient Trace (Opt-In Private Place Context):** Enriches your local life journal timeline with private, on-device place context that stays strictly local and respects Privacy Lock.
+- **Audio Engine Crash Protection, Bidirectional Sync Version Gate & Remote Mac Updates:** Wraps CoreAudio/AVAudioEngine hardware reconfigurations behind an Objective-C exception bridge (`YapObjCBridge`), gates incompatible Mac/iPhone sync peers before exchanging user data, and lets a paired iPhone trigger a verified Mac update remotely.
+- **Xcode 26.3 / Swift 6.2.4 Compatibility & Contributor Docs:** Restores clean builds on Xcode 26.3+, documents Yap's life-journal vision and invariants in `CONTRIBUTING.md` and `AGENTS.md`, and updates PR/issue templates.
+- **Yap for iOS `0.1.87` (Build 20):**
+  - **Yap Camera Themes:** Choose between Plate, Light Meter, Grid, Glass, and Data Back camera decks with an interactive Theme Selector and fail-closed Privacy Lock enforcement.
+  - **Live QR Scanner & Default UPI Launcher:** Detects QR codes directly in the viewfinder with one-tap native app and UPI payment launching.
+  - **Share Extension (`YapShareExtension.appex`) & Gallery Upload:** Send photos and content into Yap from anywhere on iOS or import directly from your photo library.
+  - **In-Keyboard Note Card & Custom Keyboard Haptics:** Capture quick notes without leaving your keyboard and enjoy refined tactile haptics.
+
 ## 0.1.89 · Dec 23, 2026
 
 - **Phone Vibes Cover Art Sync Parity (macOS ↔ iOS):** Sends ETag-verified Vibes cover art over end-to-end encrypted phone sync so your iPhone displays the exact same editorial covers as your Mac, with strict ETag cache validation and automatic purging on cover removal or Privacy Lock.
