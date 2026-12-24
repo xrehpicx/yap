@@ -159,14 +159,96 @@ final class AudioEngineSafetyTests: XCTestCase {
         wait(for: [done], timeout: 30)
     }
 
-    /// Every engine that listens goes through the helpers, and none is dropped where it stands.
-    func testNoTapIsInstalledOrRemovedAnyOtherWay() throws {
+    /// A route that changes faster than the grace ends: never more than so many, and the oldest goes.
+    func testARapidlyChangingRouteKeepsNoMoreThanSoManyEngines() throws {
+        let cap = 4
+        let drain = AudioEngineRetirementDrain(label: "com.yap-dictate.test-churn", grace: 60, maxRetained: cap)
+        final class Weak { weak var engine: AVAudioEngine? }
+        var seen: [Weak] = []
+        for count in 1...20 {
+            try autoreleasepool {
+                let (engine, _) = try offlineEngine()
+                try safeStart(engine)
+                let one = Weak()
+                one.engine = engine
+                seen.append(one)
+                drain.schedule(engine)
+            }
+            XCTAssertEqual(drain.retainedCount, min(count, cap))
+        }
+        drain.waitForScheduledReleasesSync()
+        XCTAssertEqual(drain.retainedCount, cap, "the grace is a minute: none left by itself")
+        XCTAssertEqual(seen.map { $0.engine != nil }, (0..<20).map { $0 >= 20 - cap }, "the last ones, and only those")
+        XCTAssertTrue(seen.suffix(cap).allSatisfy { $0.engine?.isRunning == false })
+    }
+
+    /// With the queue busy none has been stopped yet, and one that runs is not let go of.
+    func testAnEngineThatHasToGoEarlyIsStoppedFirst() throws {
+        let drain = AudioEngineRetirementDrain(label: "com.yap-dictate.test-busy", grace: 60, maxRetained: 1)
+        let gate = DispatchSemaphore(value: 0)
+        drain.scheduleCleanup { gate.wait() }
+        let (first, _) = try offlineEngine()
+        try safeStart(first)
+        drain.schedule(first)
+        XCTAssertTrue(first.isRunning)
+        drain.schedule(AVAudioEngine())
+        XCTAssertFalse(first.isRunning)
+        XCTAssertEqual(drain.retainedCount, 1)
+        gate.signal()
+        drain.waitForScheduledReleasesSync()
+        XCTAssertEqual(drain.retainedCount, 1)
+    }
+
+    /// What `yap speak` plays through, whether it was waited for or given up on.
+    func testTheStreamPlayerRetiresItsEngine() async throws {
+        for isWaitedFor in [true, false] {
+            let drain = AudioEngineRetirementDrain(label: "com.yap-dictate.test-player", grace: 0.6)
+            weak var retired: AVAudioEngine?
+            var player: PCMStreamPlayer?
+            try autoreleasepool {
+                let engine = AVAudioEngine()
+                try engine.enableManualRenderingMode(.offline, format: format(24_000), maximumFrameCount: 1024)
+                retired = engine
+                player = try PCMStreamPlayer(sampleRate: 24_000, engine: engine, drain: drain)
+                XCTAssertTrue(engine.isRunning)
+            }
+            XCTAssertEqual(drain.retainedCount, 0)
+            if isWaitedFor { await player?.waitUntilDone() }
+            player = nil
+            drain.waitForScheduledReleasesSync()
+            XCTAssertEqual(drain.retainedCount, 1, "once")
+            XCTAssertEqual(retired?.isRunning, false, "stopped, and still there")
+            let gone = expectation(for: NSPredicate { _, _ in retired == nil }, evaluatedWith: nil)
+            await fulfillment(of: [gone], timeout: 10)
+            XCTAssertEqual(drain.retainedCount, 0)
+        }
+    }
+
+    /// Whoever makes an engine also retires it.
+    func testNoEngineIsMadeWhereNoneIsRetired() throws {
+        var makers: Set<String> = []
+        for file in try sourceFiles() where file.lastPathComponent != "AudioEngineSafety.swift" {
+            let code = try String(contentsOf: file, encoding: .utf8)
+            guard code.contains("AVAudioEngine()") else { continue }
+            makers.insert(file.lastPathComponent)
+            let retires = ["AudioEngineRetirementDrain.shared.schedule(", "retirementDrain.schedule(", "drain.schedule("]
+            XCTAssertTrue(retires.contains { code.contains($0) }, file.lastPathComponent)
+        }
+        XCTAssertTrue(makers.isSuperset(of: ["ExpressiveTTS.swift", "Recorder.swift", "MeetingRecorder.swift"]))
+    }
+
+    private func sourceFiles() throws -> [URL] {
         let sources = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Sources/yap-helper")
         let files = try XCTUnwrap(FileManager.default.enumerator(at: sources, includingPropertiesForKeys: nil))
+        return files.compactMap { $0 as? URL }.filter { $0.pathExtension == "swift" }
+    }
+
+    /// Every engine that listens goes through the helpers, and none is dropped where it stands.
+    func testNoTapIsInstalledOrRemovedAnyOtherWay() throws {
         var looked = 0
-        for case let file as URL in files where file.pathExtension == "swift" {
+        for file in try sourceFiles() {
             looked += 1
             guard file.lastPathComponent != "AudioEngineSafety.swift" else { continue }
             let code = try String(contentsOf: file, encoding: .utf8)

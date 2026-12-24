@@ -45,7 +45,8 @@ final class YapVisualMediaSync {
     /// pending, and go once it is switched back on and a sync has gone through.
     var isMediaSyncEnabled: () -> Bool = { true }
     /// Whether the Mac and this iPhone cannot sync until one of them is updated. Photos wait, and go
-    /// with the first sync after that. One that was deleted is still taken back.
+    /// with the first sync after that. One that was deleted is still taken back. Until a sync has found
+    /// out, this says no: the client asks the Mac itself before it sends one (`YapMacVersionCheck`).
     var isHeldForUpdate: () -> Bool = { false }
     /// An extra host for reaching the Mac away from its Wi-Fi, usually its Tailscale name.
     var extraHost: () -> String = { "" }

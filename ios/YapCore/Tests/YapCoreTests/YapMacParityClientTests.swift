@@ -7,6 +7,8 @@ final class YapMacParityClientTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
     private let unlocked: YapMacParityPrivacyCheck = { .unlocked }
     private let locked: YapMacParityPrivacyCheck = { YapMacParityPrivacy(isLocked: true) }
+    /// What is asked of a Mac before it is sent anything is in `YapSyncVersionGateTests`.
+    private let lenient = YapMacVersionCheck(gate: .lenient)
     private var container = URL(fileURLWithPath: "/")
 
     override func setUpWithError() throws {
@@ -146,14 +148,14 @@ final class YapMacParityClientTests: XCTestCase {
     func testStatusCheckReadsTheMacsAnswer() async {
         let mac = mac()
         let answers = Box(Self.reply(200, ["enabled": true, "parity": ["neuralTTS": true]]))
-        let api = YapMacParityAPI(transport: FakeMac { _, _ in answers.value })
+        let api = YapMacParityAPI(transport: FakeMac { _, _ in answers.value }, versions: lenient)
         let good = await api.status(of: mac)
         XCTAssertTrue(good.isMacReady(for: .neuralTTS))
         XCTAssertEqual(good.endpoint?.name, "studio.local")
         answers.value = Self.reply(200, ["enabled": false, "parity": ["neuralTTS": true]])
         let off = await api.status(of: mac)
         XCTAssertEqual(off.unavailability(for: .neuralTTS), .disabled)
-        let away = await YapMacParityAPI(transport: FakeMac { _, _ in throw YapPeerSyncError.unreachable("") }).status(of: mac)
+        let away = await YapMacParityAPI(transport: FakeMac { _, _ in throw YapPeerSyncError.unreachable("") }, versions: lenient).status(of: mac)
         XCTAssertEqual(away.unavailability(for: .neuralTTS), .offline)
     }
 
@@ -161,7 +163,7 @@ final class YapMacParityClientTests: XCTestCase {
 
     private func speech(_ transport: FakeMac, privacy: YapMacParityPrivacyCheck? = nil) -> YapRemoteSpeechRouter {
         YapRemoteSpeechRouter(
-            api: YapMacParityAPI(transport: transport), cache: YapAudioBriefingCache(containerURL: container),
+            api: YapMacParityAPI(transport: transport, versions: lenient), cache: YapAudioBriefingCache(containerURL: container),
             privacy: privacy ?? unlocked
         )
     }
@@ -442,7 +444,7 @@ final class YapMacParityClientTests: XCTestCase {
     // MARK: - Stickers
 
     private func stickers(_ transport: FakeMac, privacy: YapMacParityPrivacyCheck? = nil) -> YapRemoteStickerClient {
-        YapRemoteStickerClient(api: YapMacParityAPI(transport: transport), containerURL: container, privacy: privacy ?? unlocked)
+        YapRemoteStickerClient(api: YapMacParityAPI(transport: transport, versions: lenient), containerURL: container, privacy: privacy ?? unlocked)
     }
 
     func testAStickerIsMadeAndKeptOutOfPhotos() async throws {
@@ -508,7 +510,7 @@ final class YapMacParityClientTests: XCTestCase {
     ) -> YapRemoteEnrichmentClient {
         let clock = clock ?? Box(now)
         return YapRemoteEnrichmentClient(
-            api: YapMacParityAPI(transport: transport), queue: YapEnrichmentQueueStore(containerURL: container),
+            api: YapMacParityAPI(transport: transport, versions: lenient), queue: YapEnrichmentQueueStore(containerURL: container),
             privacy: privacy ?? unlocked, now: { clock.value }
         )
     }
@@ -713,7 +715,7 @@ final class YapMacParityClientTests: XCTestCase {
 
     private func lyla(_ transport: FakeMac, privacy: YapMacParityPrivacyCheck? = nil, clock: Box<Date>? = nil) -> YapRemoteLylaClient {
         let clock = clock ?? Box(now)
-        return YapRemoteLylaClient(api: YapMacParityAPI(transport: transport), privacy: privacy ?? unlocked, now: { clock.value })
+        return YapRemoteLylaClient(api: YapMacParityAPI(transport: transport, versions: lenient), privacy: privacy ?? unlocked, now: { clock.value })
     }
 
     /// Asks before it acts, and acts when it is given the token.
@@ -982,7 +984,7 @@ final class YapMacParityClientTests: XCTestCase {
     }
 
     private func tracker(_ transport: FakeMac, privacy: YapMacParityPrivacyCheck? = nil) -> YapCrossDeviceOpenLoopTracker {
-        YapCrossDeviceOpenLoopTracker(containerURL: container, api: YapMacParityAPI(transport: transport), privacy: privacy ?? unlocked)
+        YapCrossDeviceOpenLoopTracker(containerURL: container, api: YapMacParityAPI(transport: transport, versions: lenient), privacy: privacy ?? unlocked)
     }
 
     func testTheTrackerClosesHereFirstAndRemembers() async throws {
@@ -1086,7 +1088,7 @@ final class YapMacParityClientTests: XCTestCase {
             var newer = changed
             newer.statusChangedAt = newer.createdAt.addingTimeInterval(30)
             try YapCrossDeviceOpenLoopTracker(
-                containerURL: container, api: YapMacParityAPI(transport: FakeMac { _, _ in Self.reply(500, [:]) }), privacy: { .unlocked }
+                containerURL: container, api: YapMacParityAPI(transport: FakeMac { _, _ in Self.reply(500, [:]) }, versions: self.lenient), privacy: { .unlocked }
             ).merge([newer])
             let hash = try JSONDecoder().decode(YapOpenLoopResolveRequest.self, from: request.body).messages[0].hash
             return Self.reply(200, ["closed": [["loopId": "deck", "confidence": 1.0, "evidenceHash": hash]]])

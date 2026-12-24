@@ -23,6 +23,7 @@ final class YapMacStudio: ObservableObject {
     private var task: Task<Void, Never>?
     private let client = YapMacParityClient(
         transport: YapPhoneSyncE2EETransport.standard,
+        versions: .standard,
         isPrivacyLocked: { YapSharedStore.shared.loadSettings().privacyLockEnabled }
     )
     private static let store = YapParityPrivateStore(
@@ -130,7 +131,8 @@ final class YapMacStudio: ObservableObject {
         case .tooLarge: return "This recording is over 25 MB"
         case .busy: return "\(mac) is busy"
         case .unavailable: return "\(mac) doesn't have the model for this"
-        case .unsupported: return "Update Yap on \(mac)"
+        case .unsupported, .updateRequired(.mac): return "Update Yap on \(mac)"
+        case .updateRequired(.iPhone): return "Update Yap on this iPhone"
         case .macLocked, .disabled, .notAllowed, .paused: return "\(mac) doesn't allow this right now"
         case .privacyLocked: return "Privacy Lock is on"
         default: return "Couldn't reach \(mac)"

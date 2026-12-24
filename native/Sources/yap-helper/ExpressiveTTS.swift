@@ -814,21 +814,36 @@ enum WAVFile {
 
 /// Plays mono Float32 chunks back-to-back for the `speak` CLI, at any sample rate.
 final class PCMStreamPlayer: @unchecked Sendable {
-    private let engine = AVAudioEngine()
+    private let lock = NSLock()
+    /// Nil once it is retired.
+    private var engine: AVAudioEngine?
     private let node = AVAudioPlayerNode()
     private let format: AVAudioFormat
     private let group = DispatchGroup()
+    private let drain: AudioEngineRetirementDrain
 
-    init(sampleRate: Int) throws {
+    /// `engine` and `drain` are for tests, which make no sound.
+    init(
+        sampleRate: Int, engine: AVAudioEngine = AVAudioEngine(), drain: AudioEngineRetirementDrain = .shared
+    ) throws {
         guard let format = AVAudioFormat(standardFormatWithSampleRate: Double(sampleRate), channels: 1) else {
             throw NSError(domain: "Speaker", code: 2, userInfo: [NSLocalizedDescriptionKey: "Invalid audio format"])
         }
         self.format = format
-        engine.attach(node)
-        engine.connect(node, to: engine.mainMixerNode, format: format)
-        try engine.start()
-        node.play()
+        self.drain = drain
+        self.engine = engine
+        do {
+            engine.attach(node)
+            engine.connect(node, to: engine.mainMixerNode, format: format)
+            try safeStart(engine)
+            try catchingAudioException { node.play() }
+        } catch {
+            retire()
+            throw error
+        }
     }
+
+    deinit { retire() }
 
     func enqueue(_ samples: [Float]) {
         guard !samples.isEmpty,
@@ -847,7 +862,19 @@ final class PCMStreamPlayer: @unchecked Sendable {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             group.notify(queue: .global()) { continuation.resume() }
         }
+        retire()
+        // `speak` ends the process next, which is not to happen with an engine half stopped.
+        drain.waitForScheduledReleasesSync()
+    }
+
+    /// Once, however this ends: all of it was played, the engine did not start, or nobody waited.
+    private func retire() {
+        let last = lock.withLock { () -> AVAudioEngine? in
+            defer { engine = nil }
+            return engine
+        }
+        guard let last else { return }
         node.stop()
-        engine.stop()
+        drain.schedule(last)
     }
 }

@@ -585,7 +585,7 @@ public extension YapMediaUploadOutcome {
         case .transientFailure(let reason):
             // These two are Yap's own, from before anything was sent.
             return reason != YapPrivateCoverError.diagnosticReason && reason != Self.destinationNotRecorded
-        case .vaultLocked, .rejected, .unauthorized, .unsupported: return false
+        case .vaultLocked, .rejected, .unauthorized, .unsupported, .updateRequired: return false
         }
     }
 

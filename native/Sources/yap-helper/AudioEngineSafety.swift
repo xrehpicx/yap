@@ -102,6 +102,9 @@ func safeStart(_ engine: AVAudioEngine) throws {
 /// a queue of its own (`AVAudioIOUnit::IOUnitPropertyListener`), and stopping is itself what makes a
 /// headset change route: one of those calls still on its way must find the engine there.
 ///
+/// At most `maxRetained` are kept: a route that changes over and over must not pile them up. One more
+/// than that lets go of the oldest there and then, which has had the longest of its grace.
+///
 /// Before retiring one, stop observing it, then remove its tap, and keep no reference to it.
 ///
 /// Adapted from FluidVoice (https://github.com/altic-dev/FluidVoice,
@@ -111,32 +114,82 @@ final class AudioEngineRetirementDrain: @unchecked Sendable {
     static let shared = AudioEngineRetirementDrain(label: "com.yap-dictate.audio-engine-retirement.shared")
     /// A headset takes a second or two to change between HFP and A2DP.
     static let defaultGrace: TimeInterval = 2
+    static let defaultMaxRetained = 16
+
+    /// The only place that holds a retired engine. What is scheduled for later knows its `id`.
+    private struct Retired {
+        enum Phase { case waiting, stopping, stopped }
+        let id: UInt64
+        let engine: AVAudioEngine
+        var phase = Phase.waiting
+    }
 
     private let queue: DispatchQueue
     private let grace: TimeInterval
+    private let maxRetained: Int
     private let stateLock = NSLock()
     private var scheduledReleaseCount = 0
+    /// Oldest first.
+    private var retired: [Retired] = []
+    private var nextID: UInt64 = 0
 
     init(
         label: String = "com.yap-dictate.audio-engine-retirement",
-        grace: TimeInterval = AudioEngineRetirementDrain.defaultGrace
+        grace: TimeInterval = AudioEngineRetirementDrain.defaultGrace,
+        maxRetained: Int = AudioEngineRetirementDrain.defaultMaxRetained
     ) {
-        self.queue = DispatchQueue(label: label, qos: .utility)
+        self.queue = DispatchQueue(label: label, qos: .utility, autoreleaseFrequency: .workItem)
         self.grace = grace
+        self.maxRetained = max(1, maxRetained)
     }
 
+    /// How many engines are being kept.
+    var retainedCount: Int { stateLock.withLock { retired.count } }
+
     func schedule(_ engine: AVAudioEngine) {
-        scheduleCleanup { [queue, grace] in
-            do {
-                try catchingAudioException {
-                    engine.stop()
-                    engine.reset()
-                }
-            } catch {
-                Log.info("audio: could not stop an engine (\(error.localizedDescription))")
+        let (id, evicted) = stateLock.withLock { () -> (UInt64, Retired?) in
+            let oldest = retired.count >= maxRetained ? retired.removeFirst() : nil
+            nextID += 1
+            retired.append(Retired(id: nextID, engine: engine))
+            return (nextID, oldest)
+        }
+        // The queue has not got to it: stopped here, since one that runs is not let go of.
+        if let evicted, evicted.phase == .waiting { Self.stop(evicted.engine) }
+        scheduleCleanup { [self] in
+            stopRetired(id)
+            queue.asyncAfter(deadline: .now() + grace) { [self] in release(id) }
+        }
+    }
+
+    private func stopRetired(_ id: UInt64) {
+        let engine = stateLock.withLock { () -> AVAudioEngine? in
+            guard let index = retired.firstIndex(where: { $0.id == id }) else { return nil }
+            retired[index].phase = .stopping
+            return retired[index].engine
+        }
+        guard let engine else { return }
+        Self.stop(engine)
+        stateLock.withLock {
+            if let index = retired.firstIndex(where: { $0.id == id }) { retired[index].phase = .stopped }
+        }
+    }
+
+    private func release(_ id: UInt64) {
+        // Handed out of the lock before it goes: an engine can take a while to.
+        let last = stateLock.withLock { () -> Retired? in
+            retired.firstIndex { $0.id == id }.map { retired.remove(at: $0) }
+        }
+        withExtendedLifetime(last) {}
+    }
+
+    private static func stop(_ engine: AVAudioEngine) {
+        do {
+            try catchingAudioException {
+                engine.stop()
+                engine.reset()
             }
-            // The last reference goes with this block, on this queue. Nobody waits for it.
-            queue.asyncAfter(deadline: .now() + grace) { withExtendedLifetime(engine) {} }
+        } catch {
+            Log.info("audio: could not stop an engine (\(error.localizedDescription))")
         }
     }
 

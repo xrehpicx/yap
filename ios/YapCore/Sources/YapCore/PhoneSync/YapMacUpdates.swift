@@ -35,10 +35,18 @@ public extension YapPeerSyncClient {
         _ method: String, _ path: String, _ endpoint: YapSyncEndpoint, token: String
     ) async throws -> YapMacUpdateReport? {
         let response = try await transport.send(
-            YapHTTPRequest(method: method, path: path, headers: ["Authorization": "Bearer \(token)"]),
-            to: endpoint, timeout: min(timeout, Self.updateTimeout))
+            Self.macUpdateRequest(method, path, token: token), to: endpoint, timeout: min(timeout, Self.updateTimeout))
+        return try Self.macUpdateReport(in: response)
+    }
+
+    internal static func macUpdateRequest(_ method: String, _ path: String, token: String) -> YapHTTPRequest {
+        YapHTTPRequest(method: method, path: path, headers: ["Authorization": "Bearer \(token)"])
+    }
+
+    /// `nil` from a Mac that has no such thing.
+    internal static func macUpdateReport(in response: YapHTTPResponse) throws -> YapMacUpdateReport? {
         if [404, 405, 501].contains(response.status) { return nil }
-        try Self.check(response)
+        try check(response)
         guard let report = try? JSONDecoder().decode(YapMacUpdateReport.self, from: response.body) else {
             throw YapPeerSyncError.badResponse
         }

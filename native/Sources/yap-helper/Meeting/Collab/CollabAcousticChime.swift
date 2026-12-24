@@ -432,6 +432,7 @@ final class CollabChimePlayer: @unchecked Sendable {
                   let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count)),
                   let channel = buffer.floatChannelData?[0]
             else {
+                AudioEngineRetirementDrain.shared.schedule(engine)
                 completion?(false)
                 return
             }

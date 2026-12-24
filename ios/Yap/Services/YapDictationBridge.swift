@@ -485,7 +485,7 @@ final class YapAppModel: ObservableObject {
         self.store = store
         let people = YapPeopleModel(store: store, isLocked: store.loadSettings().privacyLockEnabled)
         self.people = people
-        let sync = YapSyncManager(store: store, versionGate: .strict)
+        let sync = YapSyncManager(store: store, versions: .standard)
         sync.journal = people.journal
         self.sync = sync
         self.remoteMac = YapRemoteMacSessionService(store: store, api: sync.remoteAPI)

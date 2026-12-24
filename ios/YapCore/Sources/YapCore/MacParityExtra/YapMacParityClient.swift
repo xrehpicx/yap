@@ -8,6 +8,9 @@ import Foundation
 // order, and one that accepts no connection hands on to the next. One that took the request is
 // never followed by another: the work may already be done.
 //
+// Nothing is sent to a Mac before it has said that it runs a Yap that can sync with this one
+// (`YapMacVersionCheck`).
+//
 // Privacy Lock is read before a request is made and again before its answer is used. With it
 // on nothing is sent and nothing that came back is handed over.
 
@@ -73,6 +76,8 @@ public enum YapMacParityExtraFailure: Error, Equatable, Sendable {
     case unauthorized
     /// A Mac from before it could do this.
     case unsupported
+    /// The Mac or this iPhone has to be updated first. Nothing was sent, or the Mac refused it.
+    case updateRequired(YapPeerUpdateRequirement.Side)
     case unreachable
     case timeout
     case tooLarge
@@ -84,7 +89,7 @@ public enum YapMacParityExtraFailure: Error, Equatable, Sendable {
     /// Worth trying again later: nothing is wrong with the request.
     public var isTransient: Bool {
         switch self {
-        case .busy, .unavailable, .unreachable, .timeout: return true
+        case .busy, .unavailable, .unreachable, .timeout, .updateRequired: return true
         default: return false
         }
     }
@@ -115,6 +120,10 @@ public enum YapMacParityExtraFailure: Error, Equatable, Sendable {
             self = failure
             return
         }
+        if let mismatch = error as? YapMacVersionCheck.Mismatch {
+            self = .updateRequired(mismatch.requirement.side)
+            return
+        }
         switch YapMacComputeAPI.failure(for: error) {
         case .disabled: self = .disabled
         case .busy: self = .busy
@@ -137,17 +146,23 @@ public struct YapMacParityClient: Sendable {
 
     private let transport: YapSyncTransport
     private let connectTimeout: TimeInterval
+    private let versions: YapMacVersionCheck
     private let isPrivacyLocked: @Sendable () -> Bool
 
-    /// - Parameter isPrivacyLocked: Privacy Lock as the store has it at the moment of asking.
-    ///   There is no default: whoever makes a client has to say.
+    /// - Parameters:
+    ///   - versions: `.standard` in the app.
+    ///   - isPrivacyLocked: Privacy Lock as the store has it at the moment of asking.
+    ///
+    ///   Neither has a default: whoever makes a client has to say.
     public init(
         transport: YapSyncTransport,
+        versions: YapMacVersionCheck,
         connectTimeout: TimeInterval = YapComputeTiming.connectTimeout,
         isPrivacyLocked: @escaping @Sendable () -> Bool
     ) {
         self.transport = transport
         self.connectTimeout = connectTimeout
+        self.versions = versions
         self.isPrivacyLocked = isPrivacyLocked
     }
 
@@ -197,7 +212,9 @@ public struct YapMacParityClient: Sendable {
             ) { address, left, connect in
                 // Asked for every address: the lock may go on while an earlier one is being tried.
                 try requireUnlocked()
-                return try await transport.send(request, to: address, timeout: left, connectTimeout: connect)
+                return try await versions.send(
+                    request, to: address, token: mac.token, over: transport, timeout: left, connectTimeout: connect,
+                    mayGo: requireUnlocked)
             }.answer
         } catch YapProximity.WalkFailure.outOfTime {
             throw YapMacParityExtraFailure.timeout

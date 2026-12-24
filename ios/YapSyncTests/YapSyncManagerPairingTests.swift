@@ -291,7 +291,8 @@ final class YapSyncManagerPairingTests: XCTestCase {
     private let phone = YapSyncPeerInfo.current(role: .iPhone, appVersion: "0.1.87 (20)")
 
     /// As the app makes it: a Mac that does not say which Yap it runs is taken for an old one.
-    private func launchStrict() -> YapSyncManager {
+    private func launchStrict(_ versions: YapMacVersionCheck? = nil) -> YapSyncManager {
+        let versions = versions ?? YapMacVersionCheck(gate: .strict, localPeer: phone)
         let transport = YapPhoneSyncE2EETransport(base: mac, pins: pins, identity: phone)
         let manager = YapSyncManager(
             store: store, client: YapPeerSyncClient(transport: transport), tokens: tokens,
@@ -299,7 +300,7 @@ final class YapSyncManagerPairingTests: XCTestCase {
             telemetryStore: YapResourceTelemetryStore(directory: folder.appendingPathComponent("telemetry")),
             telemetryClient: YapResourceTelemetryClient(transport: transport),
             compute: YapMacComputeClient(transport: transport), remoteAPI: YapRemoteMacAPI(transport: transport),
-            versionGate: .strict, localPeer: phone)
+            versions: versions)
         manager.macUpdatePollDelay = 0.01
         return manager
     }
@@ -370,6 +371,40 @@ final class YapSyncManagerPairingTests: XCTestCase {
         manager.unpair(macID: macID)
         XCTAssertNil(manager.peerUpdateRequirement, "it was about that Mac")
         XCTAssertEqual(manager.activity, .idle)
+    }
+
+    /// A photo that is taken right after Yap starts, before there was any sync.
+    func testAPhotoThatIsFirstFindsOutAndHoldsTheSync() async throws {
+        let versions = YapMacVersionCheck(gate: .strict, localPeer: phone)
+        let manager = launchStrict(versions)
+        XCTAssertNil(manager.peerUpdateRequirement)
+        let photos = YapVisualMediaClient(
+            transport: YapPhoneSyncE2EETransport(base: mac, pins: pins, identity: phone), versions: versions)
+        let photo = YapMediaUploadRequest(moment: YapVisualMoment(capturedAt: Date(), kind: .whiteboard), jpegData: Data([1]))
+        let result = await photos.upload(photo, candidates: [endpoint], token: token)
+        XCTAssertEqual(result.outcome, .updateRequired)
+        await settle { manager.peerUpdateRequirement != nil }
+        XCTAssertEqual(manager.peerUpdateRequirement?.side, .mac)
+        XCTAssertEqual(paths(), ["/v1/update/status"])
+        await manager.syncNow(full: false)
+        XCTAssertEqual(paths(), ["/v1/update/status"], "held for the sync as well")
+
+        // Updated: a sync says so, and the photo goes without asking again.
+        mac.updates = [report(.idle, "0.1.90")]
+        await manager.syncNow(full: true)
+        XCTAssertNil(manager.peerUpdateRequirement)
+        XCTAssertTrue(versions.isVerified(endpoint, token: token))
+        _ = await photos.upload(photo, candidates: [endpoint], token: token)
+        XCTAssertEqual(paths().filter { $0 == "/v1/media" }.count, 1)
+        XCTAssertEqual(paths().filter { $0 == "/v1/update/status" }.count, 2)
+
+        // Whatever was known goes with the pairing, and another Mac's trouble is not the primary's.
+        manager.unpair(macID: macID)
+        XCTAssertFalse(versions.isVerified(endpoint, token: token))
+        mac.updates = []
+        _ = await photos.upload(photo, candidates: [endpoint], token: token)
+        await Task.yield()
+        XCTAssertNil(manager.peerUpdateRequirement)
     }
 
     func testTheMacIsUpdatedFromHereAndSyncingGoesOn() async throws {

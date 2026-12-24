@@ -64,8 +64,8 @@ final class YapSyncManager: ObservableObject {
     var macUpdatePollDelay: TimeInterval = 2
     private var macUpdate: Task<Void, Never>?
     /// Who is too old. The app is strict: a Mac that says nothing about its version is.
-    private let versionGate: YapSyncVersionGate
-    private let localPeer: YapSyncPeerInfo
+    /// Photos and what else goes to a Mac by itself ask the same one.
+    private let versions: YapMacVersionCheck
     /// When the Mac was last asked, while the two cannot sync.
     private var versionCheckedAt: Date?
     /// How long automatic syncs leave it alone after that. "Sync Now" asks at once.
@@ -153,11 +153,9 @@ final class YapSyncManager: ObservableObject {
         artwork: YapArtworkCache = .shared,
         compute: YapMacComputeClient = YapMacComputeClient(),
         remoteAPI: YapRemoteMacAPI = YapRemoteMacAPI(transport: YapPhoneSyncE2EETransport.standard),
-        versionGate: YapSyncVersionGate = .lenient,
-        localPeer: YapSyncPeerInfo = .thisIPhone
+        versions: YapMacVersionCheck = YapMacVersionCheck(gate: .lenient)
     ) {
-        self.versionGate = versionGate
-        self.localPeer = localPeer
+        self.versions = versions
         self.store = store
         self.client = client
         self.tokens = tokens
@@ -213,6 +211,10 @@ final class YapSyncManager: ObservableObject {
         self.telemetrySync.lastSyncedAt = loaded.primaryMac.flatMap { telemetryStore.lastSyncedAt(forMacID: $0.id) }
         // Yap was closed before Settings could be saved.
         retryAwayHost()
+        // A photo may get to the Mac before a sync does.
+        versions.onMismatch { [weak self] token, requirement in
+            Task { @MainActor in self?.noteMismatch(requirement, token: token) }
+        }
     }
 
     var isPaired: Bool {
@@ -691,11 +693,10 @@ final class YapSyncManager: ObservableObject {
                 do {
                     // Asked first, with nothing of the user's in it: an older Mac would take in what
                     // it is sent, and nobody would know what it made of it.
-                    if versionGate.requiresReportedVersion {
+                    if versions.gate.requiresReportedVersion {
                         let report = try await client.macUpdateStatus(candidate, token: token)
                         guard isStillPrimary(cursor.primaryMac) else { return }
-                        let found = versionGate.evaluate(local: localPeer, peer: report?.peer, peerRole: .mac)
-                        if let requirement = YapPeerUpdateRequirement(found) {
+                        if let requirement = versions.note(report?.peer, from: candidate, token: token) {
                             hold(for: requirement)
                             return
                         }
@@ -761,10 +762,7 @@ final class YapSyncManager: ObservableObject {
             if error == .unauthorized {
                 markNeedsPairing("Your Mac no longer recognises this iPhone. Pair again.")
             } else if case .updateRequired(let mac) = error {
-                let found = versionGate.evaluate(local: localPeer, peer: mac, peerRole: .mac)
-                // It refused, so one of the two is too old, whatever this iPhone makes of it.
-                hold(for: YapPeerUpdateRequirement(found) ?? YapPeerUpdateRequirement(
-                    side: .iPhone, currentVersion: localPeer.appVersion, requiredVersion: mac.minPeerAppVersion))
+                hold(for: versions.noteRefusal(by: mac, token: token))
             } else {
                 record(failure: error.errorDescription ?? "Sync failed.")
             }
@@ -785,6 +783,13 @@ final class YapSyncManager: ObservableObject {
         activity = .updateRequired(requirement)
     }
 
+    /// Something else that was to go to a Mac found that it cannot. About another Mac than the primary
+    /// that is for whoever asked it to tell, and a sync under way finds out for itself.
+    private func noteMismatch(_ requirement: YapPeerUpdateRequirement, token: String) {
+        guard !isSyncing, state.isPaired, token == primaryToken else { return }
+        hold(for: requirement)
+    }
+
     private func isStillPrimary(_ mac: YapPairedMac?) -> Bool {
         guard state.primaryMac?.id != mac?.id else { return true }
         activity = .idle
@@ -798,13 +803,15 @@ final class YapSyncManager: ObservableObject {
         remoteMacUpdateState = .idle
         versionCheckedAt = nil
         peerUpdateRequirement = nil
+        versions.forgetAll()
         if case .updateRequired = activity { activity = .idle }
     }
 
     /// Whether a Mac that was found, and is not paired yet, is too old to sync with.
     func isTooOld(_ mac: YapDiscoveredMac) -> Bool {
         guard let peer = mac.peer,
-              case .peerTooOld = versionGate.evaluate(local: localPeer, peer: peer, peerRole: .mac) else { return false }
+              case .peerTooOld = versions.gate.evaluate(local: versions.localPeer, peer: peer, peerRole: .mac)
+        else { return false }
         return true
     }
 
