@@ -49,8 +49,7 @@ struct YapTogetherRow: View {
 struct YapSpacesView: View {
     @ObservedObject var spaces: YapSpacesModel
     @EnvironmentObject private var model: YapAppModel
-    @State private var isNaming = false
-    @State private var name = ""
+    @State private var isScanning = false
     @State private var removing: YapSpaceRoom?
     @State private var reading: YapTableRecord?
 
@@ -64,7 +63,7 @@ struct YapSpacesView: View {
             .toolbar(.hidden, for: .tabBar)
             .onAppear { spaces.setShown(true) }
             .onDisappear { if !model.chatsNavigation.path.contains(where: \.isSpace) { spaces.setShown(false) } }
-            .onChange(of: isLocked) { _, isLocked in if isLocked { (isNaming, name, removing, reading) = (false, "", nil, nil) } }
+            .onChange(of: isLocked) { _, isLocked in if isLocked { (isScanning, removing, reading) = (false, nil, nil) } }
     }
 
     private var list: some View {
@@ -77,9 +76,9 @@ struct YapSpacesView: View {
                         .accessibilityIdentifier("space_row")
                         .swipeActions { Button("Remove", systemImage: "trash", role: .destructive) { removing = room } }
                 }
-                Button("New Space…", systemImage: "plus") { isNaming = true }.frame(minHeight: 44).accessibilityIdentifier("space_new")
+                Button("New Space…", systemImage: "plus") { isScanning = true }.frame(minHeight: 44).accessibilityIdentifier("space_new")
             } footer: {
-                Text("A Space is a room. Anybody nearby can use it. What’s in it is in its Dimensions, and only they decide who sees what.")
+                Text("A Space is a room you scan with the camera, with its walls and furniture. What you put into it is in its Dimensions, and only they decide who sees what.")
             }
             .listRowBackground(YapEditorialPalette.card)
             if !spaces.contents.nearby.isEmpty {
@@ -123,14 +122,10 @@ struct YapSpacesView: View {
         .yapEditorialCanvas()
         .toggleStyle(YapSwitchStyle())
         .accessibilityIdentifier("spaces_list")
-        .alert("New Space", isPresented: $isNaming) {
-            TextField("Living Room", text: $name)
-            Button("Cancel", role: .cancel) { name = "" }
-            Button("Make") {
-                if let made = spaces.attempt({ try $0.addSpace(name: name) }) { model.chatsNavigation.path.append(.space(made.id)) }
-                name = ""
-            }
-        } message: { Text("People nearby see this name.") }
+        // There is no Space without a scan.
+        .fullScreenCover(isPresented: $isScanning) {
+            YapSpaceRoomScannerView(spaces: spaces) { model.chatsNavigation.path.append(.space($0)) }
+        }
         .confirmationDialog(
             "Remove “\(removing?.space.name ?? "")”?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
             titleVisibility: .visible, presenting: removing

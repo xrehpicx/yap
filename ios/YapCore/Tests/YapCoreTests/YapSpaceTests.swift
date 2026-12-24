@@ -120,6 +120,238 @@ final class YapSpaceTests: XCTestCase {
         XCTAssertEqual(try again.pins(in: mine.id).first?.place.position, place.position)
     }
 
+    // MARK: Rooms that were scanned
+
+    private static func matrix(_ position: SIMD3<Float>, _ rotation: simd_quatf = .init(ix: 0, iy: 0, iz: 0, r: 1)) -> simd_float4x4 {
+        YapSpaceTransform(position: position, rotation: rotation).matrix
+    }
+
+    /// As RoomPlan has it: measured from the hand that held the iPhone, turned to nothing, and half the walls looking out.
+    static func scan(yaw: Float = 0.6) -> YapSpaceScan {
+        let turn = simd_quatf(angle: yaw, axis: [0, 1, 0]), away: SIMD3<Float> = [1.4, -1.35, -2.1]
+        func at(_ position: SIMD3<Float>, _ rotation: simd_quatf = .init(ix: 0, iy: 0, iz: 0, r: 1)) -> simd_float4x4 {
+            matrix(away + turn.act(position), turn * rotation)
+        }
+        func quarter(_ count: Float) -> simd_quatf { .init(angle: count * .pi / 2, axis: [0, 1, 0]) }
+        return YapSpaceScan([
+            .init(.wall, at([0, 1.25, -2]), size: [5, 2.5, 0]), .init(.wall, at([0, 1.25, 2]), size: [5, 2.5, 0]),
+            .init(.wall, at([-2.5, 1.25, 0], quarter(1)), size: [4, 2.5, 0]), .init(.wall, at([2.5, 1.25, 0], quarter(1)), size: [4, 2.5, 0]),
+            .init(.wall, at([1.4, 1, 2]), size: [0.9, 2, 0], part: .door), .init(.wall, at([-2.5, 1.4, 0], quarter(1)), size: [1.4, 1.1, 0], part: .window),
+            .init(.floor, at([0, 0, 0], .init(angle: -.pi / 2, axis: [1, 0, 0])), size: [5, 4, 0])
+        ], objects: [
+            .init(.chair, .init(at([1.2, 0.45, 0.4])), width: 0.5, height: 0.9, depth: 0.5),
+            .init(.table, .init(at([0.4, 0.37, 0.2])), width: 1.4, height: 0.74, depth: 0.8),
+            .init(.sofa, .init(at([-0.6, 0.4, -1.5])), width: 2.1, height: 0.8, depth: 0.9)
+        ])
+    }
+
+    func testAPieceOfFurnitureHasLimits() throws {
+        let wild = YapSpaceObject(.sofa, .init(position: [.nan, 0, 0]), width: .infinity, height: -4, depth: 9_999)
+        XCTAssertEqual(wild.size, [0.5, YapSpaceObject.sides.lowerBound, YapSpaceObject.sides.upperBound])
+        XCTAssertEqual(wild.place.position, .zero)
+        for kind in YapSpaceObject.Kind.allCases {
+            let one = YapSpaceObject(kind, .init(position: [1, 0.4, -2], rotation: .init(angle: 1.1, axis: [0, 1, 0])), width: 1.25, height: 0.8, depth: 0.6)
+            XCTAssertEqual(try YapSpaces.decode(YapSpaceObject.self, YapSpaces.encode(one)), one)
+        }
+        // From somebody nearby, who writes what they like.
+        func read(_ text: String) throws -> YapSpaceObject { try YapSpaces.decode(YapSpaceObject.self, Data(text.utf8)) }
+        let place = "[0,0,0,0,0,0,1,1]"
+        XCTAssertEqual(try read(#"{"kind":"table","place":\#(place),"width":1e30,"height":-1,"depth":1}"#).size, [20, 0.02, 1])
+        XCTAssertEqual(try read(#"{"kind":"hologram","place":\#(place),"width":1,"height":1,"depth":1}"#).kind, .other)
+        XCTAssertThrowsError(try read(#"{"kind":"table","place":\#(place),"width":1}"#))
+        let plane = try YapSpaces.decode(YapSpacePlane.self, Data(#"{"kind":"wall","part":"hatch","place":\#(place),"width":1e30,"height":2}"#.utf8))
+        XCTAssertEqual([plane.width, plane.height], [YapSpaceTransform.reach, 2])
+        XCTAssertNil(plane.part)
+        let top = YapSpaceObject(.table, .init(position: [1, 0.4, -2]), width: 1.2, height: 0.8, depth: 0.6).top
+        XCTAssertEqual(simd_distance(top.place.position, [1, 0.8, -2]), 0, accuracy: 0.000_1)
+        XCTAssertEqual(simd_distance(top.normal, [0, 1, 0]), 0, accuracy: 0.000_1)
+    }
+
+    func testASpaceHoldsOnlySoMuchFurniture() throws {
+        let chair = YapSpaceObject(.chair, .init(), width: 0.5, height: 0.9, depth: 0.5), key = Curve25519.Signing.PrivateKey()
+        func space(_ count: Int) throws -> YapSpace {
+            try YapSpace(
+                id: YapSpace.id(of: key.publicKey.rawRepresentation), name: "Hall", planes: [], objects: Array(repeating: chair, count: count),
+                createdAt: YapMeshBench.start)
+        }
+        XCTAssertNoThrow(try space(YapSpace.maxObjects))
+        XCTAssertSpaceFailure(.malformed, try space(YapSpace.maxObjects + 1))
+        XCTAssertEqual(YapSpaceScan([], objects: Array(repeating: chair, count: 400)).objects.count, YapSpace.maxObjects)
+    }
+
+    /// The largest room there is goes into a record, at any angle.
+    func testAFullRoomCanBeSigned() throws {
+        let key = Curve25519.Signing.PrivateKey()
+        for _ in 0..<40 {
+            func place() -> YapSpaceTransform {
+                .init(
+                    position: .random(in: -49.9...49.9), rotation: simd_quatf(vector: SIMD4<Float>.random(in: -1...1)), scale: 1)
+            }
+            func side() -> Float { .random(in: 0.05...19) }
+            let space = try YapSpace(
+                id: YapSpace.id(of: key.publicKey.rawRepresentation), name: "Hall",
+                planes: (0..<YapSpace.maxPlanes).map { _ in .init(.wall, place(), width: side(), height: side(), part: .window) },
+                objects: (0..<YapSpace.maxObjects).map { _ in .init(.refrigerator, place(), width: side(), height: side(), depth: side()) },
+                createdAt: YapMeshBench.start)
+            XCTAssertEqual(try YapSpaceRecord(space, signedBy: key).read(), space)
+        }
+    }
+
+    /// As Build 26 wrote it.
+    func testASpaceFromBeforeThereWasFurnitureIsStillGood() throws {
+        let key = Curve25519.Signing.PrivateKey(), id = YapSpace.id(of: key.publicKey.rawRepresentation)
+        let body = Data(#"{"createdAt":1780000000000,"id":"\#(id)","name":"Living table","planes":[{"height":2.6,"kind":"wall","place":[0,1.3,-2,0,0,0,1,1],"width":4}],"revision":1}"#.utf8)
+        struct Record: Encodable { let key, body, signature: Data }
+        let written = Record(
+            key: key.publicKey.rawRepresentation, body: body, signature: try key.signature(for: YapSpaces.label("space") + body))
+        let space = try YapSpaces.decode(YapSpaceRecord.self, YapSpaces.encode(written)).read()
+        XCTAssertEqual(space.name, "Living table")
+        XCTAssertTrue(space.objects.isEmpty)
+        XCTAssertEqual(space.planes.map(\.part), [nil])
+        XCTAssertEqual(try YapSpaces.encode(space), body, "and written the same again")
+        XCTAssertFalse(try space.changed(objects: Self.scan().objects).objects.isEmpty)
+    }
+
+    func testAScanIsPutInOrder() throws {
+        for yaw: Float in [0, 0.6, 2.4, -1.9] {
+            let scan = Self.scan(yaw: yaw), floor = try XCTUnwrap(scan.planes.first)
+            XCTAssertEqual(scan.summary, "4 walls · 3 furniture")
+            XCTAssertEqual(floor.kind, .floor)
+            XCTAssertEqual(floor.normal.y, 1, accuracy: 0.000_1)
+            XCTAssertEqual([floor.width, floor.height].max()!, 5, accuracy: 0.001)
+            let walls = scan.planes.filter { $0.kind == .wall }
+            XCTAssertEqual(walls.map(\.part), [nil, nil, nil, nil, .door, .window], "the largest first, and what is in them last")
+            for wall in walls {
+                XCTAssertGreaterThan(simd_dot(wall.normal, floor.place.position - wall.place.position), 0, "it looks into the room")
+                XCTAssertEqual(wall.place.rotation.act([0, 1, 0]).y, 1, accuracy: 0.000_1, "and stands upright")
+            }
+            XCTAssertEqual(walls[0].width, 5, accuracy: 0.001)
+            XCTAssertEqual(walls[0].height, 2.5, accuracy: 0.001)
+            XCTAssertEqual(scan.objects.map(\.kind), [.sofa, .table, .chair])
+        }
+        // Nobody pointed it at the floor.
+        let walls = (0..<4).map { index -> YapSpaceScan.Piece in
+            let turn = simd_quatf(angle: Float(index) * .pi / 2 + 0.3, axis: [0, 1, 0])
+            return .init(.wall, Self.matrix(turn.act([0, 0, -2]) + [0, -0.1, 0], turn), size: [4, 2.6, 0])
+        }
+        let floor = try XCTUnwrap(YapSpaceScan(walls).planes.first)
+        XCTAssertEqual(floor.kind, .floor)
+        XCTAssertEqual(floor.place.position.y, -1.4, accuracy: 0.001)
+        XCTAssertEqual(floor.width, 4, accuracy: 0.01)
+        var broken = matrix_identity_float4x4
+        broken.columns.3.x = .nan
+        XCTAssertTrue(YapSpaceScan([.init(.wall, broken, size: [1, 1, 0]), .init(.floor, matrix_identity_float4x4, size: [0, 0, 0])]).isEmpty)
+        XCTAssertEqual(YapSpaceScan().summary, "Nothing yet")
+    }
+
+    /// An iPhone without LiDAR has flat things, with y sticking out of each.
+    func testFlatThingsMakeARoom() throws {
+        let up = simd_quatf(angle: .pi / 2, axis: [1, 0, 0])
+        func flat(_ sight: YapSpaceScan.Sight, _ position: SIMD3<Float>, _ size: SIMD2<Float>, _ turn: simd_quatf = .init(ix: 0, iy: 0, iz: 0, r: 1))
+            -> (sight: YapSpaceScan.Sight, transform: simd_float4x4, size: SIMD2<Float>) { (sight, Self.matrix(position, turn), size) }
+        let scan = YapSpaceScan(flats: [
+            flat(.floor, [0, -1.4, 0], [4, 3]), flat(.wall, [0, -0.2, -1.5], [4, 2.4], up), flat(.table, [0.5, -0.66, 0], [1.2, 0.7]),
+            flat(.seat, [-1, -0.95, 0], [0.5, 0.5]), flat(.unknown, [1.5, -0.5, 0], [0.6, 0.6]), flat(.ceiling, [0, 1.1, 0], [4, 3]),
+            flat(.unknown, [0, 1.09, 0], [3, 3]), flat(.unknown, [2, 0, 0], [0.1, 0.1])
+        ])
+        XCTAssertEqual(scan.planes.map(\.kind), [.floor, .wall, .table], "no ceiling, and nothing tiny")
+        XCTAssertEqual(scan.objects.map(\.kind), [.table, .chair])
+        XCTAssertEqual(scan.objects[0].height, 0.74, accuracy: 0.001, "down to the ground")
+        XCTAssertEqual(scan.objects[0].width, 1.2, accuracy: 0.001)
+        XCTAssertEqual(scan.objects[0].top.place.position.y, -0.66, accuracy: 0.001)
+        XCTAssertEqual(scan.planes[1].width, 4, accuracy: 0.001)
+        XCTAssertEqual(scan.planes[1].height, 2.4, accuracy: 0.001)
+        XCTAssertTrue(YapSpaceScan(flats: []).isEmpty)
+    }
+
+    func testAScannedRoomIsMadeWithADimensionInIt() throws {
+        let ada = try YapMeshBench.Person("Ada"), ben = try YapMeshBench.Person("Ben"), clock = YapMeshBench.Clock()
+        let phone = try YapSpaceBench(ada, clock: clock), mac = try YapSpaceBench(ben, clock: clock), scan = Self.scan()
+        let map = try phone.engine.keep(Data("a map".utf8), .map)
+        let space = try phone.engine.addSpace(name: "Living Room", planes: scan.planes, objects: scan.objects, map: map, personal: "Personal")
+        let room = try XCTUnwrap(phone.again().contents().rooms.first)
+        XCTAssertEqual(room.space.objects, scan.objects)
+        XCTAssertEqual(room.dimensions.map(\.name), ["Personal"])
+        XCTAssertEqual(room.dimensions.map(\.access), [.personal])
+        // A table is something to put things on, right where it stands.
+        let personal = room.dimensions[0].id, table = scan.objects[1]
+        let gift = YapSpacePlacement.next(.preset(.gift), on: .table, in: space.surfaces, beside: 0)
+        XCTAssertEqual(gift.position.y, table.top.place.position.y + 0.15, accuracy: 0.02)
+        XCTAssertLessThan(simd_distance(gift.position, table.place.position), 1)
+        let air = YapSpacePlacement.next(.preset(.star), on: .floating, in: space.surfaces, beside: 0)
+        XCTAssertEqual(air.position.y - scan.planes[0].place.position.y, 1.35, accuracy: 0.001, "over the floor, and not over the hand")
+        let pin = try phone.engine.addPin(.note("Hi"), surface: .wall, place: YapSpacePlacement.next(.note("Hi"), on: .wall, in: space.surfaces, beside: 0), in: personal)
+        // It goes round like any other room.
+        try mac.visit(phone)
+        XCTAssertEqual(try mac.engine.contents().nearby.map(\.space), [space])
+        // Walked through again, from another place.
+        let next = Self.scan(yaw: -1.2), newer = try phone.engine.keep(Data("another map".utf8), .map)
+        try phone.engine.changeSpace(space.id, planes: next.planes, objects: Array(next.objects.dropLast()), map: newer, movesPins: true)
+        let changed = try XCTUnwrap(phone.again().contents().rooms.first)
+        XCTAssertEqual(changed.space.planes, next.planes)
+        XCTAssertEqual(changed.space.objects, Array(next.objects.dropLast()))
+        XCTAssertEqual(changed.space.map, newer)
+        XCTAssertEqual(changed.space.revision, 2)
+        XCTAssertFalse(phone.engine.isHere(map), "the old one is of no use")
+        let moved = try XCTUnwrap(phone.engine.pins(in: personal).first), wall = try XCTUnwrap(next.planes.first { $0.kind == .wall })
+        XCTAssertEqual(moved.id, pin.id)
+        XCTAssertEqual(abs(simd_dot(moved.place.position - wall.place.position, wall.normal)), 0.015, accuracy: 0.001, "on the wall as it is now")
+        try phone.engine.changeSpace(space.id, map: .some(nil))
+        XCTAssertNil(try phone.engine.contents().rooms[0].space.map)
+        XCTAssertEqual(try phone.engine.contents().rooms[0].space.objects.count, 2, "the rest stays")
+    }
+
+    /// The room is there at once, and so is the Dimension once there is somebody whose it can be.
+    func testWithoutAnIDTheFirstDimensionWaits() throws {
+        final class Now: @unchecked Sendable { var people: YapSpacePeople? }
+        let ada = try YapMeshBench.Person("Ada"), now = Now(), gate = YapSpaceGate { false }, files = YapSpaceMemoryFiles(), secrets = YapperMemorySecrets()
+        gate.say(false)
+        func engine() -> YapSpaceEngine { YapSpaceEngine(gate: gate, files: files, secrets: secrets, people: { now.people }) }
+        let first = engine()
+        try first.addSpace(name: "Room", planes: Self.scan().planes, personal: "Personal")
+        XCTAssertTrue(try first.contents().rooms[0].dimensions.isEmpty)
+        now.people = YapSpacePeople(keys: try ada.keys(now: Date()), contacts: [])
+        first.reloadPeople()
+        let made = try first.contents().rooms[0].dimensions
+        XCTAssertEqual(made.map(\.name), ["Personal"])
+        XCTAssertEqual(try engine().contents().rooms[0].dimensions, made, "once, and kept")
+        try first.removeDimension(made[0].id)
+        XCTAssertTrue(try engine().contents().rooms[0].dimensions.isEmpty, "gone when it is taken away")
+    }
+
+    /// Not behind the television, and not on the door.
+    func testAPinGoesWhereTheWallIsFree() {
+        let wall = YapSpacePlane(.wall, .init(position: [0, 1.3, -2]), width: 6, height: 2.6), note = YapSpacePin.Content.note("x")
+        let door = YapSpacePlane(.wall, .init(position: [1.5, 1, -2]), width: 0.9, height: 2, part: .door)
+        let television = YapSpaceObject(.television, .init(position: [0, 1.5, -1.95]), width: 1.2, height: 0.8, depth: 0.06)
+        let table = YapSpaceObject(.table, .init(position: [-1.5, 1.5, 0]), width: 1.2, height: 0.8, depth: 0.6)
+        func places(_ planes: [YapSpacePlane], _ objects: [YapSpaceObject]) -> [SIMD3<Float>] {
+            (0..<4).map { YapSpacePlacement.next(note, on: .wall, in: planes, beside: $0, around: objects).position }
+        }
+        XCTAssertEqual(places([wall], []).map(\.x), [0, 0.75, -0.75, 1.5], "from the middle outwards")
+        let free = places([wall, door], [television, table])
+        XCTAssertEqual(Set(free.map { "\($0)" }).count, 4)
+        for place in free {
+            XCTAssertFalse(abs(place.x) < 0.85 && place.y > 0.94, "\(place)")
+            XCTAssertFalse(abs(place.x - 1.5) < 0.7, "\(place)")
+        }
+        XCTAssertTrue(free.contains { $0.x == -1.5 }, "what stands in the room is not in the way")
+        // Nothing is free: then where it always was.
+        let shelf = YapSpaceObject(.storage, .init(position: [0, 1.3, -1.9]), width: 6, height: 2.6, depth: 0.3)
+        XCTAssertEqual(places([wall], [shelf]), places([wall], []))
+    }
+
+    func testAFingerSaysWhere() {
+        let wall = YapSpacePlane(.wall, .init(position: [0, 1.3, -2]), width: 4, height: 2.6)
+        let onWall = YapSpaceSpot(on: wall, at: [0.7, 1.9, -2])
+        XCTAssertEqual(onWall.surface, .wall)
+        XCTAssertEqual(simd_distance(onWall.place(for: .note("x")).position, [0.7, 1.9, -1.985]), 0, accuracy: 0.000_1)
+        let sofa = YapSpaceObject(.sofa, .init(position: [0, 0.4, 0]), width: 2, height: 0.8, depth: 0.9)
+        let onTop = YapSpaceSpot(on: sofa.top, seenFrom: [3, 2, 0]).place(for: .preset(.star))
+        XCTAssertEqual(onTop.position.y, 0.95, accuracy: 0.000_1)
+        XCTAssertGreaterThan(onTop.rotation.act([0, 0, 1]).x, 0.9, "it looks at whoever put it there")
+    }
+
     func testNothingCanBeReadOnTheDisk() throws {
         let ada = try YapSpaceBench(.init("Ada"))
         let space = try ada.engine.addSpace(name: "Living Room"), mine = try ada.engine.addDimension("Secret Plans", access: .personal, in: space.id)

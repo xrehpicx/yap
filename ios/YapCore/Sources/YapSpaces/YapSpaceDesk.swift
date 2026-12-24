@@ -198,6 +198,37 @@ open class YapSpaceDesk: ObservableObject, @unchecked Sendable {
     }
 
     public func setHost(_ isOn: Bool) { attempt { try $0.setHostOn(isOn) } }
+
+    // MARK: A room that was scanned
+
+    /// What a first Dimension is called.
+    public static let firstName = "Personal"
+
+    /// A room that somebody just walked through, with a Dimension of their own in it from the start.
+    ///
+    /// - Parameter map: what ARKit finds the room by again. Without one the room is as good to look at.
+    @discardableResult
+    public func add(_ scan: YapSpaceScan, name: String, map: Data?) -> YapSpace? {
+        attempt { try $0.addSpace(name: name, planes: scan.planes, objects: scan.objects, map: Self.keep(map, $0), personal: Self.firstName) }
+    }
+
+    /// The same room, walked through once more. A camera measures from where it is switched on, so the map goes with
+    /// the walls it belongs to, and this person's pins are put up again on the new ones.
+    @discardableResult
+    public func replace(_ id: String, with scan: YapSpaceScan, map: Data?) -> Bool {
+        let hasDimension = room(id)?.dimensions.isEmpty == false
+        let done: Void? = attempt { engine in
+            try engine.changeSpace(id, planes: scan.planes, objects: scan.objects, map: .some(Self.keep(map, engine)), movesPins: true)
+            if !hasDimension, engine.me != nil { try engine.addDimension(Self.firstName, access: .personal, in: id) }
+        }
+        return done != nil
+    }
+
+    /// One that is too large to keep is no reason to lose the room.
+    private static func keep(_ map: Data?, _ engine: YapSpaceEngine) throws -> YapSpaceAsset? {
+        guard let map else { return nil }
+        do { return try engine.keep(map, .map) } catch YapSpaces.Failure.tooLarge { return nil }
+    }
 }
 
 /// Files a player or RealityKit can only read from the disk. In a folder of their own that is emptied when the

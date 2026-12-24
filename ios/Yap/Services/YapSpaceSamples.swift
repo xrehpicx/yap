@@ -67,20 +67,20 @@ enum YapSpaceSamples {
         spaces.reloadPeople()
         let old = try engine.contents().rooms.map(\.id)
         try old.forEach(engine.removeSpace)
-        let room = try engine.addSpace(name: "Living Room"), planes = room.planes
+        let scan = livingRoom(), room = try engine.addSpace(name: "Living Room", planes: scan.planes, objects: scan.objects), planes = room.surfaces
         let home = try engine.addDimension("Movie Night", access: .group, members: [maya.card, dev.card], in: room.id)
         let own = try engine.addDimension("Just Me", access: .personal, in: room.id)
         let open = try engine.addDimension("House Rules", access: .public, in: room.id)
         func put(_ content: YapSpacePin.Content, _ title: String, _ surface: YapSpaceSurface, _ index: Int, _ choose: (inout YapSpacePin) -> Void = { _ in }) throws {
             try engine.addPin(
-                content, title: title, surface: surface, place: YapSpacePlacement.next(content, on: surface, in: planes, beside: index), in: home.id,
+                content, title: title, surface: surface, place: YapSpacePlacement.next(content, on: surface, in: planes, beside: index, around: scan.objects), in: home.id,
                 choose)
         }
         try put(.note("sofa-so-good-24"), "Wi-Fi", .wall, 0) { $0.keepsInGroup = true }
         try put(.image(engine.keep(picture(), .jpeg)), "Ridge walk", .wall, 1) { $0.isViewOnly = false }
         try put(.preset(.star), "Best seat", .floating, 0) { $0.hidesFromSnapshots = true }
-        try engine.addPin(.note("Plan the surprise for Maya"), surface: .wall, place: YapSpacePlacement.next(.note("x"), on: .wall, in: planes, beside: 0), in: own.id)
-        try engine.addPin(.note("Shoes off, please"), surface: .wall, place: YapSpacePlacement.next(.note("x"), on: .wall, in: planes, beside: 0), in: open.id)
+        try engine.addPin(.note("Plan the surprise for Maya"), surface: .wall, place: YapSpacePlacement.next(.note("x"), on: .wall, in: planes, beside: 0, around: scan.objects), in: own.id)
+        try engine.addPin(.note("Shoes off, please"), surface: .wall, place: YapSpacePlacement.next(.note("x"), on: .wall, in: planes, beside: 0, around: scan.objects), in: open.id)
         // Maya brings something, from a device of her own.
         let files = YapSpaceMemoryFiles(), gate = YapSpaceGate { false }, keys = maya.keys
         gate.say(false)
@@ -89,8 +89,8 @@ enum YapSpaceSamples {
         try hers.take(engine.catalog())
         try hers.keepOffer(room.id)
         hers.setHere(room.id, true)
-        try hers.addPin(.preset(.gift), title: "For later", surface: .table, place: YapSpacePlacement.next(.preset(.gift), on: .table, in: planes, beside: 0), in: home.id)
-        try hers.addPin(.preset(.heart), title: "", surface: .table, place: YapSpacePlacement.next(.preset(.heart), on: .table, in: planes, beside: 1), in: home.id)
+        try hers.addPin(.preset(.gift), title: "For later", surface: .table, place: YapSpacePlacement.next(.preset(.gift), on: .table, in: planes, beside: 0, around: scan.objects), in: home.id)
+        try hers.addPin(.preset(.heart), title: "", surface: .table, place: YapSpacePlacement.next(.preset(.heart), on: .table, in: planes, beside: 1, around: scan.objects), in: home.id)
         try engine.take(hers.catalog(only: [room.id]))
         // And a Space of somebody else's.
         let theirs = YapSpaceEngine(gate: gate, files: YapSpaceMemoryFiles(), secrets: YapperMemorySecrets(), people: { nil })
@@ -101,6 +101,27 @@ enum YapSpaceSamples {
         }
         spaces.reload()
         try table(app, [maya, dev])
+    }
+
+    /// As RoomPlan would have it: a living room with a dining corner, measured from the hand that held the iPhone.
+    static func livingRoom() -> YapSpaceScan {
+        let turn = simd_quatf(angle: 0.5, axis: [0, 1, 0]), away: SIMD3<Float> = [0.8, -1.35, -1.6]
+        func at(_ x: Float, _ y: Float, _ z: Float, _ degrees: Float = 0) -> simd_float4x4 {
+            YapSpaceTransform(position: away + turn.act([x, y, z]), rotation: turn * simd_quatf(angle: degrees * .pi / 180, axis: [0, 1, 0])).matrix
+        }
+        func piece(_ kind: YapSpaceObject.Kind, _ x: Float, _ z: Float, _ size: SIMD3<Float>, _ degrees: Float = 0, up: Float = 0) -> YapSpaceObject {
+            .init(kind, .init(at(x, up + size.y / 2, z, degrees)), width: size.x, height: size.y, depth: size.z)
+        }
+        return YapSpaceScan([
+            .init(.wall, at(0, 1.3, -2.3), size: [6.2, 2.6, 0]), .init(.wall, at(0, 1.3, 2.3), size: [6.2, 2.6, 0]),
+            .init(.wall, at(-3.1, 1.3, 0, 90), size: [4.6, 2.6, 0]), .init(.wall, at(3.1, 1.3, 0, 90), size: [4.6, 2.6, 0]),
+            .init(.wall, at(2.3, 1.02, -2.3), size: [0.9, 2.04, 0], part: .door), .init(.wall, at(-3.1, 1.5, 0.2, 90), size: [1.8, 1.2, 0], part: .window)
+        ], objects: [
+            piece(.television, -1.2, -2.24, [1.45, 0.82, 0.06], up: 0.72), piece(.storage, -1.2, -2.06, [2, 0.5, 0.42]), piece(.table, -1.2, -0.35, [1.1, 0.4, 0.6]),
+            piece(.sofa, -1.2, 1.15, [2.2, 0.82, 0.95], 180), piece(.storage, 2.88, 0.9, [1.3, 1.9, 0.38], -90), piece(.table, 1.35, 0.35, [1.5, 0.74, 0.85]),
+            piece(.chair, 0.98, -0.32, [0.46, 0.88, 0.5]), piece(.chair, 1.72, -0.32, [0.46, 0.88, 0.5]), piece(.chair, 0.98, 1.02, [0.46, 0.88, 0.5], 180),
+            piece(.chair, 1.72, 1.02, [0.46, 0.88, 0.5], 180)
+        ])
     }
 
     // MARK: The table

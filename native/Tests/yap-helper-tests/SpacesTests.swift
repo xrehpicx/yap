@@ -1,5 +1,7 @@
 import AppKit
 import Network
+import RealityKit
+import simd
 import SwiftUI
 import XCTest
 @testable import yap_helper
@@ -326,6 +328,65 @@ final class SpacesTests: XCTestCase {
         XCTAssertNotNil(mac.desk.problem)
     }
 
+    /// Every kind is drawn inside of the box that was measured, however odd that box is.
+    @MainActor
+    func testFurnitureFillsWhatWasMeasured() {
+        for kind in YapSpaceObject.Kind.allCases {
+            for size: SIMD3<Float> in [[1.2, 0.8, 0.6], [0.3, 2.2, 0.3], [3, 0.1, 2], [0.02, 0.02, 0.02], [20, 20, 20]] {
+                let object = YapSpaceObject(kind, .init(), width: size.x, height: size.y, depth: size.z)
+                let bounds = YapSpaceFurniture.entity(object, isDark: false).visualBounds(relativeTo: nil)
+                XCTAssertFalse(bounds.isEmpty, kind.rawValue)
+                XCTAssertTrue(bounds.extents.x <= size.x + 0.2 && bounds.extents.y <= size.y + 0.35 && bounds.extents.z <= size.z + 0.2, "\(kind) \(size) \(bounds.extents)")
+            }
+        }
+    }
+
+    /// A page is held by what its stage calls. One left behind for every visit is what a camera cannot have.
+    @MainActor
+    func testNothingIsLeftOfAStageThatWasLeft() {
+        weak var gone: YapSpaceStage?
+        weak var view: NSView?
+        autoreleasepool {
+            let stage = YapSpaceStage()
+            (gone, view) = (stage, stage.view)
+            stage.onTap = { stage.scene.select($0) }
+            stage.onSpot = { _ in stage.scene.select(nil) }
+            stage.show(planes: YapSpacePlane.room(), isDark: false)
+            stage.leave()
+        }
+        XCTAssertNil(gone)
+        XCTAssertNil(view)
+    }
+
+    /// Whatever was measured from wherever, all of it is in sight; and the view goes when a camera needs its place.
+    @MainActor
+    func testAStageGivesItsViewBack() {
+        let stage = YapSpaceStage(), scan = Self.livingRoom()
+        weak var first: NSView?
+        autoreleasepool {
+            first = stage.view
+            XCTAssertTrue(first === stage.view)
+            stage.show(planes: scan.planes, objects: scan.objects, isDark: true)
+            stage.rest()
+        }
+        XCTAssertEqual(stage.scene.root.children.count, 1, "the room is still there")
+        XCTAssertEqual(stage.view.scene.anchors.count, 1, "and comes back with the next view")
+        XCTAssertFalse(first === stage.view)
+        // Drawn once more, as for another appearance or a new scan: nothing of the last time is left.
+        let room = stage.scene.root.children[0]
+        XCTAssertEqual(room.children.count, scan.planes.count + scan.objects.count)
+        stage.show(planes: scan.planes, objects: scan.objects, isDark: false)
+        XCTAssertEqual(room.children.count, scan.planes.count + scan.objects.count)
+        stage.show(planes: scan.planes, isDark: false)
+        XCTAssertEqual(room.children.count, scan.planes.count)
+        stage.show(planes: scan.planes, objects: scan.objects, isDark: true)
+        // A wall with its back to whoever looks is away.
+        XCTAssertEqual(room.children.filter { !$0.isEnabled }.count, 2)
+        for _ in 0..<8 {
+            stage.turn(by: .pi / 4, 0)
+            XCTAssertGreaterThanOrEqual(room.children.filter { !$0.isEnabled }.count, 1)
+        }
+    }
 
     @MainActor
     func testASplatIsMadeWhereTheSystemHasThem() throws {
@@ -358,13 +419,19 @@ final class SpacesTests: XCTestCase {
         mac.knows(maya)
         // A turn later in the app.
         mac.desk.reloadPeople()
-        let space = try XCTUnwrap(mac.desk.attempt { try $0.addSpace(name: "Living Room") })
+        let scan = Self.livingRoom()
+        let space = try XCTUnwrap(mac.desk.add(scan, name: "Living Room", map: nil))
+        for isDark in [false, true] {
+            let name = "mac-space-scanned-room-\(isDark ? "dark" : "light")"
+            try await saveRoom(space, mac.desk, isSnapshot: false, isDark: isDark, directory.appendingPathComponent("\(name).png"))
+        }
+        try await saveFurniture(directory.appendingPathComponent("mac-every-kind-of-furniture.png"))
         let group = try XCTUnwrap(mac.desk.attempt { try $0.addDimension("Movie Night", access: .group, members: [maya.card], in: space.id) })
         mac.desk.attempt { try $0.addDimension("House Rules", access: .public, in: space.id) }
         let wifi = YapSpacePin.Content.note("sofa-so-good-24")
         mac.desk.attempt {
-            try $0.addPin(wifi, title: "Wi-Fi", surface: .wall, place: YapSpacePlacement.next(wifi, on: .wall, in: space.planes, beside: 0), in: group.id) { $0.keepsInGroup = true }
-            try $0.addPin(.preset(.gift), title: "For later", surface: .table, place: YapSpacePlacement.next(.preset(.gift), on: .table, in: space.planes, beside: 0), in: group.id)
+            try $0.addPin(wifi, title: "Wi-Fi", surface: .wall, place: YapSpacePlacement.next(wifi, on: .wall, in: space.surfaces, beside: 0, around: space.objects), in: group.id) { $0.keepsInGroup = true }
+            try $0.addPin(.preset(.gift), title: "For later", surface: .table, place: YapSpacePlacement.next(.preset(.gift), on: .table, in: space.surfaces, beside: 0, around: space.objects), in: group.id)
             try $0.setSplatPhotos(.keepEncrypted)
         }
         mac.desk.setHost(true)
@@ -387,15 +454,58 @@ final class SpacesTests: XCTestCase {
 
     /// The room as RealityKit draws it: `cacheDisplay` has no part in what Metal does.
     @MainActor
-    private func saveRoom(_ space: YapSpace, _ desk: SpacesDesk, isSnapshot: Bool, _ url: URL) async throws {
+    private func saveRoom(_ space: YapSpace, _ desk: SpacesDesk, isSnapshot: Bool, isDark: Bool = false, _ url: URL) async throws {
         let stage = YapSpaceStage()
+        stage.scene.data = { desk.data(of: $0) }
+        if let group = desk.contents.rooms.first?.dimensions.first(where: { $0.access == .group }) { stage.scene.show(try desk.engine.pins(in: group.id)) }
+        try await save(stage, space.planes, space.objects, isSnapshot: isSnapshot, isDark: isDark, url)
+    }
+
+    /// One of each, in a row of rows.
+    @MainActor
+    private func saveFurniture(_ url: URL) async throws {
+        let sizes: [YapSpaceObject.Kind: SIMD3<Float>] = [
+            .table: [1.5, 0.74, 0.9], .chair: [0.5, 0.9, 0.5], .sofa: [2, 0.82, 0.92], .bed: [1.6, 1.05, 2.05], .storage: [1.6, 1.9, 0.45],
+            .television: [1.3, 0.75, 0.07], .fireplace: [1.4, 1.1, 0.4], .bathtub: [1.7, 0.55, 0.75], .toilet: [0.4, 0.8, 0.68], .sink: [0.8, 0.86, 0.5],
+            .refrigerator: [0.7, 1.85, 0.68], .stove: [0.6, 0.9, 0.6], .dishwasher: [0.6, 0.85, 0.6], .washerDryer: [0.6, 0.85, 0.6], .oven: [0.6, 0.6, 0.56],
+            .stairs: [1, 1.8, 2.4], .other: [0.6, 0.7, 0.5]
+        ]
+        let objects = YapSpaceObject.Kind.allCases.enumerated().map { index, kind -> YapSpaceObject in
+            let size = sizes[kind] ?? [1, 1, 1]
+            return .init(kind, .init(position: [Float(index % 6) * 2.4, size.y / 2, Float(index / 6) * 2.8]), width: size.x, height: size.y, depth: size.z)
+        }
+        try await save(YapSpaceStage(), [.init(.floor, .init(position: [6, 0, 2.8], rotation: .init(angle: -.pi / 2, axis: [1, 0, 0])), width: 15, height: 9)], objects, isSnapshot: false, isDark: false, url)
+    }
+
+    /// As RoomPlan would have it: a living room with a dining corner, measured from the hand that held the iPhone.
+    private static func livingRoom() -> YapSpaceScan {
+        let turn = simd_quatf(angle: 0.5, axis: [0, 1, 0]), away: SIMD3<Float> = [0.8, -1.35, -1.6]
+        func at(_ x: Float, _ y: Float, _ z: Float, _ degrees: Float = 0) -> simd_float4x4 {
+            YapSpaceTransform(position: away + turn.act([x, y, z]), rotation: turn * simd_quatf(angle: degrees * .pi / 180, axis: [0, 1, 0])).matrix
+        }
+        func piece(_ kind: YapSpaceObject.Kind, _ x: Float, _ z: Float, _ size: SIMD3<Float>, _ degrees: Float = 0, up: Float = 0) -> YapSpaceObject {
+            .init(kind, .init(at(x, up + size.y / 2, z, degrees)), width: size.x, height: size.y, depth: size.z)
+        }
+        return YapSpaceScan([
+            .init(.wall, at(0, 1.3, -2.3), size: [6.2, 2.6, 0]), .init(.wall, at(0, 1.3, 2.3), size: [6.2, 2.6, 0]),
+            .init(.wall, at(-3.1, 1.3, 0, 90), size: [4.6, 2.6, 0]), .init(.wall, at(3.1, 1.3, 0, 90), size: [4.6, 2.6, 0]),
+            .init(.wall, at(2.3, 1.02, -2.3), size: [0.9, 2.04, 0], part: .door), .init(.wall, at(-3.1, 1.5, 0.2, 90), size: [1.8, 1.2, 0], part: .window)
+        ], objects: [
+            piece(.television, -1.2, -2.24, [1.45, 0.82, 0.06], up: 0.72), piece(.storage, -1.2, -2.06, [2, 0.5, 0.42]), piece(.table, -1.2, -0.35, [1.1, 0.4, 0.6]),
+            piece(.sofa, -1.2, 1.15, [2.2, 0.82, 0.95], 180), piece(.storage, 2.88, 0.9, [1.3, 1.9, 0.38], -90), piece(.table, 1.35, 0.35, [1.5, 0.74, 0.85]),
+            piece(.chair, 0.98, -0.32, [0.46, 0.88, 0.5]), piece(.chair, 1.72, -0.32, [0.46, 0.88, 0.5]), piece(.chair, 0.98, 1.02, [0.46, 0.88, 0.5], 180),
+            piece(.chair, 1.72, 1.02, [0.46, 0.88, 0.5], 180)
+        ])
+    }
+
+    @MainActor
+    private func save(
+        _ stage: YapSpaceStage, _ planes: [YapSpacePlane], _ objects: [YapSpaceObject], isSnapshot: Bool, isDark: Bool, _ url: URL
+    ) async throws {
         stage.view.frame = NSRect(x: 0, y: 0, width: 800, height: 520)
         let window = NSWindow(contentRect: stage.view.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = stage.view
-        stage.setDark(false)
-        stage.scene.data = { desk.data(of: $0) }
-        stage.scene.show(planes: space.planes, isDark: false)
-        stage.scene.show(try desk.engine.pins(in: XCTUnwrap(desk.contents.rooms.first?.dimensions.first { $0.access == .group }?.id)))
+        stage.show(planes: planes, objects: objects, isDark: isDark)
         try await Task.sleep(nanoseconds: 1_500_000_000)
         let image: NSImage? = await withCheckedContinuation { done in
             if isSnapshot { stage.view.yapSnapshot(of: stage.scene) { done.resume(returning: $0) } } else {

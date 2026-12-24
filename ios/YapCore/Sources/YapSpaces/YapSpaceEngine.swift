@@ -108,6 +108,8 @@ public final class YapSpaceEngine: @unchecked Sendable {
         /// Signs the leases of this device for this Space.
         var carrier: Data
         var isShared: Bool
+        /// The name of a first Dimension that waits for this person to have a Yapper ID.
+        var first: String?
     }
 
     private struct Index: Codable {
@@ -210,8 +212,10 @@ public final class YapSpaceEngine: @unchecked Sendable {
                 throw YapSpaces.Failure.locked
             }
             var session = try self.session ?? load()
+            let isGiven = giveFirstDimensions(&session)
             let value = try body(&session)
-            if saves { try save(&session) }
+            // Without a wish of its own to write, a full disk is no reason not to read.
+            if saves { try save(&session) } else if isGiven { try? save(&session) }
             guard !gate.isLocked else {
                 drop()
                 throw YapSpaces.Failure.locked
@@ -221,6 +225,22 @@ public final class YapSpaceEngine: @unchecked Sendable {
         }
         tell?()
         return value
+    }
+
+    /// A room that was scanned by somebody without a Yapper ID gets its Dimension as soon as there is one.
+    private func giveFirstDimensions(_ session: inout Session) -> Bool {
+        guard let people = session.people else { return false }
+        var isGiven = false
+        for place in session.index.spaces.indices {
+            guard let name = session.index.spaces[place].first, let space = try? session.index.spaces[place].record.read(),
+                  session.dimensions.count < YapSpaceCatalog.maxParcels,
+                  let state = try? YapDimensionState(name: name, access: .personal, members: [], space: space.id, people: people, now: now)
+            else { continue }
+            session.dimensions[state.dimension.id] = state
+            session.index.spaces[place].first = nil
+            isGiven = true
+        }
+        return isGiven
     }
 
     // MARK: - The file
@@ -330,32 +350,63 @@ public final class YapSpaceEngine: @unchecked Sendable {
 
     // MARK: - Spaces
 
+    /// - Parameter personal: the name of a first Dimension, for this person alone. It is there in the same moment as the
+    ///   Space, so nobody ever sees one without the other. Somebody without a Yapper ID has the room, and gets it later.
     @discardableResult
-    public func addSpace(name: String, planes: [YapSpacePlane] = YapSpacePlane.room(), map: YapSpaceAsset? = nil) throws -> YapSpace {
+    public func addSpace(
+        name: String, planes: [YapSpacePlane] = YapSpacePlane.room(), objects: [YapSpaceObject] = [], map: YapSpaceAsset? = nil, personal: String? = nil
+    ) throws -> YapSpace {
         try perform(saves: true) { session in
             guard session.spaces.count < YapSpaceCatalog.maxSpaces else { throw YapSpaces.Failure.full }
             let key = Curve25519.Signing.PrivateKey()
             let space = try YapSpace(
-                id: YapSpace.id(of: key.publicKey.rawRepresentation), name: name, planes: planes, map: map, createdAt: now)
+                id: YapSpace.id(of: key.publicKey.rawRepresentation), name: name, planes: planes, objects: objects, map: map, createdAt: now)
             session.index.spaces.append(Kept(
                 record: try YapSpaceRecord(space, signedBy: key), key: key.rawRepresentation,
-                carrier: Curve25519.Signing.PrivateKey().rawRepresentation, isShared: true))
+                carrier: Curve25519.Signing.PrivateKey().rawRepresentation, isShared: true, first: personal))
             session.spaces[space.id] = space
+            _ = giveFirstDimensions(&session)
             return space
         }
     }
 
     /// Only where it was made. Everybody else has it as it was signed.
-    public func changeSpace(_ id: String, name: String? = nil, planes: [YapSpacePlane]? = nil, map: YapSpaceAsset? = nil) throws {
+    ///
+    /// - Parameters:
+    ///   - map: another one, `.some(nil)` for none any more, or nil for the one there is.
+    ///   - movesPins: the room was measured from another point, so nothing in it is where it was. This person's pins
+    ///     are put up again on what is there now; those of others are signed by them, and stay.
+    public func changeSpace(
+        _ id: String, name: String? = nil, planes: [YapSpacePlane]? = nil, objects: [YapSpaceObject]? = nil, map: YapSpaceAsset?? = nil,
+        movesPins: Bool = false
+    ) throws {
         try perform(saves: true) { session in
             guard let place = session.index.spaces.firstIndex(where: { (try? $0.record.read())?.id == id }), let space = session.spaces[id]
             else { throw YapSpaces.Failure.notHere }
             guard let raw = session.index.spaces[place].key, let key = try? Curve25519.Signing.PrivateKey(rawRepresentation: raw)
             else { throw YapSpaces.Failure.notAllowed }
-            let next = try space.changed(name: name, planes: planes, map: map)
+            let next = try space.changed(name: name, planes: planes, objects: objects, map: map)
             session.index.spaces[place].record = try YapSpaceRecord(next, signedBy: key)
             session.spaces[id] = next
+            guard movesPins, let people = session.people else { return }
+            let surfaces = next.surfaces
+            for (dimension, state) in session.dimensions where state.dimension.space == id {
+                var state = state, counts: [YapSpaceSurface: Int] = [:]
+                let mine = state.pins.values.filter { $0.author == people.me && !$0.isRemoved }
+                for var pin in mine.sorted(by: { ($0.createdAt, $0.id.uuidString) < ($1.createdAt, $1.id.uuidString) }) {
+                    let place = YapSpacePlacement.next(
+                        pin.content, on: pin.surface, in: surfaces, beside: counts[pin.surface, default: 0], around: next.objects)
+                    counts[pin.surface, default: 0] += 1
+                    pin.place = place.scaled(to: pin.place.scale)
+                    pin.changedAt = now
+                    pin.revision += 1
+                    try? state.put(pin, people: people)
+                }
+                session.dimensions[dimension] = state
+            }
         }
+        // The map before this one.
+        if map != nil { try? tidyAssets() }
     }
 
     /// Whether this one is passed on while this device hosts. Anybody may, also with one that somebody else made.

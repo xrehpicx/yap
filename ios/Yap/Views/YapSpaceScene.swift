@@ -51,6 +51,10 @@ final class YapSpaceScene {
     private var loads: [UUID: AnyCancellable] = [:]
     private(set) var selected: UUID?
     private var ring: Entity?
+    /// The walls with what is in them. One that has its back to whoever looks is not drawn.
+    private var walls: [(entity: Entity, plane: YapSpacePlane)] = []
+    /// What a finger can find in the room, by the name of its entity.
+    private var touchable: [String: YapSpacePlane] = [:]
 
     init() {
         root.addChild(room)
@@ -63,27 +67,83 @@ final class YapSpaceScene {
         ring = nil
         selected = nil
         root.children.filter { $0 !== room }.forEach { $0.removeFromParent() }
-        room.children.forEach { $0.removeFromParent() }
+        clearRoom()
     }
 
     // MARK: The room
 
-    /// Paper walls, for a room that is looked at from somewhere else.
-    func show(planes: [YapSpacePlane], isDark: Bool) {
-        room.children.forEach { $0.removeFromParent() }
-        for plane in planes {
-            let (rgb, thickness): (UInt32, Float) = switch plane.kind {
-            case .floor: (isDark ? 0x232326 : 0xE4DCCB, 0.02)
-            case .wall: (isDark ? 0x2C2C30 : 0xF4EEE1, 0.02)
-            case .table: (isDark ? 0x4A3F33 : 0xB99B73, 0.035)
+    private func clearRoom() {
+        // Not one after the other: the list gets shorter under whoever walks along it, and every second one would stay.
+        room.children.removeAll()
+        walls = []
+        touchable = [:]
+    }
+
+    /// Paper walls and plain furniture, for a room that is looked at from somewhere else.
+    func show(planes: [YapSpacePlane], objects: [YapSpaceObject] = [], isDark: Bool) {
+        clearRoom()
+        let ground = planes.first { $0.kind == .floor }?.place.position.y
+        for (index, plane) in planes.enumerated() {
+            let name = "plane \(index)"
+            // A table that was only seen from above still stands on something.
+            if plane.kind == .table, let ground, plane.place.position.y - ground > 0.2 {
+                let height = plane.place.position.y - ground
+                let table = YapSpaceObject(
+                    .table, .init(
+                        position: plane.place.position - [0, height / 2, 0], rotation: plane.place.rotation * simd_quatf(angle: .pi / 2, axis: [1, 0, 0])),
+                    width: plane.width, height: height, depth: plane.height)
+                put(table, name, isDark: isDark)
+                continue
+            }
+            let (rgb, thickness, front): (UInt32, Float, Float) = switch (plane.kind, plane.part) {
+            case (.floor, _): (isDark ? 0x2A2826 : 0xDDD2BD, 0.04, 0)
+            case (.table, _): (isDark ? 0x6B563F : 0xB99B73, 0.035, 0)
+            case (.wall, .door): (isDark ? 0x5E4D3B : 0xC4A77F, 0.03, 0.012)
+            case (.wall, .window): (isDark ? 0x5B7180 : 0xBCD0D8, 0.03, 0.008)
+            case (.wall, nil): (isDark ? 0x3A3A3F : 0xF4EEE1, 0.05, 0)
             }
             let entity = ModelEntity(
-                mesh: .generateBox(size: [plane.width, plane.height, thickness], cornerRadius: 0.005),
+                mesh: YapSpaceFurniture.mesh([plane.width, plane.height, thickness], 0.005),
                 materials: [SimpleMaterial(color: YapSpaceColor(rgb: rgb), roughness: 0.95, isMetallic: false)])
             entity.transform.matrix = plane.place.matrix
-            entity.position -= plane.place.rotation.act([0, 0, thickness / 2])
+            entity.position += plane.normal * (front - thickness / 2)
             room.addChild(entity)
+            if plane.kind == .wall { walls.append((entity, plane)) }
+            // A pin on the floor would be walked on, and one on a door goes with it.
+            if plane.kind != .floor, plane.part == nil { touch(entity, [plane.width, plane.height, thickness], plane, name) }
         }
+        for (index, object) in objects.enumerated() { put(object, "object \(index)", isDark: isDark) }
+    }
+
+    private func put(_ object: YapSpaceObject, _ name: String, isDark: Bool) {
+        let entity = YapSpaceFurniture.entity(object, isDark: isDark)
+        entity.transform.matrix = object.place.matrix
+        room.addChild(entity)
+        touch(entity, object.size, object.top, name)
+    }
+
+    private func touch(_ entity: Entity, _ size: SIMD3<Float>, _ plane: YapSpacePlane, _ name: String) {
+        entity.name = name
+        entity.components.set(CollisionComponent(shapes: [.generateBox(size: size)]))
+        touchable[name] = plane
+    }
+
+    /// As in a doll's house: the walls between the eye and the room are away.
+    func look(from eye: SIMD3<Float>) {
+        for (entity, plane) in walls {
+            let isShown = simd_dot(plane.normal, eye - plane.place.position) > 0
+            if entity.isEnabled != isShown { entity.isEnabled = isShown }
+        }
+    }
+
+    /// Where in the room that is, if a pin could be put there.
+    func spot(of entity: Entity?, at point: SIMD3<Float>, seenFrom eye: SIMD3<Float>) -> YapSpaceSpot? {
+        var next = entity
+        while let one = next {
+            if let plane = touchable[one.name] { return plane.kind == .wall ? .init(on: plane, at: point) : .init(on: plane, seenFrom: eye) }
+            next = one.parent
+        }
+        return nil
     }
 
     // MARK: Pins
@@ -279,7 +339,7 @@ final class YapSpaceScene {
     func show(splat cloud: YapSplatCloud) -> Bool {
         #if compiler(>=6.3) && !targetEnvironment(simulator)
         guard #available(iOS 27.0, macOS 27.0, *), let resource = try? Self.resource(cloud) else { return false }
-        room.children.forEach { $0.removeFromParent() }
+        clearRoom()
         let entity = Entity()
         entity.components.set(GaussianSplatComponent(resource))
         // Trainers have y pointing down.
@@ -312,6 +372,169 @@ final class YapSpaceScene {
         return resource
     }
     #endif
+}
+
+// MARK: - Furniture
+
+/// Furniture as an architect puts it into a model: what it is can be seen, and whose it is cannot. Each piece fills
+/// the box that was measured, with y up and its front towards z.
+@MainActor
+enum YapSpaceFurniture {
+    private enum Stuff {
+        case wood, matte, fabric, linen, slate, enamel, screen, glow
+
+        func rgb(_ isDark: Bool) -> UInt32 {
+            switch self {
+            case .wood: return isDark ? 0x7A6146 : 0xB08D62
+            case .matte: return isDark ? 0x5C4D3D : 0xCDB796
+            case .fabric: return isDark ? 0x55625C : 0x9AA79D
+            case .linen: return isDark ? 0x8A857B : 0xEDE5D6
+            case .slate: return isDark ? 0x474F5A : 0x6A727D
+            case .enamel: return isDark ? 0x75777B : 0xE9E7E1
+            case .screen: return isDark ? 0x0D0E10 : 0x1B1C1F
+            case .glow: return isDark ? 0x8A5A3A : 0xC98A5C
+            }
+        }
+
+        var roughness: Float { self == .screen ? 0.25 : self == .enamel ? 0.5 : 0.92 }
+    }
+
+    private static var meshes: [SIMD4<Float>: MeshResource] = [:]
+
+    /// A new shape is seconds on its way to the screen when a device is busy. One that was there before is not: a room
+    /// that is drawn again, in the dark or with one more chair, has its shapes already.
+    static func mesh(_ size: SIMD3<Float>, _ corner: Float) -> MeshResource {
+        let key = SIMD4(size, corner)
+        if let made = meshes[key] { return made }
+        if meshes.count > 1_500 { meshes = [:] }
+        let made = MeshResource.generateBox(size: size, cornerRadius: corner)
+        meshes[key] = made
+        return made
+    }
+
+    /// How large things are in somebody's room is theirs too: not under a lock, and not once the room is left.
+    static func forget() { meshes = [:] }
+
+    static func entity(_ object: YapSpaceObject, isDark: Bool) -> Entity {
+        let whole = Entity(), w = object.width, h = object.height, d = object.depth
+        var materials: [Stuff: SimpleMaterial] = [:]
+        func material(_ stuff: Stuff) -> SimpleMaterial {
+            if let made = materials[stuff] { return made }
+            let made = SimpleMaterial(color: YapSpaceColor(rgb: stuff.rgb(isDark)), roughness: .float(stuff.roughness), isMetallic: false)
+            materials[stuff] = made
+            return made
+        }
+        /// From the ground up: `y` is where its lower side is, and x and z are of its middle.
+        func box(_ stuff: Stuff, _ x: Float, _ y: Float, _ z: Float, _ width: Float, _ height: Float, _ depth: Float, _ corner: Float = 0.012) {
+            let size = simd_max(SIMD3(width, height, depth), SIMD3(repeating: 0.004))
+            let part = ModelEntity(mesh: mesh(size, min(corner, size.min() / 2.1)), materials: [material(stuff)])
+            part.position = [x, y - h / 2 + size.y / 2, z]
+            whole.addChild(part)
+        }
+        func legs(_ stuff: Stuff, _ height: Float, _ thick: Float, _ inset: Float) {
+            for x: Float in [-1, 1] { for z: Float in [-1, 1] {
+                box(stuff, x * (w / 2 - inset - thick / 2), 0, z * (d / 2 - inset - thick / 2), thick, height, thick, 0.006)
+            } }
+        }
+        /// A flat piece on the front.
+        func front(_ stuff: Stuff, _ x: Float, _ y: Float, _ width: Float, _ height: Float, _ out: Float = 0.012) {
+            box(stuff, x, y, d / 2 - 0.004 + out / 2, width, height, out, 0.005)
+        }
+        switch object.kind {
+        case .table:
+            let top = min(0.045, h * 0.3)
+            box(.wood, 0, h - top, 0, w, top, d)
+            legs(.wood, h - top, min(0.055, w * 0.12, d * 0.12), min(0.04, w * 0.05))
+        case .chair:
+            let seat = h > 0.62 ? min(0.47, h * 0.52) : h, thick = min(0.05, seat * 0.3)
+            box(.fabric, 0, seat - thick, 0, w, thick, d, 0.02)
+            legs(.wood, seat - thick, min(0.035, w * 0.1), 0.015)
+            if h > seat { box(.fabric, 0, seat, -d / 2 + 0.025, w * 0.94, h - seat, 0.05, 0.02) }
+        case .sofa:
+            let arm = min(0.18, w * 0.12), back = min(0.24, d * 0.3), seat = h * 0.5, foot = min(0.06, h * 0.1), inner = w - 2 * arm
+            box(.fabric, 0, foot, 0, w, seat - foot - 0.1, d, 0.03)
+            box(.fabric, 0, seat - 0.12, -d / 2 + back / 2, w, h - seat + 0.12, back, 0.05)
+            for x: Float in [-1, 1] { box(.fabric, x * (w / 2 - arm / 2), foot, 0, arm, h * 0.68 - foot, d, 0.04) }
+            let count = max(1, Int((inner / 0.75).rounded())), each = inner / Float(count)
+            for index in 0..<count {
+                let x = -inner / 2 + each * (Float(index) + 0.5)
+                box(.linen, x, seat - 0.11, back / 2, each - 0.015, 0.14, d - back - 0.02, 0.04)
+                box(.linen, x, seat + 0.03, -d / 2 + back + 0.05, each - 0.03, max(0.08, h - seat - 0.08), 0.12, 0.05)
+            }
+        case .bed:
+            let frame = min(0.24, h * 0.45), mattress = min(0.22, max(0.08, h * 0.4)), board: Float = 0.06
+            box(.wood, 0, 0, 0, w, frame, d, 0.02)
+            box(.linen, 0, frame, board / 2, w - 0.05, mattress, d - board - 0.03, 0.05)
+            box(.wood, 0, 0, -d / 2 + board / 2, w, max(h, frame + mattress), board, 0.02)
+            box(.fabric, 0, frame + 0.02, d * 0.16, w - 0.02, mattress, d * 0.62, 0.05)
+            let count = w > 1.15 ? 2 : 1, each = (w - 0.12) / Float(count), pillow = min(0.36, d * 0.3)
+            for index in 0..<count {
+                box(.enamel, (Float(index) - Float(count - 1) / 2) * each, frame + mattress - 0.02, -d / 2 + board + pillow * 0.66, each - 0.08, 0.11, pillow, 0.05)
+            }
+        case .storage:
+            let foot = min(0.06, h * 0.08)
+            box(.wood, 0, 0, -0.01, w * 0.94, foot, d * 0.88)
+            box(.matte, 0, foot, 0, w, h - foot, d)
+            let columns = max(1, min(6, Int((w / 0.55).rounded()))), rows = max(1, min(5, Int((h / 0.75).rounded())))
+            let across = w / Float(columns), up = (h - foot) / Float(rows)
+            for column in 0..<columns { for row in 0..<rows {
+                let x = -w / 2 + across * (Float(column) + 0.5), y = foot + up * Float(row)
+                front(.matte, x, y + 0.012, across - 0.024, up - 0.024, 0.018)
+                box(.wood, x + (column % 2 == 0 ? 1 : -1) * across * 0.36, y + up * 0.5 - 0.05, d / 2 + 0.018, 0.014, 0.1, 0.014, 0.005)
+            } }
+        case .television:
+            let thin = min(d, 0.05), z = -d / 2 + thin / 2
+            box(.slate, 0, 0, z, w, h, thin, 0.01)
+            box(.screen, 0, 0.018, z + thin / 2, w - 0.036, h - 0.036, 0.006, 0.004)
+        case .fireplace:
+            box(.enamel, 0, 0, 0, w, h - 0.06, d)
+            box(.wood, 0, h - 0.06, 0.015, w + 0.04, 0.06, d + 0.03)
+            front(.screen, 0, 0.04, w * 0.56, h * 0.58)
+            front(.glow, 0, 0.06, w * 0.3, h * 0.14, 0.02)
+        case .bathtub:
+            box(.enamel, 0, 0, 0, w, h - 0.03, d, 0.08)
+            box(.enamel, 0, h - 0.05, 0, w, 0.04, d, 0.02)
+            box(.slate, 0, h - 0.012, 0, w - 0.16, 0.012, d - 0.16, 0.006)
+        case .toilet:
+            let seat = min(0.42, h * 0.6), tank = min(0.2, d * 0.32)
+            box(.enamel, 0, 0, tank / 2, w * 0.7, seat - 0.03, d - tank, 0.08)
+            box(.linen, 0, seat - 0.03, tank / 2, w * 0.86, 0.03, d - tank, 0.014)
+            box(.enamel, 0, seat * 0.4, -d / 2 + tank / 2, w, h - seat * 0.4, tank, 0.03)
+        case .sink:
+            let rim = min(0.12, h * 0.4)
+            if h > 0.4 { box(.matte, 0, 0, 0, w * 0.96, h - rim, d * 0.94) }
+            box(.enamel, 0, h - rim, 0, w, rim, d, 0.03)
+            box(.slate, 0, h - 0.008, 0.02, w * 0.72, 0.012, d * 0.6, 0.006)
+        case .refrigerator:
+            box(.enamel, 0, 0, 0, w, h, d, 0.02)
+            for (y, height) in [(Float(0.03), h * 0.36), (h * 0.36 + 0.045, h * 0.64 - 0.06)] {
+                front(.enamel, 0, y, w - 0.03, height, 0.022)
+                box(.slate, w * 0.36, y + height * 0.3, d / 2 + 0.028, 0.02, height * 0.4, 0.02, 0.008)
+            }
+        case .stove, .oven, .dishwasher, .washerDryer:
+            box(.enamel, 0, 0, 0, w, h, d, 0.015)
+            if object.kind == .washerDryer {
+                let side = min(w, h) * 0.56
+                front(.slate, 0, h * 0.45 - side / 2, side, side, 0.02)
+                front(.screen, 0, h * 0.45 - side * 0.38, side * 0.76, side * 0.76, 0.03)
+            } else {
+                front(object.kind == .dishwasher ? .linen : .screen, 0, h * 0.14, w * 0.82, h * 0.54)
+                box(.slate, 0, h * 0.73, d / 2 + 0.02, w * 0.7, 0.02, 0.02, 0.008)
+            }
+            front(.slate, 0, h * 0.86, w * 0.9, h * 0.08, 0.008)
+            guard object.kind == .stove else { break }
+            box(.screen, 0, h - 0.006, 0, w * 0.94, 0.01, d * 0.9, 0.004)
+            for x: Float in [-1, 1] { for z: Float in [-1, 1] { box(.slate, x * w * 0.22, h, z * d * 0.2, w * 0.24, 0.008, w * 0.24, 0.004) } }
+        case .stairs:
+            let count = max(2, min(20, Int((h / 0.18).rounded()))), rise = h / Float(count), run = d / Float(count)
+            for step in 0..<count {
+                let length = d - run * Float(step)
+                box(step % 2 == 0 ? .wood : .matte, 0, rise * Float(step), -d / 2 + length / 2, w, rise, length, 0.004)
+            }
+        case .other: box(.slate, 0, 0, 0, w, h, d, 0.03)
+        }
+        return whole
+    }
 }
 
 // MARK: - Things
@@ -419,97 +642,242 @@ enum YapSpacePaper {
 @MainActor
 final class YapSpaceStage: ObservableObject {
     let scene = YapSpaceScene()
-    let view: ARView
+    /// A pin, or nil for a touch beside all of them.
     var onTap: (UUID?) -> Void = { _ in }
+    /// A wall or a piece of furniture. Without it a touch there is one beside the pins.
+    var onSpot: ((YapSpaceSpot) -> Void)?
+    /// What of the view is under something else, at the top and at the bottom. The room is put in between.
+    var covered: (top: CGFloat, bottom: CGFloat) = (0, 0) { didSet { if covered != oldValue { fit() } } }
+
+    private var made: ARView?
+    private let anchor = AnchorEntity(world: .zero)
     private let camera = PerspectiveCamera()
+    private let sun = DirectionalLight()
+    private var isDark = false
+    private var corners: [SIMD3<Float>] = []
+    private var eye: SIMD3<Float> = .zero
     private var yaw: Float = 0.32
     private var pitch: Float = 0.2
+    /// As a part of how far away the whole room can be seen from.
+    private var zoom: Float = 1
     private var distance: Float = 2.9
-    private let middle: SIMD3<Float> = [0, 1.2, -1.1]
+    private var middle: SIMD3<Float> = [0, 1.2, -1.1]
+    private static let field: Float = 40
 
     init() {
-        #if os(macOS)
-        view = ARView(frame: .zero)
-        #else
-        view = ARView(frame: .zero, cameraMode: .nonAR, automaticallyConfigureSession: false)
-        #endif
-        let anchor = AnchorEntity(world: .zero)
         anchor.addChild(scene.root)
         anchor.addChild(camera)
-        let sun = DirectionalLight()
-        sun.light.intensity = 2_400
-        sun.look(at: .zero, from: [1.5, 3, 2.5], relativeTo: nil)
+        sun.light.intensity = 2_600
+        sun.shadow = .init(maximumDistance: 30, depthBias: 3)
         anchor.addChild(sun)
-        view.scene.addAnchor(anchor)
-        camera.camera.fieldOfViewInDegrees = 48
-        aim()
+        camera.camera.fieldOfViewInDegrees = Self.field
+    }
+
+    /// Made when it is first shown, and again after `rest`.
+    var view: ARView {
+        if let made { return made }
         #if os(macOS)
+        let view = ARView(frame: .zero)
         view.addGestureRecognizer(NSPanGestureRecognizer(target: self, action: #selector(turn(_:))))
         view.addGestureRecognizer(NSMagnificationGestureRecognizer(target: self, action: #selector(come(_:))))
         view.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(tap(_:))))
         #else
+        let view = ARView(frame: .zero, cameraMode: .nonAR, automaticallyConfigureSession: false)
         view.addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(turn(_:))))
         view.addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(come(_:))))
         view.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tap(_:))))
         #endif
+        view.scene.addAnchor(anchor)
+        made = view
+        setDark(isDark)
+        aim()
+        return view
     }
 
-    func setDark(_ isDark: Bool) { view.environment.background = .color(YapSpaceColor(rgb: isDark ? 0x131315 : 0xF7F3EA)) }
+    /// Gives the view back, with all that Metal holds for it: a camera is about to need it. What is in the room stays.
+    func rest() {
+        guard let made else { return }
+        self.made = nil
+        made.scene.removeAnchor(anchor)
+        made.removeFromSuperview()
+    }
+
+    /// Whoever showed it is gone. What it calls holds the page, which holds the stage: left like that every visit to a
+    /// room would leave a view behind, and a camera finds no place among a few of them.
+    func leave() {
+        rest()
+        scene.stop()
+        (onTap, onSpot) = ({ _ in }, nil)
+        YapSpaceFurniture.forget()
+    }
+
+    func setDark(_ isDark: Bool) {
+        self.isDark = isDark
+        made?.environment.background = .color(YapSpaceColor(rgb: isDark ? 0x131315 : 0xF7F3EA))
+    }
+
+    // MARK: What is on it
+
+    /// A room, all of it in sight, whichever way and however far from its middle it was measured.
+    func show(planes: [YapSpacePlane], objects: [YapSpaceObject] = [], isDark: Bool) {
+        setDark(isDark)
+        scene.show(planes: planes, objects: objects, isDark: isDark)
+        let next = planes.flatMap(\.corners) + objects.flatMap(\.corners)
+        if next != corners {
+            corners = next
+            // On the largest wall, a little from the side and from above.
+            let wall = planes.first { $0.kind == .wall && $0.part == nil }?.normal ?? [0, 0, 1]
+            (yaw, pitch, zoom) = (atan2(wall.x, wall.z) + 0.5, 0.62, 1)
+        }
+        fit()
+    }
+
+    /// The same room as somebody walked through it. False where that cannot be drawn.
+    func show(splat cloud: YapSplatCloud) -> Bool {
+        guard scene.show(splat: cloud) else { return false }
+        corners = []
+        (yaw, pitch, zoom, middle) = (0.32, 0.2, 1, [0, 1.2, -1.1])
+        fit()
+        return true
+    }
+
+    private func way(_ yaw: Float) -> (out: SIMD3<Float>, right: SIMD3<Float>, up: SIMD3<Float>) {
+        let out = SIMD3(sin(yaw) * cos(pitch), sin(pitch), cos(yaw) * cos(pitch)), right = SIMD3(cos(yaw), 0, -sin(yaw))
+        return (out, right, simd_cross(out, right))
+    }
+
+    /// How much of the height of the view is free, and how far its middle is above that of the view.
+    private var free: (part: Float, shift: Float, ratio: Float) {
+        guard let bounds = made?.bounds, bounds.width > 1, bounds.height > 1 else { return (1, 0, 1) }
+        let height = bounds.height, part = max(0.3, (height - covered.top - covered.bottom) / height)
+        return (Float(part), Float((covered.bottom - covered.top) / 2 / height), Float(bounds.width / height))
+    }
+
+    /// Far enough away for every corner, from every side.
+    func fit() {
+        if let first = corners.first {
+            let low = corners.reduce(first, simd_min), high = corners.reduce(first, simd_max), free = free
+            middle = (low + high) / 2
+            let up = tan(Self.field * .pi / 360) * 0.96, tall = up * free.part, wide = up * free.ratio
+            var far: Float = 1
+            for step in 0..<8 {
+                let way = way(yaw + Float(step) * .pi / 4)
+                for corner in corners {
+                    let arm = corner - middle
+                    far = max(far, simd_dot(arm, way.out) + max(abs(simd_dot(arm, way.right)) / wide, abs(simd_dot(arm, way.up)) / tall))
+                }
+            }
+            distance = far
+        } else { distance = 2.9 }
+        aim()
+    }
 
     private func aim() {
-        let from = middle + SIMD3(sin(yaw) * cos(pitch), sin(pitch), cos(yaw) * cos(pitch)) * distance
-        camera.look(at: middle, from: from, relativeTo: nil)
+        let way = way(yaw), away = distance * zoom
+        // The room goes up on the screen when whoever looks goes down.
+        let target = middle - way.up * (free.shift * 2 * tan(Self.field * .pi / 360) * away)
+        eye = target + way.out * away
+        camera.look(at: target, from: eye, relativeTo: nil)
+        sun.look(at: target, from: target + way.out * 4 + way.right * 2.2 + [0, 5, 0], relativeTo: nil)
+        scene.look(from: eye)
     }
 
     func turn(by x: Float, _ y: Float) {
-        // Not round to where the walls are in the way.
-        yaw = min(max(yaw + x, -1.2), 1.2)
-        pitch = min(max(pitch + y, -0.05), 1.2)
+        // All round a room of its own. A splat has no walls to take away.
+        yaw = corners.isEmpty ? min(max(yaw + x, -1.2), 1.2) : yaw + x
+        pitch = min(max(pitch + y, corners.isEmpty ? -0.05 : 0.08), corners.isEmpty ? 1.2 : 1.45)
         aim()
+    }
+
+    private func come(by factor: Float) {
+        guard factor.isFinite, factor > 0 else { return }
+        zoom = min(max(zoom / factor, 0.3), 1.8)
+        aim()
+    }
+
+    private func touched(_ point: CGPoint) {
+        guard let made else { return }
+        let hit = made.hitTest(point, query: .nearest, mask: .all).first
+        if let onSpot, let hit, scene.pin(of: hit.entity) == nil, let spot = scene.spot(of: hit.entity, at: hit.position, seenFrom: eye) { return onSpot(spot) }
+        onTap(scene.pin(of: hit?.entity))
     }
 
     #if os(macOS)
     @objc private func turn(_ gesture: NSPanGestureRecognizer) {
-        let move = gesture.translation(in: view)
-        gesture.setTranslation(.zero, in: view)
+        let move = gesture.translation(in: made)
+        gesture.setTranslation(.zero, in: made)
         turn(by: Float(-move.x) * 0.006, Float(-move.y) * 0.006)
     }
 
     @objc private func come(_ gesture: NSMagnificationGestureRecognizer) {
-        distance = min(max(distance / Float(1 + gesture.magnification), 1.2), 7)
+        come(by: Float(1 + gesture.magnification))
         gesture.magnification = 0
-        aim()
     }
 
-    @objc private func tap(_ gesture: NSClickGestureRecognizer) { onTap(scene.pin(of: view.entity(at: gesture.location(in: view)))) }
+    @objc private func tap(_ gesture: NSClickGestureRecognizer) { touched(gesture.location(in: made)) }
     #else
     @objc private func turn(_ gesture: UIPanGestureRecognizer) {
-        let move = gesture.translation(in: view)
-        gesture.setTranslation(.zero, in: view)
+        let move = gesture.translation(in: made)
+        gesture.setTranslation(.zero, in: made)
         turn(by: Float(-move.x) * 0.006, Float(move.y) * 0.006)
     }
 
     @objc private func come(_ gesture: UIPinchGestureRecognizer) {
-        distance = min(max(distance / Float(gesture.scale), 1.2), 7)
+        come(by: Float(gesture.scale))
         gesture.scale = 1
-        aim()
     }
 
-    @objc private func tap(_ gesture: UITapGestureRecognizer) { onTap(scene.pin(of: view.entity(at: gesture.location(in: view)))) }
+    @objc private func tap(_ gesture: UITapGestureRecognizer) { touched(gesture.location(in: made)) }
+    #endif
+}
+
+/// Holds the view of a stage, so that it can be taken away, and fits the room whenever its size changes.
+final class YapSpaceStageHost: YapSpaceNativeView {
+    private let stage: YapSpaceStage
+    private var size = CGSize.zero
+
+    init(_ stage: YapSpaceStage) {
+        self.stage = stage
+        super.init(frame: .zero)
+        let view = stage.view
+        view.frame = bounds
+        addSubview(view)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    private func settle() {
+        guard let view = subviews.first else { return }
+        view.frame = bounds
+        guard bounds.size != size, bounds.width > 1, bounds.height > 1 else { return }
+        size = bounds.size
+        stage.fit()
+    }
+
+    #if os(macOS)
+    override func layout() {
+        super.layout()
+        settle()
+    }
+    #else
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        settle()
+    }
     #endif
 }
 
 #if os(macOS)
 struct YapSpaceStageView: NSViewRepresentable {
     let stage: YapSpaceStage
-    func makeNSView(context: Context) -> ARView { stage.view }
-    func updateNSView(_ view: ARView, context: Context) {}
+    func makeNSView(context: Context) -> YapSpaceStageHost { YapSpaceStageHost(stage) }
+    func updateNSView(_ view: YapSpaceStageHost, context: Context) {}
 }
 #else
 struct YapSpaceStageView: UIViewRepresentable {
     let stage: YapSpaceStage
-    func makeUIView(context: Context) -> ARView { stage.view }
-    func updateUIView(_ view: ARView, context: Context) {}
+    func makeUIView(context: Context) -> YapSpaceStageHost { YapSpaceStageHost(stage) }
+    func updateUIView(_ view: YapSpaceStageHost, context: Context) {}
 }
 #endif
 
