@@ -1037,26 +1037,40 @@ public final class YapKeyDeckSurfaceView: UIView {
     /// Types what a finger committed, minus what the user has switched off.
     private func type(_ commit: YapCharacterCommit, now: TimeInterval, prior: [YapActiveTouch]) {
         let settings = session.settings
-        if !settings.slideChords, let touch = prior.first(where: { $0.id == commit.touchID }) {
+        let priorTouch = prior.first(where: { $0.id == commit.touchID })
+        let isModifierSlide: Bool
+        if let touch = priorTouch {
             switch touch.role {
             case .shiftChord, .layerChord:
-                // Slid from Shift or `123` onto this key. With slide chords off that types
-                // nothing; the modifier itself still does what a tap on it does.
-                return
+                isModifierSlide = true
             default:
-                break
+                isModifierSlide = false
             }
+        } else {
+            isModifierSlide = false
+        }
+        if !settings.slideChords, isModifierSlide {
+            // Slid from Shift or `123` onto this key. With slide chords off that types
+            // nothing; the modifier itself still does what a tap on it does.
+            return
         }
         var text = commit.base
         if commit.isAlternate, !settings.longPressAlternates {
             // No row was shown, so the key types its own character.
             text = arbiter.snapshot.key(commit.key)?.output ?? commit.base
         }
-        if session.silent.takes(.text(text), at: landingPoint(of: commit.touchID, prior), now: now) { return }
+        let landing = landingPoint(of: commit.touchID, prior)
+        if session.silent.takes(.text(text), at: landing, now: now) { return }
         canvas?.noteKeystroke(at: now)
         noteKey(commit.key)
         if isStudied, !session.isTypingElsewhere, session.studio.underControl(text) { return }
-        session.character(text, isShiftChord: commit.isShiftChord, now: now)
+        var touchDrift: YapThumbDrift?
+        if !commit.isAlternate, !isModifierSlide, arbiter.snapshot.layer == .letters,
+           priorTouch?.role == .character, priorTouch?.startKey == commit.key,
+           let key = arbiter.snapshot.key(commit.key), key.isLetter {
+            touchDrift = YapThumbDrift(touch: landing, on: key, in: arbiter.snapshot)
+        }
+        session.character(text, isShiftChord: commit.isShiftChord, touchDrift: touchDrift, now: now)
     }
 
     private static func isSweepDelete(_ event: YapTypingResult.Event) -> Bool {

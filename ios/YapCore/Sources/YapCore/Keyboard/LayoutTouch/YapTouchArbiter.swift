@@ -757,6 +757,15 @@ public struct YapTouchArbiter: Sendable {
             touch.scrub = YapDeleteScrubEngine(sensitivity: gestures.backspaceSwipeSensitivity)
             touch.scrubLastX = event.point.x
             touch.scrubLastAt = event.timestamp
+            if hitboxContext.isSecure {
+                hitboxContext.previousCharacter = nil
+                hitboxContext.wordPrefix = ""
+            } else if !hitboxContext.wordPrefix.isEmpty {
+                hitboxContext.wordPrefix.removeLast()
+                hitboxContext.previousCharacter = hitboxContext.wordPrefix.last
+            }
+            hitboxContext.nextLetters = nil
+            hitboxContext.wordState = .unknown
             effects.append(.feedback(.keyDown(.delete)))
             effects.append(.highlight(touchID: touchID, key: key.id))
             effects.append(.backspaceDown(touchID: touchID))
@@ -1052,6 +1061,9 @@ public struct YapTouchArbiter: Sendable {
         if shiftMode == .once, !isShiftHeld {
             shiftMode = .off
         }
+        hitboxContext.previousCharacter = nil
+        hitboxContext.wordPrefix = ""
+        hitboxContext.nextLetters = nil
         hitboxContext.wordState = .unknown
         return [.glideEnded(touchID: touch.id, points: touch.glidePath, fallback: fallback)]
     }
@@ -1334,12 +1346,27 @@ public struct YapTouchArbiter: Sendable {
     }
 
     /// Keeps the hitbox engine's idea of the text before the cursor in step with what has
-    /// just been typed, until the host says how the field really stands. Whether the word
-    /// so far is a whole one is not the arbiter's to know.
+    /// just been typed, until the host says how the field really stands. Updating
+    /// `wordPrefix` lets the next rolled-over finger use prefix prediction immediately, while
+    /// clearing stale `nextLetters` and `wordState` computed for the prior cursor state.
     private mutating func noteTyped(_ text: String) {
+        if hitboxContext.isSecure {
+            hitboxContext.previousCharacter = nil
+            hitboxContext.wordPrefix = ""
+            hitboxContext.nextLetters = nil
+            hitboxContext.wordState = .unknown
+            return
+        }
         guard let last = text.last else { return }
         hitboxContext.previousCharacter = last
+        hitboxContext.nextLetters = nil
         hitboxContext.wordState = .unknown
+        if text.allSatisfy({ $0.isLetter || YapTextClass.isApostrophe($0) }) {
+            let updated = hitboxContext.wordPrefix + text
+            hitboxContext.wordPrefix = updated.count <= YapReedLexiconIndex.maximumKeys ? updated : ""
+        } else {
+            hitboxContext.wordPrefix = ""
+        }
     }
 
     private mutating func afterTyping(_ text: String) {

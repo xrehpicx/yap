@@ -678,6 +678,79 @@ public struct YapKeyboardCorrectorEngine {
         return !spellChecker.isMisspelled(word, language: language)
     }
 
+    /// Computes a next-letter log-probability distribution for the adaptive hitbox engine from
+    /// personal vocabulary, narrow spell-checker completions, and next-word predictions. Safe
+    /// to call on the serial QuickType queue.
+    public func nextLetterDistribution(
+        in context: YapCorrectorContext,
+        barState: YapQuickTypeBarState
+    ) -> YapNextLetterDistribution? {
+        guard context.policy.allowsAdaptiveLanguageScoring else { return nil }
+        if let token = Self.trailingToken(in: context.contextBefore), !token.text.isEmpty {
+            let prefix = token.text
+            let normalizedPrefix = Self.normalized(prefix)
+            var rankedCandidates: [String] = []
+            var seen = Set<String>()
+            func appendIfPrefix(_ word: String, to target: inout [String]) {
+                let norm = Self.normalized(word.trimmingCharacters(in: .whitespacesAndNewlines))
+                guard norm.count > normalizedPrefix.count, norm.hasPrefix(normalizedPrefix) else { return }
+                if seen.insert(norm).inserted { target.append(norm) }
+            }
+            // Bar slots in priority order: primary (top completion), secondary, verbatim.
+            for slot in [barState.primary, barState.secondary, barState.verbatim] {
+                guard let candidate = slot, candidate.kind == .completion || candidate.kind == .learnedTerm else { continue }
+                appendIfPrefix(candidate.text, to: &rankedCandidates)
+            }
+            if prefix.count >= 2, let own = personalModel?.completions(for: prefix) {
+                for word in own { appendIfPrefix(word, to: &rankedCandidates) }
+            }
+            for term in fieldBox.terms where term.count > prefix.count {
+                appendIfPrefix(term, to: &rankedCandidates)
+            }
+            var distribution = YapNextLetterDistribution.fromRankedWords(
+                rankedCandidates,
+                characterOffset: normalizedPrefix.count
+            )
+            // `UITextChecker.completions` returns matches in alphabetical order, not frequency
+            // order. Only consult it when the prefix is specific enough that the full completion
+            // set is small (<= 8 words), so we never bias broad prefixes toward `'a'`, and score
+            // every valid continuation equally rather than by alphabetical rank.
+            if prefix.count >= 3, rankedCandidates.count < 4 {
+                let checkerMatches = spellChecker.completions(forPartialWord: prefix, language: language)
+                if !checkerMatches.isEmpty, checkerMatches.count <= 8 {
+                    var equalWeights = [Float](repeating: Float(YapEnglishLetterModel.floor), count: 26)
+                    var any = false
+                    for word in checkerMatches {
+                        let norm = Self.normalized(word.trimmingCharacters(in: .whitespacesAndNewlines))
+                        guard norm.count > normalizedPrefix.count, norm.hasPrefix(normalizedPrefix) else { continue }
+                        let idx = norm.index(norm.startIndex, offsetBy: normalizedPrefix.count)
+                        if let letterIndex = YapEnglishLetterModel.index(of: norm[idx]) {
+                            equalWeights[letterIndex] = 0
+                            any = true
+                        }
+                    }
+                    if any {
+                        let narrowDist = YapNextLetterDistribution(logProbabilities: equalWeights)
+                        distribution = distribution.map { $0.merged(with: narrowDist) } ?? narrowDist
+                    }
+                }
+            }
+            return distribution
+        }
+        // Start of a new word: gently boost the starting letters of predicted next words in
+        // true priority order (primary, secondary, verbatim) over the English initial baseline.
+        let predictedWords = [barState.primary, barState.secondary, barState.verbatim].compactMap { slot -> String? in
+            guard let slot, slot.kind == .nextWord else { return nil }
+            return slot.text
+        }
+        guard !predictedWords.isEmpty else { return nil }
+        return YapNextLetterDistribution.fromRankedWords(
+            predictedWords,
+            characterOffset: 0,
+            baseFallback: { YapEnglishLetterModel.logProbability(of: $0, after: nil) }
+        )
+    }
+
     // MARK: Autocorrection
 
     /// The replacement to apply now that the word before the cursor is finished, or `nil` to

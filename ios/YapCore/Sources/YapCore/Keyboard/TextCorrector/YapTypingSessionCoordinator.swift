@@ -623,6 +623,23 @@ public final class YapTypingSessionCoordinator {
         return shadowEngine.shadow.tail.last
     }
 
+    /// The trailing word prefix before the cursor from the coordinator's local state, without
+    /// querying the host. Empty at word boundaries, in secure/restricted fields, or when
+    /// Privacy Lock is active.
+    public var lastKnownWordPrefixBeforeCursor: String {
+        guard !isPrivacyLocked, shadowEngine.isEnabled else { return "" }
+        let text: String
+        if let settled {
+            text = settled.text
+        } else if let projected = currentProjection() {
+            text = projected.text
+        } else {
+            text = shadowEngine.shadow.tail
+        }
+        guard let token = YapKeyboardCorrectorEngine.trailingToken(in: text) else { return "" }
+        return token.text
+    }
+
     /// The field as the app showed it to the last action, for telling when a message was sent.
     /// Straight after `handleHostCallback` nearly all of it is in hand already.
     public var hostLook: YapHostLook {

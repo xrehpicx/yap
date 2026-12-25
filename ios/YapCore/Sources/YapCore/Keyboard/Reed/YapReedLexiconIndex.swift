@@ -305,6 +305,67 @@ public final class YapReedLexiconIndex: @unchecked Sendable {
         return Int(node.high - node.low)
     }
 
+    /// What letters can follow `prefix` in this lexicon, scored as log-probabilities in
+    /// `[YapEnglishLetterModel.floor, 0]`, plus whether `prefix` itself is already a complete
+    /// word. `nil` when `prefix` does not appear in this lexicon at all.
+    ///
+    /// Runs in O(log N + ≤26): two binary searches to locate the prefix range, then at most
+    /// 26 branch hops using the precomputed `blockMinima` table.
+    public func nextLetterProfile(for prefix: String) -> YapPrefixLetterProfile? {
+        // Apostrophes and hyphens are stripped by `tapKeys(of:)`, so a trailing apostrophe
+        // like `"don'"` would otherwise look identical to `"don"` and falsely mark a complete
+        // word or offer non-contraction continuations. Let completion-based scoring handle it.
+        if let last = prefix.last, last == "'" || last == "’" || last == "‘" || last == "-" {
+            return nil
+        }
+        guard let prefixKeys = Self.tapKeys(of: prefix), !prefixKeys.isEmpty else { return nil }
+        let matchedNode = node(for: prefixKeys)
+        let isEnglishSingleWord = (self === Self.cachedEnglish)
+            && prefix.count == 1
+            && prefixKeys.count == 1
+            && (prefixKeys[0] == 0 || prefixKeys[0] == 8) // "a", "i"
+        guard let node = matchedNode else {
+            return isEnglishSingleWord ? YapPrefixLetterProfile(isCompleteWord: true, nextLetters: nil) : nil
+        }
+
+        let wordEnd = endOfWords(in: node)
+        let isCompleteWord = isEnglishSingleWord || wordEnd > node.low
+
+        var rawWeights = [Double](repeating: -.infinity, count: 26)
+        var maxWeight = -Double.infinity
+        var slot = wordEnd
+        var hasContinuation = false
+        while slot < node.high {
+            let letter = Int(keys[Int(starts[Int(slot)] + node.depth)])
+            let branchEnd = endOfBranch(from: slot, high: node.high, depth: node.depth, key: UInt8(letter))
+            if letter >= 0, letter < 26 {
+                let bestPrior = Double(leastPrior(slot, branchEnd))
+                let branchCount = max(Int(branchEnd - slot), 1)
+                let breadthBonus = min(0.15 * log(Double(branchCount)), 0.6)
+                let weight = -bestPrior + breadthBonus
+                rawWeights[letter] = weight
+                if weight > maxWeight { maxWeight = weight }
+                hasContinuation = true
+            }
+            slot = branchEnd
+        }
+
+        guard hasContinuation else {
+            return YapPrefixLetterProfile(isCompleteWord: isCompleteWord, nextLetters: nil)
+        }
+
+        let floor = YapEnglishLetterModel.floor
+        var values = [Float](repeating: Float(floor), count: 26)
+        for letter in 0..<26 where rawWeights[letter].isFinite {
+            let normalized = max(min(rawWeights[letter] - maxWeight, 0), floor)
+            values[letter] = Float(normalized)
+        }
+        return YapPrefixLetterProfile(
+            isCompleteWord: isCompleteWord,
+            nextLetters: YapNextLetterDistribution(logProbabilities: values)
+        )
+    }
+
     // MARK: The English list
 
     /// The two words of one letter. Nobody swipes them, so `YapGlideLexicon` has neither.
@@ -316,6 +377,14 @@ public final class YapReedLexiconIndex: @unchecked Sendable {
     }
 
     private static let cache = Cache()
+
+    /// Returns the cached English index if it is already in memory, without parsing or
+    /// allocating when purged. Safe to read on the touch-down path.
+    public static var cachedEnglish: YapReedLexiconIndex? {
+        cache.lock.lock()
+        defer { cache.lock.unlock() }
+        return cache.index
+    }
 
     /// The English list, sorted the first time it is asked for and again the first time after
     /// `purgeCache()`.
