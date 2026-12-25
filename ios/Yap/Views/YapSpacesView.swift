@@ -9,7 +9,13 @@ struct YapSpacesCard: View {
     @EnvironmentObject private var model: YapAppModel
 
     var body: some View {
-        Button { model.chatsNavigation.path.append(.spaces) } label: {
+        Button {
+            if let room = spaces.preferredRoom() {
+                model.chatsNavigation.path.append(.space(room.id))
+            } else {
+                model.chatsNavigation.path.append(.spaces)
+            }
+        } label: {
             HStack(spacing: 12) {
                 Image(systemName: "cube.transparent").font(.system(size: 17, weight: .medium)).frame(width: 40, height: 40)
                     .background(YapEditorialPalette.control, in: Circle()).accessibilityHidden(true)
@@ -35,8 +41,13 @@ struct YapSpacesCard: View {
 
     private var line: String {
         if spaces.isHosting { return "Shared nearby" }
-        let rooms = spaces.contents.rooms
-        return rooms.isEmpty ? "Pin things in a room you scan" : rooms.count == 1 ? rooms[0].space.name : "\(rooms.count) rooms"
+        if let room = spaces.preferredRoom() {
+            if let dim = spaces.preferredDimension(in: room) {
+                return "\(room.space.name) · \(dim.name)"
+            }
+            return room.space.name
+        }
+        return "Pin things in a room you scan"
     }
 }
 

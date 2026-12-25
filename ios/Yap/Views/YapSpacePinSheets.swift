@@ -78,6 +78,8 @@ struct YapSpaceAddPinSheet: View {
     var objects: [YapSpaceObject] = []
     /// Where the finger was, if it was on something.
     var spot: YapSpaceSpot?
+    /// When set (from live AR camera), skips abstract surface selection and hands content straight to visual placement.
+    var onPickContent: ((YapSpacePin.Content) -> Void)?
     @Environment(\.dismiss) private var dismiss
     @State private var note = ""
     @State private var surface = YapSpaceSurface.wall
@@ -92,15 +94,17 @@ struct YapSpaceAddPinSheet: View {
         NavigationStack {
             Form {
                 if let problem = spaces.problem { YapPeopleProblem(text: problem) }
-                Section {
-                    Picker("Where", selection: $surface) {
-                        ForEach(YapSpaceSurface.allCases, id: \.self) { Label($0.label, systemImage: $0.symbol).tag($0) }
+                if onPickContent == nil {
+                    Section {
+                        Picker("Where", selection: $surface) {
+                            ForEach(YapSpaceSurface.allCases, id: \.self) { Label($0.label, systemImage: $0.symbol).tag($0) }
+                        }
+                        .accessibilityIdentifier("pin_surface")
                     }
-                    .accessibilityIdentifier("pin_surface")
                 }
                 Section("Note") {
                     TextField("The Wi-Fi password, a reminder…", text: $note, axis: .vertical).lineLimit(1...5).accessibilityIdentifier("pin_note")
-                    Button("Put It Up") { add(.note(String(note.prefix(YapSpacePin.noteLimit)))) }
+                    Button(onPickContent == nil ? "Put It Up" : "Place Note") { add(.note(String(note.prefix(YapSpacePin.noteLimit)))) }
                         .disabled(note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty).accessibilityIdentifier("pin_note_add")
                 }
                 Section("3D Stickers") {
@@ -128,7 +132,7 @@ struct YapSpaceAddPinSheet: View {
             }
             .disabled(isBusy)
             .overlay { if isBusy { ProgressView() } }
-            .navigationTitle("Add Pin")
+            .navigationTitle(onPickContent == nil ? "Add Pin" : "Choose Pin")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
         }
@@ -142,6 +146,12 @@ struct YapSpaceAddPinSheet: View {
     }
 
     private func add(_ content: YapSpacePin.Content) {
+        if let onPickContent {
+            YapHaptics.light()
+            dismiss()
+            onPickContent(content)
+            return
+        }
         guard let opened = spaces.opened else { return }
         let place = spot.flatMap { $0.surface == surface ? $0.place(for: content) : nil }
             ?? YapSpacePlacement.next(content, on: surface, in: planes, beside: spaces.pins.filter { $0.surface == surface }.count, around: objects)
@@ -298,19 +308,21 @@ struct YapSpacePinSheet: View {
     }
 
     private func place(_ pin: YapSpacePin) -> some View {
-        Section("Place") {
-            Picker("Where", selection: Binding(get: { pin.surface }, set: { surface in
-                let space = spaces.contents.rooms.first { $0.dimensions.contains { $0.id == spaces.opened } }?.space
-                let place = YapSpacePlacement.next(
-                    pin.content, on: surface, in: space?.surfaces ?? [], beside: spaces.pins.filter { $0.surface == surface }.count, around: space?.objects ?? [])
-                (start, turn, offset) = (place, 0, .init())
-                change { ($0.surface, $0.place) = (surface, place.scaled(to: $0.place.scale)) }
-            })) { ForEach(YapSpaceSurface.allCases, id: \.self) { Text($0.label).tag($0) } }
-            slider("Size", $scale, 0.3...3)
-            slider("Turn", $turn, -180...180)
-            slider("Left and Right", $offset.x, -1.5...1.5)
-            slider("Up and Down", $offset.y, -1...1)
-            slider("Near and Far", $offset.z, -1.5...1.5)
+        Section {
+            DisclosureGroup("Fine-Tune Position") {
+                Picker("Snap To", selection: Binding(get: { pin.surface }, set: { surface in
+                    let space = spaces.contents.rooms.first { $0.dimensions.contains { $0.id == spaces.opened } }?.space
+                    let place = YapSpacePlacement.next(
+                        pin.content, on: surface, in: space?.surfaces ?? [], beside: spaces.pins.filter { $0.surface == surface }.count, around: space?.objects ?? [])
+                    (start, turn, offset) = (place, 0, .init())
+                    change { ($0.surface, $0.place) = (surface, place.scaled(to: $0.place.scale)) }
+                })) { ForEach(YapSpaceSurface.allCases, id: \.self) { Text($0.label).tag($0) } }
+                slider("Size", $scale, 0.3...3)
+                slider("Turn", $turn, -180...180)
+                slider("Left and Right", $offset.x, -1.5...1.5)
+                slider("Up and Down", $offset.y, -1...1)
+                slider("Near and Far", $offset.z, -1.5...1.5)
+            }
         }
     }
 

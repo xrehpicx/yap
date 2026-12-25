@@ -1825,6 +1825,70 @@ final class YapLylaTests: XCTestCase {
         chats.setLocked(true)
         XCTAssertEqual(thread.messages, [])
     }
+
+    // MARK: - Everyday questions, follow-ups, and grounding regressions
+
+    func testEverydayJournalQuestionsAreAnswerableAndSearchCleanly() {
+        // "Who did I talk to today?" must NOT narrow people to ["You"].
+        let who = ask("who did I talk to today?")
+        XCTAssertTrue(who.isAnswerable)
+        XCTAssertEqual(who.people, [])
+        XCTAssertEqual(who.when?.phrase, "today")
+        XCTAssertFalse(who.namesASubject)
+
+        // Open recaps and latest-meeting questions must be answerable even without a date or name.
+        for phrase in [
+            "summarize my last meeting",
+            "what was my last meeting about?",
+            "catch me up",
+            "recap my day",
+            "what are my action items?",
+            "what happened earlier?",
+            "what did we talk about?",
+        ] {
+            let q = ask(phrase)
+            XCTAssertTrue(q.isAnswerable, phrase)
+            XCTAssertFalse(q.namesASubject, phrase)
+        }
+        XCTAssertTrue(ask("summarize my last meeting").wantsLatestMeeting)
+        XCTAssertTrue(ask("what was my last meeting about?").wantsLatestMeeting)
+        XCTAssertEqual(find("summarize my last meeting").map(\.speaker), ["Sam"])
+        XCTAssertFalse(find("catch me up").isEmpty)
+        XCTAssertFalse(find("what are my action items?").isEmpty)
+
+        // "What did I say yesterday?" when speakers are named (e.g. "Raj") and none is called "You".
+        let namedOnly = [line("Raj", "Let's ship the beta on Thursday.", day(-1, 14))]
+        let selfQuery = YapLylaQuestion("what did I say yesterday?", known: ["Raj"], now: now, calendar: calendar)
+        XCTAssertEqual(YapLylaSearch.find(selfQuery, in: namedOnly, limit: 10).count, 1)
+
+        // Follow-up detection only triggers when the question actually continues a prior turn.
+        XCTAssertFalse(ask("what did Pooja say?").isFollowUp)
+        XCTAssertTrue(ask("and Arjun?").isFollowUp)
+        XCTAssertTrue(ask("what did she say about the budget?").isFollowUp)
+        XCTAssertTrue(ask("tell me more").isFollowUp)
+    }
+
+    func testGroundingAcceptsShortSpeakerListsAcronymsBulletsAndStripsGemmaThoughts() {
+        let sources = [
+            line("Pooja Rao", "We should ship the iOS QA build at 3 PM.", day(0, 10)),
+            line("Arjun", "Agreed, let's check two items before launch.", day(0, 10.2)),
+        ]
+        let question = ask("who did I talk to today?")
+        let prompt = YapLylaPrompt(question, sources, room: .device, now: now, calendar: calendar)
+
+        // Short speaker answer with count word and acronym must pass grounding.
+        let answer = YapLylaAnswer("You talked to Pooja Rao and Arjun today about two items for the iOS QA build at 3 PM. [T1, T2]", prompt, lines: sources)
+        XCTAssertNotNil(answer)
+        XCTAssertEqual(answer?.sources.count, 2)
+
+        // Bullet-prefixed lines must not fail capital-letter name detection.
+        let bulleted = YapLylaAnswer("- Pooja Rao suggested shipping the iOS QA build at 3 PM. [T1]\n- Arjun agreed to check two items. [T2]", prompt, lines: sources)
+        XCTAssertNotNil(bulleted)
+
+        // Gemma 4 thought blocks must be stripped cleanly.
+        let gemma = "<unused94>thought\nLet me look at T1.\n<unused95>Pooja Rao suggested shipping at 3 PM. [T1]"
+        XCTAssertEqual(YapLylaText.withoutThoughts(gemma), "Pooja Rao suggested shipping at 3 PM. [T1]")
+    }
 }
 
 /// Names a prompt could have been written with.

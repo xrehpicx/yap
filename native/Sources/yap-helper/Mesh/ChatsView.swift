@@ -24,8 +24,8 @@ struct ChatsView: View {
     var body: some View {
         Group { if desk.isLocked { ChatsLockedView(desk: desk) } else { GeometryReader { panes($0.size.width) } } }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            // A row of the list has a line of its chat.
-            .chatShield(!desk.isLocked && desk.conversations.contains { !$0.allowsScreenshots })
+            // A row of the list has a line of its chat — shield only while Chats is the active tab.
+            .tabAwareChatShield(!desk.isLocked && desk.conversations.contains { !$0.allowsScreenshots }, visibility: tab)
             .modifier(ChatsTabWatch(visibility: tab ?? alone, onLeave: { model.left() }) { model.setShown($0) })
     }
 

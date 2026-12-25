@@ -668,4 +668,193 @@ final class YapSpaceTests: XCTestCase {
         XCTAssertLessThanOrEqual(try XCTUnwrap(properties[kCGImagePropertyPixelWidth] as? Int), YapTablePhoto.side)
         XCTAssertNil(YapSpacePicture.displayCopy(Data("no picture".utf8)))
     }
+
+    // MARK: Hybrid Table Scanning & Clutter-Resilient Fusion
+
+    /// Simulates a complex open-plan room like a cluttered home studio: split-level floor, long worktable
+    /// covered in laptops/monitors/mugs with office chairs tucked around it, and a kitchen counter.
+    func testTableFusionRecoversClutteredWorktableAndCounters() throws {
+        let lowerFloor = YapSpacePlane(.floor, .init(position: [0, 0, 2.5], rotation: .init(angle: -.pi / 2, axis: [1, 0, 0])), width: 5, height: 4)
+        let upperFloor = YapSpacePlane(.floor, .init(position: [0, 0.30, -2.0], rotation: .init(angle: -.pi / 2, axis: [1, 0, 0])), width: 5, height: 4)
+        let backWall = YapSpacePlane(.wall, .init(position: [0, 1.5, -4.0]), width: 5, height: 3)
+
+        var acc = YapSpaceTableFusion.Accumulator()
+        var points: [SIMD3<Float>] = []
+
+        // 1. Cluttered long worktable on upper floor (floorY = 0.30, tabletopY = 1.05 -> height = 0.75 m, size 2.2m x 1.0m)
+        // centered around (0.0, 1.05, -2.0). Laptops, monitor, cups raise ~25% of cells by +4cm..+35cm.
+        for ix in 0..<88 {
+            for iz in 0..<40 {
+                let x = -1.10 + Float(ix) * 0.025
+                let z = -2.50 + Float(iz) * 0.025
+                // Monitor stand / laptop clutter zones:
+                let isLaptop = (x > -0.6 && x < -0.25 && z > -2.2 && z < -1.95) || (x > 0.2 && x < 0.55 && z > -2.25 && z < -2.0)
+                let isMonitor = (x > 0.75 && x < 0.95 && z > -2.4 && z < -1.7)
+                if isMonitor {
+                    // Monitor raises points 30 cm above tabletop; table edge underneath still visible on neighboring cells.
+                    points.append([x, 1.35, z])
+                    points.append([x, 1.36, z])
+                } else if isLaptop {
+                    // Laptop base sits 3-6 cm above tabletop alongside tabletop samples.
+                    points.append([x, 1.05, z])
+                    points.append([x, 1.09, z])
+                    points.append([x, 1.10, z])
+                } else {
+                    points.append([x, 1.05, z])
+                    points.append([x, 1.052, z])
+                }
+            }
+        }
+
+        // 2. Low coffee table on lower floor (floorY = 0.0, tabletopY = 0.42 -> height = 0.42 m, size 1.1m x 0.6m)
+        for ix in 0..<44 {
+            for iz in 0..<24 {
+                let x = -0.55 + Float(ix) * 0.025
+                let z = 2.0 + Float(iz) * 0.025
+                points.append([x, 0.42, z])
+                points.append([x, 0.422, z])
+            }
+        }
+
+        // 3. Vertical back wall column noise (must NOT be misclassified as a table!).
+        for ix in 0..<60 {
+            for iy in 0..<20 {
+                let x = -1.5 + Float(ix) * 0.05
+                let y = 0.35 + Float(iy) * 0.12
+                points.append([x, y, -3.99])
+                points.append([x, y, -3.98])
+            }
+        }
+
+        acc.ingest(points)
+        let extracted = acc.extractTables(floors: [lowerFloor, upperFloor], walls: [backWall])
+        XCTAssertEqual(extracted.count, 2, "Should recover both the cluttered worktable and low coffee table without wall false positives")
+
+        let desk = try XCTUnwrap(extracted.first { $0.place.position.z < 0 })
+        XCTAssertEqual(desk.kind, .table)
+        XCTAssertEqual(max(desk.width, desk.depth), 2.2, accuracy: 0.18)
+        XCTAssertEqual(min(desk.width, desk.depth), 1.0, accuracy: 0.15)
+        XCTAssertEqual(desk.height, 0.75, accuracy: 0.06, "Extruded cleanly to upper split-level floor")
+
+        let coffee = try XCTUnwrap(extracted.first { $0.place.position.z > 0 })
+        XCTAssertEqual(coffee.height, 0.42, accuracy: 0.05)
+
+        // Fuse with a RoomPlan beautified scan that ONLY detected chairs tucked around the desk + sofa,
+        // plus a raw/unbeautified scan that detected a kitchen counter (.storage, h = 0.90 m) dropped by beautify.
+        let chairsAroundDesk = [
+            YapSpaceObject(.chair, .init(position: [-0.4, 0.75, -1.45]), width: 0.55, height: 0.9, depth: 0.55),
+            YapSpaceObject(.chair, .init(position: [0.4, 0.75, -2.55]), width: 0.55, height: 0.9, depth: 0.55),
+        ]
+        let beautified = YapSpaceScan(planes: [lowerFloor, upperFloor, backWall], objects: chairsAroundDesk)
+        let droppedCounter = YapSpaceObject(.storage, .init(position: [2.2, 0.45, 1.5]), width: 1.6, height: 0.90, depth: 0.65)
+        let raw = YapSpaceScan(planes: [lowerFloor, upperFloor, backWall], objects: chairsAroundDesk + [droppedCounter])
+
+        let fused = YapSpaceTableFusion.fuse(beautified: beautified, raw: raw, live: nil, depthTables: extracted)
+        // Must contain: 2 chairs + 1 rescued counter + 2 LiDAR-extracted tables (tucked-in chairs did NOT suppress desk!).
+        XCTAssertEqual(fused.objects.filter { $0.kind == .table }.count, 2)
+        XCTAssertEqual(fused.objects.filter { $0.kind == .storage }.count, 1)
+        XCTAssertEqual(fused.tableCount, 3)
+
+        // Counter-height .storage must also appear in YapSpace.surfaces for pinning.
+        let ada = try YapSpaceBench(.init("Ada"))
+        let space = try ada.engine.addSpace(name: "Studio", planes: fused.planes, objects: fused.objects)
+        let tableSurfaces = space.surfaces.filter { $0.kind == .table }
+        XCTAssertEqual(tableSurfaces.count, 3)
+    }
+
+    /// Non-LiDAR horizontal planes fragmented by clutter on a table merge before area filtering.
+    func testFragmentedFlatTablePatchesMergeBeforeFiltering() {
+        let patch1: (YapSpaceScan.Sight, simd_float4x4, SIMD2<Float>) = (.table, Self.matrix([0.0, 0.74, 0.0]), [0.3, 0.3])   // 0.09 m² alone (< 0.1)
+        let patch2: (YapSpaceScan.Sight, simd_float4x4, SIMD2<Float>) = (.table, Self.matrix([0.36, 0.75, 0.0]), [0.3, 0.3])  // 0.09 m² alone (< 0.1)
+        let floor: (YapSpaceScan.Sight, simd_float4x4, SIMD2<Float>) = (.floor, Self.matrix([0.0, 0.0, 0.0]), [4.0, 4.0])
+        let scan = YapSpaceScan(flats: [floor, patch1, patch2])
+        XCTAssertEqual(scan.objects.filter { $0.kind == .table }.count, 1)
+        XCTAssertGreaterThan(scan.objects[0].width, 0.55)
+    }
+
+    /// Regression suite for bugs caught by replaying a real 55-second cluttered studio walkthrough:
+    /// 1) lingering > 255 samples per cell must saturate (never wrap UInt8 to 0 and erase the table),
+    /// 2) grid cap must cover large rooms (>= 100 m²),
+    /// 3) sofas must block phantom seat tables even when backrest height >> seat height,
+    /// 4) bare raised split-level floor slabs must not be promoted into giant tables,
+    /// 5) rotated desks lock tightly to their true yaw via rotating calipers.
+    func testTableFusionHandlesSaturationLargeRoomsSofasRaisedFloorsAndYaw() throws {
+        XCTAssertGreaterThanOrEqual(YapSpaceTableFusion.Accumulator.maxCells, 200_000)
+
+        let floor = YapSpacePlane(.floor, .init(position: [0, 0, 0], rotation: simd_quatf(angle: -.pi / 2, axis: [1, 0, 0])), width: 12, height: 12)
+
+        // 1. Lingering 260 samples per cell on a clean 1.0 x 0.6 m table must saturate at 255 and NOT vanish.
+        var lingerAcc = YapSpaceTableFusion.Accumulator()
+        var singlePass: [SIMD3<Float>] = []
+        for ix in 0..<40 {
+            for iz in 0..<24 {
+                singlePass.append([Float(ix) * 0.025, 0.74, Float(iz) * 0.025])
+            }
+        }
+        for _ in 0..<260 { lingerAcc.ingest(singlePass) }
+        let lingeredTables = lingerAcc.extractTables(floors: [floor], walls: [])
+        XCTAssertEqual(lingeredTables.count, 1, "Table must survive >= 256 samples per cell without UInt8 wrap")
+        XCTAssertEqual(lingeredTables[0].height, 0.74, accuracy: 0.04)
+
+        // 2. Bare raised floor platform (2.6 x 2.2 m at y = 0.32 m) must NOT be reported as a table when only lower floor exists.
+        var raisedAcc = YapSpaceTableFusion.Accumulator()
+        var slabPoints: [SIMD3<Float>] = []
+        for ix in 0..<104 {
+            for iz in 0..<88 {
+                let x = -3.0 + Float(ix) * 0.025
+                let z = -3.0 + Float(iz) * 0.025
+                slabPoints.append([x, 0.32, z])
+                slabPoints.append([x, 0.322, z])
+            }
+        }
+        raisedAcc.ingest(slabPoints)
+        XCTAssertTrue(raisedAcc.extractTables(floors: [floor], walls: []).isEmpty, "Raised floor slab must not become a table")
+
+        // 3. Sofa (backrest top 0.85 m) must block phantom depth table extracted from its seat cushion (top 0.45 m).
+        let sofa = YapSpaceObject(.sofa, .init(position: [0, 0.425, 0]), width: 2.2, height: 0.85, depth: 0.95)
+        let sofaSeatCandidate = YapSpaceObject(.table, .init(position: [0, 0.225, 0.05]), width: 1.8, height: 0.45, depth: 0.65)
+        let isolatedChair = YapSpaceObject(.chair, .init(position: [3.0, 0.45, 0]), width: 0.60, height: 0.90, depth: 0.60)
+        let chairSeatCandidate = YapSpaceObject(.table, .init(position: [3.0, 0.23, 0]), width: 0.50, height: 0.46, depth: 0.50)
+        let fused = YapSpaceTableFusion.fuse(
+            beautified: YapSpaceScan(planes: [floor], objects: [sofa, isolatedChair]),
+            depthTables: [sofaSeatCandidate, chairSeatCandidate]
+        )
+        XCTAssertEqual(fused.objects.filter { $0.kind == .table }.count, 0, "Sofa seat and isolated chair seat must not create phantom tables")
+
+        // 4. Rotated desk (1.8 x 0.85 m at 32 deg yaw) with adjacent lower chair seats should keep tight bounds and accurate yaw.
+        var rotAcc = YapSpaceTableFusion.Accumulator()
+        let yawRad: Float = 32 * .pi / 180
+        let c = cos(yawRad), s = sin(yawRad)
+        var rotPts: [SIMD3<Float>] = []
+        for ix in 0..<72 {
+            for iz in 0..<34 {
+                let lx = -0.9 + Float(ix) * 0.025
+                let lz = -0.425 + Float(iz) * 0.025
+                let wx = lx * c - lz * s
+                let wz = lx * s + lz * c
+                rotPts.append([wx, 0.75, wz])
+                rotPts.append([wx, 0.752, wz])
+            }
+        }
+        // Add tucked-in chair seat 28 cm below tabletop right alongside the desk edge (must not chain into desk).
+        for ix in 0..<20 {
+            for iz in 0..<20 {
+                let lx = -0.25 + Float(ix) * 0.025
+                let lz = 0.45 + Float(iz) * 0.025
+                let wx = lx * c - lz * s
+                let wz = lx * s + lz * c
+                rotPts.append([wx, 0.47, wz])
+                rotPts.append([wx, 0.472, wz])
+            }
+        }
+        rotAcc.ingest(rotPts)
+        let rotTables = rotAcc.extractTables(floors: [floor], walls: [])
+        let desk = try XCTUnwrap(rotTables.first { $0.height > 0.65 })
+        XCTAssertEqual(desk.width, 1.80, accuracy: 0.14)
+        XCTAssertEqual(desk.depth, 0.85, accuracy: 0.14)
+        let xDir = desk.place.rotation.act([1, 0, 0])
+        var gotDeg = abs(atan2(xDir.z, xDir.x) * 180 / .pi)
+        if gotDeg > 90 { gotDeg = 180 - gotDeg }
+        XCTAssertEqual(gotDeg, 32, accuracy: 5, "Rotating calipers should recover true desk yaw within 5 degrees")
+    }
 }

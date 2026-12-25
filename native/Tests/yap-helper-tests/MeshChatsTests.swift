@@ -810,6 +810,7 @@ final class MeshChatsTests: XCTestCase {
         try await mac.phone.send("one", to: mac.me)
         await eventually("listed") { mac.desk.conversations.count == 1 }
         let store = AppStore(config: Config(), state: DaemonState())
+        store.showOnboarding = false
         store.mesh = mac.desk
         store.chats = mac.chats
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 600), styleMask: [.borderless], backing: .buffered, defer: false)
@@ -847,6 +848,50 @@ final class MeshChatsTests: XCTestCase {
         await settles(true, "off again")
         window.contentView = NSView()
         await settles(false, "another tab")
+    }
+
+    func testLeavingChatsTabRestoresScreenshotsOnMainWindowEvenOnMacOS27() async throws {
+        let mac = try await mac()
+        mac.desk.setNearby(true)
+        await eventually("linked") { !mac.desk.status.linked.isEmpty }
+        try await mac.phone.send("secret", to: mac.me)
+        await eventually("listed") { mac.desk.conversations.count == 1 }
+
+        let store = AppStore(config: Config(), state: DaemonState())
+        store.showOnboarding = false
+        store.mesh = mac.desk
+        store.chats = mac.chats
+
+        let controller = SettingsWindowController(store: store) { _ in }
+        controller.show(tab: .chats)
+        let firstWindow = try XCTUnwrap(controller.window)
+        firstWindow.alphaValue = 0.01
+        defer { controller.window?.close() }
+
+        await eventually("chats tab shields main window") {
+            guard let w = controller.window else { return false }
+            w.contentView?.layoutSubtreeIfNeeded()
+            return ChatShield.Windows.shared.isProtected(w) && w.sharingType == .none
+        }
+
+        // Switching to Settings must release the shield and (on macOS 27 where sharingType is sticky)
+        // swap in a fresh screenshottable window so the rest of the desktop app can be captured.
+        store.selectedTab = .settings
+        await eventually("settings tab restores screenshottable window") {
+            guard let w = controller.window else { return false }
+            w.contentView?.layoutSubtreeIfNeeded()
+            return !ChatShield.Windows.shared.isProtected(w) && w.sharingType != .none
+        }
+        let settingsWindow = try XCTUnwrap(controller.window)
+        settingsWindow.alphaValue = 0.01
+
+        // Returning to Chats must shield the refreshed window again.
+        store.selectedTab = .chats
+        await eventually("returning to chats re-shields window") {
+            guard let w = controller.window else { return false }
+            w.contentView?.layoutSubtreeIfNeeded()
+            return ChatShield.Windows.shared.isProtected(w) && w.sharingType == .none
+        }
     }
 
     /// With `YAP_MESH_PNGS`: a group with a meeting, a file on its way and somebody's screenshot.

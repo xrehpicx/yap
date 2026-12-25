@@ -5,6 +5,7 @@ import PhotosUI
 import SwiftUI
 import UIKit
 import YapCore
+import YapSpaces
 import YapVision
 import os
 
@@ -2054,8 +2055,16 @@ struct YapCameraCaptureView: View {
     @State private var isHeldByPrivacyLock = false
     /// What was just taken, on its way to people.
     @State private var sendingTo: YapVisualMoment?
+    /// Active Space Dimension opened directly from Yap Cam's Dimension picker.
+    @State private var openedSpaceDimension: SpaceDimensionTarget?
     @State private var themes = YapCameraThemeBrowser()
     @State private var lookMemo = YapCameraLookMemo()
+
+    private struct SpaceDimensionTarget: Identifiable, Equatable {
+        let spaceID: String
+        let dimensionID: UUID
+        var id: String { "\(spaceID)-\(dimensionID.uuidString)" }
+    }
 
     /// The lock as the app has it, or as the saved settings do: either is enough.
     private var isPrivacyLocked: Bool {
@@ -2103,7 +2112,7 @@ struct YapCameraCaptureView: View {
     /// a shutter.
     private var isViewfinderClear: Bool {
         !isPrivacyLocked && viewing == nil && !isScanningPages && !isPickingPhotos && !isChoosingTheme
-            && surface == .capture && scenePhase == .active && !craft.isShowingRecipes
+            && openedSpaceDimension == nil && surface == .capture && scenePhase == .active && !craft.isShowingRecipes
     }
 
     /// The lens is looked at for a smudge: while the viewfinder is clear, and not during a clip.
@@ -2313,6 +2322,7 @@ struct YapCameraCaptureView: View {
             if locked { viewing = nil }
             if locked { flattening = nil }
             if locked { isChoosingLook = false }
+            if locked { openedSpaceDimension = nil }
             if locked { camera.codes.purge() }
             if locked { craft.close() }
             if locked { assist.close() }
@@ -2336,12 +2346,44 @@ struct YapCameraCaptureView: View {
             }
             .ignoresSafeArea()
         }
+        .fullScreenCover(item: $openedSpaceDimension) { target in
+            if let room = model.spaces.room(target.spaceID) {
+                YapSpaceCameraView(
+                    spaces: model.spaces,
+                    room: room,
+                    dimension: target.dimensionID,
+                    onSwitchSpace: { nextSpaceID in
+                        guard !isLockedNow(), let nextRoom = model.spaces.room(nextSpaceID) else { return }
+                        model.spaces.remember(space: nextSpaceID)
+                        let nextDim = model.spaces.openPreferredDimension(in: nextRoom)
+                        openedSpaceDimension = nil
+                        if let nextDim {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                                guard !isLockedNow() else { return }
+                                openedSpaceDimension = SpaceDimensionTarget(spaceID: nextSpaceID, dimensionID: nextDim.id)
+                            }
+                        }
+                    }
+                )
+            } else {
+                Color.black.ignoresSafeArea().onAppear { openedSpaceDimension = nil }
+            }
+        }
         .yapLibraryPicker(isPresented: $isPickingPhotos, onPicked: bringIn)
-        // The system's scanner has a camera session of its own.
+        // The system's scanner and Space AR camera each own the camera hardware while presented.
         .onChange(of: isScanningPages) { _, isScanning in
             guard surface == .capture else { return }
             if isScanning { assist.forgetFocus() }
-            if isScanning { camera.stop() } else { startCamera() }
+            if isScanning { camera.stop() } else if openedSpaceDimension == nil { startCamera() }
+        }
+        .onChange(of: openedSpaceDimension) { _, target in
+            guard surface == .capture else { return }
+            if target != nil {
+                assist.forgetFocus()
+                camera.stop()
+            } else if !isScanningPages, !isLockedNow() {
+                startCamera()
+            }
         }
         .yapScreenAwake(.init(
             isRecording: camera.isRecording || (model.activeMeeting != nil && !model.isMeetingPaused),
@@ -2889,6 +2931,20 @@ struct YapCameraCaptureView: View {
             }
             if isChoosingLook, !isLookInHousing, !camera.isRecording { lookStrip }
             if craft.isOpen, surface == .capture, !isPrivacyLocked, !camera.isRecording { craftStrip }
+            if surface == .capture, !isPrivacyLocked, !camera.isRecording, !isChoosingLook, !craft.isOpen {
+                YapCameraSpaceDimensionBar(spaces: model.spaces) { spaceID, dimensionID in
+                    guard !isLockedNow(), !camera.isRecording else { return }
+                    YapHaptics.light()
+                    model.spaces.remember(space: spaceID, dimension: dimensionID)
+                    model.spaces.open(dimensionID)
+                    assist.forgetFocus()
+                    camera.stop()
+                    camera.whenIdle {
+                        guard !isLockedNow() else { return }
+                        openedSpaceDimension = SpaceDimensionTarget(spaceID: spaceID, dimensionID: dimensionID)
+                    }
+                }
+            }
             if surface == .capture {
                 pauseChip
             }
@@ -4086,3 +4142,86 @@ enum YapCameraSample {
     }
 }
 #endif
+
+// MARK: - Space Dimension Picker in Yap Cam
+
+/// Compact Dimension picker shown inside Yap Cam when the user has a Space and Privacy Lock is off.
+/// Tapping a Dimension switches straight into that Space's live AR view; tapping the Space chip switches Spaces.
+private struct YapCameraSpaceDimensionBar: View {
+    @ObservedObject var spaces: YapSpacesModel
+    let onOpen: (_ spaceID: String, _ dimensionID: UUID) -> Void
+    @State private var chosenSpaceID: String?
+
+    private var activeRoom: YapSpaceRoom? {
+        guard !spaces.isLocked else { return nil }
+        if let chosenSpaceID, let match = spaces.room(chosenSpaceID) { return match }
+        return spaces.preferredRoom()
+    }
+
+    var body: some View {
+        if let room = activeRoom, !room.dimensions.isEmpty {
+            let preferredID = spaces.preferredDimension(in: room)?.id
+            ScrollView(.horizontal) {
+                HStack(spacing: 6) {
+                    if spaces.contents.rooms.count > 1 {
+                        Menu {
+                            ForEach(spaces.contents.rooms) { candidate in
+                                Button {
+                                    chosenSpaceID = candidate.id
+                                    spaces.remember(space: candidate.id)
+                                } label: {
+                                    if candidate.id == room.id {
+                                        Label(candidate.space.name, systemImage: "checkmark")
+                                    } else {
+                                        Text(candidate.space.name)
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "cube.transparent")
+                                Text(room.space.name).lineLimit(1)
+                                Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold)).opacity(0.75)
+                            }
+                            .font(.yap(12, .semibold, relativeTo: .caption1, limit: 1.4))
+                            .foregroundStyle(.white.opacity(0.92))
+                            .padding(.horizontal, 10).frame(minHeight: 32)
+                            .yapCameraGlass(in: Capsule())
+                        }
+                        .accessibilityIdentifier("camera_space_picker")
+                    } else {
+                        HStack(spacing: 4) {
+                            Image(systemName: "cube.transparent")
+                            Text(room.space.name).lineLimit(1)
+                        }
+                        .font(.yap(12, .semibold, relativeTo: .caption1, limit: 1.4))
+                        .foregroundStyle(.white.opacity(0.85))
+                        .padding(.horizontal, 10).frame(minHeight: 32)
+                        .background(.black.opacity(0.35), in: Capsule())
+                    }
+
+                    ForEach(room.dimensions) { dim in
+                        let isPreferred = dim.id == preferredID
+                        Button { onOpen(room.id, dim.id) } label: {
+                            Label(dim.name, systemImage: dim.access.symbol).labelStyle(YapSpaceTightLabel())
+                                .font(.yap(12, .semibold, relativeTo: .caption1, limit: 1.4)).lineLimit(1)
+                                .foregroundStyle(isPreferred ? .black : .white)
+                                .padding(.horizontal, 11).frame(minHeight: 32)
+                                .background(
+                                    isPreferred ? AnyShapeStyle(.white.opacity(0.92)) : AnyShapeStyle(.black.opacity(0.45)),
+                                    in: Capsule()
+                                )
+                                .overlay {
+                                    if !isPreferred { Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 0.75) }
+                                }
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("camera_dimension_\(dim.name)")
+                    }
+                }
+            }
+            .scrollIndicators(.hidden)
+            .accessibilityIdentifier("camera_space_dimension_bar")
+        }
+    }
+}

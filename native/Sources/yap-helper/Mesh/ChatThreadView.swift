@@ -14,6 +14,7 @@ struct ChatThreadView: View {
     let goBack: (() -> Void)?
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.yapTabVisibility) private var tab
     @State private var asking: YapMeshMessage?
     @State private var details: YapMeshMessage?
     @State private var viewing: YapMeshMessage?
@@ -56,7 +57,7 @@ struct ChatThreadView: View {
         }
         .overlay { if isDropping { RoundedRectangle(cornerRadius: 10).strokeBorder(Palette.accent, lineWidth: 2).padding(6) } }
         .overlay { if let viewing { viewer(viewing) } }
-        .chatShield(!thread.allowsScreenshots)
+        .tabAwareChatShield(!thread.allowsScreenshots, visibility: tab)
         .onDrop(of: [.image, .fileURL], isTargeted: $isDropping, perform: drop)
         .background { keys }
         .onAppear { isOnScreen = true }

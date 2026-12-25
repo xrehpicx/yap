@@ -80,8 +80,8 @@ enum YapLylaAppleEngine {
         #if canImport(FoundationModels)
         guard #available(iOS 26.0, macOS 26.0, *), obstacle(model) == nil, toolbox.isOpen else { return nil }
         for round in 0..<2 {
-            // After it was stopped for asking on and on, or had too much to read, once more: with the lines it has by
-            // then, no tools, and without what was said before.
+            // After it was stopped for asking on and on, had too much to read, or parroted an earlier turn verbatim,
+            // once more: with the lines it has by then, no tools, and without prior exchanges.
             guard let session = made(model, toolbox, isLast: round > 0) else { return nil }
             do {
                 var written = ""
@@ -91,13 +91,26 @@ enum YapLylaAppleEngine {
                     written = part.content
                     guard !Task.isCancelled, show(written) else { return nil }
                 }
-                return Task.isCancelled || !toolbox.isOpen ? nil : written
+                guard !Task.isCancelled, toolbox.isOpen else { return nil }
+                if round == 0, isParrotedPreviousAnswer(written, in: toolbox.prompt) { continue }
+                return written
             } catch {
                 guard !Task.isCancelled, toolbox.isOpen, toolbox.shortcut == nil, round == 0, isWorthAnother(error) else { return nil }
             }
         }
         #endif
         return nil
+    }
+
+    /// Small on-device models occasionally repeat the previous assistant turn verbatim when given multi-turn
+    /// transcript history. Detect that so round 1 can re-run cleanly without prior turns.
+    private static func isParrotedPreviousAnswer(_ written: String, in prompt: YapLylaPrompt) -> Bool {
+        guard let lastAnswer = prompt.memory.exchanges.last?.answer else { return false }
+        let norm: (String) -> String = {
+            $0.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).joined(separator: " ")
+        }
+        let a = norm(written), b = norm(lastAnswer)
+        return a.count >= 24 && (a == b || a.hasPrefix(b))
     }
 
     #if canImport(FoundationModels)
@@ -114,14 +127,19 @@ enum YapLylaAppleEngine {
     @available(iOS 26.0, macOS 26.0, *)
     @MainActor
     private static func made(_ model: Model, _ toolbox: YapLylaToolbox, isLast: Bool) -> LanguageModelSession? {
-        var tools: [any Tool] = isLast ? [] : [YapLylaRecentTool(toolbox: toolbox), YapLylaSearchTool(toolbox: toolbox)]
+        // Only attach search tools when the initial lookup didn't already find exact matching lines — otherwise
+        // Apple's 3B model frequently wastes 3–5 seconds re-fetching the exact same day's lines.
+        let needsLookupTools = !isLast && (toolbox.prompt.fit != .exact || toolbox.lines.isEmpty)
+        var tools: [any Tool] = needsLookupTools ? [YapLylaRecentTool(toolbox: toolbox), YapLylaSearchTool(toolbox: toolbox)] : []
         if !isLast, toolbox.canRunOnMac { tools.append(YapLylaShortcutTool(toolbox: toolbox)) }
-        // What was said before goes in as what was said, and not as something to read.
+        // Only include recent transcript memory when the question actually continues a prior turn; passing
+        // unrelated prior answers into Apple's 3B model causes verbatim repetition collapse.
         func said(_ text: String) -> [Transcript.Segment] { [.text(.init(content: text))] }
         var entries: [Transcript.Entry] = [.instructions(.init(
             segments: said(toolbox.prompt.instructions), toolDefinitions: tools.map { Transcript.ToolDefinition(tool: $0) }))]
-        if !isLast {
-            for one in toolbox.prompt.memory.exchanges {
+        if !isLast, toolbox.prompt.question.isFollowUp {
+            let kept = model == .device ? Array(toolbox.prompt.memory.exchanges.suffix(1)) : toolbox.prompt.memory.exchanges
+            for one in kept {
                 entries.append(.prompt(.init(segments: said(one.question))))
                 entries.append(.response(.init(assetIDs: [], segments: said(one.answer))))
             }

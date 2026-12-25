@@ -346,47 +346,119 @@ struct YapSpaceCapsuleStyle: ButtonStyle {
 
 // MARK: - A Dimension in the room
 
-/// A Dimension where it really is: over the picture of the camera.
+/// A Dimension where it really is: over the picture of the camera, with direct visual pin placement,
+/// live Dimension switching, and a quick Space switcher.
 struct YapSpaceCameraView: View {
     @ObservedObject var spaces: YapSpacesModel
     let room: YapSpaceRoom
     let dimension: UUID
+    var onSwitchSpace: ((String) -> Void)? = nil
+    var onShowAllSpaces: (() -> Void)? = nil
+    var onRescan: (() -> Void)? = nil
+    var onNewSpace: (() -> Void)? = nil
     @EnvironmentObject private var model: YapAppModel
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var camera = YapSpaceCamera()
+    @State private var activeDimensionID: UUID
+    @State private var isAddingPin = false
+    @State private var isCreatingDimension = false
+    @State private var editingPinID: UUID?
+
+    init(
+        spaces: YapSpacesModel,
+        room: YapSpaceRoom,
+        dimension: UUID,
+        onSwitchSpace: ((String) -> Void)? = nil,
+        onShowAllSpaces: (() -> Void)? = nil,
+        onRescan: (() -> Void)? = nil,
+        onNewSpace: (() -> Void)? = nil
+    ) {
+        self.spaces = spaces
+        self.room = room
+        self.dimension = dimension
+        self.onSwitchSpace = onSwitchSpace
+        self.onShowAllSpaces = onShowAllSpaces
+        self.onRescan = onRescan
+        self.onNewSpace = onNewSpace
+        _activeDimensionID = State(initialValue: dimension)
+    }
 
     private var isLocked: Bool { spaces.isLocked || model.settings.privacyLockEnabled }
+    private var liveRoom: YapSpaceRoom { spaces.room(room.id) ?? room }
+    private var activeDimension: YapDimension? {
+        liveRoom.dimensions.first { $0.id == activeDimensionID }
+            ?? spaces.dimension(spaces.opened)
+            ?? liveRoom.dimensions.first
+    }
+    private var mayAdd: Bool { activeDimension.map { $0.access != .public || $0.owner == spaces.engine.me } ?? false }
+    private var selectedPin: YapSpacePin? { camera.selectedPinID.flatMap { id in spaces.pins.first { $0.id == id } } }
     /// One that was scanned has its walls and its map from there.
-    private var canBeSaved: Bool { room.isMine && room.space.map == nil && room.space.objects.isEmpty }
+    private var canBeSaved: Bool { liveRoom.isMine && liveRoom.space.map == nil && liveRoom.space.objects.isEmpty }
+    private var isInteractiveLive: Bool {
+        if camera.phase == .live { return true }
+        #if DEBUG && targetEnvironment(simulator)
+        return camera.phase == .trouble(.unsupported)
+        #else
+        return false
+        #endif
+    }
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
             if !isLocked {
+                #if DEBUG && targetEnvironment(simulator)
+                if camera.phase == .trouble(.unsupported) {
+                    YapSpaceCameraSimulatorBackdrop(
+                        room: liveRoom,
+                        pins: spaces.pins,
+                        selectedPinID: camera.selectedPinID,
+                        placing: camera.placingContent,
+                        movingPinID: camera.movingPinID,
+                        onTapPin: { camera.select($0) },
+                        onTapSpot: { spot in
+                            if let content = camera.placingContent {
+                                camera.placeAtSpot(spot, content: content)
+                            } else if let movingID = camera.movingPinID {
+                                camera.movePin(movingID, toSpot: spot)
+                            }
+                        }
+                    )
+                    .ignoresSafeArea()
+                } else {
+                    if camera.phase == .starting || camera.phase == .live { YapSpaceEyeSurface(eye: camera).id(camera.turn).ignoresSafeArea() }
+                    YapSpaceEyeCover(phase: camera.phase, retry: start)
+                }
+                #else
                 if camera.phase == .starting || camera.phase == .live { YapSpaceEyeSurface(eye: camera).id(camera.turn).ignoresSafeArea() }
                 YapSpaceEyeCover(phase: camera.phase, retry: start)
+                #endif
             }
-            VStack {
-                HStack {
-                    if camera.phase == .live, let hint = camera.hint {
-                        Text(hint).font(.yap(15, .medium, relativeTo: .subheadline, limit: 1.6)).foregroundStyle(.white)
-                            .padding(.horizontal, 16).frame(minHeight: 44).background(.black.opacity(0.55), in: Capsule())
-                            .accessibilityIdentifier("space_camera_hint")
-                    }
-                    Spacer()
-                    Button(action: close) { Image(systemName: "xmark") }.buttonStyle(YapSpaceCapsuleStyle())
-                        .accessibilityLabel("Close").accessibilityIdentifier("space_camera_close")
+            // Center reticle while aiming a new or moving pin in live AR.
+            if camera.phase == .live, camera.placingContent != nil || camera.movingPinID != nil {
+                Image(systemName: "plus")
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 44, height: 44)
+                    .background(.black.opacity(0.35), in: Circle())
+                    .overlay { Circle().strokeBorder(.white.opacity(0.85), lineWidth: 1.5) }
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+            VStack(spacing: 10) {
+                topBar
+                if isInteractiveLive, !liveRoom.dimensions.isEmpty {
+                    dimensionStrip
+                }
+                if camera.phase == .live, let hint = camera.hint, camera.placingContent == nil, camera.movingPinID == nil {
+                    Text(hint).font(.yap(14, .medium, relativeTo: .subheadline, limit: 1.6)).foregroundStyle(.white)
+                        .padding(.horizontal, 14).padding(.vertical, 8).background(.black.opacity(0.55), in: Capsule())
+                        .accessibilityIdentifier("space_camera_hint")
                 }
                 Spacer()
-                if camera.phase == .live {
-                    HStack(spacing: 12) {
-                        if canBeSaved {
-                            Button { camera.save(room.space, spaces) } label: { Label("Save Room", systemImage: "cube.transparent") }.disabled(!camera.canSave)
-                        }
-                        Button { camera.snapshot { spaces.keepSnapshot($0) } } label: { Label("Snapshot", systemImage: "camera.viewfinder") }
-                    }
-                    .buttonStyle(YapSpaceCapsuleStyle())
+                if isInteractiveLive {
+                    bottomBar
                 }
             }
             .padding(16)
@@ -395,9 +467,238 @@ struct YapSpaceCameraView: View {
         .task { start() }
         .onChange(of: scenePhase) { _, phase in camera.follow(phase, start: start) }
         .onChange(of: spaces.pins) { _, pins in camera.show(pins) }
+        .onChange(of: spaces.opened) { _, opened in
+            guard let opened, liveRoom.dimensions.contains(where: { $0.id == opened }) else { return }
+            if activeDimensionID != opened {
+                activeDimensionID = opened
+                camera.switchDimension(opened, pins: spaces.pins)
+            }
+        }
         // Also when it was on before this page came up.
-        .onChange(of: isLocked, initial: true) { _, isLocked in if isLocked { close() } }
+        .onChange(of: isLocked, initial: true) { _, isLocked in
+            if isLocked {
+                (isAddingPin, isCreatingDimension, editingPinID) = (false, false, nil)
+                close()
+            }
+        }
         .onDisappear { camera.close() }
+        .sheet(isPresented: $isAddingPin) {
+            YapSpaceAddPinSheet(
+                spaces: spaces,
+                planes: liveRoom.space.surfaces,
+                objects: liveRoom.space.objects,
+                onPickContent: { content in
+                    camera.beginPlacing(content)
+                }
+            )
+            .presentationDetents([.medium, .large])
+        }
+        .sheet(isPresented: $isCreatingDimension) {
+            YapDimensionSheet(spaces: spaces, space: liveRoom.id, book: model.yapper.snapshot.book)
+        }
+        .sheet(item: Binding(
+            get: { editingPinID.map { PinEditID(id: $0) } },
+            set: { editingPinID = $0?.id }
+        )) { item in
+            YapSpacePinSheet(spaces: spaces, pin: item.id) { camera.toggleVideo(item.id) }
+        }
+    }
+
+    private struct PinEditID: Identifiable { let id: UUID }
+
+    private var topBar: some View {
+        HStack(spacing: 8) {
+            Menu {
+                if spaces.contents.rooms.count > 1 {
+                    Section("Spaces") {
+                        ForEach(spaces.contents.rooms) { candidate in
+                            Button {
+                                guard candidate.id != liveRoom.id else { return }
+                                close()
+                                onSwitchSpace?(candidate.id)
+                            } label: {
+                                if candidate.id == liveRoom.id {
+                                    Label(candidate.space.name, systemImage: "checkmark")
+                                } else {
+                                    Text(candidate.space.name)
+                                }
+                            }
+                        }
+                    }
+                }
+                if let onNewSpace {
+                    Button("New Space…", systemImage: "plus") {
+                        close()
+                        onNewSpace()
+                    }
+                }
+                if liveRoom.isMine, let onRescan {
+                    Button("Re-scan Room…", systemImage: "viewfinder") {
+                        close()
+                        onRescan()
+                    }
+                }
+                if let onShowAllSpaces {
+                    Button("All Spaces", systemImage: "square.grid.2x2") {
+                        close()
+                        onShowAllSpaces()
+                    }
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "cube.transparent")
+                    Text(liveRoom.space.name).lineLimit(1)
+                    Image(systemName: "chevron.down").font(.system(size: 11, weight: .semibold)).opacity(0.75)
+                }
+            }
+            .buttonStyle(YapSpaceCapsuleStyle())
+            .accessibilityIdentifier("space_camera_switcher")
+
+            Spacer(minLength: 0)
+
+            Button(action: close) {
+                Label("Plan", systemImage: "cube").labelStyle(YapSpaceTightLabel())
+            }
+            .buttonStyle(YapSpaceCapsuleStyle())
+            .accessibilityLabel("3D Plan")
+            .accessibilityIdentifier("space_camera_plan")
+
+            Button(action: close) { Image(systemName: "xmark") }.buttonStyle(YapSpaceCapsuleStyle())
+                .accessibilityLabel("Close").accessibilityIdentifier("space_camera_close")
+        }
+    }
+
+    private var dimensionStrip: some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: 8) {
+                ForEach(liveRoom.dimensions) { one in
+                    let isSelected = one.id == activeDimensionID
+                    Button {
+                        guard activeDimensionID != one.id else { return }
+                        YapHaptics.light()
+                        activeDimensionID = one.id
+                        spaces.open(one.id)
+                        camera.switchDimension(one.id, pins: spaces.pins)
+                    } label: {
+                        Label(one.name, systemImage: one.access.symbol).labelStyle(YapSpaceTightLabel())
+                            .font(.yap(13, .semibold, relativeTo: .footnote, limit: 1.5)).lineLimit(1)
+                            .foregroundStyle(isSelected ? .black : .white)
+                            .padding(.horizontal, 13).frame(minHeight: 36)
+                            .background(isSelected ? AnyShapeStyle(.white) : AnyShapeStyle(.black.opacity(0.55)), in: Capsule())
+                            .overlay { if !isSelected { Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 0.75) } }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    .accessibilityIdentifier("space_camera_dimension_\(one.name)")
+                }
+                Button { isCreatingDimension = true } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 36, height: 36)
+                        .background(.black.opacity(0.55), in: Circle())
+                        .overlay { Circle().strokeBorder(.white.opacity(0.3), style: .init(lineWidth: 1, dash: [3, 2])) }
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("New Dimension")
+                .accessibilityIdentifier("space_camera_dimension_new")
+            }
+        }
+        .scrollIndicators(.hidden)
+    }
+
+    @ViewBuilder
+    private var bottomBar: some View {
+        if camera.placingContent != nil {
+            VStack(spacing: 10) {
+                Label(camera.aimSurface.label, systemImage: camera.aimSurface.symbol)
+                    .labelStyle(YapSpaceTightLabel())
+                    .font(.yap(13, .semibold, relativeTo: .footnote, limit: 1.4))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14).padding(.vertical, 7)
+                    .background(.black.opacity(0.6), in: Capsule())
+                    .accessibilityIdentifier("space_camera_place_surface")
+                Text(camera.phase == .live ? "Aim or tap anywhere · Pinch to resize" : "Tap any wall or table to place")
+                    .font(.yap(12, .medium, relativeTo: .caption1, limit: 1.4))
+                    .foregroundStyle(.white.opacity(0.85))
+                HStack(spacing: 12) {
+                    Button("Cancel") { camera.cancelPlacing() }.buttonStyle(YapSpaceCapsuleStyle())
+                        .accessibilityIdentifier("space_camera_place_cancel")
+                    Button {
+                        camera.commitPlacement()
+                        YapHaptics.success()
+                    } label: {
+                        Label("Place Here", systemImage: "checkmark")
+                    }
+                    .buttonStyle(YapSpaceCapsuleStyle(isMain: true))
+                    .accessibilityIdentifier("space_camera_place_confirm")
+                }
+            }
+        } else if camera.movingPinID != nil {
+            VStack(spacing: 10) {
+                Label(camera.aimSurface.label, systemImage: camera.aimSurface.symbol)
+                    .labelStyle(YapSpaceTightLabel())
+                    .font(.yap(13, .semibold, relativeTo: .footnote, limit: 1.4))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14).padding(.vertical, 7)
+                    .background(.black.opacity(0.6), in: Capsule())
+                Text(camera.phase == .live ? "Drag or aim anywhere · Pinch to resize" : "Tap any wall or table to move pin")
+                    .font(.yap(12, .medium, relativeTo: .caption1, limit: 1.4))
+                    .foregroundStyle(.white.opacity(0.85))
+                HStack(spacing: 12) {
+                    Button("Cancel") { camera.cancelMoving() }.buttonStyle(YapSpaceCapsuleStyle())
+                    Button {
+                        camera.commitMoving()
+                        YapHaptics.success()
+                    } label: {
+                        Label("Done", systemImage: "checkmark")
+                    }
+                    .buttonStyle(YapSpaceCapsuleStyle(isMain: true))
+                    .accessibilityIdentifier("space_camera_move_done")
+                }
+            }
+        } else if let pin = selectedPin {
+            VStack(spacing: 8) {
+                Text(pin.name)
+                    .font(.yap(14, .semibold, relativeTo: .subheadline, limit: 1.4))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14).padding(.vertical, 6)
+                    .background(.black.opacity(0.6), in: Capsule())
+                HStack(spacing: 10) {
+                    if pin.author == spaces.engine.me {
+                        Button { camera.beginMoving(pin.id) } label: { Label("Move", systemImage: "move.3d") }
+                            .buttonStyle(YapSpaceCapsuleStyle(isMain: true))
+                            .accessibilityIdentifier("space_camera_pin_move")
+                    }
+                    if case .video(_, let loops) = pin.content, !loops {
+                        Button { camera.toggleVideo(pin.id) } label: { Label("Play", systemImage: "play.fill") }
+                            .buttonStyle(YapSpaceCapsuleStyle())
+                    }
+                    Button { editingPinID = pin.id } label: { Label("Edit", systemImage: "slider.horizontal.3") }
+                        .buttonStyle(YapSpaceCapsuleStyle())
+                        .accessibilityIdentifier("space_camera_pin_edit")
+                    Button { camera.select(nil) } label: { Image(systemName: "xmark") }
+                        .buttonStyle(YapSpaceCapsuleStyle())
+                        .accessibilityLabel("Deselect")
+                }
+            }
+        } else {
+            HStack(spacing: 12) {
+                if canBeSaved, camera.phase == .live {
+                    Button { camera.save(liveRoom.space, spaces) } label: { Label("Save Room", systemImage: "cube.transparent") }.disabled(!camera.canSave)
+                        .buttonStyle(YapSpaceCapsuleStyle())
+                }
+                if camera.phase == .live {
+                    Button { camera.snapshot { spaces.keepSnapshot($0) } } label: { Label("Snapshot", systemImage: "camera.viewfinder") }
+                        .buttonStyle(YapSpaceCapsuleStyle())
+                }
+                if mayAdd {
+                    Button { isAddingPin = true } label: { Label("Add Pin", systemImage: "plus") }
+                        .buttonStyle(YapSpaceCapsuleStyle(isMain: true))
+                        .accessibilityIdentifier("space_camera_add_pin")
+                }
+            }
+        }
     }
 
     /// The room behind it wants its view back, so the camera is off before that comes into sight.
@@ -408,32 +709,63 @@ struct YapSpaceCameraView: View {
 
     private func start() {
         guard !isLocked else { return }
-        camera.prepare(room.space, dimension, spaces)
+        if spaces.opened != activeDimensionID { spaces.open(activeDimensionID) }
+        camera.prepare(liveRoom.space, activeDimensionID, spaces)
         Task { await camera.open(isLocked: { [lock = model.yapperLock] in lock.isLocked }) }
     }
 }
 
-/// The camera, and where in the room it is.
+/// The camera, and where in the room it is — supporting live visual placement and direct raycast movement
+/// across walls, tables, floors, and open air.
 @MainActor
 final class YapSpaceCamera: YapSpaceEye, @preconcurrency ARSessionDelegate {
     @Published private(set) var hint: String?
     @Published private(set) var canSave = false
+    @Published private(set) var selectedPinID: UUID?
+    @Published private(set) var placingContent: YapSpacePin.Content?
+    @Published private(set) var movingPinID: UUID?
+    @Published private(set) var aimSurface: YapSpaceSurface = .table
 
     private var view: ARView?
     private let scene = YapSpaceScene()
     private weak var spaces: YapSpacesModel?
     private var space: YapSpace?
     private var dimension: UUID?
-    private var grips: [UUID: EntityGestureRecognizer] = [:]
     private var hasMap = false
     private var isFound = false
+
+    // Live visual placement / move state.
+    private var ghost: Entity?
+    private var ghostPlace = YapSpaceTransform()
+    private var ghostScale: Float = 1
+    private var ghostYawOffset: Float = 0
+    private var draggingPinID: UUID?
+    private var originalMovePlace: (place: YapSpaceTransform, surface: YapSpaceSurface)?
+    private var lockedScreenPoint: CGPoint?
 
     func prepare(_ space: YapSpace, _ dimension: UUID, _ spaces: YapSpacesModel) {
         (self.space, self.dimension, self.spaces) = (space, dimension, spaces)
     }
 
+    /// Switches the displayed Dimension live without tearing down the AR session.
+    func switchDimension(_ next: UUID, pins: [YapSpacePin]) {
+        dimension = next
+        cancelPlacing()
+        cancelMoving()
+        select(nil)
+        show(pins)
+    }
+
     override fileprivate func makeSurface() -> UIView {
         let view = Self.makeARView()
+        let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+        let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
+        let rotate = UIRotationGestureRecognizer(target: self, action: #selector(handleRotate(_:)))
+        view.addGestureRecognizer(tap)
+        view.addGestureRecognizer(pan)
+        view.addGestureRecognizer(pinch)
+        view.addGestureRecognizer(rotate)
         self.view = view
         return view
     }
@@ -449,6 +781,9 @@ final class YapSpaceCamera: YapSpaceEye, @preconcurrency ARSessionDelegate {
         let configuration = ARWorldTrackingConfiguration()
         configuration.planeDetection = [.horizontal, .vertical]
         configuration.environmentTexturing = .automatic
+        if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
+            configuration.sceneReconstruction = .mesh
+        }
         if let map = space.map.flatMap({ spaces.data(of: $0) }).flatMap({ try? NSKeyedUnarchiver.unarchivedObject(ofClass: ARWorldMap.self, from: $0) }) {
             configuration.initialWorldMap = map
             hasMap = true
@@ -473,35 +808,336 @@ final class YapSpaceCamera: YapSpaceEye, @preconcurrency ARSessionDelegate {
 
     override fileprivate func end() {
         if view != nil { YapSpaceGap.begin() }
+        clearGhost()
         view?.session.delegate = nil
         view?.session.pause()
         view?.removeFromSuperview()
         view = nil
         scene.stop()
         scene.root.removeFromParent()
-        grips = [:]
+        (selectedPinID, placingContent, movingPinID, draggingPinID, originalMovePlace, lockedScreenPoint) = (nil, nil, nil, nil, nil, nil)
         (hint, canSave, hasMap, isFound) = (nil, false, false, false)
     }
 
     func show(_ pins: [YapSpacePin]) {
-        guard isRunning, let view, !hasMap || isFound else { return }
+        guard isRunning, !hasMap || isFound else { return }
         scene.show(pins)
-        let me = spaces?.engine.me
-        for pin in pins where pin.author == me && grips[pin.id] == nil {
-            guard let entity = scene.entity(pin.id) as? HasCollision else { continue }
-            for grip in view.installGestures(.all, for: entity) {
-                grip.addTarget(self, action: #selector(moved(_:)))
-                grips[pin.id] = grip
+        if let selectedPinID, !pins.contains(where: { $0.id == selectedPinID }) {
+            self.selectedPinID = nil
+            scene.select(nil)
+        }
+    }
+
+    func select(_ id: UUID?) {
+        selectedPinID = id
+        scene.select(id)
+    }
+
+    func toggleVideo(_ id: UUID) { scene.toggleVideo(id) }
+
+    // MARK: Visual Placement & Direct Movement
+
+    func beginPlacing(_ content: YapSpacePin.Content) {
+        cancelMoving()
+        select(nil)
+        placingContent = content
+        ghostScale = 1
+        ghostYawOffset = 0
+        lockedScreenPoint = nil
+        buildGhost(for: content)
+        updateGhost(at: nil)
+    }
+
+    func cancelPlacing() {
+        placingContent = nil
+        lockedScreenPoint = nil
+        clearGhost()
+    }
+
+    func commitPlacement() {
+        guard let content = placingContent, let dimension, let spaces else { return }
+        let place: YapSpaceTransform
+        let surface: YapSpaceSurface
+        if phase == .live, ghost != nil {
+            place = ghostPlace
+            surface = aimSurface
+        } else {
+            surface = aimSurface
+            place = YapSpacePlacement.next(
+                content, on: surface, in: space?.surfaces ?? [],
+                beside: spaces.pins.filter { $0.surface == surface }.count, around: space?.objects ?? [])
+        }
+        cancelPlacing()
+        spaces.attempt { try $0.addPin(content, surface: surface, place: place, in: dimension) }
+    }
+
+    func placeAtSpot(_ spot: YapSpaceSpot, content: YapSpacePin.Content) {
+        guard let dimension, let spaces else { return }
+        let place = spot.place(for: content)
+        cancelPlacing()
+        spaces.attempt { try $0.addPin(content, surface: spot.surface, place: place, in: dimension) }
+    }
+
+    func beginMoving(_ id: UUID) {
+        guard let pin = spaces?.pins.first(where: { $0.id == id }), pin.author == spaces?.engine.me else { return }
+        cancelPlacing()
+        movingPinID = id
+        originalMovePlace = (pin.place, pin.surface)
+        ghostPlace = pin.place
+        ghostScale = pin.place.scale
+        ghostYawOffset = 0
+        aimSurface = pin.surface
+        lockedScreenPoint = nil
+        select(id)
+    }
+
+    func cancelMoving() {
+        if let movingPinID, let original = originalMovePlace, let entity = scene.entity(movingPinID) {
+            entity.transform.matrix = original.place.matrix
+        }
+        movingPinID = nil
+        originalMovePlace = nil
+        lockedScreenPoint = nil
+    }
+
+    func commitMoving() {
+        guard let movingPinID, let dimension, let spaces else { return }
+        let place = ghostPlace
+        let surface = aimSurface
+        self.movingPinID = nil
+        originalMovePlace = nil
+        lockedScreenPoint = nil
+        spaces.attempt {
+            try $0.changePin(movingPinID, in: dimension) {
+                $0.place = place
+                $0.surface = surface
             }
         }
     }
 
-    /// One's own pins can be moved, turned and made larger with the fingers. It is kept when they are lifted.
-    @objc private func moved(_ gesture: UIGestureRecognizer) {
-        guard gesture.state == .ended, mayGoOn(), let grip = gesture as? EntityGestureRecognizer, let entity = grip.entity,
-              let id = scene.pin(of: entity), let dimension else { return }
-        let place = YapSpaceTransform(position: entity.position, rotation: entity.orientation, scale: entity.scale.x)
-        spaces?.attempt { try $0.changePin(id, in: dimension) { $0.place = place } }
+    func movePin(_ id: UUID, toSpot spot: YapSpaceSpot) {
+        guard let dimension, let spaces, let pin = spaces.pins.first(where: { $0.id == id }) else { return }
+        let place = spot.place(for: pin.content).scaled(to: pin.place.scale)
+        movingPinID = nil
+        originalMovePlace = nil
+        spaces.attempt {
+            try $0.changePin(id, in: dimension) {
+                $0.place = place
+                $0.surface = spot.surface
+            }
+        }
+    }
+
+    private func clearGhost() {
+        ghost?.removeFromParent()
+        ghost = nil
+    }
+
+    private func buildGhost(for content: YapSpacePin.Content) {
+        clearGhost()
+        guard phase == .live else { return }
+        let holder = Entity()
+        let size = content.size
+        switch content {
+        case .preset(let preset):
+            holder.addChild(YapSpacePresets.entity(preset))
+        case .note(let text):
+            if let image = YapSpacePaper.note(text, title: ""),
+               let texture = try? TextureResource.generate(from: image, options: .init(semantic: .color)) {
+                var material = UnlitMaterial()
+                material.color = .init(tint: .white, texture: .init(texture))
+                holder.addChild(ModelEntity(mesh: .generatePlane(width: size.x, height: size.y, cornerRadius: 0.012), materials: [material]))
+            }
+        default:
+            break
+        }
+        holder.addChild(YapSpaceScene.outline(size + 0.03, rgb: 0xFF5A1F, width: 0.008))
+        scene.root.addChild(holder)
+        ghost = holder
+    }
+
+    private func updateGhost(at screenPoint: CGPoint?) {
+        guard phase == .live, let view else { return }
+        let targetContent: YapSpacePin.Content?
+        if let placingContent {
+            targetContent = placingContent
+        } else if let movingPinID, let pin = spaces?.pins.first(where: { $0.id == movingPinID }) {
+            targetContent = pin.content
+        } else {
+            return
+        }
+        guard let content = targetContent else { return }
+        let point = screenPoint ?? lockedScreenPoint ?? CGPoint(x: view.bounds.midX, y: view.bounds.midY)
+        guard let hit = raycastPlace(at: point, content: content, scale: ghostScale, yawOffset: ghostYawOffset) else { return }
+        ghostPlace = hit.place
+        aimSurface = hit.surface
+        if let ghost {
+            ghost.transform.matrix = hit.place.matrix
+        } else if let movingPinID, let entity = scene.entity(movingPinID) {
+            entity.transform.matrix = hit.place.matrix
+        }
+    }
+
+    /// Raycasts into the live room across tables, walls, floors, and open air.
+    private func raycastPlace(
+        at screenPoint: CGPoint, content: YapSpacePin.Content, scale: Float, yawOffset: Float
+    ) -> (place: YapSpaceTransform, surface: YapSpaceSurface)? {
+        guard let view, let frame = view.session.currentFrame else { return nil }
+        let camTransform = frame.camera.transform
+        let camPos = SIMD3<Float>(camTransform.columns.3.x, camTransform.columns.3.y, camTransform.columns.3.z)
+        let camForward = -SIMD3<Float>(camTransform.columns.2.x, camTransform.columns.2.y, camTransform.columns.2.z)
+        let facingYaw = atan2(camPos.x - (camPos.x + camForward.x), camPos.z - (camPos.z + camForward.z))
+
+        let hitResult = view.raycast(from: screenPoint, allowing: .estimatedPlane, alignment: .any).first
+            ?? view.raycast(from: screenPoint, allowing: .existingPlaneGeometry, alignment: .any).first
+
+        let extraTurn = simd_quatf(angle: yawOffset, axis: [0, 1, 0])
+
+        if let hit = hitResult {
+            let m = hit.worldTransform
+            let hitPos = SIMD3<Float>(m.columns.3.x, m.columns.3.y, m.columns.3.z)
+            let normal = simd_normalize(SIMD3<Float>(m.columns.1.x, m.columns.1.y, m.columns.1.z))
+            if abs(normal.y) > 0.65 {
+                // Horizontal surface (table, desk, counter, floor): stand upright facing the viewer.
+                let toCam = camPos - hitPos
+                let yaw = hypot(toCam.x, toCam.z) > 0.01 ? atan2(toCam.x, toCam.z) : facingYaw
+                let baseRot = extraTurn * simd_quatf(angle: yaw, axis: [0, 1, 0]) * simd_quatf(angle: -0.10, axis: [1, 0, 0])
+                let lift = content.size.y * scale * 0.5
+                return (YapSpaceTransform(position: hitPos + [0, lift, 0], rotation: baseRot, scale: scale), .table)
+            } else {
+                // Vertical surface (wall): flush against the wall facing into the room.
+                var out = SIMD3<Float>(normal.x, 0, normal.z)
+                if simd_length(out) < 0.01 { out = -camForward }
+                out = simd_normalize(out)
+                if simd_dot(out, camPos - hitPos) < 0 { out = -out }
+                let up = SIMD3<Float>(0, 1, 0)
+                let right = simd_normalize(simd_cross(up, out))
+                let wallRot = extraTurn * simd_quatf(simd_float3x3(right, up, out))
+                return (YapSpaceTransform(position: hitPos + out * 0.018, rotation: wallRot, scale: scale), .wall)
+            }
+        }
+
+        // Open air fallback: project ray 1.15m ahead of the camera.
+        let ray = view.ray(through: screenPoint)
+        let origin = ray?.origin ?? camPos
+        let direction = ray.map { simd_normalize($0.direction) } ?? simd_normalize(camForward)
+        let airPos = origin + direction * 1.15
+        let toCam = camPos - airPos
+        let yaw = hypot(toCam.x, toCam.z) > 0.01 ? atan2(toCam.x, toCam.z) : facingYaw
+        let rot = extraTurn * simd_quatf(angle: yaw, axis: [0, 1, 0])
+        return (YapSpaceTransform(position: airPos, rotation: rot, scale: scale), .floating)
+    }
+
+    // MARK: Gestures
+
+    @objc private func handleTap(_ gesture: UITapGestureRecognizer) {
+        guard mayGoOn(), let view else { return }
+        let pt = gesture.location(in: view)
+        if placingContent != nil || movingPinID != nil {
+            lockedScreenPoint = pt
+            updateGhost(at: pt)
+            YapHaptics.light()
+            return
+        }
+        let hit = view.hitTest(pt, query: .nearest, mask: .all).first
+        let tapped = scene.pin(of: hit?.entity)
+        select(tapped)
+        if tapped != nil { YapHaptics.light() }
+    }
+
+    @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
+        guard mayGoOn(), let view else { return }
+        let pt = gesture.location(in: view)
+
+        if placingContent != nil || movingPinID != nil {
+            lockedScreenPoint = pt
+            updateGhost(at: pt)
+            return
+        }
+
+        // Direct drag-anywhere on any owned pin across tables, walls, and open air.
+        switch gesture.state {
+        case .began:
+            let hit = view.hitTest(pt, query: .nearest, mask: .all).first
+            guard let id = scene.pin(of: hit?.entity),
+                  let pin = spaces?.pins.first(where: { $0.id == id }),
+                  pin.author == spaces?.engine.me else { return }
+            draggingPinID = id
+            ghostScale = pin.place.scale
+            ghostYawOffset = 0
+            select(id)
+            YapHaptics.light()
+        case .changed:
+            guard let id = draggingPinID,
+                  let pin = spaces?.pins.first(where: { $0.id == id }),
+                  let entity = scene.entity(id),
+                  let hit = raycastPlace(at: pt, content: pin.content, scale: ghostScale, yawOffset: ghostYawOffset) else { return }
+            ghostPlace = hit.place
+            aimSurface = hit.surface
+            entity.transform.matrix = hit.place.matrix
+        case .ended, .cancelled:
+            guard let id = draggingPinID, let dimension, let spaces else {
+                draggingPinID = nil
+                return
+            }
+            let place = ghostPlace
+            let surface = aimSurface
+            draggingPinID = nil
+            spaces.attempt {
+                try $0.changePin(id, in: dimension) {
+                    $0.place = place
+                    $0.surface = surface
+                }
+            }
+        default: break
+        }
+    }
+
+    @objc private func handlePinch(_ gesture: UIPinchGestureRecognizer) {
+        guard mayGoOn(), gesture.scale.isFinite, gesture.scale > 0 else { return }
+        let factor = Float(gesture.scale)
+        gesture.scale = 1
+
+        if placingContent != nil || movingPinID != nil {
+            ghostScale = min(max(ghostScale * factor, 0.25), 4.0)
+            updateGhost(at: lockedScreenPoint)
+            return
+        }
+
+        guard let id = selectedPinID,
+              let pin = spaces?.pins.first(where: { $0.id == id }),
+              pin.author == spaces?.engine.me,
+              let entity = scene.entity(id),
+              let dimension else { return }
+        let nextScale = min(max(entity.scale.x * factor, 0.25), 4.0)
+        entity.scale = SIMD3(repeating: nextScale)
+        if gesture.state == .ended {
+            let place = YapSpaceTransform(position: entity.position, rotation: entity.orientation, scale: nextScale)
+            spaces?.attempt { try $0.changePin(id, in: dimension) { $0.place = place } }
+        }
+    }
+
+    @objc private func handleRotate(_ gesture: UIRotationGestureRecognizer) {
+        guard mayGoOn(), gesture.rotation.isFinite else { return }
+        let delta = Float(-gesture.rotation)
+        gesture.rotation = 0
+
+        if placingContent != nil || movingPinID != nil {
+            ghostYawOffset += delta
+            updateGhost(at: lockedScreenPoint)
+            return
+        }
+
+        guard let id = selectedPinID,
+              let pin = spaces?.pins.first(where: { $0.id == id }),
+              pin.author == spaces?.engine.me,
+              let entity = scene.entity(id),
+              let dimension else { return }
+        entity.orientation = simd_quatf(angle: delta, axis: [0, 1, 0]) * entity.orientation
+        if gesture.state == .ended {
+            let place = YapSpaceTransform(position: entity.position, rotation: entity.orientation, scale: entity.scale.x)
+            spaces?.attempt { try $0.changePin(id, in: dimension) { $0.place = place } }
+        }
     }
 
     func snapshot(_ done: @escaping (UIImage) -> Void) {
@@ -549,6 +1185,9 @@ final class YapSpaceCamera: YapSpaceEye, @preconcurrency ARSessionDelegate {
         if phase == .starting, hasPicture { goLive() }
         let isMapped = frame.worldMappingStatus == .mapped || frame.worldMappingStatus == .extending
         if canSave != isMapped { canSave = isMapped }
+        if (placingContent != nil || movingPinID != nil), lockedScreenPoint == nil {
+            updateGhost(at: nil)
+        }
     }
 
     func sessionWasInterrupted(_ session: ARSession) { wait() }
@@ -559,6 +1198,39 @@ final class YapSpaceCamera: YapSpaceEye, @preconcurrency ARSessionDelegate {
         fail(Self.trouble(of: error))
     }
 }
+
+#if DEBUG && targetEnvironment(simulator)
+/// Interactive 3D backdrop used in the Simulator where ARKit camera tracking is unavailable,
+/// letting the full camera-first Space & visual pin placement HUD be tested end-to-end.
+private struct YapSpaceCameraSimulatorBackdrop: View {
+    let room: YapSpaceRoom
+    let pins: [YapSpacePin]
+    let selectedPinID: UUID?
+    let placing: YapSpacePin.Content?
+    let movingPinID: UUID?
+    let onTapPin: (UUID?) -> Void
+    let onTapSpot: (YapSpaceSpot) -> Void
+    @StateObject private var stage = YapSpaceStage()
+
+    var body: some View {
+        YapSpaceStageView(stage: stage)
+            .onAppear(perform: sync)
+            .onChange(of: room.space) { _, _ in sync() }
+            .onChange(of: pins) { _, next in stage.scene.show(next) }
+            .onChange(of: selectedPinID) { _, next in stage.scene.select(next) }
+            .onDisappear { stage.leave() }
+    }
+
+    private func sync() {
+        stage.covered = (130, 110)
+        stage.show(planes: room.space.planes, objects: room.space.objects, isDark: true)
+        stage.scene.show(pins)
+        stage.scene.select(selectedPinID)
+        stage.onTap = onTapPin
+        stage.onSpot = onTapSpot
+    }
+}
+#endif
 
 // MARK: - Scanning a room
 
@@ -580,15 +1252,20 @@ final class YapSpaceRoomScanner: YapSpaceEye, @preconcurrency ARSessionDelegate 
     @Published private(set) var found: YapSpaceFound?
 
     static let coaching = "Walk around to scan walls and furniture"
+    static let tableCoaching = "Tilt down across tables and desks"
     static var isMeasured: Bool { RoomCaptureSession.isSupported }
 
     private var capture: RoomCaptureView?
+    private var sharedSession: ARSession?
     private var listener: YapSpaceRoomListener?
     private var latest: CapturedRoom?
     private var view: ARView?
     private var flats: [UUID: ARPlaneAnchor] = [:]
     private var marks: [UUID: AnchorEntity] = [:]
     private var countedAt = Date.distantPast
+    private var depthAccumulator = YapSpaceTableFusion.Accumulator()
+    private var depthTimer: Timer?
+    private var lastDepthSampleAt = Date.distantPast
 
     var canFinish: Bool { phase == .live && !scan.isEmpty && !isBuilding }
 
@@ -596,7 +1273,9 @@ final class YapSpaceRoomScanner: YapSpaceEye, @preconcurrency ARSessionDelegate 
 
     override fileprivate func makeSurface() -> UIView {
         if Self.isMeasured {
-            let capture = RoomCaptureView(frame: UIScreen.main.bounds)
+            let arSession = ARSession()
+            let capture = RoomCaptureView(frame: UIScreen.main.bounds, arSession: arSession)
+            self.sharedSession = arSession
             self.capture = capture
             return capture
         }
@@ -606,7 +1285,7 @@ final class YapSpaceRoomScanner: YapSpaceEye, @preconcurrency ARSessionDelegate 
     }
 
     override fileprivate var hasPicture: Bool {
-        let session = Self.isMeasured ? capture?.captureSession?.arSession : view?.session
+        let session = Self.isMeasured ? (sharedSession ?? capture?.captureSession?.arSession) : view?.session
         guard let frame = session?.currentFrame else { return false }
         if case .notAvailable = frame.camera.trackingState { return false }
         return true
@@ -614,6 +1293,8 @@ final class YapSpaceRoomScanner: YapSpaceEye, @preconcurrency ARSessionDelegate 
 
     override fileprivate func begin() {
         (scan, hint, isBuilding, found) = (YapSpaceScan(), Self.coaching, false, nil)
+        depthAccumulator = YapSpaceTableFusion.Accumulator()
+        lastDepthSampleAt = .distantPast
         if let capture {
             let listener = YapSpaceRoomListener(self, turn: turn)
             self.listener = listener
@@ -623,14 +1304,15 @@ final class YapSpaceRoomScanner: YapSpaceEye, @preconcurrency ARSessionDelegate 
             var configuration = RoomCaptureSession.Configuration()
             configuration.isCoachingEnabled = false
             capture.captureSession.run(configuration: configuration)
+            let timer = Timer(timeInterval: 0.22, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.sampleLiveDepth() }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            depthTimer = timer
         } else if let view {
             let configuration = ARWorldTrackingConfiguration()
             configuration.planeDetection = [.horizontal, .vertical]
             configuration.environmentTexturing = .none
-            if ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification) {
-                configuration.sceneReconstruction = .meshWithClassification
-                view.debugOptions.insert(.showSceneUnderstanding)
-            }
             view.session.delegate = self
             view.session.run(configuration, options: [.resetTracking, .removeExistingAnchors])
         }
@@ -638,6 +1320,8 @@ final class YapSpaceRoomScanner: YapSpaceEye, @preconcurrency ARSessionDelegate 
 
     override fileprivate func end() {
         listener?.isOver = true
+        depthTimer?.invalidate()
+        depthTimer = nil
         if capture != nil || view != nil { YapSpaceGap.begin() }
         if let capture {
             capture.captureSession.delegate = nil
@@ -649,12 +1333,100 @@ final class YapSpaceRoomScanner: YapSpaceEye, @preconcurrency ARSessionDelegate 
         view?.session.delegate = nil
         view?.session.pause()
         view?.removeFromSuperview()
-        (capture, listener, latest, view) = (nil, nil, nil, nil)
+        (capture, sharedSession, listener, latest, view) = (nil, nil, nil, nil, nil)
         (flats, marks) = ([:], [:])
+        depthAccumulator = YapSpaceTableFusion.Accumulator()
         #if DEBUG && targetEnvironment(simulator)
         sample = nil
         #endif
         (scan, isBuilding) = (YapSpaceScan(), false)
+    }
+
+    /// Samples LiDAR sceneDepth (or ARMeshAnchor fallback) at ~4.5 Hz during RoomPlan scanning to capture
+    /// cluttered desks, tables, and counters in the exact same ARKit world coordinate space without interfering
+    /// with RoomPlan's ARSession configuration.
+    private func sampleLiveDepth() {
+        guard mayGoOn(), !isBuilding, let session = sharedSession ?? capture?.captureSession?.arSession,
+              let frame = session.currentFrame else { return }
+        if case .normal = frame.camera.trackingState { } else { return }
+        let now = Date()
+        guard now.timeIntervalSince(lastDepthSampleAt) >= 0.18 else { return }
+        lastDepthSampleAt = now
+
+        // Rebuild the active plane table from the frame's current anchors so merged/removed planes are dropped.
+        var liveFlats: [UUID: ARPlaneAnchor] = [:]
+        var meshAnchors: [ARMeshAnchor] = []
+        for anchor in frame.anchors {
+            if let plane = anchor as? ARPlaneAnchor {
+                liveFlats[plane.identifier] = plane
+            } else if let mesh = anchor as? ARMeshAnchor {
+                meshAnchors.append(mesh)
+            }
+        }
+        flats = liveFlats
+
+        if let depthData = frame.smoothedSceneDepth ?? frame.sceneDepth {
+            let depthMap = depthData.depthMap
+            let confidenceMap = depthData.confidenceMap
+
+            CVPixelBufferLockBaseAddress(depthMap, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(depthMap, .readOnly) }
+            if let confidenceMap { CVPixelBufferLockBaseAddress(confidenceMap, .readOnly) }
+            defer { if let confidenceMap { CVPixelBufferUnlockBaseAddress(confidenceMap, .readOnly) } }
+
+            guard let depthBase = CVPixelBufferGetBaseAddress(depthMap) else { return }
+            let width = CVPixelBufferGetWidth(depthMap)
+            let height = CVPixelBufferGetHeight(depthMap)
+            let depthRowStride = CVPixelBufferGetBytesPerRow(depthMap) / MemoryLayout<Float32>.stride
+            let depthPtr = depthBase.assumingMemoryBound(to: Float32.self)
+
+            let confBase = confidenceMap.flatMap { CVPixelBufferGetBaseAddress($0)?.assumingMemoryBound(to: UInt8.self) }
+            let confRowStride = confidenceMap.map { CVPixelBufferGetBytesPerRow($0) } ?? 0
+
+            let imgRes = frame.camera.imageResolution
+            guard imgRes.width > 0, imgRes.height > 0, width > 0, height > 0 else { return }
+            let sx = Float(width) / Float(imgRes.width)
+            let sy = Float(height) / Float(imgRes.height)
+            let K = frame.camera.intrinsics
+            let fx = K.columns.0.x * sx
+            let fy = K.columns.1.y * sy
+            let cx = K.columns.2.x * sx
+            let cy = K.columns.2.y * sy
+            guard fx > 1, fy > 1 else { return }
+
+            depthAccumulator.ingestDepth(
+                width: width,
+                height: height,
+                depthRowStride: depthRowStride,
+                depth: depthPtr,
+                confidenceRowStride: confRowStride,
+                confidence: confBase,
+                fx: fx,
+                fy: fy,
+                cx: cx,
+                cy: cy,
+                cameraToWorld: frame.camera.transform
+            )
+            return
+        }
+
+        // Fallback when RoomCaptureSession provides LiDAR scene mesh without attaching sceneDepth.
+        guard !meshAnchors.isEmpty else { return }
+        var points: [SIMD3<Float>] = []
+        for mesh in meshAnchors {
+            let verts = mesh.geometry.vertices
+            guard verts.format == .float3, verts.count > 0 else { continue }
+            let step = max(1, verts.count / 240)
+            let base = verts.buffer.contents()
+            let t = mesh.transform
+            for i in stride(from: 0, to: verts.count, by: step) {
+                let ptr = base.advanced(by: verts.offset + i * verts.stride).assumingMemoryBound(to: SIMD3<Float>.self)
+                let v = ptr.pointee
+                let w = t * SIMD4<Float>(v.x, v.y, v.z, 1)
+                points.append(SIMD3<Float>(w.x, w.y, w.z))
+            }
+        }
+        if !points.isEmpty { depthAccumulator.ingest(points) }
     }
 
     /// From the start once more.
@@ -710,6 +1482,11 @@ final class YapSpaceRoomScanner: YapSpaceEye, @preconcurrency ARSessionDelegate 
         latest = room
         let next = Self.scan(room)
         if next != scan { scan = next }
+        if hint == Self.coaching, next.wallCount >= 2, next.tableCount == 0 {
+            hint = Self.tableCoaching
+        } else if hint == Self.tableCoaching, next.tableCount > 0 {
+            hint = Self.coaching
+        }
     }
 
     fileprivate func heard(_ instruction: RoomCaptureSession.Instruction, _ turn: Int) {
@@ -721,7 +1498,7 @@ final class YapSpaceRoomScanner: YapSpaceEye, @preconcurrency ARSessionDelegate 
         case .slowDown: next = "Slower"
         case .turnOnLight: next = "Turn on more light"
         case .lowTexture: next = "Point at something with a pattern"
-        case .normal: next = Self.coaching
+        case .normal: next = (scan.wallCount >= 2 && scan.tableCount == 0) ? Self.tableCoaching : Self.coaching
         @unknown default: next = Self.coaching
         }
         if next != hint { hint = next }
@@ -732,11 +1509,35 @@ final class YapSpaceRoomScanner: YapSpaceEye, @preconcurrency ARSessionDelegate 
         // It gave up by itself, too hot or lost. What it has seen until then is still a room.
         if let error, latest == nil || scan.isEmpty { return fail(.failed(error.localizedDescription)) }
         isBuilding = true
+        depthTimer?.invalidate()
+        depthTimer = nil
+        let accumulator = depthAccumulator
+        let capturedFlats = Array(flats.values)
+        let liveSnapshot = latest.map(Self.scan)
         Task { [weak self] in
-            let built = try? await RoomBuilder(options: [.beautifyObjects]).capturedRoom(from: data)
+            async let beautifiedRoom = try? RoomBuilder(options: [.beautifyObjects]).capturedRoom(from: data)
+            async let rawRoom = try? RoomBuilder(options: []).capturedRoom(from: data)
+            let (built, raw) = await (beautifiedRoom, rawRoom)
             guard let self, self.turn == turn, self.mayGoOn() else { return }
-            let room = built.map(Self.scan).flatMap { $0.isEmpty ? nil : $0 } ?? self.latest.map(Self.scan) ?? YapSpaceScan()
-            self.keep(.init(scan: room, map: map))
+            let beautifiedScan = built.map(Self.scan) ?? YapSpaceScan()
+            let rawScan = raw.map(Self.scan)
+            let basePlanes = !beautifiedScan.planes.isEmpty ? beautifiedScan.planes : (rawScan?.planes ?? liveSnapshot?.planes ?? [])
+            let floors = basePlanes.filter { $0.kind == .floor }
+            let walls = basePlanes.filter { $0.kind == .wall && $0.part == nil }
+            let depthTables = await Task.detached(priority: .userInitiated) {
+                accumulator.extractTables(floors: floors, walls: walls)
+            }.value
+            guard self.turn == turn, self.mayGoOn() else { return }
+            let flatTables = Self.scan(capturedFlats).objects.filter { $0.kind == .table }
+            let fused = YapSpaceTableFusion.fuse(
+                beautified: beautifiedScan,
+                raw: rawScan,
+                live: liveSnapshot,
+                depthTables: depthTables,
+                flatTables: flatTables
+            )
+            let finalScan = fused.isEmpty ? (liveSnapshot ?? YapSpaceScan()) : fused
+            self.keep(.init(scan: finalScan, map: map))
         }
     }
 

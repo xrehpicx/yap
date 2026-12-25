@@ -2733,7 +2733,7 @@ struct WindowChrome: Equatable {
 
 /// Hosts the frameless, vibrant native macOS `Yap` window.
 final class SettingsWindowController: NSObject, NSWindowDelegate {
-    private var window: NSWindow?
+    internal private(set) var window: NSWindow?
     private let store: AppStore
     private let onVisibilityChange: (Bool) -> Void
 
@@ -2749,6 +2749,12 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         store.refreshSystemChecks()
         store.reloadHistory()
         store.reloadMeetings()
+
+        MainActor.assumeIsolated {
+            ChatShield.Windows.shared.onNeedsFreshUnprotectedWindow = { [weak self] stale in
+                self?.replaceProtectedWindowIfNeeded(stale)
+            }
+        }
 
         if let window {
             onVisibilityChange(true)
@@ -2779,12 +2785,62 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         bringToFront(window)
     }
 
-    /// Yap has no Dock icon to bring its window back with, so this does all of it: out of the
-    /// Dock when minimized, active, and in front.
+    /// On macOS 27+, once `NSWindow.sharingType` is set to `.none` for a protected chat, WindowServer
+    /// refuses to flip that same `NSWindow` back to `.readOnly`. When the user leaves the protected
+    /// chat (or both sides allow screenshots), seamlessly swap in a fresh `YapMainWindow` carrying
+    /// the same SwiftUI hosting controller and exact frame so screenshots work immediately again.
+    @MainActor
+    func replaceProtectedWindowIfNeeded(_ stale: NSWindow) {
+        guard stale === window,
+              stale.isVisible,
+              stale.sharingType == .none,
+              !ChatShield.Windows.shared.isProtected(stale),
+              stale.sheets.isEmpty,
+              stale.attachedSheet == nil,
+              let hosting = stale.contentViewController
+        else { return }
+
+        let frame = stale.frame
+        let wasKey = stale.isKeyWindow
+        let wasMiniaturized = stale.isMiniaturized
+
+        let fresh = Self.makeWindow()
+        fresh.contentMinSize = stale.contentMinSize
+        fresh.contentMaxSize = stale.contentMaxSize
+        fresh.isReleasedWhenClosed = false
+        fresh.delegate = self
+
+        stale.delegate = nil
+        stale.contentViewController = nil
+
+        fresh.contentViewController = hosting
+        fresh.setFrame(frame, display: true)
+        fresh.setFrameAutosaveName("YapWindowV4")
+        self.window = fresh
+
+        if wasMiniaturized {
+            fresh.orderBack(nil)
+            fresh.miniaturize(nil)
+        } else if wasKey || NSApp.isActive {
+            fresh.makeKeyAndOrderFront(nil)
+        } else {
+            fresh.order(.above, relativeTo: stale.windowNumber)
+        }
+        stale.orderOut(nil)
+        syncWindowVisibilityState()
+    }
+
+    /// Brings the window out of the Dock when minimized, activates Yap (so Cmd+Tab & menu bar
+    /// reflect it immediately after switching from `.accessory` to `.regular`), and orders it front.
     private func bringToFront(_ window: NSWindow) {
         if window.isMiniaturized { window.deminiaturize(nil) }
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
+        DispatchQueue.main.async { [weak window] in
+            guard let window, window.isVisible else { return }
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+        }
         syncWindowVisibilityState()
     }
 
@@ -3543,6 +3599,7 @@ private final class IsolatedTabContainerNSView: NSView {
                 entry.visibility.isActive = isActive
                 if !isActive {
                     entry.host.allowHiddenLayoutPass = true
+                    entry.host.needsLayout = true
                 }
             }
             if entry.visibility.isWindowOnScreen != isWindowOnScreen {

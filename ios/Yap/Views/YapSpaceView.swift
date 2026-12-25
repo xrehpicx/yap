@@ -26,11 +26,12 @@ struct YapSpaceView: View {
 
     /// What has the whole screen, and the camera. The Dimension is in it, so there is never a page with nothing on it.
     private enum Cover: Identifiable, Equatable {
-        case camera(UUID), scan
+        case camera(UUID), scan, newScan
         var id: String {
             switch self {
             case .camera(let id): return id.uuidString
             case .scan: return "scan"
+            case .newScan: return "newScan"
             }
         }
     }
@@ -42,6 +43,8 @@ struct YapSpaceView: View {
     @State private var showsScan = false
     /// On the screen, and not only somewhere in the pages of Chats.
     @State private var isShown = false
+    /// Opens directly into live camera view once when entering a Space.
+    @State private var didAutoOpenCamera = false
     @State private var topHeight: CGFloat = 0
     @State private var panelHeight: CGFloat = 0
 
@@ -96,19 +99,70 @@ struct YapSpaceView: View {
             }
         }
         .fullScreenCover(item: $cover) { shown in
-            if let room {
-                switch shown {
-                case .camera(let opened): YapSpaceCameraView(spaces: spaces, room: room, dimension: opened)
-                case .scan: YapSpaceRoomScannerView(spaces: spaces, room: room)
+            switch shown {
+            case .newScan:
+                YapSpaceRoomScannerView(spaces: spaces) { newID in
+                    if let idx = model.chatsNavigation.path.lastIndex(of: .space(id)) {
+                        model.chatsNavigation.path[idx] = .space(newID)
+                    } else {
+                        model.chatsNavigation.path.append(.space(newID))
+                    }
                 }
-            } else {
-                // Taken away, or locked, while it was opening.
-                ContentUnavailableView {
-                    Label("Not on This iPhone Any More", systemImage: "cube.transparent")
-                } actions: { Button("Close") { cover = nil }.buttonStyle(YapMatteButtonStyle(height: 44)).fixedSize() }
-                    .yapEditorialCanvas()
+            case .camera(let opened):
+                if let room {
+                    YapSpaceCameraView(
+                        spaces: spaces,
+                        room: room,
+                        dimension: opened,
+                        onSwitchSpace: { targetID in
+                            guard targetID != id else { return }
+                            spaces.remember(space: targetID)
+                            cover = nil
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                                if let idx = model.chatsNavigation.path.lastIndex(of: .space(id)) {
+                                    model.chatsNavigation.path[idx] = .space(targetID)
+                                } else {
+                                    model.chatsNavigation.path.append(.space(targetID))
+                                }
+                            }
+                        },
+                        onShowAllSpaces: {
+                            cover = nil
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                                if let idx = model.chatsNavigation.path.lastIndex(of: .space(id)) {
+                                    model.chatsNavigation.path[idx] = .spaces
+                                } else {
+                                    model.chatsNavigation.path.append(.spaces)
+                                }
+                            }
+                        },
+                        onRescan: {
+                            cover = nil
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { cover = .scan }
+                        },
+                        onNewSpace: {
+                            cover = nil
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { cover = .newScan }
+                        }
+                    )
+                } else {
+                    missingCover
+                }
+            case .scan:
+                if let room {
+                    YapSpaceRoomScannerView(spaces: spaces, room: room)
+                } else {
+                    missingCover
+                }
             }
         }
+    }
+
+    private var missingCover: some View {
+        ContentUnavailableView {
+            Label("Not on This iPhone Any More", systemImage: "cube.transparent")
+        } actions: { Button("Close") { cover = nil }.buttonStyle(YapMatteButtonStyle(height: 44)).fixedSize() }
+            .yapEditorialCanvas()
     }
 
     private func enter() {
@@ -129,14 +183,21 @@ struct YapSpaceView: View {
             sheet = .add(spot)
         }
         spaces.setHere(id, true)
+        spaces.remember(space: id)
         openFirst()
+        // Opening a Space launches straight into the live camera with the last selected Dimension.
+        if !didAutoOpenCamera, let opened = spaces.opened {
+            didAutoOpenCamera = true
+            cover = .camera(opened)
+            return
+        }
         drawRoom()
         stage.scene.show(spaces.pins)
     }
 
     private func openFirst() {
         guard !isLocked, let room, dimension == nil else { return }
-        spaces.open(room.dimensions.first { $0.access == .group }?.id ?? room.dimensions.first?.id)
+        spaces.openPreferredDimension(in: room)
     }
 
     private func leave() {
@@ -344,6 +405,14 @@ struct YapSpaceView: View {
                 Button("Snapshot", systemImage: "camera.viewfinder", action: snapshot).accessibilityIdentifier("space_snapshot")
                     .accessibilityHint("Keeps a picture in your Timeline. View-only pins are outlines in it.")
                 if room.isMine { Button("Re-scan Room…", systemImage: "viewfinder") { cover = .scan }.accessibilityIdentifier("space_rescan_menu") }
+                Button("All Spaces", systemImage: "square.grid.2x2") {
+                    if let idx = model.chatsNavigation.path.lastIndex(of: .space(id)) {
+                        model.chatsNavigation.path[idx] = .spaces
+                    } else {
+                        model.chatsNavigation.path.append(.spaces)
+                    }
+                }
+                .accessibilityIdentifier("space_all_spaces")
                 Toggle("Pass On to People Nearby", isOn: Binding(
                     get: { room.isShared }, set: { isShared in spaces.attempt { try $0.setShared(id, isShared) } }))
                 if let dimension {

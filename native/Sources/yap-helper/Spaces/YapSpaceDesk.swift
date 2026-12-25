@@ -147,7 +147,7 @@ open class YapSpaceDesk: ObservableObject, @unchecked Sendable {
         contents.rooms.lazy.flatMap(\.dimensions).first { $0.id == id }
     }
 
-    public func open(_ dimension: UUID?) {
+    open func open(_ dimension: UUID?) {
         guard opened != dimension else { return }
         close()
         guard let dimension else { return }

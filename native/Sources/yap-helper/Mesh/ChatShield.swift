@@ -19,6 +19,9 @@ struct ChatShield: NSViewRepresentable {
         }
 
         private var known: [ObjectIdentifier: Known] = [:]
+        /// Called on macOS releases where `sharingType` cannot flip back from `.none` on the same
+        /// `NSWindow`, so the window controller can seamlessly swap in a fresh unprotected window.
+        var onNeedsFreshUnprotectedWindow: ((NSWindow) -> Void)?
 
         /// Whether a window that was let go of can be protected once more. On macOS 27 it cannot: `sharingType` goes on
         /// saying `none` after it was set to something else, and setting `none` again then does nothing. Tried on a
@@ -44,9 +47,18 @@ struct ChatShield: NSViewRepresentable {
             let id = ObjectIdentifier(window)
             guard let one = known[id], one.count > 0 else { return }
             known[id]?.count -= 1
-            // Where that is so, a window that has shown a protected chat stays protected until it is closed. The other
-            // way round, the next chat in it could be seen, and nothing would say so.
-            if one.count == 1, Self.canProtectAgain { window.sharingType = one.before }
+            guard one.count == 1 else { return }
+            // Where `canProtectAgain` holds, restore `sharingType` in place. On macOS 27+ where
+            // WindowServer keeps `sharingType == .none` sticky on a window, ask the window owner
+            // (after this layout turn settles) to swap in a fresh screenshottable NSWindow.
+            if Self.canProtectAgain {
+                window.sharingType = one.before
+            } else if window.sharingType == .none, one.before != .none {
+                DispatchQueue.main.async { [weak self, weak window] in
+                    guard let self, let window, !self.isProtected(window), window.sharingType == .none else { return }
+                    self.onNeedsFreshUnprotectedWindow?(window)
+                }
+            }
         }
     }
 
@@ -88,7 +100,27 @@ struct ChatShield: NSViewRepresentable {
     static func dismantleNSView(_ view: Guard, coordinator: ()) { view.set(false) }
 }
 
+private struct TabAwareChatShieldModifier: ViewModifier {
+    @ObservedObject var visibility: TabVisibilityModel
+    let isOn: Bool
+
+    func body(content: Content) -> some View {
+        content.chatShield(isOn && visibility.isActive)
+    }
+}
+
 extension View {
     /// A sheet is a window of its own, and has one of its own.
     func chatShield(_ isOn: Bool) -> some View { background { ChatShield(isOn: isOn).allowsHitTesting(false).accessibilityHidden(true) } }
+
+    /// Shields the window only while the enclosing tab (when hosted inside the tabbed main window)
+    /// is actually active, so cached hidden tabs never keep other tabs un-screenshottable.
+    @ViewBuilder
+    func tabAwareChatShield(_ isOn: Bool, visibility: TabVisibilityModel?) -> some View {
+        if let visibility {
+            modifier(TabAwareChatShieldModifier(visibility: visibility, isOn: isOn))
+        } else {
+            chatShield(isOn)
+        }
+    }
 }

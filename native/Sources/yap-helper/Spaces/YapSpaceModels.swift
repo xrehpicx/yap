@@ -466,39 +466,127 @@ public struct YapSpaceScan: Equatable, Sendable {
     public enum Sight: Sendable { case floor, wall, door, window, table, seat, ceiling, unknown }
 
     /// From flat things alone, on an iPhone that cannot measure furniture. A table or a seat is one down to the
-    /// ground; what nobody could name is kept only where a table would be.
+    /// ground; what nobody could name is kept only where a table would be. Co-planar horizontal patches that belong
+    /// to the same cluttered tabletop are merged before small-area filtering.
     ///
     /// - Parameter flats: y sticks out of each, as ARKit has it.
     public init(flats: [(sight: Sight, transform: simd_float4x4, size: SIMD2<Float>)]) {
-        let large = flats.filter { $0.size.x * $0.size.y > 0.1 && $0.sight != .ceiling }
         func isLevel(_ transform: simd_float4x4) -> Bool { abs(transform.columns.1.y) > 0.7 }
-        let levels = large.filter { isLevel($0.transform) }, floors = levels.filter { $0.sight == .floor }
-        let ground = (floors.isEmpty ? levels : floors).map(\.transform.columns.3.y).min() ?? 0
+        let usable = flats.filter {
+            $0.sight != .ceiling && $0.size.x.isFinite && $0.size.y.isFinite && $0.size.x > 0.05 && $0.size.y > 0.05
+        }
+        let levelFlats = usable.filter { isLevel($0.transform) }
+        let floorFlats = levelFlats.filter { $0.sight == .floor }
+        let ground = (floorFlats.isEmpty ? levelFlats : floorFlats).map(\.transform.columns.3.y).min() ?? 0
         var pieces: [Piece] = [], objects: [YapSpaceObject] = []
-        for (sight, transform, size) in large {
+
+        // Separate vertical walls from horizontal planes; merge fragmented horizontal patches at tabletop height
+        // before applying the > 0.1 m² area floor so cluttered tables broken into pieces survive.
+        struct HorizontalPatch {
+            var sight: Sight
+            var minX: Float, maxX: Float, minZ: Float, maxZ: Float
+            var y: Float
+            var areaSum: Float
+            var transform: simd_float4x4
+            var size: SIMD2<Float>
+            var merged: Bool
+        }
+        var tablePatches: [HorizontalPatch] = []
+
+        for (sight, transform, size) in usable {
             func piece(_ kind: YapSpacePlane.Kind, _ part: YapSpacePlane.Part? = nil) -> Piece { .init(kind, transform, size: [size.x, 0, size.y], part: part) }
             guard isLevel(transform) else {
+                guard size.x * size.y > 0.1 else { continue }
                 pieces.append(piece(.wall, sight == .door ? .door : sight == .window ? .window : nil))
                 continue
             }
             let height = transform.columns.3.y - ground
             switch sight {
-            case .table where height > 0.25, .seat where height > 0.2:
-                guard let top = piece(.table).plane(inside: nil) else { continue }
-                let kind: YapSpaceObject.Kind = sight == .table ? .table : max(size.x, size.y) < 0.9 ? .chair : .sofa
+            case .seat where height > 0.2:
+                guard size.x * size.y > 0.1, let top = piece(.table).plane(inside: nil) else { continue }
+                let kind: YapSpaceObject.Kind = max(size.x, size.y) < 0.9 ? .chair : .sofa
                 objects.append(.init(
                     kind, .init(position: top.place.position - [0, height / 2, 0], rotation: top.place.rotation * simd_quatf(angle: .pi / 2, axis: [1, 0, 0])),
                     width: top.width, height: height, depth: top.height))
-            case .floor: pieces.append(piece(.floor))
-            case _ where height < 0.2: pieces.append(piece(.floor))
-            case _ where height > 0.25 && height < 1.3: pieces.append(piece(.table))
+            case .floor:
+                guard size.x * size.y > 0.1 else { continue }
+                pieces.append(piece(.floor))
+            case _ where height < 0.2:
+                guard size.x * size.y > 0.1 else { continue }
+                pieces.append(piece(.floor))
+            case .table where height > 0.22, _ where height > 0.22 && height < 1.35:
+                guard let top = piece(.table).plane(inside: nil) else { continue }
+                let corners = top.corners
+                let minX = corners.map(\.x).min() ?? top.place.position.x
+                let maxX = corners.map(\.x).max() ?? top.place.position.x
+                let minZ = corners.map(\.z).min() ?? top.place.position.z
+                let maxZ = corners.map(\.z).max() ?? top.place.position.z
+                tablePatches.append(HorizontalPatch(
+                    sight: sight, minX: minX, maxX: maxX, minZ: minZ, maxZ: maxZ,
+                    y: transform.columns.3.y, areaSum: size.x * size.y, transform: transform, size: size, merged: false))
             default: continue
             }
         }
+
+        // Merge co-planar adjacent horizontal patches (within 6 cm vertical, 18 cm horizontal gap).
+        var clusters: [HorizontalPatch] = []
+        for patch in tablePatches {
+            if let idx = clusters.firstIndex(where: { existing in
+                abs(existing.y - patch.y) <= 0.06
+                    && existing.sight == patch.sight
+                    && patch.minX <= existing.maxX + 0.18 && patch.maxX >= existing.minX - 0.18
+                    && patch.minZ <= existing.maxZ + 0.18 && patch.maxZ >= existing.minZ - 0.18
+            }) {
+                var c = clusters[idx]
+                let totalArea = c.areaSum + patch.areaSum
+                c.y = (c.y * c.areaSum + patch.y * patch.areaSum) / max(0.001, totalArea)
+                c.areaSum = totalArea
+                c.minX = min(c.minX, patch.minX)
+                c.maxX = max(c.maxX, patch.maxX)
+                c.minZ = min(c.minZ, patch.minZ)
+                c.maxZ = max(c.maxZ, patch.maxZ)
+                c.merged = true
+                clusters[idx] = c
+            } else {
+                clusters.append(patch)
+            }
+        }
+
+        for cluster in clusters {
+            let width = cluster.merged ? (cluster.maxX - cluster.minX) : cluster.size.x
+            let depth = cluster.merged ? (cluster.maxZ - cluster.minZ) : cluster.size.y
+            guard width * depth > 0.1 else { continue }
+            let transform: simd_float4x4
+            if cluster.merged {
+                var m = matrix_identity_float4x4
+                m.columns.3 = SIMD4((cluster.minX + cluster.maxX) / 2, cluster.y, (cluster.minZ + cluster.maxZ) / 2, 1)
+                transform = m
+            } else {
+                transform = cluster.transform
+            }
+            let piece = Piece(.table, transform, size: [width, 0, depth])
+            let height = cluster.y - ground
+            if cluster.sight == .table, let top = piece.plane(inside: nil) {
+                objects.append(.init(
+                    .table, .init(position: top.place.position - [0, height / 2, 0], rotation: top.place.rotation * simd_quatf(angle: .pi / 2, axis: [1, 0, 0])),
+                    width: top.width, height: height, depth: top.height))
+            } else {
+                pieces.append(piece)
+            }
+        }
+
         self.init(pieces, objects: objects)
     }
 
     public var isEmpty: Bool { planes.isEmpty && objects.isEmpty }
+
+    public var wallCount: Int { planes.filter { $0.kind == .wall && $0.part == nil }.count }
+
+    /// How many tables, desks, or counter-height surfaces have been captured.
+    public var tableCount: Int {
+        planes.filter { $0.kind == .table }.count
+            + objects.filter { $0.kind == .table || ($0.kind == .storage && $0.height <= 1.35) }.count
+    }
 
     /// "4 walls · 3 furniture", or what there is instead.
     public var summary: String {
@@ -509,6 +597,559 @@ public struct YapSpaceScan: Equatable, Sendable {
             objects.isEmpty ? words(count(.floor), "floor", "floors") : nil
         ].compactMap { $0 }
         return parts.isEmpty ? "Nothing yet" : parts.joined(separator: " · ")
+    }
+}
+
+// MARK: - Hybrid LiDAR Depth Tabletop Extraction & RoomPlan Fusion
+
+/// Recovers cluttered tables, desks, coffee tables, and counters that RoomPlan misses or prunes during
+/// `.beautifyObjects`, using a compact 2.5 cm 2.5D LiDAR height grid in the same world coordinate frame.
+public enum YapSpaceTableFusion {
+    /// Accumulates world-space 3D depth samples into a bounded 2.5 cm XZ grid during a room walk.
+    public struct Accumulator: Sendable {
+        public static let cellSize: Float = 0.025
+        /// Supports up to ~125 m² of scanned room footprint without dropping mid-walk samples.
+        public static let maxCells = 200_000
+
+        private struct CellKey: Hashable, Sendable {
+            let x: Int32
+            let z: Int32
+        }
+
+        private struct CellBins: Sendable {
+            /// Height in centimetres (quantized to 1 cm) -> sample count (saturated at 255).
+            var bins: [Int16: UInt8] = [:]
+            var minYCm: Int16 = .max
+            var maxYCm: Int16 = .min
+            var total: UInt16 = 0
+
+            mutating func add(_ yCm: Int16) {
+                guard bins.count < 24 || bins[yCm] != nil else { return }
+                let cur = bins[yCm] ?? 0
+                if cur < UInt8.max { bins[yCm] = cur + 1 }
+                if yCm < minYCm { minYCm = yCm }
+                if yCm > maxYCm { maxYCm = yCm }
+                if total < UInt16.max { total += 1 }
+            }
+        }
+
+        private var cells: [CellKey: CellBins] = [:]
+        public private(set) var sampleCount = 0
+        public var cellCount: Int { cells.count }
+
+        public init() {}
+
+        public var isEmpty: Bool { cells.isEmpty }
+
+        /// Unprojects a LiDAR / metric depth buffer into ARKit world coordinates (`+X` right, `+Y` up, `-Z` forward)
+        /// and ingests valid samples directly into the 2.5D grid. Shared between the live iOS scanner and offline replay tests.
+        public mutating func ingestDepth(
+            width: Int,
+            height: Int,
+            depthRowStride: Int,
+            depth: UnsafePointer<Float32>,
+            confidenceRowStride: Int = 0,
+            confidence: UnsafePointer<UInt8>? = nil,
+            fx: Float,
+            fy: Float,
+            cx: Float,
+            cy: Float,
+            cameraToWorld: simd_float4x4,
+            step: Int = 4,
+            offset: Int = 2,
+            minConfidence: UInt8 = 1
+        ) {
+            guard width > 4, height > 4, fx > 1, fy > 1, step >= 1 else { return }
+            let start = max(0, min(offset, height - 1))
+            let endY = max(start, height - 2)
+            let endX = max(start, width - 2)
+            var points: [SIMD3<Float>] = []
+            points.reserveCapacity(((endY - start) / step + 1) * ((endX - start) / step + 1))
+
+            for y in stride(from: start, to: endY, by: step) {
+                let dRow = y * depthRowStride
+                let cRow = y * confidenceRowStride
+                for x in stride(from: start, to: endX, by: step) {
+                    if let confidence, confidence[cRow + x] < minConfidence { continue }
+                    let z = depth[dRow + x]
+                    guard z.isFinite, z >= 0.30, z <= 4.20 else { continue }
+                    let camX = (Float(x) - cx) * z / fx
+                    let camY = -((Float(y) - cy) * z / fy)
+                    let world4 = cameraToWorld * SIMD4<Float>(camX, camY, -z, 1)
+                    points.append(SIMD3<Float>(world4.x, world4.y, world4.z))
+                }
+            }
+            if !points.isEmpty { ingest(points) }
+        }
+
+        public mutating func ingest(_ points: [SIMD3<Float>]) {
+            let inv = 1.0 / Self.cellSize
+            for p in points {
+                guard p.x.isFinite, p.y.isFinite, p.z.isFinite,
+                      abs(p.x) < YapSpaceTransform.reach, abs(p.y) < YapSpaceTransform.reach, abs(p.z) < YapSpaceTransform.reach else { continue }
+                let key = CellKey(x: Int32(floor(p.x * inv)), z: Int32(floor(p.z * inv)))
+                if cells[key] == nil, cells.count >= Self.maxCells { continue }
+                let yCm = Int16(clamping: Int((p.y * 100.0).rounded()))
+                cells[key, default: CellBins()].add(yCm)
+                sampleCount += 1
+            }
+        }
+
+        /// Detects horizontal tabletop plateaus between 22 cm and 135 cm above the local floor,
+        /// resilient to clutter (laptops, monitors, cups, papers) sitting on top of desks and tables.
+        public func extractTables(floors: [YapSpacePlane], walls: [YapSpacePlane]) -> [YapSpaceObject] {
+            guard cells.count >= 40 else { return [] }
+            let defaultFloorY = Self.estimateFloorY(floors: floors, cells: cells)
+
+            // 1. Identify horizontal surface height per cell in the tabletop band.
+            var surfaceY: [CellKey: Float] = [:]
+            surfaceY.reserveCapacity(cells.count / 3)
+
+            for (key, bins) in cells where bins.total >= 2 {
+                let wx = (Float(key.x) + 0.5) * Self.cellSize
+                let wz = (Float(key.z) + 0.5) * Self.cellSize
+                let localFloor = Self.localFloorY(atX: wx, z: wz, floors: floors, fallback: defaultFloorY)
+                let minTableCm = Int16(clamping: Int(((localFloor + 0.22) * 100).rounded()))
+                let maxTableCm = Int16(clamping: Int(((localFloor + 1.35) * 100).rounded()))
+
+                // Reject vertical wall columns (points spanning > 65 cm continuously with many height bins).
+                let wallSpanCm = Int(bins.maxYCm) - Int(bins.minYCm)
+                if wallSpanCm > 65, bins.bins.count >= 12 { continue }
+
+                // Reject cells lying directly on a known vertical wall plane (within 6 cm).
+                if Self.isOnWall(x: wx, z: wz, walls: walls) { continue }
+
+                // Collect height samples in the tabletop band; pick the densest 6 cm plateau so
+                // laptops/monitors/cups on top don't shift height up.
+                var bandSamples: [(y: Int16, w: Int)] = []
+                var bandWeight = 0
+                for (yCm, count) in bins.bins where yCm >= minTableCm && yCm <= maxTableCm {
+                    bandSamples.append((yCm, Int(count)))
+                    bandWeight += Int(count)
+                }
+                guard bandWeight >= 2 else { continue }
+                bandSamples.sort { $0.y < $1.y }
+
+                var bestWindowWeight = 0
+                var bestWindowY: Int16 = bandSamples[0].y
+                for i in 0..<bandSamples.count {
+                    let base = bandSamples[i].y
+                    var w = 0
+                    var sumYW = 0
+                    for j in i..<bandSamples.count where bandSamples[j].y <= base + 6 {
+                        w += bandSamples[j].w
+                        sumYW += Int(bandSamples[j].y) * bandSamples[j].w
+                    }
+                    // Prefer the lower plateau when clutter sits above a flat surface with similar density.
+                    if w > bestWindowWeight || (w == bestWindowWeight && base < bestWindowY) {
+                        bestWindowWeight = w
+                        bestWindowY = Int16(clamping: sumYW / max(1, w))
+                    }
+                }
+                // Check that this isn't a vertical surface slice passing through the tabletop band.
+                guard Double(bestWindowWeight) / Double(bandWeight) >= 0.45 else { continue }
+                surfaceY[key] = Float(bestWindowY) / 100.0
+            }
+
+            guard surfaceY.count >= 60 else { return [] }
+
+            // 2. Clutter-bridging morphological close (fill 1-cell gaps surrounded by >= 4 co-planar neighbors)
+            // so laptops/monitors/papers sitting on a desk don't split the tabletop into fragments.
+            var filled = surfaceY
+            var candidates = Set<CellKey>()
+            for key in surfaceY.keys {
+                for dx: Int32 in -1...1 {
+                    for dz: Int32 in -1...1 where dx != 0 || dz != 0 {
+                        let nb = CellKey(x: key.x + dx, z: key.z + dz)
+                        if surfaceY[nb] == nil { candidates.insert(nb) }
+                    }
+                }
+            }
+            for gap in candidates {
+                var neighborHeights: [Float] = []
+                for dx: Int32 in -1...1 {
+                    for dz: Int32 in -1...1 where dx != 0 || dz != 0 {
+                        if let h = surfaceY[CellKey(x: gap.x + dx, z: gap.z + dz)] {
+                            neighborHeights.append(h)
+                        }
+                    }
+                }
+                guard neighborHeights.count >= 4 else { continue }
+                neighborHeights.sort()
+                let median = neighborHeights[neighborHeights.count / 2]
+                let consistent = neighborHeights.filter { abs($0 - median) <= 0.045 }
+                if consistent.count >= 4 { filled[gap] = median }
+            }
+
+            // 3. Connected-component flood fill across height-consistent horizontal plateaus.
+            // Deterministic key order + both local step (<= 4.5 cm) and component-mean (<= 8 cm) caps
+            // prevent a desk at ~0.75 m from chaining down through tucked-in chair seats (~0.45 m)
+            // without splitting a single desk based on random hash iteration order.
+            var visited = Set<CellKey>()
+            visited.reserveCapacity(filled.count)
+            var foundTables: [YapSpaceObject] = []
+            let orderedKeys = filled.keys.sorted { $0.x != $1.x ? $0.x < $1.x : $0.z < $1.z }
+
+            for startKey in orderedKeys where !visited.contains(startKey) {
+                guard let startY = filled[startKey] else { continue }
+                var queue: [(CellKey, Float)] = [(startKey, startY)]
+                var head = 0
+                visited.insert(startKey)
+                var component: [(x: Float, z: Float, y: Float)] = []
+                var sumY: Float = startY
+                var countY: Int = 1
+
+                while head < queue.count {
+                    let (cur, curY) = queue[head]
+                    head += 1
+                    component.append(((Float(cur.x) + 0.5) * Self.cellSize, (Float(cur.z) + 0.5) * Self.cellSize, curY))
+                    let meanY = sumY / Float(countY)
+
+                    for dx: Int32 in -2...2 {
+                        for dz: Int32 in -2...2 where dx != 0 || dz != 0 {
+                            let nb = CellKey(x: cur.x + dx, z: cur.z + dz)
+                            guard !visited.contains(nb), let nbY = filled[nb],
+                                  abs(nbY - curY) <= 0.045, abs(nbY - meanY) <= 0.08 else { continue }
+                            visited.insert(nb)
+                            sumY += nbY
+                            countY += 1
+                            queue.append((nb, nbY))
+                        }
+                    }
+                }
+
+                // Minimum footprint area: 0.16 m² (~256 cells at 2.5 cm).
+                let cellArea = Self.cellSize * Self.cellSize
+                let area = Float(component.count) * cellArea
+                guard area >= 0.16 else { continue }
+
+                if let table = Self.fitTable(component, cellArea: cellArea, floors: floors, defaultFloorY: defaultFloorY) {
+                    foundTables.append(table)
+                }
+            }
+
+            return foundTables.sorted { $0.width * $0.depth > $1.width * $1.depth }
+        }
+
+        private static func fitTable(
+            _ component: [(x: Float, z: Float, y: Float)], cellArea: Float, floors: [YapSpacePlane], defaultFloorY: Float
+        ) -> YapSpaceObject? {
+            // Find the dominant 5 cm height plateau inside the component and trim fringe cells
+            // (e.g. tucked-in chair backs or armrests slightly lower/higher than the tabletop).
+            var heightHist: [Int: Int] = [:]
+            for pt in component {
+                let cm = Int((pt.y * 100.0).rounded())
+                heightHist[cm, default: 0] += 1
+            }
+            let sortedCm = heightHist.keys.sorted()
+            var bestBandCount = 0
+            var bestBandSum = 0
+            for i in 0..<sortedCm.count {
+                let base = sortedCm[i]
+                var c = 0, s = 0
+                for j in i..<sortedCm.count where sortedCm[j] <= base + 5 {
+                    let w = heightHist[sortedCm[j]] ?? 0
+                    c += w
+                    s += sortedCm[j] * w
+                }
+                if c > bestBandCount {
+                    bestBandCount = c
+                    bestBandSum = s
+                }
+            }
+            let modalY = Float(bestBandSum) / Float(max(1, bestBandCount)) / 100.0
+            let trimmed = component.filter { abs($0.y - modalY) <= 0.065 }
+            let pts = trimmed.count >= 220 ? trimmed : component
+            let coreArea = Float(pts.count) * cellArea
+            guard coreArea >= 0.16 else { return nil }
+
+            // Compute 2D convex hull of the plateau points and run rotating-calipers minimum-area
+            // bounding rectangle so straight tabletop edges lock the yaw instead of PCA skewing on chairs.
+            let hull = convexHull2D(pts.map { SIMD2<Float>($0.x, $0.z) })
+            let candidateAngles: [Float]
+            if hull.count >= 3 {
+                var angles: [Float] = []
+                angles.reserveCapacity(hull.count)
+                for i in 0..<hull.count {
+                    let a = hull[i], b = hull[(i + 1) % hull.count]
+                    let e = b - a
+                    if simd_length_squared(e) > 1e-6 {
+                        angles.append(atan2(e.y, e.x))
+                    }
+                }
+                candidateAngles = angles.isEmpty ? [0] : angles
+            } else {
+                candidateAngles = [0]
+            }
+
+            let n = Float(pts.count)
+            let meanX = pts.reduce(0) { $0 + $1.x } / n
+            let meanZ = pts.reduce(0) { $0 + $1.z } / n
+
+            var bestArea = Float.greatestFiniteMagnitude
+            var bestAngle: Float = 0
+            var bestMinU: Float = 0, bestMaxU: Float = 0
+            var bestMinV: Float = 0, bestMaxV: Float = 0
+
+            // Coarse hull-edge check on hull vertices first (O(H^2)), then refine top angles on trimmed points.
+            var scoredAngles: [(angle: Float, hullArea: Float)] = []
+            scoredAngles.reserveCapacity(candidateAngles.count)
+            for angle in candidateAngles {
+                let ca = cos(angle), sa = sin(angle)
+                var loU = Float.greatestFiniteMagnitude, hiU = -Float.greatestFiniteMagnitude
+                var loV = Float.greatestFiniteMagnitude, hiV = -Float.greatestFiniteMagnitude
+                for p in hull {
+                    let dx = p.x - meanX, dz = p.y - meanZ
+                    let u = dx * ca + dz * sa
+                    let v = -dx * sa + dz * ca
+                    if u < loU { loU = u }; if u > hiU { hiU = u }
+                    if v < loV { loV = v }; if v > hiV { hiV = v }
+                }
+                scoredAngles.append((angle, (hiU - loU) * (hiV - loV)))
+            }
+            scoredAngles.sort { $0.hullArea < $1.hullArea }
+
+            let topAngles = scoredAngles.prefix(12).map(\.angle)
+            var uVals: [Float] = [], vVals: [Float] = []
+            uVals.reserveCapacity(pts.count)
+            vVals.reserveCapacity(pts.count)
+
+            for angle in topAngles {
+                let ca = cos(angle), sa = sin(angle)
+                uVals.removeAll(keepingCapacity: true)
+                vVals.removeAll(keepingCapacity: true)
+                for pt in pts {
+                    let dx = pt.x - meanX, dz = pt.z - meanZ
+                    uVals.append(dx * ca + dz * sa)
+                    vVals.append(-dx * sa + dz * ca)
+                }
+                uVals.sort()
+                vVals.sort()
+                // Trim 3% outlier fringes on each edge for crisp table dimensions free of chair protrusions.
+                let loIdx = min(uVals.count - 1, max(0, Int(Float(uVals.count) * 0.03)))
+                let hiIdx = min(uVals.count - 1, max(loIdx, Int(Float(uVals.count) * 0.97)))
+                let minU = uVals[loIdx], maxU = uVals[hiIdx]
+                let minV = vVals[loIdx], maxV = vVals[hiIdx]
+                let area = (maxU - minU + Self.cellSize) * (maxV - minV + Self.cellSize)
+                if area < bestArea {
+                    bestArea = area
+                    bestAngle = angle
+                    bestMinU = minU; bestMaxU = maxU
+                    bestMinV = minV; bestMaxV = maxV
+                }
+            }
+
+            var width = bestMaxU - bestMinU + Self.cellSize
+            var depth = bestMaxV - bestMinV + Self.cellSize
+            var angle = bestAngle
+            var minU = bestMinU, maxU = bestMaxU, minV = bestMinV, maxV = bestMaxV
+            // Canonicalize so width >= depth (major edge along local +X).
+            if depth > width {
+                swap(&width, &depth)
+                angle += .pi / 2
+                let oldMinU = minU, oldMaxU = maxU
+                minU = minV; maxU = maxV
+                minV = -oldMaxU; maxV = -oldMinU
+            }
+
+            guard min(width, depth) >= 0.28, max(width, depth) >= 0.40, max(width, depth) <= 6.0 else { return nil }
+
+            // Fill ratio check rejects sparse noise arcs while allowing cluttered or L-shaped desks.
+            let bboxArea = max(0.01, width * depth)
+            let fill = coreArea / bboxArea
+            guard fill >= 0.35 else { return nil }
+
+            let axisU = SIMD2<Float>(cos(angle), sin(angle))
+            let axisV = SIMD2<Float>(-sin(angle), cos(angle))
+            let midU = (minU + maxU) / 2, midV = (minV + maxV) / 2
+            let centerX = meanX + midU * axisU.x + midV * axisV.x
+            let centerZ = meanZ + midU * axisU.y + midV * axisV.y
+
+            // 35th percentile height tracks the flat tabletop even when laptops/items sit on top.
+            let yVals = pts.map(\.y).sorted()
+            let topY = yVals[min(yVals.count - 1, Int(Float(yVals.count) * 0.35))]
+            let floorY = localFloorY(atX: centerX, z: centerZ, floors: floors, fallback: defaultFloorY)
+            let height = topY - floorY
+            guard height >= 0.22, height <= 1.35 else { return nil }
+
+            // Reject bare raised floor slabs / split-level platforms that sit 22–55 cm above a lower floor
+            // when only the lower floor plane was detected (huge low flat footprint).
+            if height <= 0.55, (bboxArea >= 4.2 || (min(width, depth) >= 2.0 && coreArea >= 3.2)) {
+                return nil
+            }
+
+            // Construct right-handed rotation with local +X along axisU, +Y up, +Z along -axisV.
+            let xAxis = SIMD3<Float>(axisU.x, 0, axisU.y)
+            let yAxis = SIMD3<Float>(0, 1, 0)
+            let zAxis = simd_normalize(simd_cross(xAxis, yAxis))
+            let rotation = simd_quatf(simd_float3x3(xAxis, yAxis, zAxis))
+            return YapSpaceObject(
+                .table,
+                YapSpaceTransform(position: [centerX, floorY + height / 2, centerZ], rotation: rotation),
+                width: width, height: height, depth: depth)
+        }
+
+        /// Andrew's monotone chain 2D convex hull in O(N log N).
+        private static func convexHull2D(_ points: [SIMD2<Float>]) -> [SIMD2<Float>] {
+            guard points.count >= 3 else { return points }
+            let sorted = points.sorted { $0.x != $1.x ? $0.x < $1.x : $0.y < $1.y }
+            func cross(_ o: SIMD2<Float>, _ a: SIMD2<Float>, _ b: SIMD2<Float>) -> Float {
+                (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
+            }
+            var lower: [SIMD2<Float>] = []
+            for p in sorted {
+                while lower.count >= 2 && cross(lower[lower.count - 2], lower[lower.count - 1], p) <= 0 {
+                    lower.removeLast()
+                }
+                lower.append(p)
+            }
+            var upper: [SIMD2<Float>] = []
+            for p in sorted.reversed() {
+                while upper.count >= 2 && cross(upper[upper.count - 2], upper[upper.count - 1], p) <= 0 {
+                    upper.removeLast()
+                }
+                upper.append(p)
+            }
+            lower.removeLast()
+            upper.removeLast()
+            return lower + upper
+        }
+
+        private static func estimateFloorY(floors: [YapSpacePlane], cells: [CellKey: CellBins]) -> Float {
+            if let lowest = floors.filter({ $0.kind == .floor }).map(\.place.position.y).min() { return lowest }
+            let lows = cells.values.map { Float($0.minYCm) / 100.0 }.sorted()
+            guard !lows.isEmpty else { return 0 }
+            return lows[min(lows.count - 1, lows.count / 10)]
+        }
+
+        /// Supports split-level rooms by matching the nearest floor plane containing (x, z), falling back to defaultFloorY.
+        private static func localFloorY(atX x: Float, z: Float, floors: [YapSpacePlane], fallback: Float) -> Float {
+            let floorPlanes = floors.filter { $0.kind == .floor }
+            guard !floorPlanes.isEmpty else { return fallback }
+            var bestY = fallback
+            var bestDist = Float.greatestFiniteMagnitude
+            for floor in floorPlanes {
+                let local = floor.place.rotation.inverse.act([x - floor.place.position.x, 0, z - floor.place.position.z])
+                let halfW = floor.width / 2 + 0.35, halfH = floor.height / 2 + 0.35
+                if abs(local.x) <= halfW, abs(local.y) <= halfH {
+                    let dist = hypot(local.x, local.y)
+                    if dist < bestDist {
+                        bestDist = dist
+                        bestY = floor.place.position.y
+                    }
+                }
+            }
+            return bestY
+        }
+
+        private static func isOnWall(x: Float, z: Float, walls: [YapSpacePlane]) -> Bool {
+            for wall in walls where wall.kind == .wall && wall.part == nil {
+                let delta = SIMD3<Float>(x - wall.place.position.x, 0, z - wall.place.position.z)
+                let normalDist = abs(simd_dot(delta, wall.normal))
+                guard normalDist < 0.06 else { continue }
+                let local = wall.place.rotation.inverse.act(delta)
+                if abs(local.x) <= wall.width / 2 + 0.05 { return true }
+            }
+            return false
+        }
+    }
+
+    /// Merges RoomPlan's beautified scan with objects pruned by `.beautifyObjects` (from `raw`/`live`)
+    /// plus tabletops recovered from LiDAR depth and ARKit horizontal planes.
+    public static func fuse(
+        beautified: YapSpaceScan,
+        raw: YapSpaceScan? = nil,
+        live: YapSpaceScan? = nil,
+        depthTables: [YapSpaceObject] = [],
+        flatTables: [YapSpaceObject] = []
+    ) -> YapSpaceScan {
+        let basePlanes: [YapSpacePlane]
+        if !beautified.planes.isEmpty {
+            basePlanes = beautified.planes
+        } else if let raw, !raw.planes.isEmpty {
+            basePlanes = raw.planes
+        } else {
+            basePlanes = live?.planes ?? []
+        }
+
+        var merged = beautified.objects
+
+        // Step 1: Rescue .table and counter-height .storage pruned by RoomBuilder([.beautifyObjects]).
+        let rescued = (raw?.objects ?? []) + (live?.objects ?? [])
+        for candidate in rescued where candidate.kind == .table || (candidate.kind == .storage && candidate.height <= 1.35) {
+            if !overlapsBlockingObject(candidate, in: merged, threshold: 0.28, verticalTolerance: 0.22) {
+                merged.append(candidate)
+            }
+        }
+
+        // Step 2: Add ARKit horizontal table planes and LiDAR depth plateaus that don't duplicate existing furniture.
+        // Tucked-in chairs never block a full-size desk/table, while sofas/beds always block phantom seat/mattress tables.
+        for candidate in flatTables + depthTables {
+            if !overlapsBlockingObject(candidate, in: merged, threshold: 0.30, verticalTolerance: 0.25) {
+                merged.append(candidate)
+            }
+        }
+
+        let sorted = Array(merged.sorted { $0.width * $0.height * $0.depth > $1.width * $1.height * $1.depth }.prefix(YapSpace.maxObjects))
+        return YapSpaceScan(planes: basePlanes, objects: sorted)
+    }
+
+    /// Furniture whose horizontal interior (seats, mattresses, basins, steps) must never be promoted into a separate table,
+    /// even when the object's full bounding-box top (e.g. a sofa backrest at 0.85 m) sits well above the seat cushion (0.45 m).
+    private static func isSeatingOrFixtureFootprint(_ kind: YapSpaceObject.Kind) -> Bool {
+        switch kind {
+        case .sofa, .bed, .bathtub, .stairs, .toilet, .washerDryer, .refrigerator, .stove, .oven, .dishwasher:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func overlapsBlockingObject(
+        _ candidate: YapSpaceObject, in existing: [YapSpaceObject], threshold: Float, verticalTolerance: Float
+    ) -> Bool {
+        let candRect = xzBounds(of: candidate)
+        let candTop = candidate.place.position.y + candidate.height / 2
+        let candArea = max(0.01, (candRect.maxX - candRect.minX) * (candRect.maxZ - candRect.minZ))
+
+        for other in existing {
+            let otherTop = other.place.position.y + other.height / 2
+            let otherRect = xzBounds(of: other)
+            let interW = max(0, min(candRect.maxX, otherRect.maxX) - max(candRect.minX, otherRect.minX))
+            let interZ = max(0, min(candRect.maxZ, otherRect.maxZ) - max(candRect.minZ, otherRect.minZ))
+            let interArea = interW * interZ
+            guard interArea > 0 else { continue }
+            let otherArea = max(0.01, (otherRect.maxX - otherRect.minX) * (otherRect.maxZ - otherRect.minZ))
+            let iou = interArea / max(0.01, candArea + otherArea - interArea)
+            let candCovered = interArea / candArea
+            let minContainment = interArea / min(candArea, otherArea)
+
+            if other.kind == .chair {
+                // Tucked-in chairs never suppress a real desk/table, but DO suppress an isolated chair-seat blob.
+                if candArea < 0.45, candidate.height < 0.62, (iou >= 0.30 || candCovered >= 0.55) {
+                    return true
+                }
+                continue
+            }
+
+            if isSeatingOrFixtureFootprint(other.kind) {
+                // Block any horizontal plateau inside a sofa/bed/fixture footprint at or below its top (+12 cm slack).
+                if candTop <= otherTop + 0.12, (iou >= 0.22 || candCovered >= 0.45) {
+                    return true
+                }
+                continue
+            }
+
+            guard abs(candTop - otherTop) <= verticalTolerance else { continue }
+            if iou >= threshold || minContainment >= 0.55 { return true }
+        }
+        return false
+    }
+
+    private static func xzBounds(of object: YapSpaceObject) -> (minX: Float, maxX: Float, minZ: Float, maxZ: Float) {
+        let corners = object.corners
+        let xs = corners.map(\.x), zs = corners.map(\.z)
+        return (xs.min() ?? 0, xs.max() ?? 0, zs.min() ?? 0, zs.max() ?? 0)
     }
 }
 
@@ -575,9 +1216,10 @@ public struct YapSpace: Codable, Equatable, Identifiable, Sendable {
               (1...1_000_000).contains(revision), map.map({ $0.isValid && $0.format == .map }) ?? true else { throw YapSpaces.Failure.malformed }
     }
 
-    /// Everything a pin can be put on: the flat parts of the room, and the tables in it.
+    /// Everything a pin can be put on: the flat parts of the room, the tables, and counter/desk-height storage.
     public var surfaces: [YapSpacePlane] {
-        planes + objects.filter { $0.kind == .table }.map(\.top).sorted { $0.width * $0.height > $1.width * $1.height }
+        planes + objects.filter { $0.kind == .table || ($0.kind == .storage && $0.height <= 1.35) }
+            .map(\.top).sorted { $0.width * $0.height > $1.width * $1.height }
     }
 
     /// - Parameter map: another one, `.some(nil)` for none any more, or nil for the one there is.

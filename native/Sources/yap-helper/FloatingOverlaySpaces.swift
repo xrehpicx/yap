@@ -3,10 +3,10 @@ import AppKit
 /// Keeps Yap's floating chips and panels in front of the user on every Desktop, over full-screen
 /// apps, and on the display they are working on.
 ///
-/// Two things have to hold for that. The app stays an accessory (`main.swift`, `LSUIElement`), also
-/// while its window is open: macOS keeps the panels of a regular app off other apps' full-screen
-/// Spaces. And every panel is set up here, with `adopt`, and put in front again after each switch.
-/// None of this activates Yap, which would pull the user back to the Desktop its window is on.
+/// Yap launches as an accessory app (`main.swift`, `LSUIElement`) and returns to `.accessory` as
+/// soon as its main window closes (switching to `.regular` only while the main window is open so
+/// the user can Cmd+Tab back to it). Every floating panel is set up here with `adopt` and put in
+/// front again after each Space or display change without activating Yap.
 final class FloatingOverlaySpaces {
     static let shared = FloatingOverlaySpaces()
 

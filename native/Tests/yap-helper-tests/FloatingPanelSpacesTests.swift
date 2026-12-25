@@ -167,14 +167,20 @@ final class FloatingPanelSpacesTests: XCTestCase {
 
     // MARK: Yap's window
 
-    /// A regular app's panels are kept off other apps' full-screen Spaces, so nothing may make
-    /// Yap one, opening its window least of all.
-    func testYapIsAlwaysAnAccessoryApp() throws {
+    /// Yap launches as an accessory app (`LSUIElement`) and only switches to `.regular` while its
+    /// main window is open (so it shows up in Cmd+Tab), returning to `.accessory` when closed.
+    func testYapStartsAsAccessoryAndBecomesRegularOnlyForItsWindow() throws {
         let calls = try sources().flatMap { path, source in
             source.components(separatedBy: "\n").filter { $0.contains("setActivationPolicy(") }
                 .map { "\(path): \($0.trimmingCharacters(in: .whitespaces))" }
         }
-        XCTAssertEqual(calls, ["main.swift: app.setActivationPolicy(.accessory)"])
+        XCTAssertEqual(
+            calls.sorted(),
+            [
+                "App.swift: NSApp.setActivationPolicy(isOpen ? .regular : .accessory)",
+                "main.swift: app.setActivationPolicy(.accessory)",
+            ]
+        )
         let build = try String(
             contentsOf: root.deletingLastPathComponent().appendingPathComponent("scripts/build-native.mjs"), encoding: .utf8)
         XCTAssertTrue(build.contains("<key>LSUIElement</key><true/>"))

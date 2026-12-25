@@ -7,6 +7,7 @@ struct ChatInfoView: View {
     @ObservedObject var desk: MeshDesk
     let close: () -> Void
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.yapTabVisibility) private var tab
     @State private var media: [YapMeshMessage] = []
     @State private var showsCodes = false
 
@@ -81,7 +82,7 @@ struct ChatInfoView: View {
             .padding(14)
         }
         .frame(maxHeight: .infinity)
-        .chatShield(!thread.allowsScreenshots)
+        .tabAwareChatShield(!thread.allowsScreenshots, visibility: tab)
         .confirmationDialog(group?.isAdmin == true ? "End “\(name)” for everybody?" : "Leave “\(name)”?", isPresented: $isLeaving) {
             Button(group?.isAdmin == true ? "End Group" : "Leave", role: .destructive) {
                 if let group { desk.attempt { try await $0.leaveGroup(group.id) } }

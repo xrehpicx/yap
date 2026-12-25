@@ -157,7 +157,8 @@ struct ChatScreenshotSwitch: View {
     }
 
     private var words: String {
-        let again = ChatShield.Windows.canProtectAgain ? "" : " Close this window and open it again to take one."
+        let autoRefreshes = ChatShield.Windows.canProtectAgain || ChatShield.Windows.shared.onNeedsFreshUnprotectedWindow != nil
+        let again = autoRefreshes ? "" : " Close this window and open it again to take one."
         if thread.group != nil, thread.allowsScreenshots, !again.isEmpty { return "Everybody in the group may take them.\(again)" }
         if thread.group == nil, thread.allowsScreenshots { return "You and \(name) both allow them.\(again)" }
         if thread.group != nil { return canChange ? "Everybody in the group is told when you change this." : "The admin of the group decides." }

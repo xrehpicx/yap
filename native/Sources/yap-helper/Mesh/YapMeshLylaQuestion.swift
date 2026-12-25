@@ -135,9 +135,9 @@ enum YapLylaText {
         return numberWords[word].flatMap(Int.init)
     }
 
-    /// Without what a model wrote down to think with, also while it is still at it.
+    /// Without what a model wrote down to think with (Qwen/LFM `<think>` or Gemma `<unused94>thought`), also while it is still at it.
     static func withoutThoughts(_ raw: String) -> String {
-        raw.replacingOccurrences(of: #"(?s)<think>.*?(?:</think>|$)"#, with: "", options: .regularExpression)
+        raw.replacingOccurrences(of: #"(?s)(?:<think>.*?(?:</think>|$)|<unused94>thought.*?(?:<unused95>|$))"#, with: "", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
@@ -224,6 +224,20 @@ public struct YapLylaWhen: Equatable, Sendable {
             let name = word.capitalized
             if before == "since" { return made(day(-back), day(1), "since \(name)", ["since", word]) }
             return days(-back, "on \(name)", [before == "last" || before == "this" ? before : word, word])
+        }
+        // Everyday phrases for today or moments ago: "earlier", "just now", "recap my day".
+        let joined = words.joined(separator: " ")
+        if !YapLylaText.matches(#"\b(?:just now|a moment ago|a bit ago|a second ago)\b"#, in: joined).isEmpty {
+            return made(now.addingTimeInterval(-7_200), now.addingTimeInterval(1), "earlier today", ["just", "now", "moment", "bit", "second", "ago"])
+        }
+        if words.contains("earlier") { return made(day(0), day(1), "earlier today", ["earlier"]) }
+        if !YapLylaText.matches(#"\b(?:my|the)\s+day\b"#, in: joined).isEmpty,
+           !YapLylaText.matches(#"\b(?:recap|summar\w*|wrap|catch|overview|highlights|how|what)\b"#, in: joined).isEmpty {
+            return days(0, "today", ["my", "the", "day"])
+        }
+        if !YapLylaText.matches(#"\b(?:all|over the|for the)\s+week\b"#, in: joined).isEmpty,
+           let current = calendar.dateInterval(of: .weekOfYear, for: now) {
+            return made(current.start, current.end, "this week", ["all", "over", "the", "for", "week"])
         }
         return nil
     }
@@ -351,9 +365,9 @@ public struct YapLylaQuestion: Equatable, Sendable, YapperSecret {
     private static let asking: Set<String> = [
         "tell", "remind", "remember", "recall", "find", "show", "give", "anyone", "anybody", "someone", "somebody", "everyone",
         "today", "yesterday", "tonight", "morning", "afternoon", "evening", "week", "last", "past", "time", "day", "days", "hour",
-        "hours", "ago", "recent", "happen", "happened", "happening", "going", "new", "talk", "talked", "talking", "mention",
-        "mentioned", "discuss", "discussed", "ask", "asked", "summarize", "summarise", "summary", "recap", "sum", "lyla", "hey",
-        "conversation", "conversations", "meeting", "meetings", "moment", "moments", "speak", "spoke", "speaking", "everything", "anything",
+        "hours", "ago", "recent", "latest", "newest", "previous", "happen", "happened", "happening", "going", "new", "talk", "talked", "talking",
+        "mention", "mentioned", "discuss", "discussed", "ask", "asked", "summarize", "summarise", "summary", "recap", "sum", "lyla", "hey",
+        "conversation", "conversations", "meeting", "meetings", "call", "calls", "moment", "moments", "speak", "spoke", "speaking", "everything", "anything",
         // As they are typed in a hurry, and other words for the same.
         "summerize", "summerise", "summery", "brief", "overview", "digest", "highlights", "takeaways", "rundown", "catchup", "wrap",
         "notes", "record", "recorded", "hear", "heard", "listen", "listened",
@@ -361,6 +375,10 @@ public struct YapLylaQuestion: Equatable, Sendable, YapperSecret {
         "more", "else", "again", "another", "first", "second", "third", "fourth", "fifth", "one", "ones", "elaborate", "explain", "detail", "details",
         "continue", "hello", "please",
     ]
+    /// Idiomatic phrases about the asking itself, stripped before extracting subject terms so "catch me up" doesn't
+    /// search for the word "catch" and "action items" doesn't require the literal phrase "action item".
+    private static let askingPhrases =
+        #"\b(?:catch(?:\s+me)?\s+up|action\s+items?|to[\s-]?dos?|follow[\s-]?ups?|open\s+loops?|on\s+my\s+plate|what\s+did\s+i\s+miss|meet\s+with|met\s+with|talk\s+to|talked\s+to|speak\s+with|spoke\s+with|need\s+to\s+do|have\s+to\s+do|supposed\s+to\s+do)\b"#
     /// Names that are words as well. Taken for somebody only where a name has to stand.
     private static let words: Set<String> = [
         "will", "may", "mark", "grace", "hope", "joy", "rose", "bill", "sue", "pat", "art", "drew", "chase", "dawn", "april",
@@ -372,6 +390,8 @@ public struct YapLylaQuestion: Equatable, Sendable, YapperSecret {
         "not", "never", "really", "just", "also", "all", "me", "us", "them", "him", "and", "or", "nobody", "yap", "lyla",
     ]
     private static let saying = "say|said|tell|told|mention|mentioned|promise|promised|talk|talked|ask|asked|want|wanted|think|thought|agree|agreed|suggest|suggested|decide|decided|offer|offered|need|needed|send|sent"
+    /// Verbs where "did I <verb>" specifically asks about what the user themselves spoke or committed to.
+    private static let selfSaying = "say|said|tell|told|mention|mentioned|promise|promised|agree|agreed|suggest|suggested|decide|decided|offer|offered|commit|committed|send|sent"
 
     /// - Parameter known: whoever is known here by name: speakers, voices, contacts.
     public init(_ raw: String, known: [String], now: Date = Date(), calendar: Calendar = .current) {
@@ -384,7 +404,9 @@ public struct YapLylaQuestion: Equatable, Sendable, YapperSecret {
         let words = YapLylaText.mended(YapLylaText.words(subject))
         var used = when?.words ?? []
         (people, used) = Self.people(in: words, known: known, used: used)
-        let about = words.filter {
+        let cleaned = subject.replacingOccurrences(of: Self.askingPhrases, with: " ", options: [.regularExpression, .caseInsensitive])
+        let subjectWords = YapLylaText.mended(YapLylaText.words(cleaned))
+        let about = subjectWords.filter {
             !Self.asking.contains($0) && !used.contains($0) && $0 != "say" && $0 != "said" && !Self.interrogatives.contains($0)
                 && ($0.count > 2 || $0.contains(where: \.isNumber) || $0.unicodeScalars.contains { $0.value > 0x2E7F })
         }
@@ -392,12 +414,28 @@ public struct YapLylaQuestion: Equatable, Sendable, YapperSecret {
         doubtful = YapLylaText.stems(about.filter { word in Self.likeAsking.contains { YapLylaText.isMisspelt(word, $0) } })
     }
 
-    private static let interrogatives: Set<String> = ["what", "when", "where", "who", "whom", "whose", "which", "why", "how", "any", "some", "not", "all", "out", "let", "lets", "get", "got"]
+    private static let interrogatives: Set<String> = ["what", "when", "where", "who", "whom", "whose", "which", "why", "how", "any", "some", "not", "all", "out", "let", "lets", "get", "got", "much", "many"]
 
     /// Whether it says what it is about, and not only when or who.
     public var namesASubject: Bool { !terms.isEmpty }
+    /// "Summarize my last meeting", "what was my last meeting about?".
+    var wantsLatestMeeting: Bool {
+        when == nil && title == nil && people.isEmpty
+            && !YapLylaText.matches(#"\b(?:last|latest|most recent|previous|recent)\s+(?:meeting|call|standup|sync|conversation)\b"#, in: YapLylaText.mended(YapLylaText.words(text)).joined(separator: " ")).isEmpty
+    }
+    /// Open-ended journal question without a specific date/person/topic: "catch me up", "summarize my last meeting",
+    /// "what did we talk about?", "any action items?", "who did I meet with?".
+    var isOpenJournalQuestion: Bool {
+        guard !namesASubject, when == nil, people.isEmpty, title == nil else { return false }
+        let line = YapLylaText.mended(YapLylaText.words(text)).joined(separator: " ")
+        if wantsAll || wantsLatestMeeting { return true }
+        return !YapLylaText.matches(
+            #"\b(?:action items?|to[\s-]?dos?|tasks?|open loops?|follow[\s-]?ups?|on my plate|need to do|have to do|supposed to do|what did i miss|what did we (?:talk|discuss|say|decide)|who did i (?:talk|speak|meet)|what(?:'s| is) new|what(?:'s| is) going on)\b"#,
+            in: line
+        ).isEmpty
+    }
     /// Whether there is anything to look for at all.
-    public var isAnswerable: Bool { namesASubject || when != nil || !people.isEmpty || title != nil }
+    public var isAnswerable: Bool { namesASubject || when != nil || !people.isEmpty || title != nil || isOpenJournalQuestion }
 
     private static func quoted(_ text: String) -> String? {
         for (open, close) in [("“", "”"), ("\"", "\"")] {
@@ -440,8 +478,9 @@ public struct YapLylaQuestion: Equatable, Sendable, YapperSecret {
             people += found.names
             used.formUnion(YapLylaText.words(found.names[0]).prefix(found.length))
         }
-        // "What did I promise": oneself.
-        if !YapLylaText.matches(#"\b(?:did|have|had)\s+i\s+(?:\#(saying))\b|\bi\s+(?:said|promised|told|mentioned|agreed|offered)\b"#, in: line).isEmpty {
+        // "What did I promise": oneself. Never for "who did I talk to?" which asks about the other people.
+        let asksWho = words.first == "who" || words.first == "whom"
+        if !asksWho, !YapLylaText.matches(#"\b(?:did|have|had)\s+i\s+(?:\#(selfSaying))\b|\bi\s+(?:said|promised|told|mentioned|agreed|offered)\b"#, in: line).isEmpty {
             people.append(me)
         }
         // Somebody nobody here is called. It is better to find nothing of theirs than something of another's.
@@ -485,13 +524,19 @@ public struct YapLylaQuestion: Equatable, Sendable, YapperSecret {
         return people.isEmpty && words.contains { ["she", "he", "they", "her", "him", "them", "it", "that", "those", "these"].contains($0) }
     }
 
+    /// Whether this question continues the previous exchange ("and yesterday?", "tell me more", "what about Arjun?").
+    public var isFollowUp: Bool {
+        if leansBack { return true }
+        let words = YapLylaText.words(text)
+        guard words.count <= 6 else { return false }
+        let line = words.joined(separator: " ")
+        return ["and", "what about", "how about", "also"].contains { line.hasPrefix($0) }
+    }
+
     /// The same question with what it left out, taken from the one before: "and yesterday?", "what about Arjun?",
     /// "what else did she say?".
     public func following(_ previous: YapLylaQuestion?) -> YapLylaQuestion {
-        guard let previous else { return self }
-        let words = YapLylaText.words(text), isShort = words.count <= 6
-        let goesOn = ["and", "what about", "how about", "also"].contains { words.joined(separator: " ").hasPrefix($0) }
-        guard leansBack || isShort && goesOn else { return self }
+        guard let previous, isFollowUp else { return self }
         var next = self
         if next.people.isEmpty { next.people = previous.people }
         if next.when == nil { next.when = previous.when }
@@ -555,7 +600,14 @@ public struct YapLylaArchiveRequest: Codable, Equatable, Sendable, YapperSecret 
 
     public init(_ question: YapLylaQuestion) {
         (terms, people, title) = (question.terms.sorted(), question.people, question.title)
-        (from, until) = (question.when?.range.lowerBound.timeIntervalSince1970, question.when?.range.upperBound.timeIntervalSince1970)
+        if let when = question.when {
+            (from, until) = (when.range.lowerBound.timeIntervalSince1970, when.range.upperBound.timeIntervalSince1970)
+        } else if question.isOpenJournalQuestion {
+            let now = Date()
+            (from, until) = (now.addingTimeInterval(-7 * 86_400).timeIntervalSince1970, now.addingTimeInterval(1).timeIntervalSince1970)
+        } else {
+            (from, until) = (nil, nil)
+        }
     }
 
     /// Nil when it is not one this Mac takes.

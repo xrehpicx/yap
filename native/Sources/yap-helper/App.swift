@@ -1518,7 +1518,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         configurePhoneSync(store: store)
 
         windowController = SettingsWindowController(store: store) { [weak self] isOpen in
-            // Yap stays an accessory app with its window open: see `FloatingOverlaySpaces`.
+            // Show Yap in Cmd+Tab and the Dock while its window is open; return to a background
+            // accessory app as soon as the window closes.
+            NSApp.setActivationPolicy(isOpen ? .regular : .accessory)
             if isOpen { self?.nearbyAmbientToast.dismiss() }
             self?.windowIsOpen = isOpen
             self?.updatePanelWatcher()

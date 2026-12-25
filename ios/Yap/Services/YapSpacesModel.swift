@@ -26,6 +26,10 @@ final class YapSpacesModel: YapSpaceDesk, @unchecked Sendable {
     private let voices = YapTableVoiceMemory()
     private var observations: Set<AnyCancellable> = []
 
+    /// App-local defaults (never App Group) remembering the last active Space and each Space's last Dimension.
+    private static let lastSpaceKey = "yap.spaces.lastSpaceID"
+    private static let lastDimensionsKey = "yap.spaces.lastDimensionsBySpace"
+
     init(app: YapAppModel) {
         self.app = app
         let lock = app.yapperLock, vault = app.yapper.vault, store = app.store, chats = app.chats
@@ -207,6 +211,66 @@ final class YapSpacesModel: YapSpaceDesk, @unchecked Sendable {
             guard let contact = app.chats.contact(seat.id) else { continue }
             Task { _ = try? await engine.send(card, to: contact.card) }
         }
+    }
+
+    // MARK: Active Space & Last-Selected Dimension
+
+    /// Remembers the chosen Dimension for its Space whenever unlocked.
+    override func open(_ dimension: UUID?) {
+        super.open(dimension)
+        MainActor.assumeIsolated {
+            guard !isLocked, !lock.isLocked, let dimension, let found = self.dimension(dimension) else { return }
+            remember(space: found.space, dimension: dimension)
+        }
+    }
+
+    /// Remembers that the user entered or switched to this Space.
+    func remember(space id: String, dimension: UUID? = nil) {
+        guard !isLocked, !lock.isLocked else { return }
+        UserDefaults.standard.set(id, forKey: Self.lastSpaceKey)
+        if let dimension {
+            var map = UserDefaults.standard.dictionary(forKey: Self.lastDimensionsKey) as? [String: String] ?? [:]
+            map[id] = dimension.uuidString
+            UserDefaults.standard.set(map, forKey: Self.lastDimensionsKey)
+        }
+    }
+
+    /// Auto-picks the Space the user is most likely in right now:
+    /// 1. A saved Space that is actively seen nearby over peer-to-peer discovery
+    /// 2. The last Space the user opened
+    /// 3. The first saved Space
+    func preferredRoom() -> YapSpaceRoom? {
+        guard !isLocked, !lock.isLocked else { return nil }
+        let rooms = contents.rooms
+        guard !rooms.isEmpty else { return nil }
+        let nearbyIDs = Set(contents.nearby.map(\.space.id))
+        if let nearbyMatch = rooms.first(where: { nearbyIDs.contains($0.id) }) {
+            return nearbyMatch
+        }
+        if let lastID = UserDefaults.standard.string(forKey: Self.lastSpaceKey),
+           let lastRoom = rooms.first(where: { $0.id == lastID }) {
+            return lastRoom
+        }
+        return rooms.first
+    }
+
+    /// Returns the last-selected Dimension for `room`, falling back to its first group or first Dimension.
+    func preferredDimension(in room: YapSpaceRoom) -> YapDimension? {
+        guard !isLocked, !lock.isLocked else { return nil }
+        if let map = UserDefaults.standard.dictionary(forKey: Self.lastDimensionsKey) as? [String: String],
+           let raw = map[room.id], let savedID = UUID(uuidString: raw),
+           let saved = room.dimensions.first(where: { $0.id == savedID }) {
+            return saved
+        }
+        return room.dimensions.first { $0.access == .group } ?? room.dimensions.first
+    }
+
+    /// Opens the preferred Dimension of `room` and returns it.
+    @discardableResult
+    func openPreferredDimension(in room: YapSpaceRoom) -> YapDimension? {
+        guard let dim = preferredDimension(in: room) else { return nil }
+        open(dim.id)
+        return dim
     }
 
     // MARK: The Timeline
