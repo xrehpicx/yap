@@ -235,12 +235,14 @@ public struct YapSplatBuilder: Sendable {
         public var normal: SIMD3<Float>
         public var rgb: SIMD3<Float>
         public var weight: Float
+        public var colorWeight: Float
 
-        public init(position: SIMD3<Float>, normal: SIMD3<Float>, rgb: SIMD3<Float>, weight: Float) {
+        public init(position: SIMD3<Float>, normal: SIMD3<Float>, rgb: SIMD3<Float>, weight: Float, colorWeight: Float? = nil) {
             self.position = position
             self.normal = normal
             self.rgb = rgb
             self.weight = weight
+            self.colorWeight = colorWeight ?? weight
         }
     }
 
@@ -255,19 +257,23 @@ public struct YapSplatBuilder: Sendable {
         var sumNormal: SIMD3<Float> = .zero
         var sumColor: SIMD3<Float> = .zero
         var weight: Float = 0
+        var colorWeight: Float = 0
         var hits: UInt16 = 0
     }
 
     public static let defaultVoxelSize: Float = 0.018
-    public static let maxVoxels = 220_000
+    /// High ceiling with adaptive coarsening instead of silent dropping: covers full multi-room scans without missing walls.
+    public static let maxVoxels = 550_000
     public static let minVoxels = 150
 
-    public let voxelSize: Float
+    public let maxVoxels: Int
+    public private(set) var voxelSize: Float
     private var voxels: [VoxelKey: Voxel] = [:]
     public var count: Int { voxels.count }
 
-    public init(voxelSize: Float = defaultVoxelSize) {
+    public init(voxelSize: Float = defaultVoxelSize, maxVoxels: Int = maxVoxels) {
         self.voxelSize = max(0.008, voxelSize)
+        self.maxVoxels = max(Self.minVoxels, maxVoxels)
     }
 
     /// Extracts oriented RGB+depth surface samples from a single LiDAR depth map and YCbCr 420f camera image.
@@ -292,7 +298,7 @@ public struct YapSplatBuilder: Sendable {
         cy: Float,
         cameraToWorld: simd_float4x4,
         step: Int = 2,
-        minConfidence: UInt8 = 2
+        minConfidence: UInt8 = 1
     ) -> [Sample] {
         guard depthWidth > 4, depthHeight > 4, imageWidth > 4, imageHeight > 4,
               fx > 1, fy > 1, step >= 1 else { return [] }
@@ -345,7 +351,8 @@ public struct YapSplatBuilder: Sendable {
             let dRowDn = (y + 1) * depthRowStride
             let cRow = y * confidenceRowStride
             for x in stride(from: 1, to: depthWidth - 1, by: step) {
-                if let confidence, confidence[cRow + x] < minConfidence { continue }
+                let confVal: UInt8 = confidence?[cRow + x] ?? 2
+                if confidence != nil, confVal < minConfidence { continue }
                 let z = depth[dRow + x]
                 guard z.isFinite, z >= 0.25, z <= 4.20 else { continue }
 
@@ -387,7 +394,12 @@ public struct YapSplatBuilder: Sendable {
                 // Drop extreme grazing angles where depth noise stretches across the wall.
                 guard cosIncidence >= 0.18 else { continue }
 
-                let baseWeight = (1.0 / max(0.25, z * z)) * max(0.25, cosIncidence)
+                let confScale: Float = confVal >= 2 ? 1.0 : 0.45
+                let baseWeight = (1.0 / max(0.25, z * z)) * max(0.25, cosIncidence) * confScale
+                // Strongly prefer close, head-on views for crisp color without far/grazing washout.
+                let viewQuality = cosIncidence / max(0.35, z)
+                let q2 = viewQuality * viewQuality
+                let colorWeight = q2 * q2 * confScale
                 let smoothLimit = max(0.025, 0.018 * z)
                 if dzX < smoothLimit && dzY < smoothLimit && z <= 3.2 {
                     // Smooth surface patch: 2x2 sub-pixel RGB supersampling anchored to local tangent plane.
@@ -400,11 +412,11 @@ public struct YapSplatBuilder: Sendable {
                         let sy = fyPos + oy
                         let spWorld = camPos + rotMat * unprojectCam(sx, sy, sz)
                         let rgb = sampleRGB(depthX: sx, depthY: sy)
-                        out.append(Sample(position: spWorld, normal: nWorld, rgb: rgb, weight: baseWeight))
+                        out.append(Sample(position: spWorld, normal: nWorld, rgb: rgb, weight: baseWeight, colorWeight: colorWeight))
                     }
                 } else {
                     let rgb = sampleRGB(depthX: fxPos, depthY: fyPos)
-                    out.append(Sample(position: pWorld, normal: nWorld, rgb: rgb, weight: baseWeight))
+                    out.append(Sample(position: pWorld, normal: nWorld, rgb: rgb, weight: baseWeight, colorWeight: colorWeight))
                 }
             }
         }
@@ -413,28 +425,68 @@ public struct YapSplatBuilder: Sendable {
 
     public mutating func ingest(_ samples: [Sample]) {
         guard !samples.isEmpty else { return }
-        let inv = 1.0 / voxelSize
+        var inv = 1.0 / voxelSize
         for s in samples {
             guard s.weight > 0, s.weight.isFinite,
                   s.position.x.isFinite, s.position.y.isFinite, s.position.z.isFinite,
                   abs(s.position.x) < YapSpaceTransform.reach,
                   abs(s.position.y) < YapSpaceTransform.reach,
                   abs(s.position.z) < YapSpaceTransform.reach else { continue }
-            let key = VoxelKey(
+            var key = VoxelKey(
                 x: Int32(floor(s.position.x * inv)),
                 y: Int32(floor(s.position.y * inv)),
                 z: Int32(floor(s.position.z * inv))
             )
-            if voxels[key] == nil, voxels.count >= Self.maxVoxels { continue }
+            if voxels[key] == nil, voxels.count >= maxVoxels {
+                let prev = voxelSize
+                coarsen()
+                if voxelSize == prev && voxels.count >= maxVoxels { continue }
+                inv = 1.0 / voxelSize
+                key = VoxelKey(
+                    x: Int32(floor(s.position.x * inv)),
+                    y: Int32(floor(s.position.y * inv)),
+                    z: Int32(floor(s.position.z * inv))
+                )
+            }
             var voxel = voxels[key] ?? Voxel()
             let w = s.weight
+            let cw = s.colorWeight > 0 && s.colorWeight.isFinite ? s.colorWeight : w
             voxel.sumPos += s.position * w
             voxel.sumNormal += s.normal * w
-            voxel.sumColor += s.rgb * w
+            voxel.sumColor += s.rgb * cw
             voxel.weight += w
+            voxel.colorWeight += cw
             if voxel.hits < UInt16.max { voxel.hits &+= 1 }
             voxels[key] = voxel
         }
+    }
+
+    /// Adaptively coarsens the voxel grid when full so long scans never silently drop newly walked rooms or walls.
+    private mutating func coarsen() {
+        let nextSize = min(voxelSize * 1.22, 0.12)
+        guard nextSize > voxelSize else { return }
+        voxelSize = nextSize
+        let inv = 1.0 / nextSize
+        var merged: [VoxelKey: Voxel] = [:]
+        merged.reserveCapacity((voxels.count * 3) / 4)
+        for v in voxels.values where v.weight > 0 {
+            let p = v.sumPos / v.weight
+            let k = VoxelKey(
+                x: Int32(floor(p.x * inv)),
+                y: Int32(floor(p.y * inv)),
+                z: Int32(floor(p.z * inv))
+            )
+            var dst = merged[k] ?? Voxel()
+            dst.sumPos += v.sumPos
+            dst.sumNormal += v.sumNormal
+            dst.sumColor += v.sumColor
+            dst.weight += v.weight
+            dst.colorWeight += v.colorWeight
+            let sumHits = Int(dst.hits) + Int(v.hits)
+            dst.hits = UInt16(min(sumHits, Int(UInt16.max)))
+            merged[k] = dst
+        }
+        voxels = merged
     }
 
     /// Builds a surface-normal-oriented 3D Gaussian splat cloud in standard PLY Y-down coordinates
@@ -462,7 +514,8 @@ public struct YapSplatBuilder: Sendable {
             guard voxel.weight > 0 else { continue }
             let invW = 1.0 / voxel.weight
             let pArk = voxel.sumPos * invW
-            let rgb = simd_clamp(voxel.sumColor * invW, SIMD3<Float>(repeating: 0), SIMD3<Float>(repeating: 1))
+            let invCW = voxel.colorWeight > 0 ? (1.0 / voxel.colorWeight) : invW
+            let rgb = simd_clamp(voxel.sumColor * invCW, SIMD3<Float>(repeating: 0), SIMD3<Float>(repeating: 1))
             let rawN = voxel.sumNormal
             let nLen = simd_length(rawN)
             let nArk = nLen > 1e-5 ? (rawN / nLen) : SIMD3<Float>(0, 1, 0)

@@ -65,7 +65,7 @@ struct YapSpaceView: View {
                 onCompletion: handleSplatImport
             )
             .sheet(item: $sheet, content: sheetContent)
-            .fullScreenCover(item: $cover, content: coverContent)
+            .fullScreenCover(item: $cover) { coverContent($0) }
     }
 
     private var baseContent: some View {
@@ -114,11 +114,14 @@ struct YapSpaceView: View {
     }
 
     private func handleLockChange(_ isLocked: Bool) {
-        guard isLocked else { return isShown ? enter() : () }
-        (sheet, cover, isAskingToRemove, isImportingSplat, showsScan) = (nil, nil, false, false, false)
-        stage.scene.stop()
-        stage.rest()
-        YapSpaceFurniture.forget()
+        if isLocked {
+            (sheet, cover, isAskingToRemove, isImportingSplat, showsScan) = (nil, nil, false, false, false)
+            stage.scene.stop()
+            stage.rest()
+            YapSpaceFurniture.forget()
+        } else if isShown {
+            enter()
+        }
     }
 
     private func handleSplatImport(_ result: Result<[URL], Error>) {

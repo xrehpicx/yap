@@ -682,6 +682,45 @@ final class YapSpaceTests: XCTestCase {
         let builtCloud = try YapSplatCloud(ply: plyData)
         XCTAssertGreaterThanOrEqual(builtCloud.count, YapSplatBuilder.minVoxels)
 
+        // 2b. Medium confidence (1) is accepted by default so coverage does not drop out on dark/matte walls.
+        let medConf = [UInt8](repeating: 1, count: dw * dh)
+        let medSamples = depth.withUnsafeBufferPointer { dBuf in
+            medConf.withUnsafeBufferPointer { cBuf in
+                luma.withUnsafeBufferPointer { yBuf in
+                    chroma.withUnsafeBufferPointer { cbcrBuf in
+                        YapSplatBuilder.extractSamples(
+                            depthWidth: dw, depthHeight: dh, depthRowStride: dw, depth: dBuf.baseAddress!,
+                            confidenceRowStride: dw, confidence: cBuf.baseAddress!,
+                            imageWidth: iw, imageHeight: ih,
+                            lumaRowStride: iw, luma: yBuf.baseAddress!,
+                            chromaRowStride: iw, chroma: cbcrBuf.baseAddress!,
+                            fx: 35, fy: 35, cx: 20, cy: 15,
+                            cameraToWorld: matrix_identity_float4x4, step: 1
+                        )
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(medSamples.count, samples.count)
+
+        // 2c. Adaptive coarsening preserves newly scanned walls instead of silently dropping past maxVoxels.
+        var coarseBuilder = YapSplatBuilder(voxelSize: 0.02, maxVoxels: 200)
+        var earlyWall: [YapSplatBuilder.Sample] = []
+        var lateWall: [YapSplatBuilder.Sample] = []
+        for i in 0..<260 {
+            let x = Float(i % 20) * 0.025
+            let y = Float(i / 20) * 0.025
+            earlyWall.append(.init(position: [x, y, -1.0], normal: [0, 0, 1], rgb: [0.8, 0.2, 0.2], weight: 1))
+            lateWall.append(.init(position: [x + 4.0, y, -1.0], normal: [0, 0, 1], rgb: [0.2, 0.2, 0.8], weight: 1))
+        }
+        coarseBuilder.ingest(earlyWall)
+        coarseBuilder.ingest(lateWall)
+        XCTAssertGreaterThan(coarseBuilder.voxelSize, 0.02, "Exceeding maxVoxels should coarsen the grid")
+        XCTAssertLessThanOrEqual(coarseBuilder.count, 200)
+        let coarseCloud = try XCTUnwrap(coarseBuilder.buildCloud())
+        let hasLateWall = coarseCloud.positions.contains { $0.x > 3.5 }
+        XCTAssertTrue(hasLateWall, "Late-scanned walls must survive adaptive coarsening instead of being dropped")
+
         // 3. Attaching the built splat during YapSpaceDesk.add() populates the first Dimension's look.splat.
         let ada = try YapSpaceBench(.init("Ada"))
         let desk = YapSpaceDesk(engine: ada.engine, gate: ada.gate, usesPeerToPeer: false) { false }

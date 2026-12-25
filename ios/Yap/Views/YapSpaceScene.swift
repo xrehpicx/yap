@@ -928,6 +928,10 @@ private struct YapSplatUniforms {
     var intrinsics: SIMD4<Float>
     var viewportBlur: SIMD4<Float>
     var shMeta: SIMD4<UInt32>
+    /// x = ceilingY in Y-up (clip when -pos.y > x if y > 0), y = cutawayStrength (0..1), z = centerX, w = centerZ (PLY XZ).
+    var cutaway: SIMD4<Float>
+    /// x = halfSpanX, y = halfSpanZ (PLY XZ inner shell threshold), z = 0, w = 0.
+    var shellBounds: SIMD4<Float>
 }
 
 private struct YapSplatGeom {
@@ -963,6 +967,8 @@ private enum YapSplatShaders {
         float4 intrinsics;    // fx, fy, cx, cy
         float4 viewportBlur;  // width, height, blur2d, maxSplatScale
         uint4 shMeta;         // x = shDegree, y = shStride
+        float4 cutaway;       // x = ceilingY (Y-up), y = cutawayStrength (0..1), z = centerX, w = centerZ
+        float4 shellBounds;   // x = halfSpanX, y = halfSpanZ
     };
 
     struct SplatGeom {
@@ -1050,6 +1056,14 @@ private enum YapSplatShaders {
         float maxScale = u.viewportBlur.w;
         if (maxScale > 0.0f && max(scl.x, max(scl.y, scl.z)) > maxScale) return out;
 
+        float cutStrength = u.cutaway.y;
+        float yUp = -pos.y;
+        if (cutStrength > 0.01f && yUp > u.cutaway.x) {
+            float over = (yUp - u.cutaway.x) / 0.14f;
+            opa *= clamp(1.0f - over * cutStrength, 0.0f, 1.0f);
+            if (opa < 1.0f / 255.0f) return out;
+        }
+
         float4 pCam4 = u.viewMat * float4(pos, 1.0f);
         float3 t = pCam4.xyz;
         if (t.z <= u.camPosNearZ.w) return out;
@@ -1068,6 +1082,26 @@ private enum YapSplatShaders {
             float3(2.0f*(x*y - r*z),        1.0f - 2.0f*(x*x + z*z), 2.0f*(y*z + r*x)),
             float3(2.0f*(x*z + r*y),        2.0f*(y*z - r*x),        1.0f - 2.0f*(x*x + y*y))
         );
+
+        // Automatic dollhouse cutaway: fade back-facing vertical outer wall surfels when viewing from outside/above.
+        if (cutStrength > 0.01f && scl.z < min(scl.x, scl.y) * 0.40f) {
+            float3 nPly = normalize(R[2]);
+            if (abs(nPly.y) < 0.45f) {
+                float2 rel = abs(float2(pos.x - u.cutaway.z, pos.z - u.cutaway.w));
+                float shellFrac = max(
+                    u.shellBounds.x > 0.1f ? rel.x / u.shellBounds.x : 0.0f,
+                    u.shellBounds.y > 0.1f ? rel.y / u.shellBounds.y : 0.0f
+                );
+                if (shellFrac > 0.58f) {
+                    float3 toCam = normalize(u.camPosNearZ.xyz - pos);
+                    float facing = dot(nPly, toCam);
+                    float wallFade = smoothstep(-0.08f, 0.14f, facing);
+                    float shellWeight = smoothstep(0.58f, 0.80f, shellFrac) * cutStrength;
+                    opa *= mix(1.0f, wallFade, shellWeight);
+                    if (opa < 1.0f / 255.0f) return out;
+                }
+            }
+        }
         float3x3 M = float3x3(R[0] * scl.x, R[1] * scl.y, R[2] * scl.z);
         float3x3 W = float3x3(u.viewMat[0].xyz, u.viewMat[1].xyz, u.viewMat[2].xyz);
         float3x3 WM = W * M;
@@ -1195,6 +1229,10 @@ final class YapSpaceSplatMetalView: MTKView, MTKViewDelegate {
     private var eye: SIMD3<Float> = [0, 1.5, 3]
     private var target: SIMD3<Float> = .zero
     private var fovDegrees: Float = 48
+    private var ceilingCutY: Float = 1e6
+    private var cutawayStrength: Float = 0
+    private var plyCenterXZ: SIMD2<Float> = .zero
+    private var plyHalfSpanXZ: SIMD2<Float> = .zero
     private var lastSortedForward: SIMD3<Float> = .zero
     private var lastSortedEye: SIMD3<Float> = .zero
     private var isDark = false
@@ -1228,15 +1266,22 @@ final class YapSpaceSplatMetalView: MTKView, MTKViewDelegate {
         triggerRedraw()
     }
 
-    func setCamera(eye: SIMD3<Float>, target: SIMD3<Float>, fovDegrees: Float) {
+    func setCamera(eye: SIMD3<Float>, target: SIMD3<Float>, fovDegrees: Float, cutawayStrength: Float = 0) {
         self.eye = eye
         self.target = target
         self.fovDegrees = fovDegrees
+        self.cutawayStrength = cutawayStrength
         let forward = simd_normalize(target - eye)
         if simd_dot(forward, lastSortedForward) < 0.9999 || simd_distance_squared(eye, lastSortedEye) > 0.0001 {
             needsSort = true
         }
         triggerRedraw()
+    }
+
+    func setCutawayGeometry(ceilingCutY: Float, plyCenterXZ: SIMD2<Float>, plyHalfSpanXZ: SIMD2<Float>) {
+        self.ceilingCutY = ceilingCutY
+        self.plyCenterXZ = plyCenterXZ
+        self.plyHalfSpanXZ = plyHalfSpanXZ
     }
 
     @inline(__always)
@@ -1371,7 +1416,9 @@ final class YapSpaceSplatMetalView: MTKView, MTKViewDelegate {
             camPosNearZ: SIMD4<Float>(camPosPly.x, camPosPly.y, camPosPly.z, nearZ),
             intrinsics: SIMD4<Float>(fx, fy, width * 0.5, height * 0.5),
             viewportBlur: SIMD4<Float>(width, height, 0.3, 0),
-            shMeta: SIMD4<UInt32>(shDegree, shStride, 0, 0)
+            shMeta: SIMD4<UInt32>(shDegree, shStride, 0, 0),
+            cutaway: SIMD4<Float>(ceilingCutY, cutawayStrength, plyCenterXZ.x, plyCenterXZ.y),
+            shellBounds: SIMD4<Float>(plyHalfSpanXZ.x, plyHalfSpanXZ.y, 0, 0)
         )
         return (uniforms, SIMD4<Float>(fxAxis, fyAxis, fzAxis, tz))
     }
@@ -1563,6 +1610,9 @@ final class YapSpaceStage: ObservableObject {
     private var splatIdentity: YapSplatIdentity?
     private var splatDefaultMiddle: SIMD3<Float> = .zero
     private var splatDefaultDistance: Float = 2.9
+    private var splatRoomRadius: Float = 2.0
+    private var splatFloorY: Float = 0
+    private var splatRoomHeight: Float = 0
     private weak var host: YapSpaceStageHost?
     /// Counts how often it was given back. A host from before then gets no view any more.
     private var rests = 0
@@ -1734,21 +1784,39 @@ final class YapSpaceStage: ObservableObject {
         guard let metalView = makeSplatView(), metalView.load(cloud) else { return false }
         splatIdentity = identity
         corners = []
-        let (center, radius) = Self.robustBounds(of: cloud)
-        splatDefaultMiddle = center
-        splatDefaultDistance = max(0.85, radius * 1.38)
+        let bounds = Self.robustBounds(of: cloud)
+        splatDefaultMiddle = bounds.center
+        splatRoomRadius = bounds.radius
+        splatFloorY = bounds.floorY
+        splatRoomHeight = bounds.height
+        splatDefaultDistance = max(0.85, bounds.radius * 1.38)
+        let ceilingCutY: Float = bounds.height > 1.75 ? (bounds.ceilingY - 0.24) : 1e6
+        metalView.setCutawayGeometry(
+            ceilingCutY: ceilingCutY,
+            plyCenterXZ: SIMD2<Float>(bounds.center.x, -bounds.center.z),
+            plyHalfSpanXZ: bounds.halfSpanXZ
+        )
         middle = splatDefaultMiddle
         distance = splatDefaultDistance
-        (yaw, pitch, zoom) = (0.35, 0.30, 1)
+        (yaw, pitch, zoom) = (0.35, 0.38, 1)
         host?.take(metalView)
         aim()
         return true
     }
 
-    /// Computes robust 5th–95th percentile center and radius in Y-up coordinates so outlier splats never push the room off-screen.
-    private static func robustBounds(of cloud: YapSplatCloud) -> (center: SIMD3<Float>, radius: Float) {
+    private struct SplatBounds {
+        var center: SIMD3<Float>
+        var radius: Float
+        var floorY: Float
+        var ceilingY: Float
+        var height: Float
+        var halfSpanXZ: SIMD2<Float>
+    }
+
+    /// Computes robust percentile bounds in Y-up coordinates so outlier splats never push the room off-screen.
+    private static func robustBounds(of cloud: YapSplatCloud) -> SplatBounds {
         let n = cloud.count
-        guard n > 0 else { return (.zero, 2.0) }
+        guard n > 0 else { return SplatBounds(center: .zero, radius: 2.0, floorY: 0, ceilingY: 2.5, height: 2.5, halfSpanXZ: [2, 2]) }
         let step = max(1, n / 4_096)
         var xs: [Float] = [], ys: [Float] = [], zs: [Float] = []
         let cap = (n + step - 1) / step
@@ -1763,11 +1831,14 @@ final class YapSpaceStage: ObservableObject {
         xs.sort(); ys.sort(); zs.sort()
         let lo = max(0, (xs.count - 1) * 5 / 100)
         let hi = min(xs.count - 1, (xs.count - 1) * 95 / 100)
+        let yLo = max(0, (ys.count - 1) * 2 / 100)
+        let yHi = min(ys.count - 1, (ys.count - 1) * 98 / 100)
         let minP = SIMD3<Float>(xs[lo], ys[lo], zs[lo])
         let maxP = SIMD3<Float>(xs[hi], ys[hi], zs[hi])
         let center = (minP + maxP) * 0.5
         let radius = max(0.35, simd_length(maxP - minP) * 0.5)
-        return (center, radius)
+        let halfSpanXZ = SIMD2<Float>(max(0.25, (maxP.x - minP.x) * 0.5), max(0.25, (maxP.z - minP.z) * 0.5))
+        return SplatBounds(center: center, radius: radius, floorY: ys[yLo], ceilingY: ys[yHi], height: max(0, ys[yHi] - ys[yLo]), halfSpanXZ: halfSpanXZ)
     }
 
     private func way(_ yaw: Float) -> (out: SIMD3<Float>, right: SIMD3<Float>, up: SIMD3<Float>) {
@@ -1814,7 +1885,12 @@ final class YapSpaceStage: ObservableObject {
         let target = middle - way.up * (free.shift * 2 * tan(activeField * .pi / 360) * away)
         eye = target + way.out * away
         if let splatView {
-            splatView.setCamera(eye: eye, target: target, fovDegrees: Self.splatField)
+            // Enable dollhouse cutaway automatically when orbiting outside the room; smoothly disable when zoomed inside.
+            let distRatio = away / max(0.5, splatRoomRadius)
+            let distFade = min(max((distRatio - 0.65) / 0.40, 0), 1)
+            let elevFade = min(max((pitch - 0.04) / 0.22, 0), 1)
+            let cut = distFade * max(elevFade, min(max((distRatio - 1.05) / 0.35, 0), 1))
+            splatView.setCamera(eye: eye, target: target, fovDegrees: Self.splatField, cutawayStrength: cut)
             return
         }
         camera.look(at: target, from: eye, relativeTo: nil)
