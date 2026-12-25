@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 /// Keeps the window that shows a chat out of screenshots, recordings and shared screens, for as long as something of a
@@ -6,6 +7,7 @@ import SwiftUI
 /// Mac there is no word of it in the chat either.
 struct ChatShield: NSViewRepresentable {
     let isOn: Bool
+    var visibility: TabVisibilityModel? = nil
 
     /// Which windows are protected, by how many of these are in each. A chat and Chat Info may be there together.
     @MainActor
@@ -64,10 +66,24 @@ struct ChatShield: NSViewRepresentable {
 
     final class Guard: NSView {
         private var isOn = false
+        private weak var visibility: TabVisibilityModel?
+        private var visibilityCancellable: AnyCancellable?
         private weak var protected: NSWindow?
 
-        func set(_ isOn: Bool) {
+        private var effectiveIsOn: Bool {
+            isOn && (visibility?.isActive ?? true)
+        }
+
+        func set(_ isOn: Bool, visibility: TabVisibilityModel? = nil) {
             self.isOn = isOn
+            if self.visibility !== visibility {
+                self.visibility = visibility
+                visibilityCancellable?.cancel()
+                visibilityCancellable = visibility?.$isActive.sink { [weak self] active in
+                    guard let self else { return }
+                    self.settle(in: self.window, activeOverride: active)
+                }
+            }
             settle()
         }
 
@@ -79,8 +95,9 @@ struct ChatShield: NSViewRepresentable {
 
         func settle() { settle(in: window) }
 
-        private func settle(in window: NSWindow?) {
-            let wanted = isOn ? window : nil
+        private func settle(in window: NSWindow?, activeOverride: Bool? = nil) {
+            let active = activeOverride ?? (visibility?.isActive ?? true)
+            let wanted = (isOn && active) ? window : nil
             guard wanted !== protected else { return }
             MainActor.assumeIsolated {
                 if let wanted { Windows.shared.protect(wanted) }
@@ -92,12 +109,12 @@ struct ChatShield: NSViewRepresentable {
 
     func makeNSView(context: Context) -> Guard {
         let view = Guard()
-        view.set(isOn)
+        view.set(isOn, visibility: visibility)
         return view
     }
 
-    func updateNSView(_ view: Guard, context: Context) { view.set(isOn) }
-    static func dismantleNSView(_ view: Guard, coordinator: ()) { view.set(false) }
+    func updateNSView(_ view: Guard, context: Context) { view.set(isOn, visibility: visibility) }
+    static func dismantleNSView(_ view: Guard, coordinator: ()) { view.set(false, visibility: nil) }
 }
 
 private struct TabAwareChatShieldModifier: ViewModifier {
@@ -105,7 +122,11 @@ private struct TabAwareChatShieldModifier: ViewModifier {
     let isOn: Bool
 
     func body(content: Content) -> some View {
-        content.chatShield(isOn && visibility.isActive)
+        content.background {
+            ChatShield(isOn: isOn, visibility: visibility)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
     }
 }
 

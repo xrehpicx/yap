@@ -157,7 +157,7 @@ struct YapperSetupSheet: View {
     @State private var step = Step.card
     @State private var name = CollabNames.defaultDisplayName
     @State private var color = 0
-    @State private var findsContacts = true
+    @State private var chosenReach: YapperReach = .everyone
     @State private var isWorking = false
     @State private var madeHere = false
     @State private var foundOn: String?
@@ -263,14 +263,16 @@ struct YapperSetupSheet: View {
     @ViewBuilder private var reach: some View {
         heading(
             "Who Can Find You",
-            "Yap has no server. Messages go straight between your devices and your contacts’ when you’re near each other. Only people whose card you have can tell it’s you.")
+            "Yap has no server. Messages go straight between your devices and nearby Yaps. Everyone is on by default so people nearby can find you right away, with no extra battery use.")
         VStack(spacing: 0) {
-            choice("My Contacts", "They can tell when you’re near, and your messages reach them.", isOn: findsContacts) { findsContacts = true }
+            choice("Everyone", "Anyone nearby with Yap can see your name and connect.", isOn: chosenReach == .everyone) { chosenReach = .everyone }
             Divider()
-            choice("Nobody for Now", "You stay hidden. Messages wait until you change this.", isOn: !findsContacts) { findsContacts = false }
+            choice("Contacts Only", "Only people whose card you have can tell when you’re near.", isOn: chosenReach == .contactsOnly) { chosenReach = .contactsOnly }
+            Divider()
+            choice("Nobody for Now", "You stay hidden. Messages wait until you change this.", isOn: chosenReach == .nobody) { chosenReach = .nobody }
         }
         .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.primary.opacity(0.05)))
-        if findsContacts { YapperHint("macOS may ask to find devices on your network. Yap uses it only for this.") }
+        if chosenReach.givesConsent { YapperHint("macOS may ask to find devices on your network. Yap uses it only for this.") }
     }
 
     private func choice(_ title: String, _ text: String, isOn: Bool, _ pick: @escaping () -> Void) -> some View {
@@ -358,8 +360,8 @@ struct YapperSetupSheet: View {
             .keyboardShortcut(.defaultAction)
         case .reach:
             Button("Continue") {
-                // One of the three clicks that say this Mac may be looked for.
-                if findsContacts { store.mesh.choose(.contactsOnly) } else { store.mesh.answerNearby() }
+                // One of the clicks that say this Mac may be looked for.
+                if chosenReach.givesConsent { store.mesh.choose(chosenReach) } else { store.mesh.answerNearby() }
                 step = .done
             }
             .buttonStyle(MatteButtonStyle(prominent: true))

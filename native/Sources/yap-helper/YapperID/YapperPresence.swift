@@ -3,11 +3,11 @@ import Foundation
 
 // Who may see that somebody is near. Nothing here has a radio: it is what one would be told.
 
-/// What the user chose. Contacts Only until they choose otherwise.
+/// What the user chose. Everyone (public nearby) by default unless they narrow it to Contacts Only or Ghost.
 public struct YapperVisibility: Codable, Equatable, Sendable {
     public enum Mode: String, Codable, Sendable, CaseIterable {
         case contactsOnly
-        /// For ten minutes, then Contacts Only again.
+        /// Always visible to nearby Yaps (zero extra radio overhead vs. Contacts Only).
         case everyone = "public"
         case ghost
     }
@@ -15,24 +15,26 @@ public struct YapperVisibility: Codable, Equatable, Sendable {
     public static let publicDuration: TimeInterval = 10 * 60
 
     private var chosen: Mode
-    /// Only for Public, which is the one that ends.
+    /// Retained for Codable compatibility with earlier vaults; Public no longer expires.
     private var openedAt: Date?
 
-    public init(_ mode: Mode = .contactsOnly, at now: Date = Date()) {
+    public init(_ mode: Mode = .everyone, at now: Date = Date()) {
         chosen = mode
-        openedAt = mode == .everyone ? now : nil
+        openedAt = nil
     }
 
-    /// What it is now. A clock that was set back does not make Public last longer.
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.chosen == rhs.chosen
+    }
+
+    /// What it is now.
     public func mode(at now: Date = Date()) -> Mode {
-        guard chosen == .everyone else { return chosen }
-        guard let openedAt, (0..<Self.publicDuration).contains(now.timeIntervalSince(openedAt)) else { return .contactsOnly }
-        return .everyone
+        chosen
     }
 
-    /// When Public ends. Nil when it is not on.
+    /// Public no longer expires automatically, so there is no countdown end date.
     public func publicUntil(now: Date = Date()) -> Date? {
-        mode(at: now) == .everyone ? openedAt?.addingTimeInterval(Self.publicDuration) : nil
+        nil
     }
 
     /// - Parameters:
@@ -48,14 +50,14 @@ public struct YapperVisibility: Codable, Equatable, Sendable {
 /// Who Can Find You: the one setting the user sees. Behind it are two things that are kept, what was picked
 /// (`YapperVisibility`) and the say-so to use the radio at all, which is given by a tap and by nothing else.
 public enum YapperReach: String, CaseIterable, Sendable {
-    case contactsOnly
     case everyone
+    case contactsOnly
     case nobody
 
     public var label: String {
         switch self {
+        case .everyone: return "Everyone"
         case .contactsOnly: return "Contacts Only"
-        case .everyone: return "Everyone (10 min)"
         case .nobody: return "Nobody (Ghost)"
         }
     }

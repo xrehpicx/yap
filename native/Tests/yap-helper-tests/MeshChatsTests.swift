@@ -875,11 +875,10 @@ final class MeshChatsTests: XCTestCase {
         }
 
         // Switching to Settings must release the shield and (on macOS 27 where sharingType is sticky)
-        // swap in a fresh screenshottable window so the rest of the desktop app can be captured.
+        // swap in a fresh screenshottable window without requiring a manual layout flush.
         store.selectedTab = .settings
         await eventually("settings tab restores screenshottable window") {
             guard let w = controller.window else { return false }
-            w.contentView?.layoutSubtreeIfNeeded()
             return !ChatShield.Windows.shared.isProtected(w) && w.sharingType != .none
         }
         let settingsWindow = try XCTUnwrap(controller.window)
@@ -889,7 +888,6 @@ final class MeshChatsTests: XCTestCase {
         store.selectedTab = .chats
         await eventually("returning to chats re-shields window") {
             guard let w = controller.window else { return false }
-            w.contentView?.layoutSubtreeIfNeeded()
             return ChatShield.Windows.shared.isProtected(w) && w.sharingType == .none
         }
     }

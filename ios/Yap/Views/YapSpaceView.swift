@@ -145,6 +145,8 @@ struct YapSpaceView: View {
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { cover = .newScan }
                         }
                     )
+                    // One cover right after another keeps the state of the first, and with it the Dimension of another Space.
+                    .id(opened)
                 } else {
                     missingCover
                 }

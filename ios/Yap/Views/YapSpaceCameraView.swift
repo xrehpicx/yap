@@ -128,6 +128,16 @@ class YapSpaceEye: NSObject, ObservableObject {
     fileprivate func end() {}
     /// Whether there is a picture that knows where it is. Asked while it starts.
     fileprivate var hasPicture: Bool { false }
+    /// As far as it may be zoomed in, as the user counts it.
+    fileprivate var zoomLimit: Double { 5 }
+
+    /// How far it zooms, and where it is. `.none` until there is a picture.
+    @Published private(set) var zoomRange = YapSpaceZoomRange.none
+    @Published private(set) var zoom = 1.0
+    private var zoomDevice: AVCaptureDevice?
+    /// Where ARKit had it before anybody zoomed.
+    private var restingZoom: Double?
+    fileprivate var isZoomed: Bool { abs(zoom - (restingZoom ?? zoom)) > 0.01 }
 
     func open(isLocked: @escaping () -> Bool) async {
         close()
@@ -190,7 +200,11 @@ class YapSpaceEye: NSObject, ObservableObject {
         if waited >= Self.patience { fail(.stalled) }
     }
 
-    fileprivate func goLive() { if isRunning, phase == .starting { phase = .live } }
+    fileprivate func goLive() {
+        guard isRunning, phase == .starting else { return }
+        phase = .live
+        findZoom()
+    }
 
     /// Something else has the camera for now.
     fileprivate func wait() {
@@ -212,6 +226,10 @@ class YapSpaceEye: NSObject, ObservableObject {
     fileprivate func fail(_ trouble: YapSpaceTrouble) {
         close()
         phase = .trouble(trouble)
+        #if DEBUG && targetEnvironment(simulator)
+        // The page goes on with a drawn room there.
+        if trouble == .unsupported { findZoom() }
+        #endif
     }
 
     /// The camera is off when this returns, and what it drew into is let go of.
@@ -220,8 +238,73 @@ class YapSpaceEye: NSObject, ObservableObject {
         pulse?.invalidate()
         pulse = nil
         (isRunning, isAllowed, hasSurface) = (false, false, false)
+        leaveZoom()
         end()
         phase = .idle
+    }
+
+    // MARK: Zoom
+
+    /// What the camera that ARKit looks through can do. It is there once the session runs.
+    private func findZoom() {
+        guard !isLocked() else { return }
+        #if DEBUG && targetEnvironment(simulator)
+        // There is no camera to ask. The stops are there to be looked at.
+        (zoomRange, zoom) = (YapSpaceZoomRange(hasUltraWide: false, switchOverZoomFactors: [], minZoom: 1, maxZoom: 16, limit: zoomLimit), 1)
+        #else
+        guard let device = ARWorldTrackingConfiguration.configurableCaptureDeviceForPrimaryCamera else { return }
+        let hasUltraWide = device.constituentDevices.contains { $0.deviceType == .builtInUltraWideCamera }
+        let range = YapSpaceZoomRange(
+            hasUltraWide: hasUltraWide,
+            switchOverZoomFactors: device.virtualDeviceSwitchOverVideoZoomFactors.map(\.doubleValue),
+            minZoom: Double(device.minAvailableVideoZoomFactor), maxZoom: Double(device.maxAvailableVideoZoomFactor), limit: zoomLimit)
+        zoomDevice = device
+        zoomRange = range
+        zoom = range.clamped(Double(device.videoZoomFactor) / range.unitFactor)
+        #endif
+        // Not again after a call: it can still be zoomed from before.
+        if restingZoom == nil { restingZoom = zoom }
+    }
+
+    /// A stop is gone to smoothly, and a pinch is followed at once.
+    func setZoom(_ wanted: Double, smoothly: Bool) {
+        guard !isLocked() else {
+            if isRunning { fail(.locked) }
+            return
+        }
+        guard zoomRange.canZoom else { return }
+        let next = zoomRange.clamped(wanted)
+        if let zoomDevice, !Self.set(zoomDevice, to: zoomRange.factor(for: next), smoothly: smoothly) { return }
+        if next != zoom { zoom = next }
+    }
+
+    fileprivate func pinchZoom(by scale: Double) {
+        guard scale.isFinite, scale > 0 else { return }
+        setZoom(zoom * scale, smoothly: false)
+    }
+
+    /// Part of putting the camera away, so the lock is not asked: whoever looks through it next finds it at 1×.
+    private func leaveZoom() {
+        if let zoomDevice { _ = Self.set(zoomDevice, to: zoomRange.unitFactor, smoothly: false) }
+        (zoomDevice, restingZoom) = (nil, nil)
+        if zoomRange != .none { zoomRange = .none }
+        if zoom != 1 { zoom = 1 }
+    }
+
+    private static func set(_ device: AVCaptureDevice, to factor: Double, smoothly: Bool) -> Bool {
+        // Asked again each time: past what the format allows, setting it throws an exception that ends Yap.
+        let low = device.minAvailableVideoZoomFactor
+        let high = max(low, device.maxAvailableVideoZoomFactor)
+        let safe = min(max(CGFloat(factor), low), high)
+        do { try device.lockForConfiguration() } catch { return false }
+        defer { device.unlockForConfiguration() }
+        if smoothly {
+            device.ramp(toVideoZoomFactor: safe, withRate: 8)
+        } else {
+            if device.isRampingVideoZoom { device.cancelVideoZoomRamp() }
+            device.videoZoomFactor = safe
+        }
+        return true
     }
 
     /// Put away, it is off. Whoever comes back finds it as it was opened, or was in Settings and may have allowed it.
@@ -241,6 +324,7 @@ class YapSpaceEye: NSObject, ObservableObject {
         guard !isLocked() else { return fail(.locked) }
         isRunning = true
         phase = .live
+        findZoom()
         beat()
     }
     #endif
@@ -338,9 +422,83 @@ struct YapSpaceCapsuleStyle: ButtonStyle {
             .font(.yap(15, isMain ? .semibold : .medium, relativeTo: .subheadline, limit: 1.6)).lineLimit(1)
             .foregroundStyle(isMain ? .black : .white)
             .padding(.horizontal, 16).frame(minWidth: 44, minHeight: 44)
-            .background(isMain ? AnyShapeStyle(.white) : AnyShapeStyle(.black.opacity(0.55)), in: Capsule())
+            .yapSpaceGlass(in: Capsule(), isMain: isMain)
             .opacity(isEnabled ? (configuration.isPressed ? 0.7 : 1) : 0.45)
             .contentShape(Capsule())
+    }
+}
+
+/// The same glass round one symbol: nothing on it that a narrow screen could cut off.
+struct YapSpaceRoundStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 16, weight: .semibold))
+            .foregroundStyle(.white)
+            .frame(width: 44, height: 44)
+            .yapSpaceGlass(in: Circle())
+            .opacity(isEnabled ? (configuration.isPressed ? 0.7 : 1) : 0.45)
+            .contentShape(Circle())
+    }
+}
+
+private extension View {
+    /// Dark enough for white on any picture. The main one is white.
+    func yapSpaceGlass<S: InsettableShape>(in shape: S, isMain: Bool = false) -> some View {
+        background {
+            if isMain {
+                shape.fill(.white)
+            } else {
+                shape.fill(.black.opacity(0.38))
+                    .background(.ultraThinMaterial, in: shape)
+                    .overlay { shape.strokeBorder(.white.opacity(0.16), lineWidth: 0.75) }
+                    .environment(\.colorScheme, .dark)
+            }
+        }
+    }
+}
+
+/// The stops of the zoom, as in Camera. The one it is on says where the zoom is right now.
+struct YapSpaceZoomBar: View {
+    @ObservedObject var eye: YapSpaceEye
+
+    var body: some View {
+        let range = eye.zoomRange
+        if range.canZoom {
+            let active = range.activeStop(at: eye.zoom)
+            HStack(spacing: 2) {
+                ForEach(range.stops, id: \.self) { stop in
+                    key(stop, title: range.title(for: stop, at: eye.zoom), isActive: stop == active)
+                }
+            }
+            .padding(.horizontal, 4)
+            .yapSpaceGlass(in: Capsule())
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Zoom")
+            .accessibilityIdentifier("space_zoom")
+        }
+    }
+
+    private func key(_ stop: Double, title: String, isActive: Bool) -> some View {
+        Button {
+            YapHaptics.selection()
+            eye.setZoom(stop, smoothly: true)
+        } label: {
+            Text(title)
+                .font(.system(size: isActive ? 13 : 12, weight: isActive ? .bold : .semibold)).monospacedDigit()
+                .foregroundStyle(isActive ? Color.black : Color.white)
+                .lineLimit(1).fixedSize()
+                .frame(width: 36, height: 36)
+                .background { if isActive { Circle().fill(.white) } }
+                .frame(width: 42, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .animation(.easeOut(duration: 0.16), value: isActive)
+        .accessibilityLabel("Zoom \(title)")
+        .accessibilityAddTraits(isActive ? .isSelected : [])
+        .accessibilityIdentifier("space_zoom_\(stop)")
     }
 }
 
@@ -388,7 +546,7 @@ struct YapSpaceCameraView: View {
     private var liveRoom: YapSpaceRoom { spaces.room(room.id) ?? room }
     private var activeDimension: YapDimension? {
         liveRoom.dimensions.first { $0.id == activeDimensionID }
-            ?? spaces.dimension(spaces.opened)
+            ?? liveRoom.dimensions.first { $0.id == spaces.opened }
             ?? liveRoom.dimensions.first
     }
     private var mayAdd: Bool { activeDimension.map { $0.access != .public || $0.owner == spaces.engine.me } ?? false }
@@ -403,8 +561,12 @@ struct YapSpaceCameraView: View {
         return false
         #endif
     }
+    /// The pins are where somebody stood, and not yet where the room is.
     private var canUpdateAnchor: Bool {
-        liveRoom.isMine && camera.phase == .live && camera.relocalizationState == .anchoredHere && camera.canSave
+        #if DEBUG && targetEnvironment(simulator)
+        if camera.phase == .trouble(.unsupported) { return liveRoom.isMine }
+        #endif
+        return liveRoom.isMine && camera.phase == .live && camera.relocalizationState == .anchoredHere
     }
 
     var body: some View {
@@ -413,7 +575,7 @@ struct YapSpaceCameraView: View {
             if !isLocked {
                 #if DEBUG && targetEnvironment(simulator)
                 if camera.phase == .trouble(.unsupported) {
-                    YapSpaceCameraSimulatorBackdrop(
+                    viewfinder(YapSpaceCameraSimulatorBackdrop(
                         room: liveRoom,
                         pins: spaces.pins,
                         selectedPinID: camera.selectedPinID,
@@ -427,8 +589,7 @@ struct YapSpaceCameraView: View {
                                 camera.movePin(movingID, toSpot: spot)
                             }
                         }
-                    )
-                    .ignoresSafeArea()
+                    ))
                 } else {
                     cameraSurfaceLayer
                     YapSpaceEyeCover(phase: camera.phase, retry: start)
@@ -451,9 +612,6 @@ struct YapSpaceCameraView: View {
             }
             VStack(spacing: 10) {
                 topBar
-                if isInteractiveLive, !liveRoom.dimensions.isEmpty {
-                    dimensionStrip
-                }
                 if camera.phase == .live, !camera.isCompactFinder, camera.justMatched {
                     Label("Room Matched", systemImage: "checkmark.circle.fill")
                         .font(.yap(14, .semibold, relativeTo: .subheadline, limit: 1.5))
@@ -462,22 +620,27 @@ struct YapSpaceCameraView: View {
                         .background(Color(red: 0.16, green: 0.56, blue: 0.32).opacity(0.92), in: Capsule())
                         .transition(.scale(scale: 0.92).combined(with: .opacity))
                         .accessibilityIdentifier("space_camera_matched")
-                } else if camera.phase == .live, !camera.isCompactFinder, let hint = camera.hint, camera.placingDraft == nil, camera.movingPinID == nil {
+                } else if isInteractiveLive, let hint = camera.hint, camera.placingDraft == nil, camera.movingPinID == nil {
                     Text(hint).font(.yap(14, .medium, relativeTo: .subheadline, limit: 1.6)).foregroundStyle(.white)
                         .padding(.horizontal, 14).padding(.vertical, 8).background(.black.opacity(0.55), in: Capsule())
+                        .transition(.opacity)
                         .accessibilityIdentifier("space_camera_hint")
                 }
                 Spacer()
                 if camera.isCompactFinder {
                     compactFinderControls
                 } else if isInteractiveLive {
-                    bottomBar
+                    VStack(spacing: 14) {
+                        YapSpaceZoomBar(eye: camera)
+                        bottomBar
+                    }
                 }
             }
-            .padding(16)
+            .padding(.horizontal, 16).padding(.top, 8).padding(.bottom, 16)
         }
         .animation(.spring(response: 0.44, dampingFraction: 0.86), value: camera.isCompactFinder)
         .animation(.easeInOut(duration: 0.25), value: camera.justMatched)
+        .animation(.easeInOut(duration: 0.2), value: camera.hint)
         .statusBarHidden()
         .task { start() }
         .onChange(of: scenePhase) { _, phase in camera.follow(phase, start: start) }
@@ -524,36 +687,43 @@ struct YapSpaceCameraView: View {
     @ViewBuilder
     private var cameraSurfaceLayer: some View {
         if camera.phase == .starting || camera.phase == .live {
-            let compact = camera.isCompactFinder
-            ZStack {
-                if compact {
-                    RadialGradient(
-                        colors: [Color(red: 0.14, green: 0.15, blue: 0.19), Color(red: 0.06, green: 0.065, blue: 0.08)],
-                        center: .center, startRadius: 40, endRadius: 440
-                    )
-                    .ignoresSafeArea()
-                }
-                YapSpaceEyeSurface(eye: camera).id(camera.turn).ignoresSafeArea()
-                    .frame(
-                        width: compact ? 272 : nil,
-                        height: compact ? 204 : nil
-                    )
-                    .frame(
-                        maxWidth: compact ? 272 : .infinity,
-                        maxHeight: compact ? 204 : .infinity
-                    )
-                    .clipShape(RoundedRectangle(cornerRadius: compact ? 26 : 0, style: .continuous))
-                    .overlay {
-                        if compact {
-                            YapSpaceFinderReticle()
-                                .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
-                                .allowsHitTesting(false)
-                        }
-                    }
-                    .shadow(color: compact ? .black.opacity(0.55) : .clear, radius: 24, y: 12)
-                    .offset(y: compact ? -62 : 0)
-            }
+            viewfinder(YapSpaceEyeSurface(eye: camera).id(camera.turn).ignoresSafeArea())
         }
+    }
+
+    /// The card, or the whole screen from edge to edge. What is in it is the same view in both. The safe area is left
+    /// out here, round the frame: inside it, the frame ends where the safe area does and cuts the picture off there.
+    private func viewfinder<Picture: View>(_ picture: Picture) -> some View {
+        let compact = camera.isCompactFinder
+        return ZStack {
+            if compact {
+                RadialGradient(
+                    colors: [Color(red: 0.14, green: 0.15, blue: 0.19), Color(red: 0.06, green: 0.065, blue: 0.08)],
+                    center: .center, startRadius: 40, endRadius: 440
+                )
+            }
+            picture
+                .frame(
+                    width: compact ? 272 : nil,
+                    height: compact ? 204 : nil
+                )
+                .frame(
+                    maxWidth: compact ? 272 : .infinity,
+                    maxHeight: compact ? 204 : .infinity
+                )
+                .clipShape(RoundedRectangle(cornerRadius: compact ? 26 : 0, style: .continuous))
+                .overlay {
+                    if compact {
+                        YapSpaceFinderReticle()
+                            .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+                            .allowsHitTesting(false)
+                    }
+                }
+                .shadow(color: compact ? .black.opacity(0.55) : .clear, radius: 24, y: 12)
+                .offset(y: compact ? -50 : 0)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .ignoresSafeArea()
     }
 
     private var compactFinderControls: some View {
@@ -614,53 +784,16 @@ struct YapSpaceCameraView: View {
 
     private struct PinEditID: Identifiable { let id: UUID }
 
+    /// One row: where this is, the way to the plan, and the way out.
     private var topBar: some View {
         HStack(spacing: 8) {
-            Menu {
-                if spaces.contents.rooms.count > 1 {
-                    Section("Spaces") {
-                        ForEach(spaces.contents.rooms) { candidate in
-                            Button {
-                                guard candidate.id != liveRoom.id else { return }
-                                close()
-                                onSwitchSpace?(candidate.id)
-                            } label: {
-                                if candidate.id == liveRoom.id {
-                                    Label(candidate.space.name, systemImage: "checkmark")
-                                } else {
-                                    Text(candidate.space.name)
-                                }
-                            }
-                        }
-                    }
-                }
-                if let onNewSpace {
-                    Button("New Space…", systemImage: "plus") {
-                        close()
-                        onNewSpace()
-                    }
-                }
-                if liveRoom.isMine, let onRescan {
-                    Button("Re-scan Room…", systemImage: "viewfinder") {
-                        close()
-                        onRescan()
-                    }
-                }
-                if let onShowAllSpaces {
-                    Button("All Spaces", systemImage: "square.grid.2x2") {
-                        close()
-                        onShowAllSpaces()
-                    }
-                }
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "cube.transparent")
-                    Text(liveRoom.space.name).lineLimit(1)
-                    Image(systemName: "chevron.down").font(.system(size: 11, weight: .semibold)).opacity(0.75)
-                }
-            }
-            .buttonStyle(YapSpaceCapsuleStyle())
-            .accessibilityIdentifier("space_camera_switcher")
+            // Yap's own switch is set for the pages of Spaces. In a menu it leaves every row grey and dead.
+            Menu { places.toggleStyle(.automatic).tint(.white) } label: { placeLabel }
+                .menuOrder(.fixed)
+                .buttonStyle(YapSpaceCapsuleStyle())
+                .accessibilityLabel("Space and Dimension")
+                .accessibilityValue([liveRoom.space.name, activeDimension?.name].compactMap { $0 }.joined(separator: ", "))
+                .accessibilityIdentifier("space_camera_switcher")
 
             Spacer(minLength: 0)
 
@@ -668,51 +801,84 @@ struct YapSpaceCameraView: View {
                 Label("Plan", systemImage: "cube").labelStyle(YapSpaceTightLabel())
             }
             .buttonStyle(YapSpaceCapsuleStyle())
+            .fixedSize()
             .accessibilityLabel("3D Plan")
             .accessibilityIdentifier("space_camera_plan")
 
-            Button(action: close) { Image(systemName: "xmark") }.buttonStyle(YapSpaceCapsuleStyle())
+            Button(action: close) { Image(systemName: "xmark") }.buttonStyle(YapSpaceRoundStyle())
                 .accessibilityLabel("Close").accessibilityIdentifier("space_camera_close")
+        }
+        // The menu too: it opens over the camera.
+        .environment(\.colorScheme, .dark)
+    }
+
+    /// Under each other, both names have room beside the plan.
+    private var placeLabel: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "cube.transparent")
+            VStack(alignment: .leading, spacing: 0) {
+                Text(liveRoom.space.name).font(.yap(14, .semibold, relativeTo: .subheadline, limit: 1.2))
+                if let name = activeDimension?.name {
+                    Text(name).font(.yap(12, .medium, relativeTo: .caption1, limit: 1.2)).foregroundStyle(.white.opacity(0.72))
+                }
+            }
+            .lineLimit(1)
+            Image(systemName: "chevron.down").font(.system(size: 11, weight: .semibold)).opacity(0.75)
         }
     }
 
-    private var dimensionStrip: some View {
-        ScrollView(.horizontal) {
-            HStack(spacing: 8) {
-                ForEach(liveRoom.dimensions) { one in
-                    let isSelected = one.id == activeDimensionID
-                    Button {
-                        guard activeDimensionID != one.id else { return }
-                        YapHaptics.light()
-                        activeDimensionID = one.id
-                        spaces.open(one.id)
-                        camera.switchDimension(one.id, pins: spaces.pins)
-                    } label: {
-                        Label(one.name, systemImage: one.access.symbol).labelStyle(YapSpaceTightLabel())
-                            .font(.yap(13, .semibold, relativeTo: .footnote, limit: 1.5)).lineLimit(1)
-                            .foregroundStyle(isSelected ? .black : .white)
-                            .padding(.horizontal, 13).frame(minHeight: 36)
-                            .background(isSelected ? AnyShapeStyle(.white) : AnyShapeStyle(.black.opacity(0.55)), in: Capsule())
-                            .overlay { if !isSelected { Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 0.75) } }
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(isSelected ? .isSelected : [])
-                    .accessibilityIdentifier("space_camera_dimension_\(one.name)")
+    @ViewBuilder
+    private var places: some View {
+        Section("Dimensions") {
+            ForEach(liveRoom.dimensions) { one in
+                Toggle(isOn: Binding(get: { one.id == activeDimension?.id }, set: { _ in go(to: one.id) })) {
+                    Label(one.name, systemImage: one.access.symbol)
                 }
-                Button { isCreatingDimension = true } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 36, height: 36)
-                        .background(.black.opacity(0.55), in: Circle())
-                        .overlay { Circle().strokeBorder(.white.opacity(0.3), style: .init(lineWidth: 1, dash: [3, 2])) }
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("New Dimension")
+                .accessibilityIdentifier("space_camera_dimension_\(one.name)")
+            }
+            Button("New Dimension…", systemImage: "plus") { isCreatingDimension = true }
                 .accessibilityIdentifier("space_camera_dimension_new")
+        }
+        Section("Spaces") {
+            if spaces.contents.rooms.count > 1 {
+                ForEach(spaces.contents.rooms) { candidate in
+                    Toggle(candidate.space.name, isOn: Binding(get: { candidate.id == liveRoom.id }, set: { _ in go(toSpace: candidate.id) }))
+                }
+            }
+            if liveRoom.isMine, let onRescan {
+                Button("Re-scan Room…", systemImage: "viewfinder") {
+                    close()
+                    onRescan()
+                }
+            }
+            if let onNewSpace {
+                Button("New Space…", systemImage: "square.dashed") {
+                    close()
+                    onNewSpace()
+                }
+            }
+            if let onShowAllSpaces {
+                Button("All Spaces", systemImage: "square.grid.2x2") {
+                    close()
+                    onShowAllSpaces()
+                }
             }
         }
-        .scrollIndicators(.hidden)
+    }
+
+    /// The camera goes on: only the pins are others.
+    private func go(to dimension: UUID) {
+        guard activeDimensionID != dimension else { return }
+        YapHaptics.light()
+        activeDimensionID = dimension
+        spaces.open(dimension)
+        camera.switchDimension(dimension, pins: spaces.pins)
+    }
+
+    private func go(toSpace id: String) {
+        guard id != liveRoom.id else { return }
+        close()
+        onSwitchSpace?(id)
     }
 
     @ViewBuilder
@@ -786,29 +952,67 @@ struct YapSpaceCameraView: View {
                         .buttonStyle(YapSpaceCapsuleStyle())
                         .accessibilityIdentifier("space_camera_pin_edit")
                     Button { camera.select(nil) } label: { Image(systemName: "xmark") }
-                        .buttonStyle(YapSpaceCapsuleStyle())
+                        .buttonStyle(YapSpaceRoundStyle())
                         .accessibilityLabel("Deselect")
                 }
             }
         } else {
-            HStack(spacing: 12) {
-                if canBeSaved, camera.phase == .live {
-                    Button { camera.save(liveRoom.space, spaces) } label: { Label("Save Room", systemImage: "cube.transparent") }.disabled(!camera.canSave)
-                        .buttonStyle(YapSpaceCapsuleStyle())
-                } else if canUpdateAnchor {
-                    Button { camera.saveAnchor(liveRoom.space, spaces) } label: { Label("Update Map", systemImage: "scope") }
-                        .buttonStyle(YapSpaceCapsuleStyle())
-                }
-                if camera.phase == .live {
-                    Button { camera.snapshot { spaces.keepSnapshot($0) } } label: { Label("Snapshot", systemImage: "camera.viewfinder") }
-                        .buttonStyle(YapSpaceCapsuleStyle())
-                }
-                if mayAdd {
-                    Button { isAddingPin = true } label: { Label("Add Pin", systemImage: "plus") }
-                        .buttonStyle(YapSpaceCapsuleStyle(isMain: true))
-                        .accessibilityIdentifier("space_camera_add_pin")
-                }
+            restingBar
+        }
+    }
+
+    /// What is done to the room on the left, what is taken from it on the right, and the one thing to do in the middle.
+    /// Only that has a name written on it, so that nothing is cut off on a narrow screen.
+    private var restingBar: some View {
+        HStack(spacing: 12) {
+            roomKey.frame(width: 44, height: 44)
+            Spacer(minLength: 0)
+            if mayAdd {
+                Button { isAddingPin = true } label: { Label("Add Pin", systemImage: "plus") }
+                    .buttonStyle(YapSpaceCapsuleStyle(isMain: true))
+                    .fixedSize()
+                    .accessibilityIdentifier("space_camera_add_pin")
             }
+            Spacer(minLength: 0)
+            Button(action: takeSnapshot) { Image(systemName: "camera.viewfinder") }
+                .buttonStyle(YapSpaceRoundStyle())
+                .accessibilityLabel("Snapshot")
+                .accessibilityHint("Saves a photo of the room with its pins")
+                .accessibilityIdentifier("space_camera_snapshot")
+        }
+    }
+
+    @ViewBuilder
+    private var roomKey: some View {
+        if canBeSaved, camera.phase == .live {
+            Button {
+                YapHaptics.light()
+                camera.save(liveRoom.space, spaces)
+            } label: { Image(systemName: "square.and.arrow.down") }
+                .buttonStyle(YapSpaceRoundStyle())
+                .disabled(!camera.canSave)
+                .accessibilityLabel("Save Room")
+                .accessibilityHint("Keeps the pins where they are for the next time")
+                .accessibilityIdentifier("space_camera_save_room")
+        } else if canUpdateAnchor {
+            Button {
+                YapHaptics.light()
+                camera.saveAnchor(liveRoom.space, spaces)
+            } label: { Image(systemName: "scope") }
+                .buttonStyle(YapSpaceRoundStyle())
+                .disabled(camera.phase == .live && !camera.canSave)
+                .accessibilityLabel("Update Map")
+                .accessibilityHint("Finds this room again from how it looks now")
+                .accessibilityIdentifier("space_camera_update_map")
+        } else {
+            Color.clear
+        }
+    }
+
+    private func takeSnapshot() {
+        YapHaptics.light()
+        camera.snapshot { [weak camera] image in
+            spaces.keepSnapshot(image) { isKept in camera?.say(isKept ? "Snapshot saved" : "Couldn’t save the snapshot") }
         }
     }
 
@@ -905,6 +1109,8 @@ final class YapSpaceCamera: YapSpaceEye, @preconcurrency ARSessionDelegate {
     private var relocalizeStartedAt: Date?
     private var lastElapsedTickAt = Date.distantPast
     private var sawRelocalizing = false
+    /// What the hint says when there is nothing else to say.
+    private var restingLine: String?
 
     // Live visual placement / move state.
     private var ghost: Entity?
@@ -994,7 +1200,8 @@ final class YapSpaceCamera: YapSpaceEye, @preconcurrency ARSessionDelegate {
             isFound = true
             show(spaces.pins)
         }
-        hint = (hasMap || preferLocalAnchor) ? nil : restingHint
+        restingLine = (hasMap || preferLocalAnchor) ? nil : restingHint
+        hint = restingLine
     }
 
     /// Lets the user start pinning right where they are if lighting or furniture changed since the scan.
@@ -1008,28 +1215,37 @@ final class YapSpaceCamera: YapSpaceEye, @preconcurrency ARSessionDelegate {
 
     /// Updates only the relocalization map for this Space without replacing its scanned walls/furniture.
     func saveAnchor(_ space: YapSpace, _ spaces: YapSpacesModel) {
+        #if DEBUG && targetEnvironment(simulator)
+        if phase == .trouble(.unsupported) { return say("Room map updated") }
+        #endif
         guard mayGoOn(), canSave, let view else { return }
         let currentTurn = turn
+        hint = "Updating room map…"
         view.session.getCurrentWorldMap { [weak self, weak spaces] map, _ in
             DispatchQueue.main.async {
-                guard let self, let spaces, let map, self.turn == currentTurn, self.mayGoOn(), let data = Self.archive(map) else { return }
+                guard let self, let spaces, self.turn == currentTurn, self.mayGoOn() else { return }
+                guard let data = Self.archive(map) else { return self.say("Couldn’t update room map") }
                 let done: Void? = spaces.attempt { engine in
                     let asset = try engine.keep(data, .map)
                     try engine.changeSpace(space.id, map: .some(asset))
                 }
-                if done != nil {
-                    self.hasMap = true
-                    self.relocalizationState = .found
-                    self.hint = "Room map updated"
-                    YapHaptics.success()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-                        guard let self, self.turn == currentTurn, self.hint == "Room map updated" else { return }
-                        self.hint = nil
-                    }
-                } else {
-                    self.hint = "Couldn’t update room map"
-                }
+                guard done != nil else { return self.say("Couldn’t update room map") }
+                self.hasMap = true
+                self.relocalizationState = .found
+                self.say("Room map updated")
+                YapHaptics.success()
             }
+        }
+    }
+
+    /// A word about what was just done, for as long as it takes to read it.
+    func say(_ word: String) {
+        guard phase != .idle else { return }
+        hint = word
+        let said = turn
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+            guard let self, self.turn == said, self.hint == word else { return }
+            self.hint = self.restingLine
         }
     }
 
@@ -1048,7 +1264,7 @@ final class YapSpaceCamera: YapSpaceEye, @preconcurrency ARSessionDelegate {
         scene.stop()
         scene.root.removeFromParent()
         (selectedPinID, placingDraft, movingPinID, draggingPinID, originalMovePlace, lockedScreenPoint) = (nil, nil, nil, nil, nil, nil)
-        (hint, canSave, hasMap, isFound) = (nil, false, false, false)
+        (hint, restingLine, canSave, hasMap, isFound) = (nil, nil, false, false, false)
         (relocalizationState, relocalizeStartedAt, relocalizeElapsed, sawRelocalizing, justMatched) = (.notNeeded, nil, 0, false, false)
     }
 
@@ -1365,26 +1581,13 @@ final class YapSpaceCamera: YapSpaceEye, @preconcurrency ARSessionDelegate {
 
     @objc private func handlePinch(_ gesture: UIPinchGestureRecognizer) {
         guard mayGoOn(), !isCompactFinder, gesture.scale.isFinite, gesture.scale > 0 else { return }
-        let factor = Float(gesture.scale)
+        let factor = gesture.scale
         gesture.scale = 1
 
-        if placingDraft != nil || movingPinID != nil {
-            ghostScale = min(max(ghostScale * factor, 0.25), 4.0)
-            updateGhost(at: lockedScreenPoint)
-            return
-        }
-
-        guard let id = selectedPinID,
-              let pin = spaces?.pins.first(where: { $0.id == id }),
-              pin.author == spaces?.engine.me,
-              let entity = scene.entity(id),
-              let dimension else { return }
-        let nextScale = min(max(entity.scale.x * factor, 0.25), 4.0)
-        entity.scale = SIMD3(repeating: nextScale)
-        if gesture.state == .ended {
-            let place = YapSpaceTransform(position: entity.position, rotation: entity.orientation, scale: nextScale)
-            spaces?.attempt { try $0.changePin(id, in: dimension) { $0.place = place } }
-        }
+        // A pin is made larger while it is put somewhere. At any other time it is the camera that comes closer.
+        guard placingDraft != nil || movingPinID != nil else { return pinchZoom(by: Double(factor)) }
+        ghostScale = min(max(ghostScale * Float(factor), 0.25), 4.0)
+        updateGhost(at: lockedScreenPoint)
     }
 
     @objc private func handleRotate(_ gesture: UIRotationGestureRecognizer) {
@@ -1411,6 +1614,10 @@ final class YapSpaceCamera: YapSpaceEye, @preconcurrency ARSessionDelegate {
     }
 
     func snapshot(_ done: @escaping (UIImage) -> Void) {
+        #if DEBUG && targetEnvironment(simulator)
+        // There is no picture to keep, only the word to look at.
+        if phase == .trouble(.unsupported) { return say("Snapshot saved") }
+        #endif
         guard mayGoOn(), !isCompactFinder, let view else { return }
         view.yapSnapshot(of: scene) { [weak self] image in if let image, self?.isLocked() == false { done(image) } }
     }
@@ -1420,13 +1627,15 @@ final class YapSpaceCamera: YapSpaceEye, @preconcurrency ARSessionDelegate {
         guard mayGoOn(), canSave, let view else { return }
         view.session.getCurrentWorldMap { [weak self, weak spaces] map, _ in
             DispatchQueue.main.async {
-                guard let self, let spaces, let map, self.mayGoOn(), let data = Self.archive(map) else { return }
+                guard let self, let spaces, self.mayGoOn() else { return }
+                guard let map, let data = Self.archive(map) else { return self.say("The room couldn’t be saved") }
                 let scan = Self.scan(map.anchors.compactMap { $0 as? ARPlaneAnchor })
                 let done: Void? = spaces.attempt { engine in
                     let asset = try engine.keep(data, .map)
                     try engine.changeSpace(space.id, planes: scan.isEmpty ? nil : scan.planes, objects: scan.isEmpty ? nil : scan.objects, map: asset)
                 }
-                self.hint = done == nil ? "The room couldn’t be saved" : "Saved"
+                if done != nil { self.restingLine = nil }
+                self.say(done == nil ? "The room couldn’t be saved" : "Room saved")
             }
         }
     }
@@ -1477,7 +1686,7 @@ final class YapSpaceCamera: YapSpaceEye, @preconcurrency ARSessionDelegate {
                 show(spaces?.pins ?? [])
             }
             if hint == "Move a little slower" || hint == "More light, or something with a pattern" {
-                hint = restingHint
+                hint = restingLine
             }
         case .limited(.excessiveMotion): hint = "Move a little slower"
         case .limited(.insufficientFeatures): hint = "More light, or something with a pattern"
@@ -1594,19 +1803,31 @@ final class YapSpaceRoomScanner: YapSpaceEye, @preconcurrency ARSessionDelegate 
 
     var canFinish: Bool { phase == .live && !scan.isEmpty && !isBuilding }
 
+    /// Closer than this there is too little of the room in the picture for it to be measured.
+    override fileprivate var zoomLimit: Double { 3 }
+
     override fileprivate var isSupported: Bool { Self.isMeasured || ARWorldTrackingConfiguration.isSupported }
 
     override fileprivate func makeSurface() -> UIView {
         if Self.isMeasured {
             let arSession = ARSession()
             let capture = RoomCaptureView(frame: UIScreen.main.bounds, arSession: arSession)
+            capture.addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:))))
             self.sharedSession = arSession
             self.capture = capture
             return capture
         }
         let view = Self.makeARView()
+        view.addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:))))
         self.view = view
         return view
+    }
+
+    @objc private func handlePinch(_ gesture: UIPinchGestureRecognizer) {
+        guard mayGoOn(), phase == .live, !isBuilding else { return }
+        let factor = gesture.scale
+        gesture.scale = 1
+        pinchZoom(by: Double(factor))
     }
 
     override fileprivate var hasPicture: Bool {
@@ -1701,7 +1922,9 @@ final class YapSpaceRoomScanner: YapSpaceEye, @preconcurrency ARSessionDelegate 
                 }
             }
         }
-        guard now.timeIntervalSince(lastDepthSampleAt) >= 0.18 else { return }
+        // The LiDAR scanner does not zoom with the camera, and points laid over the wrong part of the picture would put
+        // tables where there are none. RoomPlan goes on by itself.
+        guard !isZoomed, now.timeIntervalSince(lastDepthSampleAt) >= 0.18 else { return }
         lastDepthSampleAt = now
 
         // Rebuild the active plane table from the frame's current anchors so merged/removed planes are dropped.
@@ -2197,8 +2420,9 @@ struct YapSpaceRoomScannerView: View {
                 }
                 if scanner.phase == .live, !scanner.isBuilding { progress }
                 Spacer()
+                if scanner.phase == .live, !scanner.isBuilding { YapSpaceZoomBar(eye: scanner) }
             }
-            .padding(16)
+            .padding(.horizontal, 16).padding(.top, 8).padding(.bottom, 16)
         }
     }
 
@@ -2325,7 +2549,7 @@ private struct YapSpaceScanSample: View {
     var body: some View {
         YapSpaceStageView(stage: stage)
             .overlay(alignment: .bottom) {
-                Text("Sample room, no camera").font(.yap(13, relativeTo: .footnote, limit: 2)).foregroundStyle(.white.opacity(0.6)).padding(.bottom, 44)
+                Text("Sample room, no camera").font(.yap(13, relativeTo: .footnote, limit: 2)).foregroundStyle(.white.opacity(0.6)).padding(.bottom, 108)
             }
             .onAppear(perform: draw)
             .onChange(of: scan) { _, _ in draw() }

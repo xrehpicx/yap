@@ -148,16 +148,24 @@ final class PeopleVoicesModel: ObservableObject {
     private var taps = 0
     /// The voices of the open card whose clip has been played.
     private var heard = Set<String>()
+    /// Proposals whose audio clip has been listened to (for teaching voiceprint on reassign).
+    private var heardProposals = Set<String>()
+    private var proposalClipIndex: [String: Int] = [:]
+    @Published private(set) var playingProposalId: String?
     private var lookedAt = Date.distantPast
     /// Shows what it was given and reads nothing, for pictures of the page.
     private var isPreview = false
     private var relay: AnyCancellable?
+    private var playingWatcher: AnyCancellable?
 
     init(root: URL = MeetingStore.rootDirectory, gate: PeoplePrivacyGate = PeoplePrivacyGate()) {
         self.root = root
         self.gate = gate
         undoManager.model = self
         relay = player.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+        playingWatcher = player.$playingId.sink { [weak self] id in
+            if id == nil, self?.playingProposalId != nil { self?.playingProposalId = nil }
+        }
         gate.watch { [weak self] isShut in
             guard let self else { return }
             if isShut { self.letGo() } else if self.hasLoaded { self.reload() }
@@ -187,6 +195,9 @@ final class PeopleVoicesModel: ObservableObject {
         deck = Desk.Contents()
         approved = nil
         heard = []
+        heardProposals = []
+        proposalClipIndex = [:]
+        playingProposalId = nil
         problem = nil
         isWorking = false
         isReminding = false
@@ -386,8 +397,48 @@ final class PeopleVoicesModel: ObservableObject {
         return gate.isShut || ids.isEmpty ? nil : AgentReviewPrompt.sortVoices(ids: ids)
     }
 
+    func isPlayingProposal(_ id: String) -> Bool {
+        playingProposalId == id && player.playingId != nil
+    }
+
+    func stopProposalPlayback() {
+        if playingProposalId != nil {
+            player.stop()
+            playingProposalId = nil
+        }
+    }
+
+    /// Plays the next clip of one agent-sorted proposal, or stops if it is already playing.
+    func toggleProposalClip(_ proposal: Desk.Proposal) {
+        guard !gate.isShut, !isBusyRecording(), !proposal.clips.isEmpty else { return }
+        if isPlayingProposal(proposal.id) {
+            stopProposalPlayback()
+            return
+        }
+        let idx = proposalClipIndex[proposal.id, default: 0] % proposal.clips.count
+        let clip = proposal.clips[idx]
+        proposalClipIndex[proposal.id] = (idx + 1) % proposal.clips.count
+        player.stop()
+        player.toggle(clip.sample, url: clip.audio)
+        if player.playingId != nil {
+            playingProposalId = proposal.id
+            if !clip.sample.isOverlap { heardProposals.insert(proposal.id) }
+        } else {
+            playingProposalId = nil
+        }
+    }
+
     func approveAll() {
-        let proposals = contents.proposals
+        approve(contents.proposals)
+    }
+
+    func approve(_ proposal: Desk.Proposal) {
+        approve([proposal])
+    }
+
+    func approve(_ proposals: [Desk.Proposal]) {
+        guard !proposals.isEmpty else { return }
+        stopProposalPlayback()
         carryOut({ $0.approve(proposals) }) { [weak self] receipt, failed in
             let count = proposals.count - failed
             self?.approved = count > 0 ? (receipt, count) : nil
@@ -398,13 +449,41 @@ final class PeopleVoicesModel: ObservableObject {
 
     func undoApproval() {
         guard let receipt = approved?.receipt else { return }
+        stopProposalPlayback()
         carryOut({ try $0.undo(receipt) }) { [weak self] in self?.approved = nil }
     }
 
     func rejectAll() {
-        let proposals = contents.proposals
+        reject(contents.proposals)
+    }
+
+    func reject(_ proposal: Desk.Proposal) {
+        reject([proposal])
+    }
+
+    func reject(_ proposals: [Desk.Proposal]) {
+        guard !proposals.isEmpty else { return }
+        stopProposalPlayback()
         carryOut({ $0.reject(proposals) }) { [weak self] failed in
             if failed > 0 { self?.problem = "\(failed) could not be undone: they were changed since." }
+        }
+    }
+
+    func reassignProposal(_ proposal: Desk.Proposal, to name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        stopProposalPlayback()
+        let didHear = heardProposals.contains(proposal.id)
+        carryOut({ try $0.reassign(proposal, to: trimmed, heard: didHear) }) { [weak self] receipt in
+            self?.approved = (receipt, 1)
+            self?.onLearned?()
+        }
+    }
+
+    func markProposalNotAPerson(_ proposal: Desk.Proposal) {
+        stopProposalPlayback()
+        carryOut({ try $0.markProposalNotAPerson(proposal) }) { [weak self] receipt in
+            self?.approved = (receipt, 1)
         }
     }
 

@@ -299,7 +299,7 @@ struct YapYapperIDView: View {
         } header: {
             Text("Who Can Find You")
         } footer: {
-            Text("Contacts Only lets the people whose card you have tell when you’re near. Everyone shows your name to Yaps nearby for ten minutes. As Nobody you’re a Ghost, and messages wait. With Privacy Lock on you’re always a Ghost.")
+            Text("Everyone shows your name to nearby Yaps whenever you’re open. Contacts Only limits discovery to people whose card you have. As Nobody you’re a Ghost, and messages wait. With Privacy Lock on you’re always a Ghost.")
         }
     }
 

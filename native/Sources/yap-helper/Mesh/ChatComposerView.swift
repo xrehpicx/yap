@@ -37,8 +37,34 @@ struct ChatComposerView: View {
     /// One symbol in the place of the other. Without motion, it fades.
     private var turn: AnyTransition { reduceMotion ? .opacity : .scale(scale: 0.6).combined(with: .opacity) }
 
+    private var showsLylaSuggestion: Bool {
+        thread.lyla == nil && thread.editing == nil && recorder.phase == .idle && YapLylaMention.suggestsCompletion(in: text)
+    }
+
     var body: some View {
         VStack(spacing: 6) {
+            if showsLylaSuggestion {
+                HStack(spacing: 0) {
+                    Button {
+                        text = "@Lyla "
+                        isWriting = true
+                    } label: {
+                        HStack(spacing: 6) {
+                            ChatAvatar(card: YapLyla.card, size: 18)
+                            Text("@Lyla").font(.system(size: 12, weight: .semibold))
+                            Text("Ask your Lyla · only you see it")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .chatGlass(in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    Spacer(minLength: 0)
+                }
+                .transition(.opacity)
+            }
             if let message = thread.editing ?? thread.answering, recorder.phase == .idle { answered(message) }
             HStack(alignment: .bottom, spacing: 8) {
                 if recorder.phase == .idle { field } else { recording }

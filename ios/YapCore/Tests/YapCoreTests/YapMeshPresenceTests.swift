@@ -11,7 +11,7 @@ final class YapMeshPresenceTests: XCTestCase {
         let visibilities: [(YapperVisibility, YapMeshPresence)] = [
             (YapperVisibility(.ghost, at: now), .silent), (YapperVisibility(.contactsOnly, at: now), .contacts),
             (YapperVisibility(.everyone, at: now), .everyone), (YapperVisibility(.everyone, at: now - 599), .everyone),
-            (YapperVisibility(.everyone, at: now - 601), .contacts),
+            (YapperVisibility(.everyone, at: now - 601), .everyone),
         ]
         var count = 0
         for locked in choices {
@@ -94,6 +94,7 @@ final class YapMeshPresenceTests: XCTestCase {
     func testOnlyPublicSaysAName() async throws {
         let room = YapMeshLoopbackRoom(), ada = try YapMeshBench.Person("Ada")
         let a = try YapMeshBench.Yap(self, ada, [.init("Ben")], YapMeshLoopbackTransport(room: room))
+        a.conditions.set { $0.visibility = YapperVisibility(.contactsOnly) }
         a.engine.unlock()
         await eventually("shown") { room.advertisements.count == 1 }
         let shown = room.advertisements[0]
@@ -109,7 +110,7 @@ final class YapMeshPresenceTests: XCTestCase {
         XCTAssertEqual(room.advertisements.first?.name, "Ada")
         a.conditions.set { $0.visibility = YapperVisibility(.everyone, at: Date() - 601) }
         a.engine.tickNow()
-        XCTAssertNil(room.advertisements[0].name)
+        XCTAssertEqual(room.advertisements.first?.name, "Ada")
     }
 
     func testARecordFitsWithAThousandContacts() throws {

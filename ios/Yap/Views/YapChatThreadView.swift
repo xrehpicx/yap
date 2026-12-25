@@ -1,6 +1,8 @@
+import PhotosUI
 import SwiftUI
 import UIKit
 import UIKit.UIGestureRecognizerSubclass
+import Vision
 import YapCore
 import YapMesh
 
@@ -46,6 +48,9 @@ struct YapChatThreadView: View {
     @State private var viewing: YapMeshMessage?
     /// The photo picker, the files, Yap's camera or a list to choose from, and what is being made of the choice.
     @State private var attaching = YapChatAttaching()
+    @State private var isPickingLylaPhoto = false
+    @State private var lylaPhotoItem: PhotosPickerItem?
+    @State private var isReadingLylaPhoto = false
     @State private var isClearing = false
     @AppStorage("yap.chats.unverified.small") private var isNoteSmall = false
 
@@ -85,8 +90,17 @@ struct YapChatThreadView: View {
             .onChange(of: isLocked) { _, isLocked in
                 guard isLocked else { return }
                 (asking, details, viewing, isClearing, flashing) = (nil, nil, nil, false, nil)
+                isPickingLylaPhoto = false
+                lylaPhotoItem = nil
+                isReadingLylaPhoto = false
                 // The picker, the list and the camera's turn go, and nobody waits for what was being made.
                 attaching = YapChatAttaching()
+            }
+            .photosPicker(isPresented: $isPickingLylaPhoto, selection: $lylaPhotoItem, matching: .images)
+            .onChange(of: lylaPhotoItem) { _, item in
+                guard let item else { return }
+                lylaPhotoItem = nil
+                searchLylaWithPhoto(item)
             }
     }
 
@@ -259,6 +273,58 @@ struct YapChatThreadView: View {
         attaching.begin(source)
     }
 
+    /// Reads text and visual concepts from a chosen photo strictly on-device via Vision, then asks Lyla.
+    private func searchLylaWithPhoto(_ item: PhotosPickerItem) {
+        guard let lyla = thread.lyla, !thread.isLockedNow, !isLocked else { return }
+        let userNote = thread.draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        isReadingLylaPhoto = true
+        Task {
+            defer { Task { @MainActor in isReadingLylaPhoto = false } }
+            guard let data = try? await item.loadTransferable(type: Data.self),
+                  let uiImage = UIImage(data: data),
+                  let cgImage = uiImage.cgImage
+            else {
+                await MainActor.run { thread.show("Couldn’t read that photo.") }
+                return
+            }
+            let summary: String = await Task.detached(priority: .userInitiated) {
+                let textReq = VNRecognizeTextRequest()
+                textReq.recognitionLevel = .accurate
+                textReq.usesLanguageCorrection = true
+                let classReq = VNClassifyImageRequest()
+                let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
+                try? handler.perform([textReq])
+                try? handler.perform([classReq])
+                let lines = (textReq.results ?? [])
+                    .compactMap { $0.topCandidates(1).first?.string.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                let ocr = String(lines.joined(separator: " ").prefix(260))
+                let labels = (classReq.results ?? [])
+                    .filter { $0.confidence >= 0.45 }
+                    .prefix(5)
+                    .map { $0.identifier.replacingOccurrences(of: "_", with: " ") }
+                var parts: [String] = []
+                if !ocr.isEmpty { parts.append("text \"\(ocr)\"") }
+                if !labels.isEmpty { parts.append("visual elements: \(labels.joined(separator: ", "))") }
+                return parts.joined(separator: "; ")
+            }.value
+            await MainActor.run {
+                guard !thread.isLockedNow, !isLocked else { return }
+                guard !summary.isEmpty else {
+                    thread.show("Couldn’t read text or objects in that image.")
+                    return
+                }
+                if !userNote.isEmpty {
+                    thread.draft = ""
+                    thread.keepDraftNow()
+                    lyla.ask("\(userNote) (from photo: \(summary))")
+                } else {
+                    lyla.ask("Search my Yap for anything matching this photo (\(summary))")
+                }
+            }
+        }
+    }
+
     // MARK: What can be done
 
     private func isText(_ message: YapMeshMessage) -> Bool { if case .text = message.body { return true } else { return false } }
@@ -395,6 +461,22 @@ struct YapChatThreadView: View {
                 .padding(.horizontal, 14).padding(.vertical, 8).yapChatGlass(in: Capsule(), isInteractive: false).accessibilityIdentifier("chat_preparing")
             }
             if let problem = thread.problem { YapPeopleProblem(text: problem).padding(.horizontal, 16) }
+            if thread.lyla == nil, let questionID = thread.inlineLylaQuestionID {
+                YapInlineLylaCard(
+                    lyla: chats.lyla.chat,
+                    questionID: questionID,
+                    questionText: thread.inlineLylaQuestionText ?? "",
+                    onSend: { thread.shareInlineLylaToChat($0) },
+                    onInsert: { thread.insertInlineLylaIntoDraft($0) },
+                    onOpenLyla: {
+                        thread.dismissInlineLyla()
+                        model.chatsNavigation.path = [.thread(YapLyla.id)]
+                    },
+                    onDismiss: { thread.dismissInlineLyla() }
+                )
+                .padding(.horizontal, 16)
+                .transition(.opacity.combined(with: .move(edge: .bottom)))
+            }
             if let group, group.isOver {
                 Text("You’re not in this group any more.").font(.yap(14, relativeTo: .subheadline, limit: 2.4)).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, minHeight: 52).background(YapEditorialPalette.canvas)
@@ -404,7 +486,12 @@ struct YapChatThreadView: View {
             } else {
                 YapChatComposerView(
                     thread: thread, recorder: thread.recorder, voice: chats.voice, player: player, name: name,
-                    attach: thread.lyla == nil ? { attach($0) } : nil, isAttaching: attaching.isWorking)
+                    attach: thread.lyla == nil ? { attach($0) } : nil,
+                    attachImageForLyla: thread.lyla != nil ? {
+                        guard !thread.isLockedNow, !isLocked, !isReadingLylaPhoto else { return }
+                        isPickingLylaPhoto = true
+                    } : nil,
+                    isAttaching: attaching.isWorking || isReadingLylaPhoto)
             }
         }
         .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: thread.toast)
@@ -1031,5 +1118,103 @@ struct YapChatMessageInfo: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
         }
+    }
+}
+
+/// Private inline Lyla card shown inside a peer or group chat when the user triggers `@lyla ...`.
+private struct YapInlineLylaCard: View {
+    @ObservedObject var lyla: YapLylaChat
+    let questionID: Data
+    let questionText: String
+    let onSend: (String) -> Void
+    let onInsert: (String) -> Void
+    let onOpenLyla: () -> Void
+    let onDismiss: () -> Void
+
+    var body: some View {
+        let state = lyla.replyTurn(for: questionID)
+        let answerText = state.turn?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let sourceCount = state.turn?.sources.count ?? 0
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                YapChatAvatar(card: YapLyla.card, size: 22)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("Lyla").font(.yap(13, .semibold, relativeTo: .footnote))
+                    Text("Only you can see this").font(.yap(11, relativeTo: .caption2)).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 4)
+                if state.isStreaming {
+                    Button { lyla.stop() } label: {
+                        Text("Stop").font(.yap(12, .semibold, relativeTo: .caption1))
+                            .padding(.horizontal, 10).padding(.vertical, 4)
+                            .background(YapEditorialPalette.ink.opacity(0.1), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss Lyla")
+            }
+            if !questionText.isEmpty {
+                Text(questionText)
+                    .font(.yap(12, .medium, relativeTo: .caption1))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            if !answerText.isEmpty {
+                ScrollView {
+                    Text(answerText)
+                        .font(.yap(14, relativeTo: .subheadline))
+                        .foregroundStyle(YapEditorialPalette.ink)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                }
+                .frame(maxHeight: 140)
+            } else {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(lyla.stage?.words ?? "Looking through your Yap…")
+                        .font(.yap(13, relativeTo: .footnote))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            if !state.isStreaming, !answerText.isEmpty {
+                HStack(spacing: 8) {
+                    Button { onSend(answerText) } label: {
+                        Label("Send to Chat", systemImage: "arrow.up.circle.fill")
+                            .font(.yap(12, .semibold, relativeTo: .caption1))
+                            .foregroundStyle(YapEditorialPalette.canvas)
+                            .padding(.horizontal, 12).padding(.vertical, 6)
+                            .background(YapEditorialPalette.ink, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    Button("Edit") { onInsert(answerText) }
+                        .font(.yap(12, .medium, relativeTo: .caption1))
+                        .foregroundStyle(YapEditorialPalette.ink)
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .background(YapEditorialPalette.ink.opacity(0.08), in: Capsule())
+                        .buttonStyle(.plain)
+                    Spacer(minLength: 0)
+                    Button(action: onOpenLyla) {
+                        Text(sourceCount > 0 ? "\(sourceCount) source\(sourceCount == 1 ? "" : "s") ›" : "Open Lyla ›")
+                            .font(.yap(12, .medium, relativeTo: .caption1))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(12)
+        .background(YapEditorialPalette.card, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(YapEditorialPalette.hairline, lineWidth: 0.6)
+        }
+        .accessibilityIdentifier("chat_inline_lyla")
     }
 }

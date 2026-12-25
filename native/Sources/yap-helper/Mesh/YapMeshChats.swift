@@ -375,7 +375,10 @@ open class YapMeshThread: ObservableObject, @unchecked Sendable {
         beforeEditing = ""
         problem = nil
         keepDraft(isDone: false)
-        if let lyla { return lyla.ask(text, answering: answered?.id) }
+        if let lyla {
+            _ = lyla.ask(text, answering: answered?.id)
+            return
+        }
         let engine = chats.engine
         tell(.nothing)
         Task { @MainActor [weak self] in

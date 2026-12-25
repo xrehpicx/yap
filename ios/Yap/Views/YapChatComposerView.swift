@@ -15,6 +15,8 @@ struct YapChatComposerView: View {
     let name: String
     /// Nil where there is nothing to attach for: to Lyla.
     let attach: ((YapChatAttachSource) -> Void)?
+    /// Image-based search attachment for Lyla (on-device Vision OCR + visual labels).
+    var attachImageForLyla: (() -> Void)? = nil
     /// Something that was chosen is being made ready.
     var isAttaching = false
     @FocusState private var isWriting: Bool
@@ -35,14 +37,61 @@ struct YapChatComposerView: View {
     private var canSend: Bool { !Self.isBlank(text) }
     private static func isBlank(_ text: String) -> Bool { text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
+    private var showsLylaSuggestion: Bool {
+        thread.lyla == nil && thread.editing == nil && recorder.phase == .idle && YapLylaMention.suggestsCompletion(in: text)
+    }
+
     var body: some View {
         VStack(spacing: 6) {
+            if showsLylaSuggestion {
+                HStack(spacing: 0) {
+                    Button {
+                        text = "@Lyla "
+                        isWriting = true
+                    } label: {
+                        HStack(spacing: 8) {
+                            YapChatAvatar(card: YapLyla.card, size: 22)
+                            Text("@Lyla").font(.yap(14, .semibold, relativeTo: .subheadline))
+                            Text("Ask your Lyla · only you see it")
+                                .font(.yap(12, relativeTo: .caption1))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .yapChatGlass(in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("chat_mention_lyla")
+                    Spacer(minLength: 0)
+                }
+                .transition(.opacity)
+            }
             if recorder.phase == .idle { answered }
             YapChatGlassGroup {
                 HStack(alignment: .bottom, spacing: 8) {
                     // By itself beside the field, as in Messages. Not there while a note is recorded: there is nothing to attach to one.
                     if let attach, recorder.phase == .idle {
                         YapChatAttachMenu(isWorking: isAttaching, choose: attach).yapChatGlass(in: Circle()).transition(turn)
+                    } else if let attachImageForLyla, recorder.phase == .idle {
+                        Button(action: attachImageForLyla) {
+                            ZStack {
+                                if isAttaching {
+                                    ProgressView()
+                                } else {
+                                    Image(systemName: "photo.badge.magnifyingglass")
+                                        .font(.system(size: 16, weight: .medium))
+                                }
+                            }
+                            .yapChatTarget()
+                        }
+                        .buttonStyle(.plain)
+                        .tint(YapEditorialPalette.ink)
+                        .disabled(isAttaching)
+                        .yapChatGlass(in: Circle())
+                        .accessibilityLabel(isAttaching ? "Reading image" : "Search by Photo")
+                        .accessibilityIdentifier("lyla_attach_photo")
+                        .transition(turn)
                     }
                     // The field stays under a note: without it the keyboard would go, and the microphone slide from under the finger.
                     ZStack(alignment: .bottom) {

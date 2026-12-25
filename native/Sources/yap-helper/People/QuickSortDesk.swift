@@ -28,6 +28,12 @@ struct QuickSortDesk {
 
     /// Something an agent did that waits for the user.
     struct Proposal: Equatable, Identifiable, Sendable {
+        struct VoiceMatch: Equatable, Sendable {
+            var name: String
+            var percent: Int
+            var isSelf: Bool
+        }
+
         var id: String
         var kind: AgentSpeakerEdit.Kind
         var operationId: String
@@ -36,7 +42,25 @@ struct QuickSortDesk {
         var conversationTitle: String
         var turnCount: Int
         var isClean: Bool
+        var heardAt: Date? = nil
+        var isAmbient: Bool = false
+        var clips: [Clip] = []
+        var quotes: [String] = []
+        /// Why the agent proposed this edit, when recorded in the speaker journal.
+        var reason: String? = nil
+        /// Voiceprint match % against the proposed person's enrolled Voice ID, if enrolled.
+        var proposedMatchPercent: Int? = nil
+        /// Strongest enrolled Voice ID match across all known people, to flag mismatches.
+        var topVoiceMatch: VoiceMatch? = nil
+
         var sessionId: String { String(id.prefix { $0 != ":" }) }
+
+        /// True when Yap's enrolled Voice ID strongly points to someone other than the agent's label.
+        var hasVoiceMismatch: Bool {
+            guard kind == .assign, let top = topVoiceMatch, top.percent >= 72 else { return false }
+            if top.isSelf { return true }
+            return top.name.caseInsensitiveCompare(name) != .orderedSame
+        }
     }
 
     struct Conversation: Equatable, Identifiable, Sendable {
@@ -157,9 +181,23 @@ struct QuickSortDesk {
                 }
                 let voice = describe(item, speaker, in: session, at: at)
                 if item.state == .pendingApproval, let edit = doc.agentSpeakerEdits?[speaker.id] {
+                    let ranked = candidates(of: item, guess: nil, entries: entries).sorted { $0.score > $1.score }
+                    let proposedMatch = ranked.first {
+                        !$0.isSelf && $0.name.caseInsensitiveCompare(item.label) == .orderedSame
+                    }.map(\.percent)
+                    let topMatch: Proposal.VoiceMatch? = ranked.first.flatMap { best in
+                        guard best.score >= YapQuickSort.guessFloor else { return nil }
+                        let matchName = best.isSelf ? (entries.first(where: \.isSelfProfile)?.name ?? "You") : best.name
+                        return Proposal.VoiceMatch(name: matchName, percent: best.percent, isSelf: best.isSelf)
+                    }
+                    let reason = session.operations.last { $0.operationId == edit.operationId }?.reason
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                     contents.proposals.append(Proposal(
                         id: item.id, kind: edit.kind, operationId: edit.operationId, agent: edit.agent, name: item.label,
-                        conversationTitle: doc.title, turnCount: item.turnCount, isClean: voice.isClean))
+                        conversationTitle: doc.title, turnCount: item.turnCount, isClean: voice.isClean,
+                        heardAt: at, isAmbient: doc.isAmbient, clips: voice.clips, quotes: voice.quotes,
+                        reason: reason?.isEmpty == false ? reason : nil,
+                        proposedMatchPercent: proposedMatch, topVoiceMatch: topMatch))
                     continue
                 }
                 let skips = SpeakerOperationJournal.standing(session.operations).filter {
@@ -349,6 +387,24 @@ struct QuickSortDesk {
     /// Takes back what agents did, all of it. Returns how many could not be.
     func reject(_ proposals: [Proposal]) -> Int {
         proposals.filter { (try? sort.undo($0.operationId, session: $0.sessionId, by: .user, inApp: true)) == nil }.count
+    }
+
+    /// Replaces one agent proposal with the user's own answer. Teaches the voiceprint only when
+    /// the user listened to a clean clip first.
+    func reassign(_ proposal: Proposal, to name: String, heard: Bool) throws -> Receipt {
+        let entries = SpeakerVoiceprintStore.load(root: root)
+        let isSelf = SpeakerSort.meansSelf(name, entries: entries)
+        let teaches = heard && proposal.isClean
+        let done = isSelf
+            ? try sort.assignSelf(proposal.id, enrollingVoice: teaches)
+            : try sort.assign(proposal.id, to: name, by: .user, enrollingVoice: teaches, creatingProfile: true)
+        return Receipt(steps: [.init(sessionId: done.sessionId, operationId: done.operationId)])
+    }
+
+    /// Marks one agent-proposed voice as not a person, clearing the agent's edit.
+    func markProposalNotAPerson(_ proposal: Proposal) throws -> Receipt {
+        let done = try sort.markNotAPerson(proposal.id)
+        return Receipt(steps: [.init(sessionId: done.sessionId, operationId: done.operationId)])
     }
 
     // MARK: People

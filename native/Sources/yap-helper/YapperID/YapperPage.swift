@@ -303,7 +303,7 @@ struct YapperPage: View {
             VStack(alignment: .leading, spacing: 8) {
                 Text("Who Can Find You").font(.system(size: 12.5, weight: .semibold)).accessibilityAddTraits(.isHeader)
                 WhoCanFindYouPicker(desk: store.mesh, yapper: yapper)
-                Text("Contacts Only lets the people whose card you have tell when you’re near. Everyone shows your name to Yaps nearby for ten minutes. As Nobody you’re a Ghost: this Mac isn’t announced at all, except that Ambient is listening, without saying whose Mac it is. While People is locked this Mac is a Ghost.")
+                Text("Everyone shows your name to nearby Yaps whenever you’re open. Contacts Only limits discovery to people whose card you have. As Nobody you’re a Ghost: this Mac isn’t announced at all, except that Ambient is listening, without saying whose Mac it is. While People is locked this Mac is a Ghost.")
                     .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }

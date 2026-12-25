@@ -248,16 +248,16 @@ final class YapChatsModel: YapMeshChats, @unchecked Sendable {
         if hasIdentity { wake() }
     }
 
-    /// "Be Visible": Contacts Only, as in the setting, and out of Ghost Mode when that is what hides this iPhone.
+    /// "Be Visible": Everyone (the default), and out of Ghost Mode when that is what hides this iPhone.
     func beVisible() {
         if app.ghost.state.isOn(at: Date()) { app.ghost.set(false) }
-        choose(.contactsOnly)
+        choose(.everyone)
     }
 
     /// Whichever of the two it is.
     func turnOffGhost() {
         if app.ghost.state.isOn(at: Date()) { app.ghost.set(false) }
-        if app.yapper.snapshot.visibility.mode(at: Date()) == .ghost { app.yapper.attempt { try $0.setVisibility(.contactsOnly) } }
+        if app.yapper.snapshot.visibility.mode(at: Date()) == .ghost { app.yapper.attempt { try $0.setVisibility(.everyone) } }
     }
 
     // MARK: - Threads

@@ -387,21 +387,22 @@ final class YapperVoiceLinkTests: XCTestCase {
     }
 
     func testOnlyTheTwoThatCanBeFoundGiveTheSaySo() {
-        XCTAssertEqual(YapperReach.allCases.map(\.label), ["Contacts Only", "Everyone (10 min)", "Nobody (Ghost)"])
+        XCTAssertEqual(YapperReach.allCases.map(\.label), ["Everyone", "Contacts Only", "Nobody (Ghost)"])
         XCTAssertEqual(YapperReach.allCases.map(\.givesConsent), [true, true, false])
-        XCTAssertEqual(YapperReach.allCases.map(\.mode), [.contactsOnly, .everyone, .ghost])
+        XCTAssertEqual(YapperReach.allCases.map(\.mode), [.everyone, .contactsOnly, .ghost])
         // Without the say-so nobody can find this device, whatever was picked: that is what is shown.
         for mode in YapperVisibility.Mode.allCases {
             XCTAssertEqual(YapperReach.shown(YapperVisibility(mode), hasConsent: false), .nobody)
             XCTAssertEqual(presence(YapperVisibility(mode), consent: false), .silent)
             XCTAssertEqual(presence(YapperVisibility(mode), consent: nil), .silent, "never said counts as no")
         }
+        XCTAssertEqual(YapperReach.shown(YapperVisibility(), hasConsent: true), .everyone)
         XCTAssertEqual(YapperReach.shown(YapperVisibility(.contactsOnly), hasConsent: true), .contactsOnly)
         XCTAssertEqual(YapperReach.shown(YapperVisibility(.everyone), hasConsent: true), .everyone)
         XCTAssertEqual(YapperReach.shown(YapperVisibility(.ghost), hasConsent: true), .nobody)
-        // Everyone ends by itself, and is Contacts Only again.
+        // Everyone stays on until the user narrows it or goes Ghost.
         let opened = Date(timeIntervalSince1970: 1_800_000_000)
-        XCTAssertEqual(YapperReach.shown(YapperVisibility(.everyone, at: opened), hasConsent: true, now: opened.addingTimeInterval(601)), .contactsOnly)
+        XCTAssertEqual(YapperReach.shown(YapperVisibility(.everyone, at: opened), hasConsent: true, now: opened.addingTimeInterval(601)), .everyone)
     }
 
     func testGoingGhostIsSilentAndPrivacyLockAndGhostModeOverrideEverything() {
@@ -579,8 +580,8 @@ final class YapperVoiceLinkTests: XCTestCase {
         XCTAssertEqual(model.components(separatedBy: "setNearby(true)").count - 1, 2, "choosing one that can be found, and Start Chatting")
         XCTAssertTrue(try body("choose(_ reach: YapperReach)", in: model).contains("guard reach.givesConsent else {\n            answerNearby()\n            return refresh()\n        }\n        setNearby(true)"))
         XCTAssertTrue(try body("startChatting()", in: model).contains("setNearby(true)"))
-        XCTAssertFalse(try body("beVisible()", in: model).contains("setNearby"), "it picks Contacts Only, as the setting does")
-        XCTAssertTrue(try body("beVisible()", in: model).contains("choose(.contactsOnly)"))
+        XCTAssertFalse(try body("beVisible()", in: model).contains("setNearby"), "it picks Everyone, as the default setting does")
+        XCTAssertTrue(try body("beVisible()", in: model).contains("choose(.everyone)"))
         XCTAssertFalse(model.contains("setNearby(false)"), "nothing takes it back but the person")
         // Reading who is there, or waking up, gives nothing.
         XCTAssertTrue(model.contains("isNearbyOn = defaults.bool(forKey: key)"))
@@ -597,7 +598,7 @@ final class YapperVoiceLinkTests: XCTestCase {
         XCTAssertTrue(try text("ios/Yap/Views/YapMeetingsTogetherView.swift").contains(#"Button("Be Visible") { chats.startChatting() }"#))
         // The pages ask by one of the three.
         let setup = try text("ios/Yap/Views/YapYapperSetupView.swift")
-        XCTAssertTrue(setup.contains("if findsContacts { model.chats.choose(.contactsOnly) } else { model.chats.answerNearby() }"))
+        XCTAssertTrue(setup.contains("if chosenReach.givesConsent { model.chats.choose(chosenReach) } else { model.chats.answerNearby() }"))
         XCTAssertEqual(setup.components(separatedBy: ".choose(").count - 1, 1)
         let list = try text("ios/Yap/Views/YapChatListView.swift")
         XCTAssertTrue(list.contains(#"Button("Start Chatting") { chats.startChatting() }"#))

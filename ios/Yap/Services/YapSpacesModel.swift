@@ -276,12 +276,19 @@ final class YapSpacesModel: YapSpaceDesk, @unchecked Sendable {
     // MARK: The Timeline
 
     /// A picture of a Space, with every pin as it may be shown, among the photos of the day.
-    func keepSnapshot(_ image: UIImage) {
-        guard !lock.isLocked, let data = image.jpegData(compressionQuality: 0.9) else { return }
+    ///
+    /// - Parameter kept: whether it is there. Not called once Privacy Lock is on.
+    func keepSnapshot(_ image: UIImage, kept: (@MainActor (Bool) -> Void)? = nil) {
+        guard !lock.isLocked else { return }
+        guard let data = image.jpegData(compressionQuality: 0.9) else {
+            kept?(false)
+            return
+        }
         Task { [weak self] in
             let moment = await YapVisualCaptureService.shared.importFromLibrary(photoData: data)
             guard let self, !self.isLocked else { return }
             if moment == nil { self.problem = "The snapshot couldn’t be kept." } else { YapHaptics.success() }
+            kept?(moment != nil)
         }
     }
 }

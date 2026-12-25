@@ -10,6 +10,32 @@ public enum YapLyla {
     public static var id: String { card.yapperID }
 }
 
+/// Triggering a user's own private Lyla from inside any peer or group chat via `@lyla ...`.
+public enum YapLylaMention {
+    /// Extracts the question when a draft starts with `@lyla` (e.g. `@lyla what did we decide?`,
+    /// `@Lyla: summarize yesterday`). Returns nil for normal chat messages.
+    public static func question(in text: String) -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 5 else { return nil }
+        guard trimmed.prefix(5).lowercased() == "@lyla" else { return nil }
+        let rest = trimmed.dropFirst(5)
+        if let first = rest.first {
+            guard first.isWhitespace || first == ":" || first == "," || first == "-" else { return nil }
+        }
+        let body = rest.drop { $0.isWhitespace || $0 == ":" || $0 == "," || $0 == "-" }
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return body.isEmpty ? nil : body
+    }
+
+    /// True while typing `@` / `@l` / `@ly` / `@lyl` at the start of a chat message so the composer
+    /// can offer a 1-tap `@Lyla` completion chip.
+    public static func suggestsCompletion(in text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard trimmed.hasPrefix("@"), !trimmed.contains(where: \.isWhitespace) else { return false }
+        return "@lyla".hasPrefix(trimmed) && trimmed != "@lyla"
+    }
+}
+
 // MARK: - What she works with
 
 /// What the app gives her. Nothing of it is asked while something is locked, and all of it but a writer on the main actor.
@@ -307,14 +333,32 @@ public final class YapLylaChat: ObservableObject {
 
     // MARK: Asking
 
-    public func ask(_ text: String, answering: Data? = nil) {
+    @discardableResult
+    public func ask(_ text: String, answering: Data? = nil) -> Data? {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, isCurrent(turn) else { return }
+        guard !text.isEmpty, isCurrent(turn) else { return nil }
         open()
         var mine = YapLylaTurn(isMine: true, at: next(), text: String(text.prefix(2_000)))
         mine.answers = answering
         add(mine)
         reply(to: mine)
+        return mine.id
+    }
+
+    /// Looks up Lyla's reply turn (or live streaming partial) for a question triggered inline from another chat.
+    public func replyTurn(for questionID: Data) -> (turn: YapLylaTurn?, isStreaming: Bool) {
+        guard let idx = turns.lastIndex(where: { $0.id == questionID }) else { return (nil, false) }
+        let after = turns.suffix(from: turns.index(after: idx))
+        if let direct = after.first(where: { !$0.isMine && $0.answers == questionID }) {
+            return (direct, false)
+        }
+        if let next = after.first, !next.isMine, next.answers == nil {
+            return (next, false)
+        }
+        if let partial, isAnswering {
+            return (partial, true)
+        }
+        return (nil, isAnswering)
     }
 
     /// A voice note. Its words are the question, and may come later (`heard`).

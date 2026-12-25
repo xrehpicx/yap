@@ -272,3 +272,56 @@ public enum YapCameraLensPlanner {
         min(max(value, low), max(low, high))
     }
 }
+
+/// How far the camera of Spaces zooms, and the stops it offers, all as the user counts them: 1× is the main lens.
+/// ARKit looks through one camera, so the stops are crops of it unless that camera has an ultra-wide too.
+public struct YapSpaceZoomRange: Equatable, Sendable {
+    /// The device zoom factor that is 1× to the user.
+    public let unitFactor: Double
+    public let minDisplay: Double
+    public let maxDisplay: Double
+    /// Widest first.
+    public let stops: [Double]
+
+    /// A camera that cannot be zoomed, or none.
+    public static let none = YapSpaceZoomRange(hasUltraWide: false, switchOverZoomFactors: [], minZoom: 1, maxZoom: 1, limit: 1)
+
+    /// - Parameters:
+    ///   - switchOverZoomFactors / minZoom / maxZoom: what the device says about itself, in its own zoom factors.
+    ///   - limit: as far as it may be zoomed in, as the user counts it. A room is found again by what is in the picture.
+    public init(hasUltraWide: Bool, switchOverZoomFactors: [Double], minZoom: Double, maxZoom: Double, limit: Double) {
+        let low = minZoom.isFinite && minZoom > 0 ? minZoom : 1.0
+        let high = maxZoom.isFinite ? max(low, maxZoom) : low
+        let wide = YapCameraLensPlanner.wideRawFactor(hasUltraWide: hasUltraWide, switchOverZoomFactors: switchOverZoomFactors)
+        let unit = min(max(wide, low), high)
+        let widest = low / unit
+        let closest = max(1.0, min(high / unit, limit))
+        let wanted: [Double] = widest <= 0.6 ? [0.5, 1.0, 2.0, 3.0] : [1.0, 1.5, 2.0, 3.0]
+        unitFactor = unit
+        minDisplay = widest
+        maxDisplay = closest
+        stops = wanted.filter { stop in stop >= widest - 0.1 && stop <= closest + 0.01 }
+    }
+
+    /// There is something to choose between.
+    public var canZoom: Bool { stops.count > 1 }
+
+    public func clamped(_ display: Double) -> Double {
+        guard display.isFinite else { return 1 }
+        return min(max(display, minDisplay), maxDisplay)
+    }
+
+    /// What the device is set to for a zoom as the user counts it.
+    public func factor(for display: Double) -> Double { clamped(display) * unitFactor }
+
+    /// The stop the zoom is on: the longest that has been reached.
+    public func activeStop(at display: Double) -> Double? {
+        stops.last { stop in stop <= display * 1.01 } ?? stops.first
+    }
+
+    /// What `stop` says: the zoom as it is right now on the one it is on (`1.4×`), its own on the others.
+    public func title(for stop: Double, at display: Double) -> String {
+        let shown = stop == activeStop(at: display) ? display : stop
+        return YapCameraLensPlanner.formattedZoom(shown, isSelected: true)
+    }
+}

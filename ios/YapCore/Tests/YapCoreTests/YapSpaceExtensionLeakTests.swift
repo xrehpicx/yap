@@ -193,4 +193,44 @@ final class YapSpaceExtensionLeakTests: XCTestCase {
         let info = try text("ios/Yap/Info.plist")
         XCTAssertTrue(info.contains("<string>_yap-space._tcp</string>"))
     }
+
+    /// Under the lock the zoom sets nothing on the camera, and nobody finds it closer than they left it.
+    func testTheZoomAsksForTheLockAndIsGoneWithTheCamera() throws {
+        let camera = try text("ios/Yap/Views/YapSpaceCameraView.swift")
+        func body(_ start: String) throws -> String {
+            let from = try XCTUnwrap(camera.range(of: start), start)
+            return String(camera[from.upperBound...].components(separatedBy: "\n    }\n")[0])
+        }
+        XCTAssertTrue(try body("func setZoom(_ wanted: Double, smoothly: Bool) {").hasPrefix("\n        guard !isLocked() else {"))
+        XCTAssertTrue(try body("private func findZoom() {").hasPrefix("\n        guard !isLocked() else { return }"))
+        XCTAssertTrue(try body("    func close() {\n        turn += 1").contains("leaveZoom()\n        end()\n"))
+        // One place sets it, within what the format allows at that moment: anything else ends the app.
+        XCTAssertEqual(camera.components(separatedBy: "videoZoomFactor = ").count - 1, 1)
+        XCTAssertEqual(camera.components(separatedBy: "try device.lockForConfiguration()").count - 1, 1)
+        XCTAssertTrue(try body("private static func set(_ device: AVCaptureDevice,").contains("min(max(CGFloat(factor), low), high)"))
+        // Depth is laid over the picture, and the scanner does not zoom with it.
+        XCTAssertTrue(try body("private func sampleLiveDepth() {").contains("guard !isZoomed,"))
+    }
+
+    /// Without the safe area left out round the frame there were black bars over and under the picture.
+    func testThePictureOfASpaceGoesFromEdgeToEdge() throws {
+        let camera = try text("ios/Yap/Views/YapSpaceCameraView.swift")
+        let start = try XCTUnwrap(camera.range(of: "private func viewfinder<Picture: View>("))
+        let body = camera[start.upperBound...].components(separatedBy: "\n    }\n")[0]
+        XCTAssertTrue(body.hasSuffix(".frame(maxWidth: .infinity, maxHeight: .infinity)\n        .ignoresSafeArea()"))
+    }
+
+    /// One row at the top of each camera, and the Spaces of Yap's own are behind a button that is not there under the lock.
+    func testTheSpacesAreBehindOneButtonInTheCamera() throws {
+        let camera = try text("ios/Yap/Views/YapCameraCaptureView.swift")
+        XCTAssertTrue(camera.contains("if surface == .capture, !isPrivacyLocked, !camera.isRecording {\n                    YapCameraSpacesMenu("))
+        XCTAssertTrue(camera.contains("guard !spaces.isLocked else { return [] }"))
+        let start = try XCTUnwrap(camera.range(of: "private func openSpace(_ spaceID: String, _ dimensionID: UUID) {"))
+        let body = camera[start.upperBound...].components(separatedBy: "\n    }\n")[0]
+        var from = body.startIndex
+        for step in ["guard !isLockedNow(), !camera.isRecording else { return }", "camera.stop()", "camera.whenIdle {", "guard !isLockedNow() else { return }", "openedSpaceDimension = "] {
+            let found = try XCTUnwrap(body.range(of: step, range: from..<body.endIndex), step)
+            from = found.upperBound
+        }
+    }
 }

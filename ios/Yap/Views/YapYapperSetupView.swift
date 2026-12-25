@@ -101,7 +101,7 @@ struct YapYapperSetupView: View {
     @State private var color = 0
     @State private var photoWork: Task<Void, Never>?
     @State private var isWorking = false
-    @State private var findsContacts = true
+    @State private var chosenReach: YapperReach = .everyone
     @State private var sheet: Sheet?
     @State private var isSwapping = false
     /// It was made in this run of the setup, and did not come from another device.
@@ -273,15 +273,17 @@ struct YapYapperSetupView: View {
     @ViewBuilder private var reach: some View {
         heading(
             "Who Can Find You",
-            "Yap has no server. Messages go straight between your devices and your contacts’ when you’re near each other. Only people whose card you have can tell it’s you.",
+            "Yap has no server. Messages go straight between your devices and nearby Yaps. Everyone is on by default so people nearby can find you right away, with no extra battery use.",
             symbol: "antenna.radiowaves.left.and.right")
         VStack(spacing: 10) {
-            choice("My Contacts", "They can tell when you’re near, and your messages reach them.", "person.2", isOn: findsContacts) { findsContacts = true }
+            choice("Everyone", "Anyone nearby with Yap can see your name and connect.", "antenna.radiowaves.left.and.right", isOn: chosenReach == .everyone) { chosenReach = .everyone }
+                .accessibilityIdentifier("yapper_setup_everyone")
+            choice("Contacts Only", "Only people whose card you have can tell when you’re near.", "person.2", isOn: chosenReach == .contactsOnly) { chosenReach = .contactsOnly }
                 .accessibilityIdentifier("yapper_setup_contacts")
-            choice("Nobody for Now", "You stay hidden. Messages wait until you change this.", "eye.slash", isOn: !findsContacts) { findsContacts = false }
+            choice("Nobody for Now", "You stay hidden. Messages wait until you change this.", "eye.slash", isOn: chosenReach == .nobody) { chosenReach = .nobody }
                 .accessibilityIdentifier("yapper_setup_nobody")
         }
-        if findsContacts {
+        if chosenReach.givesConsent {
             Text("iOS will ask to find devices on your network. Yap uses it only for this.")
                 .font(.yap(13, relativeTo: .footnote, limit: 2)).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity)
@@ -315,9 +317,9 @@ struct YapYapperSetupView: View {
         .accessibilityAddTraits(isOn ? .isSelected : [])
     }
 
-    /// Continue with My Contacts is one of the three taps that say this iPhone may be looked for.
+    /// Continue with Everyone or Contacts Only says this iPhone may be looked for.
     private func settleReach() {
-        if findsContacts { model.chats.choose(.contactsOnly) } else { model.chats.answerNearby() }
+        if chosenReach.givesConsent { model.chats.choose(chosenReach) } else { model.chats.answerNearby() }
         go(to: .done)
     }
 

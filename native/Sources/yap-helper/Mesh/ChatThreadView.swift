@@ -51,6 +51,22 @@ struct ChatThreadView: View {
             messages
             if let toast = thread.toast { Text(toast).font(.system(size: 12, weight: .medium)).padding(.horizontal, 12).padding(.vertical, 6).chatGlass(in: Capsule()).padding(4) }
             if let problem = thread.problem { PeopleNote(symbol: "exclamationmark.circle", text: problem, tint: .orange).padding(.horizontal, 14) }
+            if thread.lyla == nil, let questionID = thread.inlineLylaQuestionID {
+                ChatInlineLylaCard(
+                    lyla: desk.lyla,
+                    questionID: questionID,
+                    questionText: thread.inlineLylaQuestionText ?? "",
+                    onSend: { thread.shareInlineLylaToChat($0) },
+                    onInsert: { thread.insertInlineLylaIntoDraft($0) },
+                    onOpenLyla: {
+                        thread.dismissInlineLyla()
+                        model.open(YapLyla.id)
+                    },
+                    onDismiss: { thread.dismissInlineLyla() }
+                )
+                .padding(.horizontal, 12)
+                .padding(.top, 4)
+            }
             if let group, group.isOver { YapperHint("You’re not in this group any more.").padding(14) } else if contact == nil, group == nil, thread.lyla == nil {
                 YapperHint("\(name) isn’t in your contacts any more.").padding(14)
             } else { ChatComposerView(thread: thread, recorder: thread.recorder, voice: model.voice, player: model.player, name: name, store: store, isPicking: $isPicking) }
@@ -477,5 +493,70 @@ private struct ChatHeldAtEnd: ViewModifier {
             content.defaultScrollAnchor(.bottom, for: .initialOffset).defaultScrollAnchor(isAtEnd ? .bottom : nil, for: .sizeChanges)
                 .onScrollPhaseChange { _, phase in if phase == .interacting { moved() } }
         } else { content.defaultScrollAnchor(.bottom) }
+    }
+}
+
+/// Private inline Lyla card shown inside a peer or group chat on Mac when the user triggers `@lyla ...`.
+private struct ChatInlineLylaCard: View {
+    @ObservedObject var lyla: YapLylaChat
+    let questionID: Data
+    let questionText: String
+    let onSend: (String) -> Void
+    let onInsert: (String) -> Void
+    let onOpenLyla: () -> Void
+    let onDismiss: () -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let state = lyla.replyTurn(for: questionID)
+        let answerText = state.turn?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let sourceCount = state.turn?.sources.count ?? 0
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 7) {
+                ChatAvatar(card: YapLyla.card, size: 20)
+                Text("Lyla").font(.system(size: 12, weight: .semibold))
+                Text("· Only you can see this").font(.system(size: 11)).foregroundStyle(.secondary)
+                Spacer(minLength: 4)
+                if state.isStreaming {
+                    Button("Stop") { lyla.stop() }.buttonStyle(MatteButtonStyle())
+                }
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)).frame(width: 22, height: 22)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss Lyla")
+            }
+            if !questionText.isEmpty {
+                Text(questionText).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
+            }
+            if !answerText.isEmpty {
+                ScrollView {
+                    Text(answerText)
+                        .font(.system(size: 12.5))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                }
+                .frame(maxHeight: 120)
+            } else {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text(lyla.stage?.words ?? "Looking through your Yap…").font(.system(size: 11.5)).foregroundStyle(.secondary)
+                }
+            }
+            if !state.isStreaming, !answerText.isEmpty {
+                HStack(spacing: 6) {
+                    Button("Send to Chat") { onSend(answerText) }.buttonStyle(MatteButtonStyle(prominent: true))
+                    Button("Edit") { onInsert(answerText) }.buttonStyle(MatteButtonStyle())
+                    Spacer(minLength: 0)
+                    Button(sourceCount > 0 ? "\(sourceCount) source\(sourceCount == 1 ? "" : "s") ›" : "Open Lyla ›", action: onOpenLyla)
+                        .buttonStyle(QuietButtonStyle())
+                        .font(.system(size: 11))
+                }
+            }
+        }
+        .padding(10)
+        .background(shape.fill(Surface.card(scheme)))
+        .overlay(shape.strokeBorder(Surface.hairline(scheme), lineWidth: 0.5))
     }
 }

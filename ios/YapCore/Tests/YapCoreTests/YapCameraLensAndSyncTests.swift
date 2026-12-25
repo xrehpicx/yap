@@ -268,6 +268,40 @@ final class YapCameraLensAndSyncTests: XCTestCase {
         XCTAssertEqual(YapCameraZoomSetup.none.maxPinchRawFactor, 1)
     }
 
+    /// ARKit's camera has one lens on most iPhones, and its 1× is the first thing it can be set to.
+    func testSpacesZoomsWithinWhatItsCameraAndItsLimitAllow() {
+        let single = YapSpaceZoomRange(hasUltraWide: false, switchOverZoomFactors: [], minZoom: 1, maxZoom: 123, limit: 5)
+        XCTAssertEqual(single.stops, [1, 1.5, 2, 3])
+        XCTAssertEqual([single.unitFactor, single.minDisplay, single.maxDisplay], [1, 1, 5])
+        XCTAssertEqual(single.factor(for: 40), 5)
+        XCTAssertEqual(single.factor(for: 0.2), 1)
+        XCTAssertEqual(single.factor(for: .nan), 1)
+
+        // With an ultra-wide the device counts from that, and a scan goes no further than 3×.
+        let double = YapSpaceZoomRange(hasUltraWide: true, switchOverZoomFactors: [2, 6], minZoom: 1, maxZoom: 60, limit: 3)
+        XCTAssertEqual(double.stops, [0.5, 1, 2, 3])
+        XCTAssertEqual([double.unitFactor, double.minDisplay, double.maxDisplay], [2, 0.5, 3])
+        XCTAssertEqual(double.factor(for: 1), 2)
+        XCTAssertEqual(double.factor(for: 9), 6)
+
+        // A telephoto alone is no ultra-wide.
+        XCTAssertEqual(YapSpaceZoomRange(hasUltraWide: false, switchOverZoomFactors: [2], minZoom: 1, maxZoom: 10, limit: 5).unitFactor, 1)
+        // Only what can be reached is offered, and nothing where there is nothing to choose.
+        XCTAssertEqual(YapSpaceZoomRange(hasUltraWide: false, switchOverZoomFactors: [], minZoom: 1, maxZoom: 2, limit: 5).stops, [1, 1.5, 2])
+        XCTAssertFalse(YapSpaceZoomRange.none.canZoom)
+        XCTAssertFalse(YapSpaceZoomRange(hasUltraWide: false, switchOverZoomFactors: [], minZoom: .nan, maxZoom: .infinity, limit: 5).canZoom)
+    }
+
+    func testTheStopOfASpaceSaysTheZoomAsItIs() {
+        let range = YapSpaceZoomRange(hasUltraWide: false, switchOverZoomFactors: [], minZoom: 1, maxZoom: 16, limit: 5)
+        let titles = { (zoom: Double) in range.stops.map { range.title(for: $0, at: zoom) } }
+        XCTAssertEqual(titles(1), ["1×", "1.5×", "2×", "3×"])
+        XCTAssertEqual(titles(1.4), ["1.4×", "1.5×", "2×", "3×"])
+        XCTAssertEqual(titles(4.2), ["1×", "1.5×", "2×", "4.2×"])
+        XCTAssertEqual(range.activeStop(at: 1.4), 1)
+        XCTAssertEqual(range.activeStop(at: 1.5), 1.5)
+    }
+
     // MARK: - Taking a Photo Back From the Mac
 
     func testDeleteAsksTheMacForOnePhotoByItsID() async throws {

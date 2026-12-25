@@ -55,6 +55,7 @@ struct PeopleHubView: View {
                 if store.wantsQuickSort { startWantedSort() }
             } else {
                 // Off the page nothing plays, and the vault is shut again.
+                model.stopProposalPlayback()
                 model.endSorting()
                 model.gate.leave()
             }
@@ -133,7 +134,7 @@ struct PeopleHubView: View {
                     store: store, yapper: store.yapper.model, person: model.contents.you,
                     onOpen: { openPersonId = model.contents.you?.id }, onCard: { showsYapper = true }, onSetUp: { isSettingUp = true })
                 if let problem = model.problem { PeopleNote(symbol: "exclamationmark.circle", text: problem, tint: .orange) }
-                if !model.contents.proposals.isEmpty || model.approved != nil { AgentApprovalCard(model: model) }
+                if !model.contents.proposals.isEmpty || model.approved != nil { AgentApprovalCard(store: store, model: model) }
                 if !model.contents.cards.isEmpty { SortBanner(model: model) }
                 peopleSection
             }
@@ -522,46 +523,325 @@ private struct SortBanner: View {
 
 /// What agents did, waiting for the user. Nothing of it has taught Yap a voice.
 private struct AgentApprovalCard: View {
+    @ObservedObject var store: AppStore
     @ObservedObject var model: PeopleVoicesModel
-    @State private var showsAll = false
+    @State private var selectedName: String? = nil
+    @State private var visibleLimit = 8
+    @State private var expandedIds: Set<String> = []
+
+    private var allProposals: [QuickSortDesk.Proposal] { model.contents.proposals }
+
+    private var nameBuckets: [(name: String, count: Int)] {
+        var counts: [String: Int] = [:]
+        for p in allProposals { counts[p.name, default: 0] += 1 }
+        return counts.map { (name: $0.key, count: $0.value) }
+            .sorted { $0.count != $1.count ? $0.count > $1.count : $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    private var activeFilter: String? {
+        guard let selectedName, allProposals.contains(where: { $0.name == selectedName }) else { return nil }
+        return selectedName
+    }
+
+    private var filteredProposals: [QuickSortDesk.Proposal] {
+        guard let filter = activeFilter else { return allProposals }
+        return allProposals.filter { $0.name == filter }
+    }
 
     var body: some View {
-        let proposals = model.contents.proposals
+        let proposals = allProposals
+        let filtered = filteredProposals
+        let shown = Array(filtered.prefix(visibleLimit))
+        let mismatchCount = filtered.filter(\.hasVoiceMismatch).count
         PeopleCard {
-            if let approved = model.approved, proposals.isEmpty {
-                HStack {
-                    PeopleNote(symbol: "checkmark.circle.fill", text: "Approved \(approved.count).", tint: .green)
-                    Spacer()
-                    Button("Undo") { model.undoApproval() }.buttonStyle(MatteButtonStyle()).disabled(model.isWorking)
-                }
-            } else {
-                VStack(alignment: .leading, spacing: 9) {
+            VStack(alignment: .leading, spacing: 10) {
+                if let approved = model.approved {
                     HStack(spacing: 8) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("An agent sorted \(proposals.count) voice\(proposals.count == 1 ? "" : "s")")
-                                .font(.system(size: 12.5, weight: .semibold))
-                            Text("Yap learns nothing from these names until you approve them.")
-                                .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                        }
-                        Spacer(minLength: 6)
-                        Button("Undo All") { model.rejectAll() }.buttonStyle(MatteButtonStyle())
-                        Button("Approve \(proposals.count)") { model.approveAll() }.buttonStyle(MatteButtonStyle(prominent: true))
+                        PeopleNote(symbol: "checkmark.circle.fill", text: "Saved \(approved.count) change\(approved.count == 1 ? "" : "s").", tint: .green)
+                        Spacer()
+                        Button("Undo") { model.undoApproval() }.buttonStyle(MatteButtonStyle()).disabled(model.isWorking)
                     }
-                    .disabled(model.isWorking)
-                    ForEach(showsAll ? proposals : Array(proposals.prefix(4))) { proposal in
-                        HStack(spacing: 6) {
-                            Text(proposal.kind == .merge ? "Two voices joined as \(proposal.name)" : proposal.name)
-                                .font(.system(size: 11.5, weight: .medium)).lineLimit(1)
-                            Text("\(proposal.conversationTitle) · \(proposal.turnCount) turn\(proposal.turnCount == 1 ? "" : "s")")
-                                .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                }
+                if !proposals.isEmpty {
+                    header(total: proposals.count, filtered: filtered, mismatchCount: mismatchCount)
+                    if nameBuckets.count > 1 {
+                        personFilterBar(total: proposals.count)
+                    }
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(shown) { proposal in
+                            AgentProposalRow(
+                                store: store,
+                                model: model,
+                                proposal: proposal,
+                                isExpanded: expandedIds.contains(proposal.id),
+                                onToggleExpand: {
+                                    if expandedIds.contains(proposal.id) {
+                                        expandedIds.remove(proposal.id)
+                                    } else {
+                                        expandedIds.insert(proposal.id)
+                                    }
+                                }
+                            )
                         }
                     }
-                    if proposals.count > 4, !showsAll {
-                        Button("Show all \(proposals.count)") { showsAll = true }.buttonStyle(QuietButtonStyle()).font(.system(size: 11))
+                    if filtered.count > visibleLimit {
+                        HStack(spacing: 10) {
+                            Button("Show 20 more") { visibleLimit += 20 }
+                                .buttonStyle(QuietButtonStyle()).font(.system(size: 11))
+                            Button("Show all \(filtered.count)") { visibleLimit = filtered.count }
+                                .buttonStyle(QuietButtonStyle()).font(.system(size: 11))
+                        }
                     }
                 }
             }
         }
+    }
+
+    private func header(total: Int, filtered: [QuickSortDesk.Proposal], mismatchCount: Int) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("An agent sorted \(total) voice\(total == 1 ? "" : "s")")
+                    .font(.system(size: 12.5, weight: .semibold))
+                Text(mismatchCount > 0
+                    ? "Play any clip or check quotes before approving. \(mismatchCount) voice\(mismatchCount == 1 ? "" : "s") look different from Yap’s Voice ID."
+                    : "Play clips, check quotes, and approve, reassign, or undo each one. Yap learns nothing until you approve.")
+                    .font(.system(size: 11)).foregroundStyle(mismatchCount > 0 ? .orange : .secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 6)
+            Button(activeFilter == nil ? "Undo All" : "Undo \(filtered.count)") {
+                model.reject(filtered)
+            }
+            .buttonStyle(MatteButtonStyle())
+            Button(activeFilter == nil ? "Approve \(filtered.count)" : "Approve \(filtered.count) \(activeFilter ?? "")") {
+                model.approve(filtered)
+            }
+            .buttonStyle(MatteButtonStyle(prominent: true))
+        }
+        .disabled(model.isWorking)
+    }
+
+    private func personFilterBar(total: Int) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                Button("All · \(total)") {
+                    selectedName = nil
+                    visibleLimit = 8
+                }
+                .buttonStyle(ChipButtonStyle(selected: activeFilter == nil))
+                ForEach(nameBuckets, id: \.name) { bucket in
+                    Button("\(bucket.name) · \(bucket.count)") {
+                        selectedName = bucket.name
+                        visibleLimit = 8
+                    }
+                    .buttonStyle(ChipButtonStyle(selected: activeFilter == bucket.name))
+                }
+            }
+        }
+    }
+}
+
+private struct AgentProposalRow: View {
+    @ObservedObject var store: AppStore
+    @ObservedObject var model: PeopleVoicesModel
+    let proposal: QuickSortDesk.Proposal
+    let isExpanded: Bool
+    let onToggleExpand: () -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    private var isPlaying: Bool { model.isPlayingProposal(proposal.id) }
+    private var hasAudio: Bool { !proposal.clips.isEmpty }
+    private var hasExtraDetail: Bool { proposal.quotes.count > 1 || proposal.clips.count > 1 || proposal.reason != nil }
+
+    private var metaLine: String {
+        var parts: [String] = []
+        if let heardAt = proposal.heardAt {
+            parts.append(PeopleFormat.day(heardAt))
+        }
+        parts.append("\(proposal.turnCount) turn\(proposal.turnCount == 1 ? "" : "s")")
+        if !proposal.clips.isEmpty {
+            let secs = max(1, Int((proposal.clips[0].sample.audioEnd - proposal.clips[0].sample.audioStart).rounded()))
+            parts.append(proposal.clips.count > 1 ? "\(proposal.clips.count) clips · \(secs)s" : "\(secs)s clip")
+        }
+        if !proposal.isClean {
+            parts.append("Name only")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top, spacing: 8) {
+                playButton
+                VStack(alignment: .leading, spacing: 3) {
+                    topLine
+                    if let firstQuote = proposal.quotes.first {
+                        Text("“\(firstQuote)”")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.primary.opacity(0.9))
+                            .lineLimit(isExpanded ? 4 : 2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if isExpanded, proposal.quotes.count > 1 {
+                        ForEach(Array(proposal.quotes.dropFirst().enumerated()), id: \.offset) { _, quote in
+                            Text("“\(quote)”")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(3)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    if let reason = proposal.reason {
+                        Text("Agent note: \(reason)")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(isExpanded ? 4 : 1)
+                    }
+                    bottomLine
+                }
+                Spacer(minLength: 6)
+                actionButtons
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 8)
+        .background(shape.fill(Surface.wash(scheme).opacity(isPlaying ? 0.95 : 0.55)))
+        .overlay(shape.strokeBorder(
+            proposal.hasVoiceMismatch ? Color.orange.opacity(0.45) : (isPlaying ? Palette.accent.opacity(0.5) : Surface.faintHairline(scheme)),
+            lineWidth: 0.5
+        ))
+    }
+
+    @ViewBuilder private var playButton: some View {
+        if hasAudio {
+            Button {
+                model.toggleProposalClip(proposal)
+            } label: {
+                Image(systemName: isPlaying ? "stop.circle.fill" : "play.circle.fill")
+                    .font(.system(size: 20))
+                    .foregroundStyle(isPlaying ? Palette.accent : Color.primary.opacity(0.75))
+            }
+            .buttonStyle(.plain)
+            .help(isPlaying ? "Stop audio clip" : (proposal.clips.count > 1 ? "Play voice clip (click again for next clip)" : "Play voice clip"))
+            .accessibilityLabel(isPlaying ? "Stop clip for \(proposal.name)" : "Play clip for \(proposal.name)")
+        } else {
+            Image(systemName: "speaker.slash")
+                .font(.system(size: 12))
+                .foregroundStyle(.tertiary)
+                .frame(width: 20, height: 20)
+                .help("No audio clip saved for this conversation")
+        }
+    }
+
+    private var topLine: some View {
+        HStack(spacing: 6) {
+            Text(proposal.kind == .merge ? "Joined as \(proposal.name)" : proposal.name)
+                .font(.system(size: 12, weight: .semibold))
+                .lineLimit(1)
+            if proposal.hasVoiceMismatch, let top = proposal.topVoiceMatch {
+                Text("Voice ID: \(top.isSelf ? "You" : top.name) · \(top.percent)%")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 5).padding(.vertical, 1)
+                    .background(Capsule().fill(Color.orange.opacity(0.15)))
+                    .lineLimit(1)
+            } else if let pct = proposal.proposedMatchPercent, pct >= 65 {
+                Text("Voice ID · \(pct)%")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.green)
+                    .padding(.horizontal, 5).padding(.vertical, 1)
+                    .background(Capsule().fill(Color.green.opacity(0.14)))
+                    .lineLimit(1)
+            }
+        }
+    }
+
+    private var bottomLine: some View {
+        HStack(spacing: 6) {
+            Button {
+                if proposal.isAmbient {
+                    store.openAmbientMoment(id: proposal.sessionId)
+                } else {
+                    store.openMeetingDetail(id: proposal.sessionId)
+                }
+            } label: {
+                HStack(spacing: 3) {
+                    Text(proposal.conversationTitle)
+                        .lineLimit(1)
+                    Image(systemName: "arrow.up.right.square")
+                        .font(.system(size: 9))
+                }
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(Palette.accent)
+            }
+            .buttonStyle(.plain)
+            .help("Open conversation transcript")
+            Text("· \(metaLine)")
+                .font(.system(size: 10.5).monospacedDigit())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            if hasExtraDetail {
+                Button(isExpanded ? "Less" : "More") { onToggleExpand() }
+                    .buttonStyle(QuietButtonStyle())
+                    .font(.system(size: 10))
+            }
+        }
+    }
+
+    private var actionButtons: some View {
+        HStack(spacing: 4) {
+            Button {
+                model.approve(proposal)
+            } label: {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .frame(width: 22, height: 22)
+            }
+            .buttonStyle(MatteButtonStyle())
+            .help("Approve as \(proposal.name)")
+            .accessibilityLabel("Approve \(proposal.name)")
+
+            Menu {
+                Button("Reassign to Me") { model.reassignProposal(proposal, to: "me") }
+                if !model.contents.people.isEmpty {
+                    Divider()
+                    ForEach(model.contents.people.filter { $0.name.caseInsensitiveCompare(proposal.name) != .orderedSame }) { person in
+                        Button("Reassign to \(person.name)") { model.reassignProposal(proposal, to: person.name) }
+                    }
+                }
+                Divider()
+                Button("Not a Person") { model.markProposalNotAPerson(proposal) }
+                Button("Open Conversation") {
+                    if proposal.isAmbient {
+                        store.openAmbientMoment(id: proposal.sessionId)
+                    } else {
+                        store.openMeetingDetail(id: proposal.sessionId)
+                    }
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 10, weight: .semibold))
+                    .frame(width: 22, height: 22)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("Reassign or open conversation")
+            .accessibilityLabel("More actions for \(proposal.name)")
+
+            Button {
+                model.reject(proposal)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .frame(width: 22, height: 22)
+            }
+            .buttonStyle(QuietButtonStyle())
+            .help("Undo agent’s edit")
+            .accessibilityLabel("Undo \(proposal.name)")
+        }
+        .disabled(model.isWorking)
     }
 }
 

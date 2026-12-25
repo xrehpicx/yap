@@ -190,6 +190,9 @@ final class ChatThreadModel: YapMeshThread, @unchecked Sendable {
     }
     private var isConfirming = false
     @Published private(set) var toast: String?
+    /// When the user triggers `@lyla ...` inside a peer or group chat, tracks their own private Lyla turn.
+    @Published private(set) var inlineLylaQuestionID: Data?
+    @Published private(set) var inlineLylaQuestionText: String?
     private(set) var recorder: YapMeshVoiceRecorder!
     private let voice: ChatVoice
     private let player: ChatPlayer
@@ -227,6 +230,8 @@ final class ChatThreadModel: YapMeshThread, @unchecked Sendable {
         stopChoosing()
         sending = nil
         toast = nil
+        inlineLylaQuestionID = nil
+        inlineLylaQuestionText = nil
         lastVoice = nil
         asked = nil
     }
@@ -284,8 +289,43 @@ final class ChatThreadModel: YapMeshThread, @unchecked Sendable {
     /// Nothing goes under the lock as it is now, whatever the chats were last told.
     func sendText() {
         guard !isLockedNow else { return }
+        if lyla == nil, editing == nil, let question = YapLylaMention.question(in: draft), let desk = chats as? MeshDesk {
+            // Trigger ONLY the sender's own private Lyla — never send the prompt over the mesh.
+            draft = ""
+            keepDraftNow()
+            tell(.nothing)
+            if let qID = desk.lyla.ask(question) {
+                inlineLylaQuestionID = qID
+                inlineLylaQuestionText = question
+            }
+            return
+        }
         send()
         if lyla == nil { ChatNotifier.ask() }
+    }
+
+    func dismissInlineLyla() {
+        inlineLylaQuestionID = nil
+        inlineLylaQuestionText = nil
+    }
+
+    func insertInlineLylaIntoDraft(_ answer: String) {
+        guard !isLockedNow else { return }
+        let trimmed = answer.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        draft = trimmed
+        keepDraftNow()
+        dismissInlineLyla()
+    }
+
+    func shareInlineLylaToChat(_ answer: String) {
+        guard !isLockedNow, lyla == nil else { return }
+        let trimmed = answer.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        dismissInlineLyla()
+        draft = trimmed
+        send()
+        ChatNotifier.ask()
     }
 
     func confirm(_ outgoing: YapMeshOutgoing) {

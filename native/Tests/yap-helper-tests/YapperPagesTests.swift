@@ -97,7 +97,7 @@ final class YapperPagesTests: XCTestCase {
         func consent() -> Bool? { rig.defaults.object(forKey: "mesh.nearby") as? Bool }
         XCTAssertNil(consent(), "never asked")
         XCTAssertEqual(rig.mesh.reach(), .nobody, "what the setting shows, whatever is picked behind it")
-        XCTAssertEqual(rig.model.snapshot.visibility.mode(), .contactsOnly)
+        XCTAssertEqual(rig.model.snapshot.visibility.mode(), .everyone)
         // Opening the tab, looking at the card, saying "Stay Hidden" and hiding again: none of them says yes.
         rig.chats.setShown(true)
         await eventually("open") { rig.mesh.holdings.isOpen }
@@ -113,16 +113,16 @@ final class YapperPagesTests: XCTestCase {
         XCTAssertEqual(rig.mesh.reach(), .contactsOnly)
         await eventually("running") { rig.mesh.holdings.isRunning }
 
-        // "Start Chatting" is another, and leaves who was picked.
+        // "Start Chatting" is another, and leaves who was picked (Everyone by default).
         let other = try self.rig()
         await eventually("chats with people") { other.mesh.hasIdentity }
         other.mesh.startChatting()
         XCTAssertEqual(other.defaults.object(forKey: "mesh.nearby") as? Bool, true)
-        XCTAssertEqual(other.mesh.reach(), .contactsOnly)
-        // And Everyone, which ends by itself.
+        XCTAssertEqual(other.mesh.reach(), .everyone)
+        // Everyone stays active (always public unless user switches to Contacts Only or Ghost).
         other.mesh.choose(.everyone)
         XCTAssertEqual(other.mesh.reach(), .everyone)
-        XCTAssertEqual(other.mesh.reach(at: Date().addingTimeInterval(YapperVisibility.publicDuration + 1)), .contactsOnly)
+        XCTAssertEqual(other.mesh.reach(at: Date().addingTimeInterval(YapperVisibility.publicDuration + 1)), .everyone)
     }
 
     func testGoingGhostIsSilentAndBeingVisibleBringsItBack() async throws {
@@ -137,18 +137,18 @@ final class YapperPagesTests: XCTestCase {
         XCTAssertEqual(rig.mesh.reach(), .nobody)
         await eventually("silent") { !rig.mesh.holdings.isRunning && rig.mesh.status.linked.isEmpty }
         XCTAssertEqual(rig.defaults.object(forKey: "mesh.nearby") as? Bool, true, "what was said before stays said")
-        // "Be Visible" is Contacts Only again.
+        // "Be Visible" is Everyone (the default) again.
         rig.mesh.beVisible()
         XCTAssertFalse(rig.mesh.isGhost)
-        XCTAssertEqual(rig.mesh.reach(), .contactsOnly)
+        XCTAssertEqual(rig.mesh.reach(), .everyone)
         await eventually("linked again") { !rig.mesh.status.linked.isEmpty }
         // The lock overrides all of it: nothing is picked, and nothing is open.
         rig.gate.setScreenLocked(true)
-        rig.mesh.choose(.everyone)
+        rig.mesh.choose(.contactsOnly)
         rig.mesh.startChatting()
         XCTAssertEqual(rig.mesh.holdings, nothing)
         rig.gate.setScreenLocked(false)
-        XCTAssertEqual(rig.mesh.reach(), .contactsOnly, "what was clicked under the lock did nothing")
+        XCTAssertEqual(rig.mesh.reach(), .everyone, "what was clicked under the lock did nothing")
     }
 
     // MARK: - Whose voice a contact is
@@ -338,11 +338,11 @@ final class YapperPagesTests: XCTestCase {
         }
         let setup = try source("People/MeAvatar.swift")
         for words in [
-            "Your Card", "Who Can Find You", "You’re Set", "I already have one", "My Contacts", "Nobody for Now", "Add Your First Contact", "Make a Recovery Kit…",
-            "Yap has no server. Messages go straight between your devices and your contacts’ when you’re near each other. Only people whose card you have can tell it’s you.",
+            "Your Card", "Who Can Find You", "You’re Set", "I already have one", "Everyone", "Contacts Only", "Nobody for Now", "Add Your First Contact", "Make a Recovery Kit…",
+            "Yap has no server. Messages go straight between your devices and nearby Yaps. Everyone is on by default so people nearby can find you right away, with no extra battery use.",
             #""Found your Yapper ID on \($0). Your contacts and teams come with it.""#, "@State private var name = CollabNames.defaultDisplayName",
         ] { XCTAssertTrue(setup.contains(words), words) }
-        XCTAssertTrue(setup.contains("if findsContacts { store.mesh.choose(.contactsOnly) } else { store.mesh.answerNearby() }"))
+        XCTAssertTrue(setup.contains("if chosenReach.givesConsent { store.mesh.choose(chosenReach) } else { store.mesh.answerNearby() }"))
         let list = try source("Mesh/ChatListView.swift")
         for words in [#"Section("Who Can Find You")"#, #"Text("\(names.count) nearby").fixedSize()"#, ".help(names.joined(separator: \", \"))", "Chat with people near you",
                       #"Button("Start Chatting") { desk.startChatting() }"#, #"Button("Make My Yapper ID") { desk.onSetUpIdentity() }"#,

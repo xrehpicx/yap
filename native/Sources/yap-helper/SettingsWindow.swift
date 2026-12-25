@@ -2759,6 +2759,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         if let window {
             onVisibilityChange(true)
             bringToFront(window)
+            MainActor.assumeIsolated {
+                self.replaceProtectedWindowIfNeeded(window)
+            }
             return
         }
 
@@ -2915,6 +2918,11 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     func windowDidBecomeKey(_ notification: Notification) {
         syncWindowVisibilityState()
+        if let w = window {
+            MainActor.assumeIsolated {
+                self.replaceProtectedWindowIfNeeded(w)
+            }
+        }
         store.refreshSystemChecks()
         store.reloadHistory()
         store.reloadMeetings()
@@ -2930,6 +2938,15 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     func windowDidDeminiaturize(_ notification: Notification) {
         syncWindowVisibilityState()
+        if let w = window {
+            MainActor.assumeIsolated { self.replaceProtectedWindowIfNeeded(w) }
+        }
+    }
+
+    func windowDidEndSheet(_ notification: Notification) {
+        if let w = window {
+            MainActor.assumeIsolated { self.replaceProtectedWindowIfNeeded(w) }
+        }
     }
 
     func windowDidChangeOcclusionState(_ notification: Notification) {
@@ -3595,11 +3612,13 @@ private final class IsolatedTabContainerNSView: NSView {
         for (tab, entry) in entries {
             let isActive = (tab == selectedTab)
             let wasHidden = entry.host.isHidden
+            var needsDeactivationFlush = false
             if entry.visibility.isActive != isActive {
                 entry.visibility.isActive = isActive
                 if !isActive {
                     entry.host.allowHiddenLayoutPass = true
                     entry.host.needsLayout = true
+                    needsDeactivationFlush = true
                 }
             }
             if entry.visibility.isWindowOnScreen != isWindowOnScreen {
@@ -3610,6 +3629,11 @@ private final class IsolatedTabContainerNSView: NSView {
             }
             if entry.appearance.colorScheme != colorScheme {
                 entry.appearance.colorScheme = colorScheme
+            }
+            if needsDeactivationFlush {
+                // Flush one layout pass BEFORE hiding so AppKit does not skip SwiftUI
+                // updateNSView / ChatShield release on the newly hidden tab host.
+                entry.host.layoutSubtreeIfNeeded()
             }
             if entry.host.isHidden != !isActive {
                 entry.host.isHidden = !isActive

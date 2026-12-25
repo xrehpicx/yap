@@ -1889,6 +1889,27 @@ final class YapLylaTests: XCTestCase {
         let gemma = "<unused94>thought\nLet me look at T1.\n<unused95>Pooja Rao suggested shipping at 3 PM. [T1]"
         XCTAssertEqual(YapLylaText.withoutThoughts(gemma), "Pooja Rao suggested shipping at 3 PM. [T1]")
     }
+
+    func testLylaMentionParsingAndAutocompleteSuggestions() {
+        XCTAssertEqual(YapLylaMention.question(in: "@lyla what did Pooja say?"), "what did Pooja say?")
+        XCTAssertEqual(YapLylaMention.question(in: "  @Lyla, summarize today"), "summarize today")
+        XCTAssertEqual(YapLylaMention.question(in: "@LYLA: action items"), "action items")
+        XCTAssertNil(YapLylaMention.question(in: "@lyla"))
+        XCTAssertNil(YapLylaMention.question(in: "@lyla   "))
+        XCTAssertNil(YapLylaMention.question(in: "hey @lyla later"))
+        XCTAssertNil(YapLylaMention.question(in: "@lylasmith hi"))
+        XCTAssertNil(YapLylaMention.question(in: "normal chat message"))
+
+        XCTAssertTrue(YapLylaMention.suggestsCompletion(in: "@"))
+        XCTAssertTrue(YapLylaMention.suggestsCompletion(in: "@l"))
+        XCTAssertTrue(YapLylaMention.suggestsCompletion(in: "@ly"))
+        XCTAssertTrue(YapLylaMention.suggestsCompletion(in: "@lyl"))
+        XCTAssertFalse(YapLylaMention.suggestsCompletion(in: "@Lyla"))
+        XCTAssertFalse(YapLylaMention.suggestsCompletion(in: "@lyla "))
+        XCTAssertFalse(YapLylaMention.suggestsCompletion(in: "@lyla what"))
+        XCTAssertFalse(YapLylaMention.suggestsCompletion(in: "@alex"))
+        XCTAssertFalse(YapLylaMention.suggestsCompletion(in: "hello"))
+    }
 }
 
 /// Names a prompt could have been written with.

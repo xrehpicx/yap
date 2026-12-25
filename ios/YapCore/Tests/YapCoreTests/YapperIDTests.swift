@@ -285,15 +285,14 @@ final class YapperIDTests: XCTestCase {
 
     // MARK: - Being seen
 
-    func testVisibilityIsContactsOnlyAndPublicEndsByItself() {
-        XCTAssertEqual(YapperVisibility().mode(), .contactsOnly)
+    func testVisibilityDefaultsToEveryoneAndStaysPublic() {
+        XCTAssertEqual(YapperVisibility().mode(), .everyone)
         let open = YapperVisibility(.everyone, at: clock)
         XCTAssertEqual(open.mode(at: clock.addingTimeInterval(599)), .everyone)
-        XCTAssertEqual(open.publicUntil(now: clock), clock.addingTimeInterval(600))
-        XCTAssertEqual(open.mode(at: clock.addingTimeInterval(600)), .contactsOnly)
-        XCTAssertNil(open.publicUntil(now: clock.addingTimeInterval(600)))
-        // The clock was set back: it is over, and not longer.
-        XCTAssertEqual(open.mode(at: clock.addingTimeInterval(-1)), .contactsOnly)
+        XCTAssertNil(open.publicUntil(now: clock))
+        XCTAssertEqual(open.mode(at: clock.addingTimeInterval(600)), .everyone)
+        XCTAssertEqual(open.mode(at: .distantFuture), .everyone)
+        XCTAssertEqual(YapperVisibility(.contactsOnly, at: clock).mode(at: .distantFuture), .contactsOnly)
         XCTAssertEqual(YapperVisibility(.ghost, at: clock).mode(at: .distantFuture), .ghost)
     }
 
@@ -308,7 +307,9 @@ final class YapperIDTests: XCTestCase {
         let ghost = YapperVisibility(.ghost, at: clock)
         XCTAssertEqual(ghost.broadcast(isPrivacyLocked: false, isAmbientRecording: false, now: clock), .nothing)
         XCTAssertEqual(ghost.broadcast(isPrivacyLocked: false, isAmbientRecording: true, now: clock), .listeningOnly)
-        XCTAssertEqual(YapperVisibility().broadcast(isPrivacyLocked: false, isAmbientRecording: true, now: clock), .contacts)
+        XCTAssertEqual(YapperVisibility().broadcast(isPrivacyLocked: false, isAmbientRecording: true, now: clock), .everyone)
+        XCTAssertEqual(
+            YapperVisibility(.contactsOnly, at: clock).broadcast(isPrivacyLocked: false, isAmbientRecording: true, now: clock), .contacts)
         XCTAssertEqual(
             YapperVisibility(.everyone, at: clock).broadcast(isPrivacyLocked: false, isAmbientRecording: false, now: clock), .everyone)
     }

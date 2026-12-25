@@ -211,10 +211,12 @@ struct YapCameraThemeTopRow: View {
     let browser: YapCameraThemeBrowser
     let deck: YapHardwareDeckStyle
     let hasLook: Bool
+    var hasSpaces = false
 
     var body: some View {
         HStack(spacing: 10) {
             glyph("xmark")
+            if hasSpaces { glyph("cube.transparent") }
             Spacer(minLength: 0)
             key("camera.filters") { $0.look == .chrome && hasLook }
             key("photo.on.rectangle") { $0.importKey == .chrome }

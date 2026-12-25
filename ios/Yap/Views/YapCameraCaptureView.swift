@@ -2055,7 +2055,7 @@ struct YapCameraCaptureView: View {
     @State private var isHeldByPrivacyLock = false
     /// What was just taken, on its way to people.
     @State private var sendingTo: YapVisualMoment?
-    /// Active Space Dimension opened directly from Yap Cam's Dimension picker.
+    /// The Dimension opened from the camera's Spaces button.
     @State private var openedSpaceDimension: SpaceDimensionTarget?
     @State private var themes = YapCameraThemeBrowser()
     @State private var lookMemo = YapCameraLookMemo()
@@ -2365,6 +2365,8 @@ struct YapCameraCaptureView: View {
                         }
                     }
                 )
+                // One cover right after another keeps the state of the first.
+                .id(target.id)
             } else {
                 Color.black.ignoresSafeArea().onAppear { openedSpaceDimension = nil }
             }
@@ -2533,6 +2535,10 @@ struct YapCameraCaptureView: View {
         )
     }
 
+    private var hasSpaces: Bool {
+        !isPrivacyLocked && !model.spaces.isLocked && model.spaces.contents.rooms.contains { !$0.dimensions.isEmpty }
+    }
+
     /// The camera steps back into a phone, with its themes on either side of it. The session goes
     /// on: the picture on the stage is the one that was full screen.
     private func themeStage(_ layout: YapCameraStageLayout, screen: CGSize, insets: EdgeInsets) -> some View {
@@ -2540,7 +2546,7 @@ struct YapCameraCaptureView: View {
         Color.clear.overlay {
             ZStack {
                 VStack(spacing: 0) {
-                    YapCameraThemeTopRow(browser: themes, deck: model.deck.style, hasLook: lookState != nil)
+                    YapCameraThemeTopRow(browser: themes, deck: model.deck.style, hasLook: lookState != nil, hasSpaces: hasSpaces)
                         .padding(.top, insets.top + 8)
                     Spacer(minLength: 0)
                     YapCameraThemeDecks(browser: themes, width: screen.width) { theme in
@@ -2840,7 +2846,7 @@ struct YapCameraCaptureView: View {
             craft.isOpen.toggle()
         } label: {
             Image(systemName: "camera.aperture")
-                .font(.system(size: 17, weight: .semibold))
+                .font(.system(size: 16, weight: .semibold))
                 .frame(width: 44, height: 44)
                 .overlay(alignment: .topTrailing) {
                     if isOn { Circle().fill(Color(hex: 0xFF5A1F)).frame(width: 7, height: 7).padding(8) }
@@ -2903,7 +2909,7 @@ struct YapCameraCaptureView: View {
     /// and so where a photo taken now is filed.
     private var topBar: some View {
         VStack(spacing: 10) {
-            HStack(spacing: 0) {
+            HStack(spacing: 10) {
                 Button(action: close) {
                     Image(systemName: "xmark")
                         .font(.system(size: 16, weight: .semibold))
@@ -2912,6 +2918,10 @@ struct YapCameraCaptureView: View {
                 }
                 .accessibilityLabel("Close Camera")
                 .accessibilityIdentifier("camera_close_button")
+                // Where to go is on the left, and what the picture is taken with on the right.
+                if surface == .capture, !isPrivacyLocked, !camera.isRecording {
+                    YapCameraSpacesMenu(spaces: model.spaces, onOpen: openSpace)
+                }
                 Spacer(minLength: 0)
                 if !camera.isRecording {
                     HStack(spacing: 10) {
@@ -2931,20 +2941,6 @@ struct YapCameraCaptureView: View {
             }
             if isChoosingLook, !isLookInHousing, !camera.isRecording { lookStrip }
             if craft.isOpen, surface == .capture, !isPrivacyLocked, !camera.isRecording { craftStrip }
-            if surface == .capture, !isPrivacyLocked, !camera.isRecording, !isChoosingLook, !craft.isOpen {
-                YapCameraSpaceDimensionBar(spaces: model.spaces) { spaceID, dimensionID in
-                    guard !isLockedNow(), !camera.isRecording else { return }
-                    YapHaptics.light()
-                    model.spaces.remember(space: spaceID, dimension: dimensionID)
-                    model.spaces.open(dimensionID)
-                    assist.forgetFocus()
-                    camera.stop()
-                    camera.whenIdle {
-                        guard !isLockedNow() else { return }
-                        openedSpaceDimension = SpaceDimensionTarget(spaceID: spaceID, dimensionID: dimensionID)
-                    }
-                }
-            }
             if surface == .capture {
                 pauseChip
             }
@@ -2956,6 +2952,22 @@ struct YapCameraCaptureView: View {
         .animation(.easeOut(duration: 0.18), value: camera.pauseText)
         .animation(.easeOut(duration: 0.18), value: isChoosingLook)
         .animation(.easeOut(duration: 0.18), value: craft.isOpen)
+    }
+
+    /// The camera of a Space is another one, and iOS gives the camera to one at a time: it begins once this one has let go.
+    private func openSpace(_ spaceID: String, _ dimensionID: UUID) {
+        guard !isLockedNow(), !camera.isRecording else { return }
+        YapHaptics.light()
+        isChoosingLook = false
+        craft.isOpen = false
+        model.spaces.remember(space: spaceID, dimension: dimensionID)
+        model.spaces.open(dimensionID)
+        assist.forgetFocus()
+        camera.stop()
+        camera.whenIdle {
+            guard !isLockedNow() else { return }
+            openedSpaceDimension = SpaceDimensionTarget(spaceID: spaceID, dimensionID: dimensionID)
+        }
     }
 
     /// Photos that were taken before, for Ambient.
@@ -4143,85 +4155,42 @@ enum YapCameraSample {
 }
 #endif
 
-// MARK: - Space Dimension Picker in Yap Cam
+// MARK: - Spaces
 
-/// Compact Dimension picker shown inside Yap Cam when the user has a Space and Privacy Lock is off.
-/// Tapping a Dimension switches straight into that Space's live AR view; tapping the Space chip switches Spaces.
-private struct YapCameraSpaceDimensionBar: View {
+/// The way from the camera into a room of the user's: one button, and behind it each Space with its Dimensions. It is not
+/// there without one. Nothing on it is lit, for nothing of a Space is on in the camera.
+private struct YapCameraSpacesMenu: View {
     @ObservedObject var spaces: YapSpacesModel
     let onOpen: (_ spaceID: String, _ dimensionID: UUID) -> Void
-    @State private var chosenSpaceID: String?
 
-    private var activeRoom: YapSpaceRoom? {
-        guard !spaces.isLocked else { return nil }
-        if let chosenSpaceID, let match = spaces.room(chosenSpaceID) { return match }
-        return spaces.preferredRoom()
+    private var rooms: [YapSpaceRoom] {
+        guard !spaces.isLocked else { return [] }
+        return spaces.contents.rooms.filter { !$0.dimensions.isEmpty }
     }
 
     var body: some View {
-        if let room = activeRoom, !room.dimensions.isEmpty {
-            let preferredID = spaces.preferredDimension(in: room)?.id
-            ScrollView(.horizontal) {
-                HStack(spacing: 6) {
-                    if spaces.contents.rooms.count > 1 {
-                        Menu {
-                            ForEach(spaces.contents.rooms) { candidate in
-                                Button {
-                                    chosenSpaceID = candidate.id
-                                    spaces.remember(space: candidate.id)
-                                } label: {
-                                    if candidate.id == room.id {
-                                        Label(candidate.space.name, systemImage: "checkmark")
-                                    } else {
-                                        Text(candidate.space.name)
-                                    }
-                                }
-                            }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "cube.transparent")
-                                Text(room.space.name).lineLimit(1)
-                                Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold)).opacity(0.75)
-                            }
-                            .font(.yap(12, .semibold, relativeTo: .caption1, limit: 1.4))
-                            .foregroundStyle(.white.opacity(0.92))
-                            .padding(.horizontal, 10).frame(minHeight: 32)
-                            .yapCameraGlass(in: Capsule())
+        let rooms = rooms
+        if !rooms.isEmpty {
+            Menu {
+                ForEach(rooms) { room in
+                    Section("Open in AR · \(room.space.name)") {
+                        ForEach(room.dimensions) { one in
+                            Button(one.name, systemImage: one.access.symbol) { onOpen(room.id, one.id) }
+                                .accessibilityIdentifier("camera_dimension_\(one.name)")
                         }
-                        .accessibilityIdentifier("camera_space_picker")
-                    } else {
-                        HStack(spacing: 4) {
-                            Image(systemName: "cube.transparent")
-                            Text(room.space.name).lineLimit(1)
-                        }
-                        .font(.yap(12, .semibold, relativeTo: .caption1, limit: 1.4))
-                        .foregroundStyle(.white.opacity(0.85))
-                        .padding(.horizontal, 10).frame(minHeight: 32)
-                        .background(.black.opacity(0.35), in: Capsule())
-                    }
-
-                    ForEach(room.dimensions) { dim in
-                        let isPreferred = dim.id == preferredID
-                        Button { onOpen(room.id, dim.id) } label: {
-                            Label(dim.name, systemImage: dim.access.symbol).labelStyle(YapSpaceTightLabel())
-                                .font(.yap(12, .semibold, relativeTo: .caption1, limit: 1.4)).lineLimit(1)
-                                .foregroundStyle(isPreferred ? .black : .white)
-                                .padding(.horizontal, 11).frame(minHeight: 32)
-                                .background(
-                                    isPreferred ? AnyShapeStyle(.white.opacity(0.92)) : AnyShapeStyle(.black.opacity(0.45)),
-                                    in: Capsule()
-                                )
-                                .overlay {
-                                    if !isPreferred { Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 0.75) }
-                                }
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("camera_dimension_\(dim.name)")
                     }
                 }
+            } label: {
+                Image(systemName: "cube.transparent")
+                    .font(.system(size: 16, weight: .semibold))
+                    .frame(width: 44, height: 44)
+                    .yapCameraGlass(in: Circle())
             }
-            .scrollIndicators(.hidden)
-            .accessibilityIdentifier("camera_space_dimension_bar")
+            .menuOrder(.fixed)
+            .accessibilityLabel("Spaces")
+            .accessibilityHint("Opens a Dimension of one of your Spaces in AR")
+            .accessibilityIdentifier("camera_spaces_button")
+            .transition(.opacity)
         }
     }
 }

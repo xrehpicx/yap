@@ -159,7 +159,13 @@ final class YapChatSourceAuditTests: XCTestCase {
         }
         for file in ["ios/Yap/Services/YapChatThreadModel.swift", "native/Sources/yap-helper/Mesh/ChatsModel.swift"] {
             let sending = try body(try code(file), of: "func sendText() {")
-            XCTAssertTrue(sending.hasPrefix("\n        guard !isLockedNow else { return }\n        send()"), file)
+            XCTAssertTrue(sending.hasPrefix("\n        guard !isLockedNow else { return }\n"), file)
+            let lock = try XCTUnwrap(sending.range(of: "guard !isLockedNow else { return }"), file)
+            let sendRange = try XCTUnwrap(sending.range(of: "send()"), file)
+            XCTAssertLessThan(lock.lowerBound, sendRange.lowerBound, file)
+            if let lylaRange = sending.range(of: "askInlineLyla(") {
+                XCTAssertLessThan(lock.lowerBound, lylaRange.lowerBound, file)
+            }
         }
     }
 
@@ -207,7 +213,11 @@ final class YapChatSourceAuditTests: XCTestCase {
             XCTAssertTrue(try code("ios/Yap/Views/\(name).swift").contains("YapChatShield(isOn: !thread.allowsScreenshots, onScreenshot: thread.screenshotTaken)"), name)
         }
         for name in ["ChatThreadView", "ChatInfoView"] {
-            XCTAssertTrue(try code("native/Sources/yap-helper/Mesh/\(name).swift").contains(".chatShield(!thread.allowsScreenshots)"), name)
+            let macView = try code("native/Sources/yap-helper/Mesh/\(name).swift")
+            XCTAssertTrue(
+                macView.contains(".tabAwareChatShield(!thread.allowsScreenshots, visibility: tab)")
+                    || macView.contains(".chatShield(!thread.allowsScreenshots)"),
+                name)
         }
         let shield = try code("ios/Yap/Views/YapChatShield.swift")
         for word in ["isSecureTextEntry = true", "sceneCaptureState == .active || window.screen.isCaptured", "userDidTakeScreenshotNotification"] {
@@ -226,7 +236,10 @@ final class YapChatSourceAuditTests: XCTestCase {
         }
         XCTAssertEqual(sheet.components(separatedBy: "protected {").count, 3)
         XCTAssertTrue(thread.contains("YapChatShield(isOn: !thread.allowsScreenshots, onScreenshot: thread.screenshotTaken, content: sheet)"))
-        XCTAssertEqual(try code("native/Sources/yap-helper/Mesh/ChatThreadView.swift").components(separatedBy: ".chatShield(!thread.allowsScreenshots)").count, 4)
+        let macThread = try code("native/Sources/yap-helper/Mesh/ChatThreadView.swift")
+        let macShieldCount = (macThread.components(separatedBy: ".chatShield(!thread.allowsScreenshots)").count - 1)
+            + (macThread.components(separatedBy: ".tabAwareChatShield(!thread.allowsScreenshots, visibility: tab)").count - 1)
+        XCTAssertEqual(macShieldCount, 3)
         // Where it is on the screen, and not whether the chat under it is read.
         XCTAssertTrue(try code("ios/Yap/Views/YapChatShield.swift").contains("onScreenshot(place.isShown)"))
     }

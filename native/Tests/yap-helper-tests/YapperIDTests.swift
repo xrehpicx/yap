@@ -204,7 +204,7 @@ final class YapperIDTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: path)[.posixPermissions] as? Int, 0o600)
         let kept = try XCTUnwrap(FileManager.default.contents(atPath: path))
         XCTAssertNil(kept.range(of: Data("Raj".utf8)))
-        XCTAssertEqual(desk.broadcast(isAmbientRecording: false), .contacts)
+        XCTAssertEqual(desk.broadcast(isAmbientRecording: false), .everyone)
         // Another run of Yap that has not read it yet, or whose Keychain is another one.
         XCTAssertEqual(self.desk(gate).broadcast(isAmbientRecording: false), .nothing)
         XCTAssertEqual(self.desk(gate).broadcast(isAmbientRecording: true), .listeningOnly)

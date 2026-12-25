@@ -228,11 +228,11 @@ final class MeshDesk: YapMeshChats, @unchecked Sendable {
         setNearby(true)
     }
 
-    /// "Be Visible": Contacts Only, as in the setting, and out of Ghost Mode when that is what hides this Mac.
+    /// "Be Visible": Everyone (the default), and out of Ghost Mode when that is what hides this Mac.
     @MainActor
     func beVisible() {
         if isGhostMode.isOn { (ghost as? GhostService)?.set(false) }
-        choose(.contactsOnly)
+        choose(.everyone)
     }
 
     /// Yap is quitting.
