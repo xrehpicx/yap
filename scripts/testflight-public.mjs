@@ -171,8 +171,9 @@ async function findApp(asc) {
 }
 
 async function fetchExternalGroups(asc, appId) {
-  const res = await asc.request('GET', `/v1/apps/${appId}/betaGroups?filter[isInternalGroup]=false&limit=50`)
-  return res?.data ?? []
+  // `/v1/apps/{id}/betaGroups` rejects `filter[isInternalGroup]` (HTTP 400); filter client-side.
+  const res = await asc.request('GET', `/v1/apps/${appId}/betaGroups?limit=50`)
+  return (res?.data ?? []).filter((g) => g.attributes?.isInternalGroup === false)
 }
 
 async function fetchBuild(asc, appId, marketingVersion, buildNumber) {
@@ -224,6 +225,53 @@ async function waitForValidBuild(asc, appId, marketingVersion, buildNumber, { wa
     }
     await sleep(pollMs)
   }
+}
+
+async function clearSupersededPendingReviews(asc, appId, marketingVersion, currentBuildId, groups) {
+  const params = new URLSearchParams({
+    'filter[app]': appId,
+    'filter[expired]': 'false',
+    include: 'buildBetaDetail',
+    limit: '50',
+  })
+  if (marketingVersion) params.set('filter[preReleaseVersion.version]', String(marketingVersion))
+  const res = await asc.request('GET', `/v1/builds?${params.toString()}`)
+  const included = res?.included ?? []
+  const blockingStates = new Set(['WAITING_FOR_BETA_REVIEW', 'IN_BETA_REVIEW'])
+  let cleared = 0
+  for (const b of res?.data ?? []) {
+    if (b.id === currentBuildId) continue
+    const detailId = b.relationships?.buildBetaDetail?.data?.id
+    const detail = included.find((x) => x.type === 'buildBetaDetails' && x.id === detailId)
+    const ext = detail?.attributes?.externalBuildState
+    if (!blockingStates.has(ext)) continue
+    for (const group of groups) {
+      try {
+        await asc.request('DELETE', `/v1/betaGroups/${group.id}/relationships/builds`, {
+          data: [{ type: 'builds', id: b.id }],
+        })
+      } catch {
+        // Group may not contain this older build.
+      }
+    }
+    await asc.request('PATCH', `/v1/builds/${b.id}`, {
+      data: { type: 'builds', id: b.id, attributes: { expired: true } },
+    })
+    console.log(`[TestFlight] Expired superseded pending-review build ${marketingVersion ?? '?'} (${b.attributes?.version})`)
+    cleared++
+  }
+  return cleared
+}
+
+async function submitBetaAppReview(asc, buildId) {
+  await asc.request('POST', '/v1/betaAppReviewSubmissions', {
+    data: {
+      type: 'betaAppReviewSubmissions',
+      relationships: {
+        build: { data: { type: 'builds', id: buildId } },
+      },
+    },
+  })
 }
 
 async function ensureWhatsNew(asc, buildId, whatsNew) {
@@ -338,18 +386,20 @@ export async function publishToPublicTestFlight(rawOpts = {}) {
   const needsSubmissionStates = new Set(['READY_FOR_BETA_SUBMISSION', 'MISSING_EXPORT_COMPLIANCE', 'READY_FOR_BETA_TESTING'])
   if (needsSubmissionStates.has(extState) || extState === 'UNKNOWN') {
     try {
-      await asc.request('POST', '/v1/betaAppReviewSubmissions', {
-        data: {
-          type: 'betaAppReviewSubmissions',
-          relationships: {
-            build: { data: { type: 'builds', id: buildId } },
-          },
-        },
-      })
+      await submitBetaAppReview(asc, buildId)
       console.log(`[TestFlight] Submitted build ${opts.marketingVersion} (${opts.build}) for Beta App Review`)
     } catch (err) {
+      const codes = (err.body?.errors ?? []).map((e) => e.code || '')
       if (err.status === 409) {
         console.log(`[TestFlight] Beta App Review submission already present or auto-approved (${err.message})`)
+      } else if (err.status === 422 && codes.some((c) => c.includes('ANOTHER_BUILD_IN_REVIEW'))) {
+        const cleared = await clearSupersededPendingReviews(asc, app.id, opts.marketingVersion, buildId, groups)
+        if (cleared > 0) {
+          await submitBetaAppReview(asc, buildId)
+          console.log(`[TestFlight] Submitted build ${opts.marketingVersion} (${opts.build}) for Beta App Review after expiring ${cleared} older pending build(s)`)
+        } else {
+          throw err
+        }
       } else {
         throw err
       }
