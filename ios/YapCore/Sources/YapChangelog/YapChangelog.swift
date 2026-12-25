@@ -210,6 +210,19 @@ public enum YapChangelog {
     public static let entries: [YapChangelogEntry] = [
         YapChangelogEntry(
             version: "0.1.88",
+            build: 28,
+            date: "2026-12-25",
+            headline: "Camera-first Spaces with direct AR pin placement and dragging, a Space & Dimension picker right inside Yap Camera, RoomPlan + LiDAR cluttered table fusion, and sharper Lyla Chat grounding.",
+            highlights: [
+                YapChangelogHighlight("Camera-First Spaces", "Opening Spaces now jumps straight into your active room and last Dimension in live AR with a one-tap room switcher and inline Dimension strip.", category: .capture),
+                YapChangelogHighlight("Visual AR Pin Placement & Dragging", "Add a pin right from the camera view, preview where it lands in 3D, place it on any table or wall, and drag pins around directly.", category: .capture),
+                YapChangelogHighlight("Yap Camera Dimension Picker", "Switch Spaces and Dimensions straight from Yap Camera when capturing in a room, hidden automatically under Privacy Lock.", category: .capture),
+                YapChangelogHighlight("Hybrid LiDAR Table Scanning", "Fuses RoomPlan with LiDAR depth and mesh planes so cluttered desks, worktables, and kitchen counters scan cleanly without phantom sofa or floor planes.", category: .compute),
+                YapChangelogHighlight("Lyla Chat Grounding Fixes", "Sharper natural-language query extraction, cleaner citation-backed answers for everyday journal questions, and stricter output cleanup.", category: .compute)
+            ]
+        ),
+        YapChangelogEntry(
+            version: "0.1.88",
             build: 27,
             date: "2026-12-25",
             headline: "Lyla Chat Engine v2 with live replies and compute priority, Table folded into Meetings as With Contacts, Apple Messages–style Chats, Contacts Hub & My Card, Spaces RoomPlan furniture scanner, and Locked Camera reliability fixes.",

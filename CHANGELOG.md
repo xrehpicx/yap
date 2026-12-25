@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.98 · Dec 25, 2026
+
+- **Spaces Camera-First Flow, Visual Pinning & Hybrid LiDAR Table Scanning (iOS + macOS):** Opening Spaces now jumps straight into your active Space and last Dimension in live AR camera view with a one-tap Space switcher, an inline Dimension strip (`+` without restarting AR), direct visual raycast pin placement and dragging, a Space & Dimension picker bar right inside Yap Camera, and RoomPlan + LiDAR depth/mesh fusion that captures cluttered worktables and counters far more reliably.
+- **Lyla Chat Grounding & Everyday Questions (macOS + iOS):** Improved natural-language journal question understanding, cleaner search query extraction, concise citation-backed answers and lists, and stricter filtering against model thought leaks.
+- **macOS Window Visibility, Screenshot Recovery & Top-Bar Polish:** Restored Cmd+Tab and Dock visibility whenever Yap's window is open, fixed macOS 27 sticky screenshot blocking so screenshots work immediately after leaving protected chats, and widened the top-bar tab pills with a dedicated Ambient divider.
+- **Yap for iOS `0.1.88` (Build 28):**
+  - Includes the camera-first Spaces experience, visual AR pin placement and dragging, Yap Camera Dimension picker bar, RoomPlan + LiDAR table fusion, and Lyla Chat grounding fixes.
+
 ## 0.1.97 · Dec 25, 2026
 
 - **Lyla Chat Engine v2 (macOS + iOS):** Lyla now streams answers live with Stop always beside Send (and `⌘.` on Mac), follows up across turns with grounded citations, asks before running Shortcuts, and lets you choose who answers (`Mac → On-Device` on iPhone, `Yap’s Model → Apple Intelligence` on Mac) with fail-closed Privacy Lock cancellation and instant scrubbing when items are deleted mid-answer.
