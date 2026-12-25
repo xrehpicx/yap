@@ -57,6 +57,18 @@ struct YapSpaceView: View {
     private var mayAdd: Bool { dimension.map { $0.access != .public || $0.owner == spaces.engine.me } ?? false }
 
     var body: some View {
+        observedContent
+            .fileImporter(
+                isPresented: $isImportingSplat,
+                allowedContentTypes: [UTType(filenameExtension: "ply") ?? .data],
+                allowsMultipleSelection: false,
+                onCompletion: handleSplatImport
+            )
+            .sheet(item: $sheet, content: sheetContent)
+            .fullScreenCover(item: $cover, content: coverContent)
+    }
+
+    private var baseContent: some View {
         Group {
             if isLocked { YapSpacesLockedView() } else if let room { page(room) } else {
                 ContentUnavailableView("Not on This iPhone Any More", systemImage: "cube.transparent").yapEditorialCanvas()
@@ -68,113 +80,121 @@ struct YapSpaceView: View {
         .toolbar { if !isLocked, let room { bar(room) } }
         .onAppear(perform: enter)
         .onDisappear(perform: leave)
-        .onChange(of: spaces.pins) { _, pins in if cover == nil { stage.scene.show(pins) } }
-        .onChange(of: spaces.opened) { _, _ in
-            if case .splat = walk { showsScan = true }
-            drawRoom()
-        }
-        .onChange(of: room?.space) { _, _ in drawRoom() }
-        .onChange(of: dimension?.look) { _, _ in
-            if case .splat = walk { showsScan = true }
-            drawRoom()
-        }
-        // The first one may come later than the room, and the open one may go.
-        .onChange(of: room?.dimensions.map(\.id)) { _, _ in openFirst() }
-        .onChange(of: showsScan) { _, _ in drawRoom() }
-        .onChange(of: scheme) { _, _ in drawRoom() }
-        .onChange(of: cover) { _, cover in
-            // A camera needs what Metal holds for the room. It is not on the screen now, and comes back afterwards.
-            if cover != nil {
-                stage.scene.stop()
-                spaces.players.stop()
-                stage.rest()
-            } else if !isLocked {
-                drawRoom()
-                stage.scene.show(spaces.pins)
-            }
-        }
-        .onChange(of: isLocked) { _, isLocked in
-            guard isLocked else { return isShown ? enter() : () }
-            (sheet, cover, isAskingToRemove, isImportingSplat, showsScan) = (nil, nil, false, false, false)
+    }
+
+    private var observedContent: some View {
+        baseContent
+            .onChange(of: spaces.pins) { _, pins in if cover == nil { stage.scene.show(pins) } }
+            .onChange(of: spaces.opened) { _, _ in handleWalkOrRoomChange() }
+            .onChange(of: room?.space) { _, _ in drawRoom() }
+            .onChange(of: dimension?.look) { _, _ in handleWalkOrRoomChange() }
+            // The first one may come later than the room, and the open one may go.
+            .onChange(of: room?.dimensions.map(\.id)) { _, _ in openFirst() }
+            .onChange(of: showsScan) { _, _ in drawRoom() }
+            .onChange(of: scheme) { _, _ in drawRoom() }
+            .onChange(of: cover) { _, cover in handleCoverChange(cover) }
+            .onChange(of: isLocked) { _, isLocked in handleLockChange(isLocked) }
+    }
+
+    private func handleWalkOrRoomChange() {
+        if case .splat = walk { showsScan = true }
+        drawRoom()
+    }
+
+    private func handleCoverChange(_ cover: Cover?) {
+        // A camera needs what Metal holds for the room. It is not on the screen now, and comes back afterwards.
+        if cover != nil {
             stage.scene.stop()
+            spaces.players.stop()
             stage.rest()
-            YapSpaceFurniture.forget()
+        } else if !isLocked {
+            drawRoom()
+            stage.scene.show(spaces.pins)
         }
-        .fileImporter(
-            isPresented: $isImportingSplat,
-            allowedContentTypes: [UTType(filenameExtension: "ply") ?? .data],
-            allowsMultipleSelection: false
-        ) { result in
-            guard !isLocked, case .success(let urls) = result, let url = urls.first, let opened = spaces.opened else { return }
-            spaces.importSplat(url, to: opened) { ok in
-                if ok { showsScan = true }
-            }
+    }
+
+    private func handleLockChange(_ isLocked: Bool) {
+        guard isLocked else { return isShown ? enter() : () }
+        (sheet, cover, isAskingToRemove, isImportingSplat, showsScan) = (nil, nil, false, false, false)
+        stage.scene.stop()
+        stage.rest()
+        YapSpaceFurniture.forget()
+    }
+
+    private func handleSplatImport(_ result: Result<[URL], Error>) {
+        guard !isLocked, case .success(let urls) = result, let url = urls.first, let opened = spaces.opened else { return }
+        spaces.importSplat(url, to: opened) { ok in
+            if ok { showsScan = true }
         }
-        .sheet(item: $sheet) { sheet in
-            switch sheet {
-            case .dimension: YapDimensionSheet(spaces: spaces, space: id, book: model.yapper.snapshot.book)
-            case .add(let spot): YapSpaceAddPinSheet(spaces: spaces, planes: room?.space.surfaces ?? [], objects: room?.space.objects ?? [], spot: spot)
-            case .pin(let pin): YapSpacePinSheet(spaces: spaces, pin: pin) { stage.scene.toggleVideo(pin) }
-            }
+    }
+
+    @ViewBuilder
+    private func sheetContent(_ sheet: Sheet) -> some View {
+        switch sheet {
+        case .dimension: YapDimensionSheet(spaces: spaces, space: id, book: model.yapper.snapshot.book)
+        case .add(let spot): YapSpaceAddPinSheet(spaces: spaces, planes: room?.space.surfaces ?? [], objects: room?.space.objects ?? [], spot: spot)
+        case .pin(let pin): YapSpacePinSheet(spaces: spaces, pin: pin) { stage.scene.toggleVideo(pin) }
         }
-        .fullScreenCover(item: $cover) { shown in
-            switch shown {
-            case .newScan:
-                YapSpaceRoomScannerView(spaces: spaces) { newID in
-                    if let idx = model.chatsNavigation.path.lastIndex(of: .space(id)) {
-                        model.chatsNavigation.path[idx] = .space(newID)
-                    } else {
-                        model.chatsNavigation.path.append(.space(newID))
-                    }
+    }
+
+    @ViewBuilder
+    private func coverContent(_ shown: Cover) -> some View {
+        switch shown {
+        case .newScan:
+            YapSpaceRoomScannerView(spaces: spaces) { newID in
+                if let idx = model.chatsNavigation.path.lastIndex(of: .space(id)) {
+                    model.chatsNavigation.path[idx] = .space(newID)
+                } else {
+                    model.chatsNavigation.path.append(.space(newID))
                 }
-            case .camera(let opened):
-                if let room {
-                    YapSpaceCameraView(
-                        spaces: spaces,
-                        room: room,
-                        dimension: opened,
-                        onSwitchSpace: { targetID in
-                            guard targetID != id else { return }
-                            spaces.remember(space: targetID)
-                            cover = nil
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-                                if let idx = model.chatsNavigation.path.lastIndex(of: .space(id)) {
-                                    model.chatsNavigation.path[idx] = .space(targetID)
-                                } else {
-                                    model.chatsNavigation.path.append(.space(targetID))
-                                }
+            }
+        case .camera(let opened):
+            if let room {
+                YapSpaceCameraView(
+                    spaces: spaces,
+                    room: room,
+                    dimension: opened,
+                    onSwitchSpace: { targetID in
+                        guard targetID != id else { return }
+                        spaces.remember(space: targetID)
+                        cover = nil
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                            if let idx = model.chatsNavigation.path.lastIndex(of: .space(id)) {
+                                model.chatsNavigation.path[idx] = .space(targetID)
+                            } else {
+                                model.chatsNavigation.path.append(.space(targetID))
                             }
-                        },
-                        onShowAllSpaces: {
-                            cover = nil
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-                                if let idx = model.chatsNavigation.path.lastIndex(of: .space(id)) {
-                                    model.chatsNavigation.path[idx] = .spaces
-                                } else {
-                                    model.chatsNavigation.path.append(.spaces)
-                                }
-                            }
-                        },
-                        onRescan: {
-                            cover = nil
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { cover = .scan }
-                        },
-                        onNewSpace: {
-                            cover = nil
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { cover = .newScan }
                         }
-                    )
-                    // One cover right after another keeps the state of the first, and with it the Dimension of another Space.
-                    .id(opened)
-                } else {
-                    missingCover
-                }
-            case .scan:
-                if let room {
-                    YapSpaceRoomScannerView(spaces: spaces, room: room)
-                } else {
-                    missingCover
-                }
+                    },
+                    onShowAllSpaces: {
+                        cover = nil
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                            if let idx = model.chatsNavigation.path.lastIndex(of: .space(id)) {
+                                model.chatsNavigation.path[idx] = .spaces
+                            } else {
+                                model.chatsNavigation.path.append(.spaces)
+                            }
+                        }
+                    },
+                    onRescan: {
+                        cover = nil
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { cover = .scan }
+                    },
+                    onNewSpace: {
+                        cover = nil
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { cover = .newScan }
+                    }
+                )
+                // One cover right after another keeps the state of the first, and with it the Dimension of another Space.
+                .id(opened)
+            } else {
+                missingCover
+            }
+        case .scan:
+            if let room {
+                YapSpaceRoomScannerView(spaces: spaces, room: room)
+            } else {
+                missingCover
             }
         }
     }
