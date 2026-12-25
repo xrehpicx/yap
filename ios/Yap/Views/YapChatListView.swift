@@ -77,15 +77,15 @@ struct YapChatListView: View {
                     .selectionDisabled()
                     .listRowInsets(EdgeInsets(top: 0, leading: YapEditorialPalette.margin, bottom: 0, trailing: YapEditorialPalette.margin))
                     .listRowBackground(selected == YapLyla.id ? YapEditorialPalette.control : Color.clear)
-                    .listRowSeparatorTint(YapEditorialPalette.hairline)
-                    .alignmentGuide(.listRowSeparatorLeading) { _ in 64 }
+                    // The card under her is edge enough.
+                    .listRowSeparator(.hidden)
             }
             Group {
                 if let problem = chats.problem { YapPeopleProblem(text: problem) }
                 trouble
                 if !isPicking {
                     YapYapperConflictBanner(autoSync: model.yapperSync, yapper: model.yapper, macs: handoffMacs) { isResolving = true }
-                    YapTogetherRow(spaces: model.spaces, session: model.spaces.table.session)
+                    YapSpacesCard(spaces: model.spaces)
                     if chats.hasIdentity { nearby }
                     if chats.conversations.count > 12 {
                         TextField("Search names", text: $filter).textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -99,7 +99,8 @@ struct YapChatListView: View {
             .listRowSeparator(.hidden)
             .listRowBackground(Color.clear)
             .listRowInsets(insets)
-            ForEach(shown) { row($0) }
+            let last = shown.last?.id
+            ForEach(shown) { row($0, isLast: $0.id == last) }
             if !chats.hasIdentity || (chats.conversations.isEmpty && chats.hasLoaded && chats.status.trouble == nil) {
                 empty.selectionDisabled().listRowSeparator(.hidden).listRowBackground(Color.clear)
             }
@@ -117,7 +118,7 @@ struct YapChatListView: View {
         EdgeInsets(top: 4, leading: YapEditorialPalette.margin, bottom: 4, trailing: YapEditorialPalette.margin)
     }
 
-    private func row(_ chat: YapMeshConversation) -> some View {
+    private func row(_ chat: YapMeshConversation, isLast: Bool) -> some View {
         Button { chats.show(chat.peer) } label: {
             YapChatRowView(
                 chat: chat, contact: chats.contact(chat.peer), isNearby: chats.status.linked.contains(chat.peer), isSelected: selected == chat.peer,
@@ -128,8 +129,10 @@ struct YapChatListView: View {
         .listRowInsets(EdgeInsets(top: 0, leading: YapEditorialPalette.margin, bottom: 0, trailing: YapEditorialPalette.margin))
         .listRowBackground(selected == chat.peer ? YapEditorialPalette.control : Color.clear)
         .listRowSeparatorTint(YapEditorialPalette.hairline)
-        // Under the words, the same in every row.
+        // As in Messages: only between two chats, from under the words to the edge of the screen.
+        .listRowSeparator(.hidden, edges: isLast ? .all : .top)
         .alignmentGuide(.listRowSeparatorLeading) { _ in 64 }
+        .alignmentGuide(.listRowSeparatorTrailing) { $0.width + YapEditorialPalette.margin }
         .accessibilityIdentifier("chat_row")
         .swipeActions(edge: .leading, allowsFullSwipe: true) {
             if chat.unreadCount > 0 { readButton(chat) }

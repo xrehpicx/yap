@@ -20,7 +20,7 @@ public enum YapTableAudio: String, Codable, CaseIterable, Sendable {
         switch self {
         case .off: return "Words Only"
         case .ownWords: return "My Voice Too"
-        case .wholeTable: return "Whole Table"
+        case .wholeTable: return "Whole Meeting"
         }
     }
 
@@ -28,7 +28,7 @@ public enum YapTableAudio: String, Codable, CaseIterable, Sendable {
         switch self {
         case .off: return "The others get your words and no sound."
         case .ownWords: return "The others can also play what you say. Nobody else is in it."
-        case .wholeTable: return "Only once everybody at the table chooses this. Until then it’s your own voice."
+        case .wholeTable: return "Only once everybody in the meeting chooses this. Until then it’s your own voice."
         }
     }
 }
@@ -300,6 +300,51 @@ struct YapTableLetter: Equatable, Sendable {
         message = try YapSpaces.decode(YapTableMessage.self, body)
         self.data = data
     }
+}
+
+// MARK: - Who can be asked
+
+/// Whom this person can ask to a meeting right now, and who asks them. Made anew each time it is shown, and once more
+/// before anybody is asked: somebody may have gone, and the lock or Ghost Mode may have come on.
+public struct YapTableCircle: Sendable, YapperSecret {
+    /// Why nobody can be asked.
+    public enum Obstacle: Equatable, Sendable {
+        case locked, noIdentity, ghost, noContacts
+        /// This device may not look for anybody yet.
+        case notLooking
+    }
+
+    public let obstacle: Obstacle?
+    /// Contacts whose device is linked with this one now. Only they can be asked.
+    public let near: [YapperContact]
+    public let away: [YapperContact]
+    /// With somebody in them who is here.
+    public let teams: [YapperTeam]
+    /// Of contacts, and of nobody else.
+    public let invitations: [YapTableInvitation]
+
+    public init(
+        book: YapperBook, linked: Set<String>, invitations: [YapTableInvitation], isLocked: Bool, hasIdentity: Bool, isGhost: Bool, isLooking: Bool
+    ) {
+        let obstacle: Obstacle? = isLocked ? .locked : !hasIdentity ? .noIdentity : isGhost ? .ghost : book.contacts.isEmpty ? .noContacts
+            : !isLooking ? .notLooking : nil
+        self.obstacle = obstacle
+        let here = obstacle == nil ? book.sorted.filter { linked.contains($0.id) } : [], ids = Set(here.map(\.id))
+        near = here
+        away = obstacle == nil || obstacle == .notLooking ? book.sorted.filter { !ids.contains($0.id) } : []
+        teams = book.teams.filter { !ids.isDisjoint(with: $0.members) }
+        let known = Set(book.contacts.map(\.card.identityKey))
+        self.invitations = obstacle == nil ? invitations.filter { known.contains($0.from.identityKey) } : []
+    }
+
+    /// Those of a team who are here.
+    public func members(of team: YapperTeam) -> [YapperContact] { near.filter { team.members.contains($0.id) } }
+
+    /// Those of the chosen who can still be asked, in the order they were chosen.
+    public func cards(_ chosen: [String]) -> [YapperCard] { chosen.compactMap { id in near.first { $0.id == id }?.card } }
+
+    /// The name of a team, when exactly its people were chosen.
+    public func group(_ chosen: [String]) -> String { teams.first { Set($0.members) == Set(chosen) }?.name ?? "" }
 }
 
 enum YapMeshAsideLimit { static let bytes = 200_000 }

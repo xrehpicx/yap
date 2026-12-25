@@ -16,6 +16,8 @@ enum YapSpaceSamples {
     /// The others at the table, by device.
     nonisolated(unsafe) private static var others: [Data: YapTableSession] = [:]
     nonisolated(unsafe) private static var mine: Data?
+    /// Those who are here, by Yapper ID. Priya is a contact who is not.
+    private(set) static var near: Set<String> = []
     private static var timer: Timer?
 
     private struct Person {
@@ -52,14 +54,16 @@ enum YapSpaceSamples {
 
     private static func add(_ app: YapAppModel) throws {
         app.yapper.reload()
-        let maya = try Person("Maya Rao", color: 4), dev = try Person("Dev Patel", color: 1)
+        let maya = try Person("Maya Rao", color: 4), dev = try Person("Dev Patel", color: 1), priya = try Person("Priya Shah", color: 2)
         // From the beginning each time, or every launch adds the same two people once more.
         if app.yapper.snapshot.card != nil { app.yapper.attempt { try $0.erase() } }
         app.yapper.attempt { try $0.create(name: "Ada") }
         app.yapper.attempt { vault in
             _ = try vault.take(maya.share, trust: .scannedInPerson)
             _ = try vault.take(dev.share, trust: .verifiedInPerson)
+            _ = try vault.take(priya.share, trust: .addedViaLink)
         }
+        near = [maya.card.yapperID, dev.card.yapperID]
         guard let me = app.yapper.snapshot.card else { return }
         app.chats.setNearby(true)
         let spaces = app.spaces, engine = spaces.engine
@@ -153,6 +157,18 @@ enum YapSpaceSamples {
             let samples = YapTableChime.synthesize(token: token, sampleRate: 16_000)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { others.values.forEach { if $0.phase == .knocking { $0.heard(samples) } } }
         }
+        // Nobody answers for a while: `-YapSampleTableWait 1`.
+        let answers = Date().addingTimeInterval(UserDefaults.standard.bool(forKey: "YapSampleTableWait") ? 60 : 0)
+        // Maya asks first: `-YapSampleTableInvite 1`.
+        if UserDefaults.standard.bool(forKey: "YapSampleTableInvite"), let maya = people.first, let hers = others[maya.keys.deviceID] {
+            hers.playChime = { token in
+                let samples = YapTableChime.synthesize(token: token, sampleRate: 16_000)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                    ([session] + others.values).forEach { if $0.phase == .knocking { $0.heard(samples) } }
+                }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { try? hers.start(title: "Friday Planning", group: "Movie Night", inviting: [me.card] + people.dropFirst().map(\.card)) }
+        }
         var said = 0, wait = 0
         let lines = [
             (0, "I found the old projector in the attic. It still works."), (1, "Then we need a white sheet. I have one."),
@@ -161,7 +177,7 @@ enum YapSpaceSamples {
         timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in
             MainActor.assumeIsolated {
                 let all = people.compactMap { others[$0.keys.deviceID] }
-                for other in all { if let asked = other.invitations.first, other.phase == .idle { try? other.knock(asked) } }
+                if Date() > answers { for other in all { if let asked = other.invitations.first, other.phase == .idle { try? other.knock(asked) } } }
                 guard session.isSeated, all.allSatisfy({ $0.isSeated }) else { return }
                 wait += 1
                 let speaker = lines[said % lines.count].0

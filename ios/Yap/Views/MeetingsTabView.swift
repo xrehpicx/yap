@@ -1,9 +1,10 @@
 import SwiftUI
 import YapCore
+import YapSpaces
 
 /// The Meetings tab. One navigation stack, and at its top a switch between its two halves:
 ///
-///   Meetings    record one, and every meeting there is: recorded here or sent by the Mac
+///   Meetings    record one, alone or with contacts, and every meeting there is
 ///   Dictation   the microphone, what was dictated, and the notes
 ///
 /// A meeting opens `MeetingDetailView`; the one being recorded opens `LiveMeetingView`. Notes
@@ -44,6 +45,10 @@ struct MeetingsTabView: View {
                 switch route {
                 case .live:
                     LiveMeetingView(path: $model.meetingsNavigation.path)
+                case .together:
+                    YapTableView(spaces: model.spaces, table: model.spaces.table, session: model.spaces.table.session)
+                case .togetherRecord(let id):
+                    YapTableRecordView(id: id, spaces: model.spaces, player: model.chats.player)
                 case .meeting(let id):
                     MeetingDetailView(meetingID: id)
                         .environment(\.yapTakesLinkedPlace, true)
@@ -99,6 +104,12 @@ private struct MeetingsLibraryView: View {
     @State private var deleting: YapMeetingLibraryEntry?
     /// Some of the recorder deck is still below the navigation bar.
     @State private var isDeckUnderBar = true
+    /// With contacts, as they were kept. Not read from the model here: it speaks up with every sound at the table.
+    @State private var together: [YapTableRecord] = []
+    @State private var isChoosing = false
+    /// Where the picker leads, once it is gone.
+    @State private var way: YapMeetingContactsPicker.Way?
+    @State private var removing: YapTableRecord?
 
     private static let page = "meetings-page"
 
@@ -110,6 +121,8 @@ private struct MeetingsLibraryView: View {
     var body: some View {
         let all = meetings
         let shown = YapMeetingLibrary.filtered(all, filter: filter)
+        // Kept on this iPhone, which wrote its part of them.
+        let shownTogether = filter == .all || filter == .recordedHere ? together : []
         let deck = model.deck
         ScrollView {
             VStack(spacing: 0) {
@@ -122,6 +135,11 @@ private struct MeetingsLibraryView: View {
                     } action: { isUnder in
                         withAnimation(.easeInOut(duration: 0.18)) { isDeckUnderBar = isUnder }
                     }
+
+                // Under the key that records alone, which asks nothing.
+                YapMeetingsTogetherCard(spaces: model.spaces, chats: model.chats, yapper: model.yapper, choose: choose) { path = [.together] }
+                    .padding(.horizontal, YapEditorialPalette.margin)
+                    .padding(.top, 14)
 
                 LazyVStack(alignment: .leading, spacing: 0) {
                     if let message = model.ambientStatusMessage {
@@ -141,23 +159,26 @@ private struct MeetingsLibraryView: View {
                             .padding(.top, 14)
                     }
 
-                    header(count: all.count)
+                    header(count: all.count + together.count)
                         .padding(.top, 22)
 
-                    if all.isEmpty {
+                    if all.isEmpty, together.isEmpty {
                         emptyLibrary
-                    } else if shown.isEmpty {
+                    } else if shown.isEmpty, shownTogether.isEmpty {
                         noMatches
                     } else {
-                        ForEach(YapMeetingLibrary.days(shown)) { day in
+                        ForEach(YapMeetingsDay.days(shown, shownTogether)) { day in
                             dayHeader(day)
-                            ForEach(Array(day.entries.enumerated()), id: \.element.id) { index, entry in
+                            ForEach(Array(day.rows.enumerated()), id: \.element.id) { index, one in
                                 if index > 0 {
                                     YapHairline(faint: true)
                                         // Past the sleeve, so the covers stand in one column.
                                         .padding(.leading, 68)
                                 }
-                                row(entry)
+                                switch one {
+                                case .alone(let entry): row(entry)
+                                case .together(let table): row(table)
+                                }
                             }
                         }
                     }
@@ -195,6 +216,20 @@ private struct MeetingsLibraryView: View {
             }
             #endif
         }
+        .onChange(of: isDeckUnderBar, initial: true) { _, isUnder in model.spaces.isCardOnScreen = isUnder }
+        .onReceive(model.spaces.$contents) { if $0.tables != together { together = $0.tables } }
+        .sheet(isPresented: $isChoosing, onDismiss: follow) {
+            YapMeetingContactsPicker(spaces: model.spaces, chats: model.chats, yapper: model.yapper) { way = $0 }
+        }
+        .onChange(of: model.settings.privacyLockEnabled) { _, isLocked in
+            if isLocked { (isChoosing, way, removing) = (false, nil, nil) }
+        }
+        .confirmationDialog(
+            "Delete Meeting?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), titleVisibility: .visible,
+            presenting: removing
+        ) { table in
+            Button("Delete Meeting", role: .destructive) { model.spaces.attempt { try $0.removeTable(table.id) } }
+        } message: { table in Text("“\(table.title)” is removed from this iPhone. The others keep theirs.") }
         .alert("Meeting Title", isPresented: Binding(
             get: { renaming != nil },
             set: { if !$0 { renaming = nil } }
@@ -220,6 +255,32 @@ private struct MeetingsLibraryView: View {
         } message: { entry in
             Text("“\(entry.title)”, its transcript and its marked moments are removed from this iPhone. This can't be undone.")
         }
+    }
+
+    // MARK: With Contacts
+
+    /// The lock is read as it is saved: no name is shown before it has been.
+    private func choose() {
+        guard !model.yapperLock.isLocked else { return }
+        isChoosing = true
+    }
+
+    private func follow() {
+        defer { way = nil }
+        switch way {
+        case .identity: model.isSettingUpYapperID = true
+        case .contacts: path.append(.people)
+        case nil: break
+        }
+    }
+
+    private func row(_ table: YapTableRecord) -> some View {
+        NavigationLink(value: YapMeetingsRoute.togetherRecord(table.id)) { YapMeetingTogetherRow(table: table) }
+            .buttonStyle(MeetingRowButtonStyle())
+            .accessibilityIdentifier("meetings_row_together")
+            .contextMenu {
+                Button(role: .destructive) { removing = table } label: { Label("Delete", systemImage: "trash") }
+            }
     }
 
     private var peopleButton: some View {
@@ -281,19 +342,19 @@ private struct MeetingsLibraryView: View {
         .padding(.bottom, 6)
     }
 
-    private func dayHeader(_ day: YapMeetingLibraryDay) -> some View {
+    private func dayHeader(_ day: YapMeetingsDay) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
             Text(day.label)
                 .font(.yap(12, .semibold, relativeTo: .caption1, limit: 1.3))
                 .foregroundStyle(.secondary)
-            Text("\(day.entries.count)")
+            Text("\(day.rows.count)")
                 .font(.yap(12, mono: true, relativeTo: .caption1, limit: 1.3))
                 .foregroundStyle(.tertiary)
         }
         .padding(.top, 18)
         .padding(.bottom, 6)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(day.label), \(VibeFormat.count(day.entries.count, "meeting"))")
+        .accessibilityLabel("\(day.label), \(VibeFormat.count(day.rows.count, "meeting"))")
         .accessibilityAddTraits(.isHeader)
     }
 

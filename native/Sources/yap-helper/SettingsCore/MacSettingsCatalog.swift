@@ -210,7 +210,6 @@ enum MacSettingsCatalog {
         Entry("compute-servers", .computeServers, "Linux compute servers", "linux server gpu nvidia docker self-hosted ollama vllm llama yap server compute offload pair pairing code titles briefs"),
         Entry("meetings-nearby", .nearby, "Nearby Yappers & Voice ID sync", "meetings nearby yappers collab collaborative multi-mic multi mic voice id voiceprint sync trusted mac pairing code local network bonjour other macs auto-sync speakers shared rooms"),
         Entry("spaces-host", .spaces, "Host Spaces & Dimensions", "host spaces dimensions ar room pins 3d scan splat share nearby group public"),
-        Entry("spaces-table", .spaces, "Table", "table session dinner together transcript nearby people chime who said what"),
         // Agents
         Entry("ai-skills", .ai, "Coding agents & Yap Skill", "ai skill agents claude code codex cursor antigravity opencode gemini copilot windsurf cline roo goose kiro droid symlink global install custom advanced hooks"),
         Entry("ambient-agents", .agentContext, "Share rolling 15m context with coding agents", "ambient agent context recent.md coding agents claude codex share rolling 15 minutes"),

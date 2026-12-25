@@ -59,7 +59,6 @@ struct YapChatsTabView: View {
             if let contact = chats.contact(id) { YapChatCodesView(yapper: model.yapper, contact: contact) } else { gone }
         case .spaces: YapSpacesView(spaces: model.spaces)
         case .space(let id): YapSpaceView(spaces: model.spaces, id: id).id(id)
-        case .table: YapTableView(spaces: model.spaces, table: model.spaces.table, session: model.spaces.table.session, chats: chats)
         }
     }
 

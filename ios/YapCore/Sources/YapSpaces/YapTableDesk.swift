@@ -273,7 +273,7 @@ open class YapTableDesk: ObservableObject, @unchecked Sendable {
     public func start(title: String, group: String, inviting cards: [YapperCard]) {
         problem = nil
         let named = group.isEmpty ? YapSpaceWords.names(cards.map(\.name)) : group
-        do { try session.start(title: title.isEmpty ? "Table" : title, group: named, inviting: cards) } catch {
+        do { try session.start(title: title.isEmpty ? "Meeting" : title, group: named, inviting: cards) } catch {
             problem = YapSpaceWords.problem(error)
         }
         settle()

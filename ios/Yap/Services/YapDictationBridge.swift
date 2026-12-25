@@ -32,6 +32,10 @@ enum YapMeetingsSegment: String, Hashable, CaseIterable {
 enum YapMeetingsRoute: Hashable {
     /// The workspace of the meeting being recorded.
     case live
+    /// The meeting with contacts that goes on (`YapTableView`).
+    case together
+    /// One of those that are over, by its id.
+    case togetherRecord(UUID)
     /// One meeting, by its id in the library.
     case meeting(String)
     /// The wall of notes, opened from Dictation or by `yap://notes`.
@@ -54,7 +58,7 @@ enum YapMeetingsRoute: Hashable {
     var isNotes: Bool {
         switch self {
         case .notes, .note: return true
-        case .live, .meeting, .meetingTurn, .people, .voices, .person, .contact, .syncHistory: return false
+        case .live, .together, .togetherRecord, .meeting, .meetingTurn, .people, .voices, .person, .contact, .syncHistory: return false
         }
     }
 }
@@ -3369,6 +3373,13 @@ final class YapAppModel: ObservableObject {
     @discardableResult
     private func beginMeetingRecording() -> Bool {
         guard activeMeeting == nil else { return false }
+        // Whoever is in a meeting with contacts was told that only words are taken down. This would take their voices.
+        guard !spaces.table.session.isSeated else {
+            ambientStatusMessage = YapSpacesModel.togetherMessage
+            publishMeetingActivity(false, forcesReload: true)
+            YapHaptics.warning()
+            return false
+        }
         let start = YapMicrophoneOwnership.meetingStart(
             isDictating: isDictating || islandStart.isStarting,
             isSavingMeeting: finishingMeeting != nil

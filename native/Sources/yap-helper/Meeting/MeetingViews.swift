@@ -980,6 +980,9 @@ struct HomeNotetakerView: View {
                         .padding(.bottom, store.meetingModelsReady ? 10 : 8)
                 }
 
+                MeetingWithContactsBar(store: store)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 8)
                 if showsAmbientStrip {
                     ambientStatusBar
                         .padding(.horizontal, 14)

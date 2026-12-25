@@ -12,7 +12,7 @@ final class SpacesDesk: YapSpaceDesk, @unchecked Sendable {
     let voice = ChatVoice()
     let chimes: ChatPlayer
     private(set) lazy var player = ChatPlayer(isLocked: { [gate] in gate.isLocked })
-    private let mesh: MeshDesk
+    let mesh: MeshDesk
     private var observations: Set<AnyCancellable> = []
     private var ends: [NSObjectProtocol] = []
     private var players: [AVPlayer] = []

@@ -6511,6 +6511,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         fromExternalIPC: Bool = false,
         hookDepth: Int = 0
     ) -> Result<String, Error> {
+        // Whoever is in a meeting with contacts was told that only words are taken down. This would take their voices.
+        guard store?.spaces.table.session.isSeated != true else {
+            hud.flash(symbol: "person.2.fill", "End the meeting with contacts first")
+            return .failure(NSError(
+                domain: "Yap", code: 12,
+                userInfo: [NSLocalizedDescriptionKey: "You’re in a meeting with contacts. End it before you record on your own."]))
+        }
         store?.chats.voice.giveWay()
         store?.spaces.voice.giveWay()
         // A meeting owns the microphone; an unfinished voice sample is dropped, never half-saved.

@@ -171,6 +171,48 @@ final class SpacesTests: XCTestCase {
         XCTAssertNil(mac.files.bytes.range(of: Data("Secret Lair".utf8)))
     }
 
+    // MARK: A meeting with contacts
+
+    /// Only somebody who is a contact and here is asked, and nobody by a ghost or a locked Mac.
+    @MainActor
+    func testAMeetingWithContactsAsksOnlyWhoIsHere() async throws {
+        let room = YapMeshLoopbackRoom(), ada = try Mac("Ada", room, in: folder), ben = try Mac("Ben", room, in: folder), cat = try Mac("Cat", YapMeshLoopbackRoom(), in: folder)
+        let all = [ada, ben, cat]
+        defer { for mac in all { mac.desk.stop(); mac.mesh.stop() } }
+        for (one, other) in [(ada, ben), (ben, ada), (ada, cat)] { one.knows(other) }
+        for mac in all { mac.desk.voice.obstacle = { "no microphone in a test" } }
+        await eventually("linked") { ada.desk.circle().near.map(\.name) == ["Ben"] }
+        XCTAssertEqual(ada.desk.circle().away.map(\.name), ["Cat"])
+        let ids = [ben, cat].map(\.card.yapperID), session = ada.desk.table.session
+        ada.isMuted.set(true)
+        XCTAssertEqual(ada.desk.circle().obstacle, .locked, "before anybody has said so")
+        ada.desk.meet(title: "", with: ids)
+        XCTAssertFalse(session.isSeated)
+        ada.isMuted.set(false)
+        try ada.setGhost(true)
+        XCTAssertEqual(ada.desk.circle().obstacle, .ghost)
+        ada.desk.meet(title: "", with: ids)
+        XCTAssertFalse(session.isSeated)
+        await eventually("nobody is linked with a ghost") { ada.mesh.status.linked.isEmpty }
+        try ada.setGhost(false)
+        await eventually("linked again") { ada.desk.circle().near.map(\.name) == ["Ben"] }
+        ada.desk.meet(title: " ", with: [cat.card.yapperID])
+        XCTAssertFalse(session.isSeated, "Cat is not here")
+        ada.desk.meet(title: " ", with: ids)
+        XCTAssertTrue(session.isSeated)
+        XCTAssertEqual(session.title, "Meeting")
+        XCTAssertEqual(session.group, "Ben")
+        await eventually("asked") { ben.desk.circle().invitations.map(\.from.name) == ["Ada"] }
+        XCTAssertFalse(ben.desk.table.session.isSeated, "and in it only once he says so")
+        // Privacy Mute ends it here, and hides who asked.
+        for mac in [ada, ben] {
+            mac.isMuted.set(true)
+            mac.mesh.privacyChanged()
+            XCTAssertFalse(mac.desk.table.session.isSeated)
+            XCTAssertTrue(mac.desk.table.session.invitations.isEmpty)
+        }
+    }
+
     // MARK: The table
 
     /// Two Macs over the real links of Chats: the chime, the words, and a ghost who takes nobody along.
@@ -462,6 +504,19 @@ final class SpacesTests: XCTestCase {
         store.spaces = mac.desk
         for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
             try await save(Form { SpacesSettingsSection(store: store) }.formStyle(.grouped), CGSize(width: 620, height: 380), appearance, directory.appendingPathComponent("mac-host-settings-\(name).png"))
+        }
+        mac.mesh.setGhost(GhostState())
+        for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
+            func shoot(_ state: String) async throws {
+                let row = MeetingWithContactsRow(desk: mac.desk, mesh: mac.mesh, isRecording: false).frame(width: 276).padding(12)
+                try await save(row, CGSize(width: 300, height: 56), appearance, directory.appendingPathComponent("mac-with-contacts-row-\(state)-\(name).png"))
+                let sheet = MeetingWithContactsSheet(desk: mac.desk, table: mac.desk.table, session: mac.desk.table.session, mesh: mac.mesh) {}
+                try await save(sheet, CGSize(width: 560, height: 560), appearance, directory.appendingPathComponent("mac-with-contacts-sheet-\(state)-\(name).png"))
+            }
+            try await shoot("idle")
+            mac.mesh.setGhost(GhostState(active: true))
+            try await shoot("ghost")
+            mac.mesh.setGhost(GhostState())
         }
         try await save(SplatPhotosQuestion { _ in }, CGSize(width: 480, height: 210), .aqua, directory.appendingPathComponent("mac-splat-photos-question.png"))
         try await saveRoom(space, mac.desk, isSnapshot: false, directory.appendingPathComponent("mac-space-3d.png"))

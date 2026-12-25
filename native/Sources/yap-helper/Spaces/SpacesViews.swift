@@ -7,7 +7,6 @@ struct SpacesSettingsSection: View {
     @ObservedObject var desk: SpacesDesk
     @ObservedObject var mesh: MeshDesk
     @State private var isOpen = false
-    @State private var isAtTable = false
 
     init(store: AppStore) {
         desk = store.spaces
@@ -36,12 +35,6 @@ struct SpacesSettingsSection: View {
                 Text("Your Spaces")
                 Text(status)
             }
-            LabeledContent {
-                Button(desk.table.session.isSeated ? "Show…" : "Sit Down…") { isAtTable = true }.buttonStyle(MatteButtonStyle()).disabled(desk.isLocked)
-            } label: {
-                Text("Table")
-                Text("Write down together who says what, with people here. Everybody’s own device takes down its own person.")
-            }
             if let choice = desk.contents.splatPhotos {
                 Picker(selection: Binding(get: { choice }, set: { next in desk.attempt { try $0.setSplatPhotos(next) } })) {
                     ForEach(YapSplatPhotoChoice.allCases, id: \.self) { Text($0.label).tag($0) }
@@ -56,7 +49,6 @@ struct SpacesSettingsSection: View {
         }
         .onAppear { desk.reload() }
         .sheet(isPresented: $isOpen) { SpacesSheet(desk: desk, mesh: mesh) { isOpen = false } }
-        .sheet(isPresented: $isAtTable) { TableSheet(desk: desk, table: desk.table, session: desk.table.session, mesh: mesh) { isAtTable = false } }
     }
 }
 
@@ -412,137 +404,5 @@ struct DimensionSheet: View {
         .padding(18)
         .frame(width: 380)
         .onChange(of: desk.isLocked) { _, isLocked in if isLocked { onClose() } }
-    }
-}
-
-// MARK: - The table
-
-struct TableSheet: View {
-    @ObservedObject var desk: SpacesDesk
-    @ObservedObject var table: YapTableDesk
-    @ObservedObject var session: YapTableSession
-    @ObservedObject var mesh: MeshDesk
-    let onClose: () -> Void
-    @Environment(\.colorScheme) private var scheme
-    @State private var title = ""
-    @State private var chosen: Set<String> = []
-
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text(session.isSeated ? session.title : "Table").font(.system(size: 15, weight: .semibold))
-                Spacer()
-                Button("Close", action: onClose).buttonStyle(MatteButtonStyle()).keyboardShortcut(.cancelAction)
-            }
-            .padding(.horizontal, 16).padding(.vertical, 12)
-            Divider()
-            if desk.isLocked { SpacesLockedView() } else if !session.isSeated { start } else if let ending = table.ending { end(ending) } else { going }
-        }
-        .frame(width: 560, height: 560)
-        .background(Surface.windowTint(scheme))
-        .onAppear { mesh.wake() }
-    }
-
-    private var start: some View {
-        let book = mesh.yapper.snapshot.book, near = book.sorted.filter { mesh.status.linked.contains($0.id) }
-        return Form {
-            if let problem = table.problem { Text(problem).foregroundStyle(.orange) }
-            ForEach(session.invitations) { invitation in
-                Section {
-                    LabeledContent {
-                        Button(session.phase == .unheard ? "Try Again" : "Sit Down") { table.join(invitation) }.buttonStyle(MatteButtonStyle(prominent: true))
-                            .disabled(session.phase == .knocking)
-                    } label: {
-                        Text(invitation.title)
-                        Text(session.phase == .knocking ? "Listening for the chime…" : session.phase == .unheard
-                            ? "The chime wasn’t made out. \(invitation.from.name) can let you in." : "\(invitation.from.name) is asking you")
-                    }
-                }
-            }
-            Section {
-                TextField("Name", text: $title, prompt: Text("Friday Dinner"))
-                if near.isEmpty {
-                    Text(mesh.isNearbyOn ? "Nobody you know is nearby." : "Be visible in Chats to find people.").foregroundStyle(.secondary)
-                }
-                ForEach(near) { contact in
-                    Toggle(contact.name, isOn: Binding(
-                        get: { chosen.contains(contact.id) }, set: { if $0 { chosen.insert(contact.id) } else { chosen.remove(contact.id) } }))
-                }
-                Button("Start") {
-                    let team = book.teams.first { Set($0.members) == chosen }
-                    table.start(title: title, group: team?.name ?? "", inviting: near.filter { chosen.contains($0.id) }.map(\.card))
-                }
-                .buttonStyle(MatteButtonStyle(prominent: true)).disabled(chosen.isEmpty)
-            } header: { Text("New Table") } footer: { Text("They hear a chime from this Mac. Whoever’s device hears it sits down.") }
-        }
-        .formStyle(.grouped)
-    }
-
-    private var going: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 14) {
-                ForEach(session.present) { seat in
-                    VStack(spacing: 4) {
-                        Text(seat.card.monogram).font(.system(size: 13, weight: .bold)).frame(width: 36, height: 36).background(Surface.control(scheme), in: Circle())
-                            .overlay(Circle().strokeBorder(Palette.accent, lineWidth: 2).opacity(min(1, (session.levels[seat.id] ?? 0) * 1.4)))
-                        Text(seat.id == session.myID ? "You" : seat.name).font(.system(size: 11)).lineLimit(1)
-                    }
-                    .frame(width: 64)
-                    .accessibilityElement(children: .combine)
-                }
-            }
-            if let problem = table.problem { PeopleNote(symbol: "exclamationmark.circle", text: problem, tint: .orange) }
-            if session.isOut { PeopleNote(symbol: "moon.zzz", text: "You’re sitting out while Ghost Mode is on. What you said is taken back.") }
-            else if session.absent > 0 { PeopleNote(symbol: "moon.zzz", text: "\(YapSpaceWords.absent(session.absent)). The table goes on.") }
-            ForEach(session.guests.filter(\.isUnheard)) { guest in
-                HStack {
-                    Text("\(guest.card.name)’s device didn’t hear the chime.").font(.system(size: 12))
-                    Button("Let In") { session.letIn(guest) }.buttonStyle(MatteButtonStyle())
-                }
-            }
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 9) {
-                    ForEach(session.turns) { turn in
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(session.seats.first { $0.id == turn.author }?.name ?? "").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
-                            Text(turn.text).font(.system(size: 13)).textSelection(.enabled)
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            Divider()
-            Toggle("Let people at this table use this Mac to turn their voice into words", isOn: Binding(get: { session.offersMac }, set: { session.setOffersMac($0) }))
-                .help("Only for this table, only for those who choose it, and nothing of it is kept.")
-            HStack {
-                Picker("My voice", selection: Binding(get: { session.audio }, set: { session.setAudio($0) })) {
-                    ForEach(YapTableAudio.allCases, id: \.self) { Text($0.label).tag($0) }
-                }
-                .frame(width: 210).help(session.audio.explanation)
-                Spacer()
-                Button(table.isMuted ? "Unmute" : "Mute") { table.setMuted(!table.isMuted) }.buttonStyle(MatteButtonStyle()).disabled(session.isOut)
-                Button("End…") { table.askToEnd() }.buttonStyle(MatteButtonStyle())
-            }
-        }
-        .padding(16)
-    }
-
-    private func end(_ ending: YapTableDesk.Ending) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(session.wasEnded ? "The Table Is Over" : "End the table?").font(.system(size: 17, weight: .semibold))
-            Text(session.turns.count == 1 ? "1 line" : "\(session.turns.count) lines").foregroundStyle(.secondary)
-            if ending.canShare, !session.turns.isEmpty {
-                Toggle("Share to \(session.group)", isOn: Binding(get: { ending.isShared }, set: { table.setShared($0) })).toggleStyle(.switch)
-                Text("As a card in the chat, with what everybody said. No sound.").font(.system(size: 11.5)).foregroundStyle(.secondary)
-            }
-            Spacer()
-            HStack {
-                if !session.wasEnded { Button("Go On") { table.carryOn() }.buttonStyle(MatteButtonStyle()) }
-                Spacer()
-                Button(session.wasEnded ? "Don’t Keep It" : "Just Leave") { if session.wasEnded { table.discard() } else { table.leave() } }.buttonStyle(MatteButtonStyle())
-                Button(session.wasEnded ? "Keep" : "End for Everybody") { table.finish() }.buttonStyle(MatteButtonStyle(prominent: true))
-            }
-        }
-        .padding(20)
     }
 }

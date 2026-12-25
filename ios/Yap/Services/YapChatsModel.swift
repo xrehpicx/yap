@@ -13,8 +13,6 @@ enum YapChatsRoute: Hashable {
     case spaces
     /// One of them, by its id.
     case space(String)
-    /// The table: begin one, sit down at one, or the one that is going on.
-    case table
 }
 
 /// Chats in the app: held to Privacy Lock, Ghost Mode and who may see this iPhone.

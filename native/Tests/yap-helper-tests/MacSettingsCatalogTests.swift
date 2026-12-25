@@ -110,7 +110,7 @@ final class MacSettingsCatalogTests: XCTestCase {
             (.iphone, .devices, ["general-iphone", "general-iphone-paste", "general-iphone-compute"]),
             (.computeServers, .devices, ["compute-servers"]),
             (.nearby, .devices, ["meetings-nearby"]),
-            (.spaces, .devices, ["spaces-host", "spaces-table"]),
+            (.spaces, .devices, ["spaces-host"]),
             (.ai, .agents, ["ai-skills"]),
             (.agentContext, .agents, ["ambient-agents"]),
             (.hardwareDeck, .appearance, ["ambient-deck", "ambient-set"]),
@@ -128,7 +128,7 @@ final class MacSettingsCatalogTests: XCTestCase {
             (.privacyLock, .general, ["privacy-lock"]),
             (.app, .general, ["general-app"]),
         ]
-        XCTAssertEqual(MacSettingsCatalog.entries.count, 93)
+        XCTAssertEqual(MacSettingsCatalog.entries.count, 92)
         XCTAssertEqual(expected.flatMap(\.2), MacSettingsCatalog.entries.map(\.id))
         XCTAssertEqual(expected.map(\.0), MacSettingsSection.allCases)
         for (section, page, ids) in expected {

@@ -592,9 +592,9 @@ final class YapperVoiceLinkTests: XCTestCase {
             XCTAssertFalse(source.contains("yap.mesh.nearby"), file)
             if source.contains(".startChatting()") { asking.append(file) }
         }
-        // "Start Chatting" in Chats, and the same asked at a table, where nobody can sit down unseen.
-        XCTAssertEqual(asking.sorted(), ["ios/Yap/Views/YapChatListView.swift", "ios/Yap/Views/YapTableView.swift"])
-        XCTAssertTrue(try text("ios/Yap/Views/YapTableView.swift").contains(#"Button("Be Visible") { chats.startChatting() }"#))
+        // "Start Chatting" in Chats, and the same asked before a meeting with contacts, which nobody can begin unseen.
+        XCTAssertEqual(asking.sorted(), ["ios/Yap/Views/YapChatListView.swift", "ios/Yap/Views/YapMeetingsTogetherView.swift"])
+        XCTAssertTrue(try text("ios/Yap/Views/YapMeetingsTogetherView.swift").contains(#"Button("Be Visible") { chats.startChatting() }"#))
         // The pages ask by one of the three.
         let setup = try text("ios/Yap/Views/YapYapperSetupView.swift")
         XCTAssertTrue(setup.contains("if findsContacts { model.chats.choose(.contactsOnly) } else { model.chats.answerNearby() }"))
@@ -606,7 +606,7 @@ final class YapperVoiceLinkTests: XCTestCase {
         XCTAssertFalse(list.contains("Turn Off Nearby"))
         XCTAssertFalse(list.contains("Find your contacts nearby?"))
         // Lyla stays at the top: the card that asks is a row under her and the Spaces row.
-        let lyla = try XCTUnwrap(list.range(of: "YapChatLylaRow(")), spaces = try XCTUnwrap(list.range(of: "YapTogetherRow(")), nearby = try XCTUnwrap(list.range(of: "if chats.hasIdentity { nearby }"))
+        let lyla = try XCTUnwrap(list.range(of: "YapChatLylaRow(")), spaces = try XCTUnwrap(list.range(of: "YapSpacesCard(")), nearby = try XCTUnwrap(list.range(of: "if chats.hasIdentity { nearby }"))
         XCTAssertLessThan(lyla.lowerBound, spaces.lowerBound)
         XCTAssertLessThan(spaces.lowerBound, nearby.lowerBound)
         XCTAssertTrue(list.contains(#"Text("Chat with people near you")"#))
