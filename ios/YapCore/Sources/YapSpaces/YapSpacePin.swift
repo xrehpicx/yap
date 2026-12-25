@@ -469,7 +469,7 @@ public struct YapSpacePin: Codable, Equatable, Identifiable, Sendable, YapperSec
         case .image, .video:
             let base = content.size
             if style?.frame == .polaroid { return [base.x + 0.05, base.y + 0.11] }
-            if style?.frame != nil && style?.frame != .none { return [base.x + 0.04, base.y + 0.04] }
+            if let frame = style?.frame, frame != .none { return [base.x + 0.04, base.y + 0.04] }
             return base
         default:
             return content.size

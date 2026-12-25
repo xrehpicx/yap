@@ -842,10 +842,11 @@ enum YapSpacePaper {
             CTFrameDraw(CTFramesetterCreateFrame(setter, CFRange(), CGPath(rect: rect, transform: nil), nil), context)
         }
 
-        let headerInk: UInt32 = {
-            let r = CGFloat((accent >> 16) & 0xFF), g = CGFloat((accent >> 8) & 0xFF), b = CGFloat(accent & 0xFF)
-            return (0.299 * r + 0.587 * g + 0.114 * b) > 165 ? 0x141414 : 0xFAF8F3
-        }()
+        let accentR = Double((accent >> 16) & 0xFF)
+        let accentG = Double((accent >> 8) & 0xFF)
+        let accentB = Double(accent & 0xFF)
+        let accentLuma: Double = 0.299 * accentR + 0.587 * accentG + 0.114 * accentB
+        let headerInk: UInt32 = accentLuma > 165.0 ? 0x141414 : 0xFAF8F3
 
         let full = fullBounds.insetBy(dx: margin, dy: margin)
         var bodyRect = full
@@ -871,8 +872,13 @@ enum YapSpacePaper {
         }
 
         // Adaptive base size scaled by the user's textScale customization.
-        let baseSize: CGFloat = text.count < 36 ? 84 : text.count < 110 ? 58 : text.count < 240 ? 42 : 32
-        let scaled = min(max(baseSize * CGFloat(resolved.textScale), 24), 124)
+        let baseSize: CGFloat
+        if text.count < 36 { baseSize = 84 }
+        else if text.count < 110 { baseSize = 58 }
+        else if text.count < 240 { baseSize = 42 }
+        else { baseSize = 32 }
+        let rawScaled: CGFloat = baseSize * CGFloat(resolved.textScale)
+        let scaled: CGFloat = min(max(rawScaled, 24), 124)
         draw(text, scaled, isBold: text.count < 36 && resolved.font != .handwritten, paper.inkRGB, in: bodyRect)
         return context.makeImage()
     }
