@@ -62,7 +62,9 @@ final class YapLylaService {
     /// Speakers and voices as they are called, and contacts.
     private var known: [String] {
         guard !lock.isLocked else { return [] }
-        let spoken = app.library.ambient.days.lazy.flatMap(\.episodes).flatMap(\.speakers) + app.library.entries.lazy.flatMap(\.speakers)
+        let ambientSpeakers: [String] = app.library.ambient.days.flatMap { $0.episodes.flatMap(\.speakers) }
+        let entrySpeakers: [String] = app.library.entries.flatMap(\.speakers)
+        let spoken = ambientSpeakers + entrySpeakers
         let people = app.people.contents.people.map(\.name) + app.yapper.snapshot.book.contacts.map(\.name)
         return Array(Set(spoken).union(people))
     }

@@ -73,8 +73,14 @@ public enum YapSearchIndexer {
         let brief = entry.brief
         // A brief read off the transcript here quotes it. Those lines have rows of their own.
         let quoted = entry.hasTranscript ? [] : (brief.decisions + brief.actions + brief.questions).map(\.text)
-        return joined([brief.summary, entry.vibes?.caption] + brief.keyPoints + quoted
-            + (entry.vibes?.highlights ?? []) + [entry.notes])
+        var parts: [String?] = [brief.summary, entry.vibes?.caption]
+        parts.append(contentsOf: brief.keyPoints)
+        parts.append(contentsOf: quoted)
+        if let highlights = entry.vibes?.highlights {
+            parts.append(contentsOf: highlights)
+        }
+        parts.append(entry.notes)
+        return joined(parts)
     }
 
     // MARK: Photos, Marks & What Was Shared

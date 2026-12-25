@@ -179,12 +179,13 @@ struct YapFocusWheel: View {
                 let x = middle + YapFocusScale.offset(ofMark: mark, at: position)
                 guard x > -2, x < size.width + 2 else { continue }
                 // They turn away towards the sides, as on a wheel.
-                let away = min(1, abs(x - middle) / middle)
+                let away = Double(min(1, abs(x - middle) / middle))
                 let isLong = mark.isMultiple(of: 5)
                 let height: CGFloat = isLong ? 15 : 9
+                let y: CGFloat = 27 - height / 2 + 6
                 context.fill(
-                    Path(CGRect(x: x - 0.75, y: 27 - height / 2 + 6, width: 1.5, height: height)),
-                    with: .color(deck.ink.opacity((isLong ? 0.85 : 0.45) * (1 - away * 0.75))))
+                    Path(CGRect(x: x - 0.75, y: y, width: 1.5, height: height)),
+                    with: .color(deck.ink.opacity((isLong ? 0.85 : 0.45) * (1.0 - away * 0.75))))
             }
             context.fill(
                 Path(roundedRect: CGRect(x: middle - 1.25, y: 21, width: 2.5, height: 24), cornerRadius: 1.25), with: .color(needleOnDeck))

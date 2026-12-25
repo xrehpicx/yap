@@ -652,7 +652,7 @@ struct YapChatPhotoViewer: View {
 
     private var picturePage: some View {
         ZStack {
-            Color.black.opacity(1 - min(0.5, abs(pull) / 500)).ignoresSafeArea()
+            Color.black.opacity(1.0 - min(0.5, Double(abs(pull)) / 500.0)).ignoresSafeArea()
             if let media, let image = picture ?? UIImage(data: media.attachment.thumbnail) {
                 YapChatZoom(image: image, isZoomed: $isZoomed)
                     .offset(y: pull)
