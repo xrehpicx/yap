@@ -1054,8 +1054,8 @@ case "speakers", "speaker":
 case "sync":
     SyncCLI.run(Array(arguments.dropFirst()))
 
-case "lyla":
-    LylaCLI.run(Array(arguments.dropFirst()))
+case "makima", "lyla":
+    MakimaCLI.run(Array(arguments.dropFirst()))
 
 case "hook", "hooks":
     HookCLI.run(Array(arguments.dropFirst()))

@@ -34,7 +34,7 @@ private struct YapRootTabs: View {
                 }
                 .tag(YapTab.ambient)
 
-            // Lyla is there for everybody, so the tab is too.
+            // Makima is there for everybody, so the tab is too.
             YapChatsTabView(chats: chats)
                 .tint(YapTheme.control)
                 .environment(\.yapIsTabShown, model.selectedTab == .chats)

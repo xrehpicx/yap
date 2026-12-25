@@ -60,8 +60,8 @@ final class SpeakerSelfAssignmentTests: XCTestCase {
         XCTAssertEqual(owner.sampleCount, 3)
         XCTAssertEqual(owner.centroid, Store.recomputeCentroid(from: owner.samples))
         XCTAssertEqual(Store.match(embeddings: ["x": second.embedding], against: saved)["x"], "Alex")
-        XCTAssertEqual(LylaSpeaker(me).resolve(in: LylaSpeaker.available(in: saved)), owner)
-        XCTAssertNil(LylaSpeaker(source).resolve(in: saved))
+        XCTAssertEqual(MakimaSpeaker(me).resolve(in: MakimaSpeaker.available(in: saved)), owner)
+        XCTAssertNil(MakimaSpeaker(source).resolve(in: saved))
         XCTAssertEqual(VoiceprintSyncCard(entry: owner).centroid, owner.centroid)
         let bytes = try Data(contentsOf: file)
         XCTAssertEqual(try Store.markAsMe(plan, root: root), owner)
@@ -82,7 +82,7 @@ final class SpeakerSelfAssignmentTests: XCTestCase {
             XCTAssertEqual(owner.samples, source.samples)
             XCTAssertEqual(owner.id, entry.id)
             XCTAssertEqual(Store.load(root: root), [owner])
-            XCTAssertNil(LylaSpeaker(source).resolve(in: [owner]))
+            XCTAssertNil(MakimaSpeaker(source).resolve(in: [owner]))
         }
     }
 

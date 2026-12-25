@@ -88,7 +88,7 @@ final class MediaInsertionTarget {
         }
         signals.appRunning = true
         signals.appName = app.localizedName
-        signals.isPasswordManager = LylaControlPrivacy.isPasswordManager(bundleID: app.bundleIdentifier)
+        signals.isPasswordManager = MakimaControlPrivacy.isPasswordManager(bundleID: app.bundleIdentifier)
 
         // One round trip, so the role and the subrole that marks a password field come together.
         let values = ScreenContext.attributes(element, [

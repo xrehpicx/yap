@@ -45,7 +45,7 @@ final class MeshChatsTests: XCTestCase {
         addTeardownBlock { defaults.removePersistentDomain(forName: name) }
         let desk = MeshDesk(
             gate: gate, yapper: yapper, folder: MeshFolder(directory: folder()),
-            lylaFolder: MeshFolder(directory: folder()), secrets: YapperMemorySecrets(),
+            makimaFolder: MeshFolder(directory: folder()), secrets: YapperMemorySecrets(),
             transport: YapMeshLoopbackTransport(room: room), defaults: defaults, ghostFile: folder().appendingPathComponent("ghost.json"),
             isMuted: { mute.isOn })
         XCTAssertFalse(desk.hasIdentity, "nobody has looked yet")
@@ -138,19 +138,19 @@ final class MeshChatsTests: XCTestCase {
         }
     }
 
-    /// Lyla is held to the same three locks, is there without a Yapper ID, and nothing said to her is on the mesh.
-    func testLylaIsAChatHeldToTheSameLocks() async throws {
-        let mac = try await mac(), lyla = mac.desk.lyla
-        let line = YapLylaSource(kind: .ambient, session: "s", item: "1", speaker: "Maya", text: "The van is booked for Friday.", at: Date())
-        lyla.means = YapLylaMeans(known: { ["Maya"] }, gather: { _ in ([line], [:]) }, writers: [])
+    /// Makima is held to the same three locks, is there without a Yapper ID, and nothing said to her is on the mesh.
+    func testMakimaIsAChatHeldToTheSameLocks() async throws {
+        let mac = try await mac(), makima = mac.desk.makima
+        let line = YapMakimaSource(kind: .ambient, session: "s", item: "1", speaker: "Maya", text: "The van is booked for Friday.", at: Date())
+        makima.means = YapMakimaMeans(known: { ["Maya"] }, gather: { _ in ([line], [:]) }, writers: [])
         mac.chats.setShown(true)
-        await eventually("read") { lyla.hasLoaded }
-        mac.chats.showLyla()
+        await eventually("read") { makima.hasLoaded }
+        mac.chats.showMakima()
         let thread = try XCTUnwrap(mac.chats.thread)
         thread.draft = "What did Maya say about the van?"
         thread.sendText()
         await eventually("answered") { thread.messages.count == 2 }
-        XCTAssertEqual(lyla.turns.last?.sources, [line])
+        XCTAssertEqual(makima.turns.last?.sources, [line])
         let theirs = try await mac.desk.engine.conversations()
         XCTAssertEqual(theirs, [])
         for way in 0..<3 {
@@ -161,11 +161,11 @@ final class MeshChatsTests: XCTestCase {
             case 1: mac.gate.setVaultOn(true)
             default: mac.gate.setScreenLocked(true)
             }
-            XCTAssertEqual(lyla.turns, [], "way \(way)")
+            XCTAssertEqual(makima.turns, [], "way \(way)")
             XCTAssertEqual(thread.messages, [])
             XCTAssertNil(mac.chats.thread)
-            lyla.ask("Anything?")
-            XCTAssertEqual(lyla.turns, [])
+            makima.ask("Anything?")
+            XCTAssertEqual(makima.turns, [])
             switch way {
             case 0:
                 mac.mute.set(false)
@@ -173,32 +173,32 @@ final class MeshChatsTests: XCTestCase {
             case 1: mac.gate.setVaultOn(false)
             default: mac.gate.setScreenLocked(false)
             }
-            await eventually("back") { lyla.turns.count == 2 }
+            await eventually("back") { makima.turns.count == 2 }
         }
     }
 
     /// Sealed by the Ambient Vault, deleted, or a picture that was deleted, covered or locked: an answer is not a way
     /// to go on reading it.
     func testWhatWasSealedOrDeletedLeavesHerAnswers() async throws {
-        let mac = try await mac(), lyla = mac.desk.lyla, index = MeetingSearchIndex(databaseURL: folder().appendingPathComponent("search.sqlite"))
+        let mac = try await mac(), makima = mac.desk.makima, index = MeetingSearchIndex(databaseURL: folder().appendingPathComponent("search.sqlite"))
         defer { index.close() }
         let tag = UUID().uuidString
-        func line(_ name: String, _ kind: YapLylaSource.Kind = .ambient) -> YapLylaSource {
-            YapLylaSource(
+        func line(_ name: String, _ kind: YapMakimaSource.Kind = .ambient) -> YapMakimaSource {
+            YapMakimaSource(
                 kind: kind, session: kind == .visual ? nil : name + tag, item: (kind == .visual ? "p-" : "") + name + tag, speaker: "Maya",
                 text: "The van is booked for Friday.", at: Date())
         }
         let lines = [line("sealed"), line("alsoSealed"), line("deleted"), line("photo", .visual), line("kept")]
         var next = 0
-        lyla.means = YapLylaMeans(known: { ["Maya"] }, gather: { _ in ([lines[next]], [:]) }, writers: [])
+        makima.means = YapMakimaMeans(known: { ["Maya"] }, gather: { _ in ([lines[next]], [:]) }, writers: [])
         mac.chats.setShown(true)
-        await eventually("read") { lyla.hasLoaded }
+        await eventually("read") { makima.hasLoaded }
         for place in lines.indices {
             next = place
-            lyla.ask("What did Maya say about the van?")
-            await eventually("answered") { !lyla.isAnswering && lyla.turns.count == 2 * place + 2 }
+            makima.ask("What did Maya say about the van?")
+            await eventually("answered") { !makima.isAnswering && makima.turns.count == 2 * place + 2 }
         }
-        func left() -> [YapLylaSource] { lyla.turns.flatMap(\.sources) }
+        func left() -> [YapMakimaSource] { makima.turns.flatMap(\.sources) }
         XCTAssertEqual(left(), lines)
 
         var told: [String] = []
@@ -215,13 +215,13 @@ final class MeshChatsTests: XCTestCase {
         await eventually("the deleted one") { left() == Array(lines[3...]) }
         index.index.removeVisualsSync(ids: ["photo" + tag])
         await eventually("the picture") { left() == [lines[4]] }
-        XCTAssertEqual(lyla.turns.filter { $0.text == "What this was about can’t be shown any more." }.count, 4)
+        XCTAssertEqual(makima.turns.filter { $0.text == "What this was about can’t be shown any more." }.count, 4)
 
         // The vault seals while the page is shut. What she said is gone when it opens.
         mac.gate.setVaultOn(true)
         index.remove(ids: ["kept" + tag])
         mac.gate.setVaultOn(false)
-        await eventually("the last one") { lyla.turns.count == 10 && left().isEmpty }
+        await eventually("the last one") { makima.turns.count == 10 && left().isEmpty }
     }
 
     /// The same code as on the iPhone reads a question here: a word of asking with a letter wrong is no subject, and
@@ -229,57 +229,57 @@ final class MeshChatsTests: XCTestCase {
     func testAQuestionTypedInAHurryIsUnderstoodAndHerChatCanBePhotographed() async throws {
         let now = Date(timeIntervalSince1970: 1_798_113_600), day = Calendar.current.startOfDay(for: now)
         let lines = [
-            YapLylaSource(kind: .meeting, session: "m", item: "1", title: "Launch Review", speaker: "Maya Rao", text: "The budget is fourteen thousand.", at: day.addingTimeInterval(-50_000)),
-            YapLylaSource(kind: .ambient, session: "a", item: "2", speaker: "Maya Rao", text: "The lens hood fits the old mount.", at: day.addingTimeInterval(-40_000)),
+            YapMakimaSource(kind: .meeting, session: "m", item: "1", title: "Launch Review", speaker: "Maya Rao", text: "The budget is fourteen thousand.", at: day.addingTimeInterval(-50_000)),
+            YapMakimaSource(kind: .ambient, session: "a", item: "2", speaker: "Maya Rao", text: "The lens hood fits the old mount.", at: day.addingTimeInterval(-40_000)),
         ]
         for text in ["summerize yesterday", "sumarize what happened yesterday", "Summarize yesterday", "what hapened yestrday"] {
-            let question = YapLylaQuestion(text, known: ["Maya Rao"], now: now)
+            let question = YapMakimaQuestion(text, known: ["Maya Rao"], now: now)
             XCTAssertFalse(question.namesASubject, text)
             XCTAssertEqual(question.when?.phrase, "yesterday", text)
-            XCTAssertEqual(YapLylaSearch.find(question, in: lines, limit: 20), lines, text)
+            XCTAssertEqual(YapMakimaSearch.find(question, in: lines, limit: 20), lines, text)
         }
-        XCTAssertTrue(YapLylaQuestion("What about the summer yesterday?", known: [], now: now).namesASubject)
+        XCTAssertTrue(YapMakimaQuestion("What about the summer yesterday?", known: [], now: now).namesASubject)
         let mac = try await mac()
         mac.chats.setShown(true)
-        mac.chats.showLyla()
+        mac.chats.showMakima()
         let hers = try XCTUnwrap(mac.chats.thread)
         XCTAssertTrue(hers.allowsScreenshots)
-        await eventually("read") { mac.desk.lyla.hasLoaded }
+        await eventually("read") { mac.desk.makima.hasLoaded }
         XCTAssertTrue(hers.allowsScreenshots)
         mac.chats.open(mac.maya.card.yapperID)
         let theirs = try XCTUnwrap(mac.chats.thread)
         XCTAssertFalse(theirs.allowsScreenshots, "with somebody else in it, a chat is kept out of them until both say otherwise")
         // What her chat offers is what there is to answer from.
-        mac.desk.lyla.means = YapLylaMeans(known: { ["Maya Rao"] }, gather: { _ in ([lines[1]], [:]) }, writers: [])
-        let offered = await mac.desk.lyla.suggestions()
+        mac.desk.makima.means = YapMakimaMeans(known: { ["Maya Rao"] }, gather: { _ in ([lines[1]], [:]) }, writers: [])
+        let offered = await mac.desk.makima.suggestions()
         XCTAssertNil(offered.note)
-        mac.desk.lyla.means = YapLylaMeans(known: { [] }, gather: { _ in ([], [:]) }, writers: [])
-        let nothing = await mac.desk.lyla.suggestions()
+        mac.desk.makima.means = YapMakimaMeans(known: { [] }, gather: { _ in ([], [:]) }, writers: [])
+        let nothing = await mac.desk.makima.suggestions()
         XCTAssertEqual(nothing.asks, [])
-        XCTAssertEqual(nothing.note, YapLylaSuggestions.nothingYet)
-        let older = await mac.desk.lyla.suggestions(hasMore: true)
+        XCTAssertEqual(nothing.note, YapMakimaSuggestions.nothingYet)
+        let older = await mac.desk.makima.suggestions(hasMore: true)
         XCTAssertNil(older.note, "there is something, only not of this week")
         mac.gate.setScreenLocked(true)
-        let locked = await mac.desk.lyla.suggestions()
+        let locked = await mac.desk.makima.suggestions()
         XCTAssertEqual(locked.asks, [])
         XCTAssertNil(locked.note)
     }
 
     func testWhatSheMayDoOnThisMacIsWhatWasApproved() throws {
-        let hook = try LylaTrigger(phrase: "morning focus", action: .app, value: "Calendar").hook(id: "focus")
+        let hook = try MakimaTrigger(phrase: "morning focus", action: .app, value: "Calendar").hook(id: "focus")
         var ran: [String] = []
-        let actions = LylaChatActions(commands: { [hook] }, run: { one, _ in ran.append(one.id) }, engine: { nil })
+        let actions = MakimaChatActions(commands: { [hook] }, run: { one, _ in ran.append(one.id) }, engine: { nil })
         XCTAssertNotNil(actions.command("morning focus"))
         XCTAssertNil(actions.command("what about the morning focus group"))
         XCTAssertNotNil(actions.act("morning focus"))
         XCTAssertEqual(ran, ["focus"])
-        XCTAssertEqual(actions.act("open Safari")?.text, "Turn on Lyla’s computer control in Settings and I can do that.")
+        XCTAssertEqual(actions.act("open Safari")?.text, "Turn on Makima’s computer control in Settings and I can do that.")
         // Anything with a consequence waits for a yes.
-        let gate = LylaControlEngine(mode: { .assist }, sessionUnlocked: { true }, snapshotProvider: { nil }, executor: { _, _, _ in
+        let gate = MakimaControlEngine(mode: { .assist }, sessionUnlocked: { true }, snapshotProvider: { nil }, executor: { _, _, _ in
             XCTFail("nothing is done here")
             return .init(ok: false, message: "", usedBackgroundAX: false, dispatchMs: 0)
         })
-        XCTAssertEqual(LylaChatActions(commands: { [] }, run: { _, _ in }, engine: { gate }).confirm(true).text, "That is no longer waiting. Ask again.")
+        XCTAssertEqual(MakimaChatActions(commands: { [] }, run: { _, _ in }, engine: { gate }).confirm(true).text, "That is no longer waiting. Ask again.")
     }
 
     func testWithoutKnowingPrivacyMuteItIsShut() async throws {
@@ -1005,7 +1005,7 @@ final class MeshChatsTests: XCTestCase {
                     directory.appendingPathComponent("yap-mesh-pack2-mac-\(showsInfo ? "info" : "thread")-\(width)-\(name).png"))
             }
         }
-        if ProcessInfo.processInfo.environment["YAP_MESH_PNGS"] != nil { try await lylaPictures(mac, store, directory) }
+        if ProcessInfo.processInfo.environment["YAP_MESH_PNGS"] != nil { try await makimaPictures(mac, store, directory) }
         mac.chats.open(nil)
         try await save(MainWindowView(store: store), CGSize(width: 620, height: 640), .aqua, directory.appendingPathComponent("yap-mesh-pack2-mac-list-620-light.png"))
         mac.gate.setScreenLocked(true)
@@ -1072,20 +1072,20 @@ final class MeshChatsTests: XCTestCase {
     }
 
     /// Her chat, with an answer a model wrote, the lines alone when none did, and something that wants a yes.
-    private func lylaPictures(_ mac: Mac, _ store: AppStore, _ directory: URL) async throws {
+    private func makimaPictures(_ mac: Mac, _ store: AppStore, _ directory: URL) async throws {
         let day = Calendar.current.startOfDay(for: Date()).addingTimeInterval(-86_400)
-        func line(_ item: String, _ speaker: String, _ text: String, _ hour: Double, _ kind: YapLylaSource.Kind = .ambient, _ title: String = "") -> YapLylaSource {
-            YapLylaSource(kind: kind, session: kind == .visual ? nil : "s-\(title)", item: item, title: title, speaker: speaker, text: text, at: day.addingTimeInterval(hour * 3_600))
+        func line(_ item: String, _ speaker: String, _ text: String, _ hour: Double, _ kind: YapMakimaSource.Kind = .ambient, _ title: String = "") -> YapMakimaSource {
+            YapMakimaSource(kind: kind, session: kind == .visual ? nil : "s-\(title)", item: item, title: title, speaker: speaker, text: text, at: day.addingTimeInterval(hour * 3_600))
         }
         let lines = [
             line("1", "Maya Rao", "The lens hood arrived this morning and it fits the old mount.", 10.2),
             line("2", "Maya Rao", "Let’s rent the van on Friday and drive up before the light goes.", 15.7, .meeting, "Shoot Planning"),
             line("3", "", "Harbour timetable: last ferry 18:40", 12, .visual),
         ]
-        let lyla = mac.desk.lyla
+        let makima = mac.desk.makima
         mac.chats.setShown(true)
-        await eventually("read") { lyla.hasLoaded }
-        lyla.means = YapLylaMeans(
+        await eventually("read") { makima.hasLoaded }
+        makima.means = YapMakimaMeans(
             known: { ["Maya Rao"] }, gather: { _ in (lines, [:]) },
             writers: [.init(.mac, room: .computer) { toolbox, _ in
                 let asked = toolbox.prompt.question.text
@@ -1093,46 +1093,46 @@ final class MeshChatsTests: XCTestCase {
                 guard asked.contains("Maya") else { return nil }
                 return .init("Maya said the lens hood fits the old mount [T1]. She also wants to rent the van on Friday and drive up before the light goes [T2].")
             }])
-        lyla.means?.mac = { "this Mac" }
-        mac.chats.showLyla()
-        for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] where lyla.turns.isEmpty {
-            try await save(MainWindowView(store: store), CGSize(width: 900, height: 640), appearance, directory.appendingPathComponent("mac-lyla-empty-\(name).png"))
+        makima.means?.mac = { "this Mac" }
+        mac.chats.showMakima()
+        for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] where makima.turns.isEmpty {
+            try await save(MainWindowView(store: store), CGSize(width: 900, height: 640), appearance, directory.appendingPathComponent("mac-makima-empty-\(name).png"))
         }
         for text in ["What did Maya say yesterday?", "Tell me more about the second one", "When is the last ferry?", "Run shortcut Packing List"] {
-            lyla.ask(text)
-            await eventually("answered") { !lyla.isAnswering }
+            makima.ask(text)
+            await eventually("answered") { !makima.isAnswering }
         }
-        XCTAssertNil(lyla.stage, "nothing is being answered")
+        XCTAssertNil(makima.stage, "nothing is being answered")
         for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
             try await save(
-                Form { LylaSettingsSection(store: store) }.formStyle(.grouped), CGSize(width: 640, height: 620), appearance,
-                directory.appendingPathComponent("mac-lyla-settings-\(name).png"))
+                Form { MakimaSettingsSection(store: store) }.formStyle(.grouped), CGSize(width: 640, height: 620), appearance,
+                directory.appendingPathComponent("mac-makima-settings-\(name).png"))
         }
         for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
             for width in [900, 620] {
-                try await save(MainWindowView(store: store), CGSize(width: width, height: 900), appearance, directory.appendingPathComponent("mac-lyla-thread-\(width)-\(name).png"))
+                try await save(MainWindowView(store: store), CGSize(width: width, height: 900), appearance, directory.appendingPathComponent("mac-makima-thread-\(width)-\(name).png"))
             }
-            try await saveMenu(ChatLylaMenu(lyla: lyla, isClearing: .constant(false)), appearance, directory.appendingPathComponent("mac-lyla-menu-open-\(name).png"))
+            try await saveMenu(ChatMakimaMenu(makima: makima, isClearing: .constant(false)), appearance, directory.appendingPathComponent("mac-makima-menu-open-\(name).png"))
         }
         // In the middle of an answer, and stopped there.
-        lyla.means?.writers = [.init(.mac, room: .computer) { _, show in
+        makima.means?.writers = [.init(.mac, room: .computer) { _, show in
             while show("Maya said the lens hood fits the old mount [T1]. She also wants to rent the van on Friday and"), !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
             return nil
         }]
-        lyla.ask("What did Maya say yesterday?")
-        await eventually("writing") { lyla.partial != nil }
+        makima.ask("What did Maya say yesterday?")
+        await eventually("writing") { makima.partial != nil }
         for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
-            try await save(MainWindowView(store: store), CGSize(width: 900, height: 640), appearance, directory.appendingPathComponent("mac-lyla-writing-\(name).png"))
+            try await save(MainWindowView(store: store), CGSize(width: 900, height: 640), appearance, directory.appendingPathComponent("mac-makima-writing-\(name).png"))
         }
         // The next question is typed meanwhile: Stop stays, beside Send.
         mac.chats.thread?.draft = "And the van?"
-        try await save(MainWindowView(store: store), CGSize(width: 900, height: 640), .darkAqua, directory.appendingPathComponent("mac-lyla-writing-draft-dark.png"))
+        try await save(MainWindowView(store: store), CGSize(width: 900, height: 640), .darkAqua, directory.appendingPathComponent("mac-makima-writing-draft-dark.png"))
         mac.chats.thread?.draft = ""
-        lyla.stop()
-        XCTAssertEqual(lyla.turns.last?.isStopped, true)
-        try await save(MainWindowView(store: store), CGSize(width: 900, height: 640), .aqua, directory.appendingPathComponent("mac-lyla-stopped-light.png"))
+        makima.stop()
+        XCTAssertEqual(makima.turns.last?.isStopped, true)
+        try await save(MainWindowView(store: store), CGSize(width: 900, height: 640), .aqua, directory.appendingPathComponent("mac-makima-stopped-light.png"))
     }
 
     /// A menu as it is when it is open: in a window of its own, which is there only as long as somebody is in it.

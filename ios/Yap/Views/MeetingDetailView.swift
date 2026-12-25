@@ -90,7 +90,7 @@ struct MeetingDetailView: View {
     /// The five seconds of a picked turn, at the ear.
     @StateObject private var earTape = YapEarTape()
     @State private var openedAt = Date()
-    /// On its way to the turn a card of Lyla's led to.
+    /// On its way to the turn a card of Makima's led to.
     @State private var tapeJump: Task<Void, Never>?
     /// What a paired Mac does for this meeting.
     @StateObject private var studio = YapMacStudio()
@@ -885,7 +885,7 @@ struct MeetingDetailView: View {
                 }
                 if entry.hasTranscript, !entry.isRecording {
                     // The question is still to be written: this only says what it is about.
-                    Button { model.askLyla(draft: "“\(entry.title)” ") } label: { Label("Ask Lyla About This", systemImage: "bubble.left") }
+                    Button { model.askMakima(draft: "“\(entry.title)” ") } label: { Label("Ask Makima About This", systemImage: "bubble.left") }
                 }
                 if entry.hasTranscript {
                     Button {
@@ -1463,9 +1463,9 @@ struct MeetingDetailView: View {
         }
     }
 
-    /// A card of Lyla's led here: the playhead goes to its turn, and plays from its
+    /// A card of Makima's led here: the playhead goes to its turn, and plays from its
     /// first word when the meeting's audio is on this iPhone.
-    private func play(from citation: YapLylaSource?, of entry: YapMeetingLibraryEntry, scroller: ScrollViewProxy) {
+    private func play(from citation: YapMakimaSource?, of entry: YapMeetingLibraryEntry, scroller: ScrollViewProxy) {
         model.tapeDestination = nil
         tapeJump?.cancel()
         // Asked again after each wait, of the saved settings too: they may have been locked elsewhere.

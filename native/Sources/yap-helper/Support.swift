@@ -373,7 +373,7 @@ struct Config: Codable, Equatable {
     var narrationMusic = false
     /// Perceived background music loudness relative to voice: "subtle" (-15.0 dB, default), "balanced" (-11.0 dB), or "present" (-7.5 dB).
     var narrationMusicLevel: String = NarrationMusicLevel.default.rawValue
-    /// Stored TTSEngineID for Read Aloud. Caramel also applies to private LYLA narration.
+    /// Stored TTSEngineID for Read Aloud. Caramel also applies to private MAKIMA narration.
     var ttsEngine = TTSEngineID.default.rawValue
     var caramelAutomaticDelivery = true
     /// NeuTTS-2E emotion ("neutral", "happy", "sad", "angry", "surprised", "fearful", "disgusted").
@@ -424,10 +424,10 @@ struct Config: Codable, Equatable {
         }
     }
     var lylaAllowSend = false
-    /// Opt-in fast zero-LLM local computer control for LYLA (T0–T2 + deterministic SafetyGate).
+    /// Opt-in fast zero-LLM local computer control for MAKIMA (T0–T2 + deterministic SafetyGate).
     var lylaComputerControlEnabled = false
-    /// Delegation mode for LYLA Computer Control (defaults to `.assist`: safe nav/scroll/tile/open run immediately; clicks/typing confirm).
-    var lylaComputerControlMode: LylaControlMode = .assist
+    /// Delegation mode for MAKIMA Computer Control (defaults to `.assist`: safe nav/scroll/tile/open run immediately; clicks/typing confirm).
+    var lylaComputerControlMode: MakimaControlMode = .assist
     /// Defer background ambient finalization when on battery below 30% or macOS thermal state >= serious.
     var ambientDeferOnBatteryThermal = true
     /// Headphones-On Awareness: spot door knocks, alarms, phone rings, and someone calling your name while Ambient is on.
@@ -622,7 +622,7 @@ struct Config: Codable, Equatable {
         lylaEnabled = decode(Bool.self, forKey: .lylaEnabled, default: false)
         lylaAllowSend = lylaEnabled && decode(Bool.self, forKey: .lylaAllowSend, default: false)
         lylaComputerControlEnabled = lylaEnabled && decode(Bool.self, forKey: .lylaComputerControlEnabled, default: false)
-        lylaComputerControlMode = decode(LylaControlMode.self, forKey: .lylaComputerControlMode, default: .assist)
+        lylaComputerControlMode = decode(MakimaControlMode.self, forKey: .lylaComputerControlMode, default: .assist)
         ambientDeferOnBatteryThermal = decode(
             Bool.self, forKey: .ambientDeferOnBatteryThermal, default: ambientDeferOnBatteryThermal)
         ambientSearchTopics = decode(Bool.self, forKey: .ambientSearchTopics, default: false)

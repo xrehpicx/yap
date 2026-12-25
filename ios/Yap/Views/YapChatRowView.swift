@@ -127,8 +127,8 @@ struct YapChatRowView: View {
                 .padding(.horizontal, 7)
                 .frame(minWidth: 24, minHeight: 24)
                 .background(chat.isMuted ? YapEditorialPalette.control : YapEditorialPalette.ink, in: Capsule())
-        } else if let state = chat.lastMessage?.state, chat.peer != YapLyla.id {
-            // Nothing that is said to Lyla goes anywhere: there is nothing to tick off.
+        } else if let state = chat.lastMessage?.state, chat.peer != YapMakima.id {
+            // Nothing that is said to Makima goes anywhere: there is nothing to tick off.
             YapChatStateGlyph(state: state, size: 13, style: .footnote, isOnPaper: true).foregroundStyle(.secondary)
         } else if chat.isPinned {
             Image(systemName: "pin.fill").font(.yap(12, relativeTo: .caption1, limit: 1.4)).foregroundStyle(.secondary)

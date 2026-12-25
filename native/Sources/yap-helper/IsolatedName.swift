@@ -8,7 +8,7 @@ struct IsolatedName: Sendable {
 
     init(vocabulary: [String], commands: [EventHook]) {
         let launchers = commands.compactMap { hook -> String? in
-            guard let trigger = hook.lyla, trigger.isSingleWordLauncher,
+            guard let trigger = hook.makima, trigger.isSingleWordLauncher,
                   trigger.phrase.caseInsensitiveCompare(trigger.value) == .orderedSame else { return nil }
             return trigger.value
         }

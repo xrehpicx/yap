@@ -237,7 +237,7 @@ enum SpeakError: LocalizedError, Equatable {
             let alternative = engine == .supertonic3 ? "" : " Supertonic-3 (--tts-engine supertonic3) runs on macOS 14."
             return "\(engine.displayName) needs macOS 15 or later.\(alternative)"
         case .caramelUnavailable:
-            return "Caramel-2 unavailable. Check its installation in Settings → Read Aloud & LYLA."
+            return "Caramel-2 unavailable. Check its installation in Settings → Read Aloud & MAKIMA."
         case .emptyText:
             return "nothing to speak. Pass text as an argument or pipe it on stdin"
         }

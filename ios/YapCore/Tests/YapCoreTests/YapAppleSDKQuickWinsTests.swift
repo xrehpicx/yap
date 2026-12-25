@@ -503,7 +503,7 @@ final class YapAppleSDKQuickWinsTests: XCTestCase {
         XCTAssertEqual(YapMeetingLibrary.filtered([entry], query: "budget", tags: { _ in ["budget"] }).count, 1)
     }
 
-    // MARK: - What Lyla leads to, and what the models are given
+    // MARK: - What Makima leads to, and what the models are given
 
     func testClippingKeepsWithinItsTokensInAnyScript() {
         for text in [String(repeating: "word ", count: 500), String(repeating: "漢字", count: 500), String(repeating: "👩‍👩‍👧‍👦", count: 200), String(repeating: "x", count: 2_000)] {
@@ -692,10 +692,13 @@ final class YapAppleSDKQuickWinsTests: XCTestCase {
     }
 
     func testTheModelIsGuardedAndNothingGoesToTheNetwork() throws {
-        for file in ["YapShelfTaggerService", "YapLylaService"] {
+        for file in ["YapShelfTaggerService", "YapMakimaAppleEngine"] {
             let text = try source("Yap/Services/\(file).swift")
             XCTAssertTrue(text.contains("#if canImport(FoundationModels)\nimport FoundationModels\n#endif"), file)
-            XCTAssertTrue(text.contains("if #available(iOS 26.0, *)"), file)
+            XCTAssertTrue(text.contains("#available(iOS 26.0"), file)
+        }
+        for file in ["YapShelfTaggerService", "YapMakimaService"] {
+            let text = try source("Yap/Services/\(file).swift")
             XCTAssertTrue(text.contains("isPrivacyLockConfirmedOff()"), file)
         }
         for file in services {

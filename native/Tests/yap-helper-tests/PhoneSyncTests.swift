@@ -1882,12 +1882,12 @@ final class PhoneSyncTests: XCTestCase {
         for bundle in ["com.1password.1password", "com.1password.1password.helper", "com.agilebits.onepassword7",
                        "com.bitwarden.desktop", "com.apple.Passwords", "com.apple.keychainaccess",
                        "com.dashlane.Dashlane", "org.keepassxc.keepassxc", "COM.BITWARDEN.DESKTOP"] {
-            XCTAssertTrue(LylaControlPrivacy.isPasswordManager(bundleID: bundle), bundle)
+            XCTAssertTrue(MakimaControlPrivacy.isPasswordManager(bundleID: bundle), bundle)
         }
         for bundle in ["com.todesktop.230313mzl4w4u92", "com.apple.Notes", "com.1password.1passwordx", ""] {
-            XCTAssertFalse(LylaControlPrivacy.isPasswordManager(bundleID: bundle), bundle)
+            XCTAssertFalse(MakimaControlPrivacy.isPasswordManager(bundleID: bundle), bundle)
         }
-        XCTAssertFalse(LylaControlPrivacy.isPasswordManager(bundleID: nil))
+        XCTAssertFalse(MakimaControlPrivacy.isPasswordManager(bundleID: nil))
     }
 
     @MainActor
@@ -4148,7 +4148,7 @@ final class PhoneSyncTests: XCTestCase {
     private let capabilityKeys: Set<String> = [
         "enabled", "macName", "macModel", "asrModel", "asrReady", "formatterReady", "repairReady", "llmModel",
         "llmRunning", "llmInstalled", "llmEnabled", "supportsAudioFormats", "busy", "supportsStreaming",
-        "maxStreamDictationSeconds", "supportsRemoteSession", "supportsChat", "lylaRemote",
+        "maxStreamDictationSeconds", "supportsRemoteSession", "supportsChat", "__KEEP_MAKIMA_REMOTE__",
     ]
     private let transcribeKeys: Set<String> = [
         "rawText", "formattedText", "macName", "asrModel", "llmModel", "polishApplied", "audioSeconds", "timingsMs",
@@ -5264,13 +5264,13 @@ final class PhoneSyncTests: XCTestCase {
 
     /// Neither what Ambient heard nor a command for this Mac is taken in the clear, from whomever it is paired with
     /// and however long ago.
-    func testLylaTakesNothingInTheClear() async throws {
+    func testMakimaTakesNothingInTheClear() async throws {
         let rig = makeRig(), token = try await pair(rig)
         XCTAssertNil(rig.engine.devices.devices[0].e2eeVersion, "paired as it was done before there was a seal")
         let bodies: [(String, [String: Any])] = [
             (PhoneSyncComputeRoute.chat, ["messages": [["role": "user", "content": "T1 | van"]]]),
-            (PhoneSyncParityRoute.lyla, ["command": "open Safari"]),
-            (PhoneSyncLylaSearch.path, ["terms": ["van"], "people": [String]()]),
+            (PhoneSyncParityRoute.makima, ["command": "open Safari"]),
+            (PhoneSyncMakimaSearch.path, ["terms": ["van"], "people": [String]()]),
             (PhoneSyncComputeRoute.chatProgress, ["streamId": UUID().uuidString, "have": 0]),
         ]
         for (path, body) in bodies {
@@ -5297,7 +5297,7 @@ final class PhoneSyncTests: XCTestCase {
     }
 
     /// An iPhone sees an answer grow while it waits for all of it, and nothing of it is left afterwards.
-    func testAnAnswerOfLylasIsSeenWhileItIsWritten() async throws {
+    func testAnAnswerOfMakimasIsSeenWhileItIsWritten() async throws {
         let rig = makeRig(), token = try await pair(rig), id = UUID().uuidString
         let words = (1...12).map { Array(repeating: "van", count: $0).joined(separator: " ") }
         rig.compute.with { $0.chatPieces = words }
@@ -5322,7 +5322,7 @@ final class PhoneSyncTests: XCTestCase {
     }
 
     /// The same request a Linux server takes, for a paired iPhone alone, and no archive of this Mac's in it.
-    func testLylasQuestionIsAnsweredForAPairedIPhoneAlone() async throws {
+    func testMakimasQuestionIsAnsweredForAPairedIPhoneAlone() async throws {
         let rig = makeRig(), token = try await pair(rig), path = PhoneSyncComputeRoute.chat
         XCTAssertEqual(path, "/v1/compute/chat")
         XCTAssertTrue(PhoneSyncComputeRoute.isWork(path) && PhoneSyncEngine.needsPairedDevice(path))
@@ -5353,11 +5353,11 @@ final class PhoneSyncTests: XCTestCase {
     }
 
     /// Until the app has said that computer control is on and nothing is locked, she does nothing for an iPhone.
-    func testLylaIsShutToAnIPhoneUntilTheAppOpensHer() async throws {
-        let rig = makeRig(), token = try await pair(rig), path = PhoneSyncParityRoute.lyla
+    func testMakimaIsShutToAnIPhoneUntilTheAppOpensHer() async throws {
+        let rig = makeRig(), token = try await pair(rig), path = PhoneSyncParityRoute.makima
         XCTAssertTrue(PhoneSyncEngine.needsPairedDevice(path))
         let said = try object(await rig.engine.respond(to: try request("GET", PhoneSyncComputeRoute.capabilities, token: token), connection: connection))
-        XCTAssertEqual((said["lylaRemote"] as? [String: Any])?["available"] as? Bool, false)
+        XCTAssertEqual((said["__KEEP_MAKIMA_REMOTE__"] as? [String: Any])?["available"] as? Bool, false)
         let refused = try await sealed(rig, path, token: token, json: ["command": "open Safari"])
         XCTAssertEqual(refused.status, 403)
         let stranger = await rig.engine.respond(to: try request("POST", path, json: ["command": "open Safari"]), connection: connection)

@@ -27,7 +27,7 @@ struct YapChatThreadView: View {
 
     @State private var isOnScreen = false
     @State private var isAtEnd = true
-    /// The page goes along with what Lyla writes, until somebody moves it. A long piece at once takes the end out of
+    /// The page goes along with what Makima writes, until somebody moves it. A long piece at once takes the end out of
     /// sight, which is not somebody reading further up.
     @State private var isFollowing = false
     /// Before iOS 18 nothing says that a finger moves the page. There the end going out of sight has to stand for it, or
@@ -48,9 +48,9 @@ struct YapChatThreadView: View {
     @State private var viewing: YapMeshMessage?
     /// The photo picker, the files, Yap's camera or a list to choose from, and what is being made of the choice.
     @State private var attaching = YapChatAttaching()
-    @State private var isPickingLylaPhoto = false
-    @State private var lylaPhotoItem: PhotosPickerItem?
-    @State private var isReadingLylaPhoto = false
+    @State private var isPickingMakimaPhoto = false
+    @State private var makimaPhotoItem: PhotosPickerItem?
+    @State private var isReadingMakimaPhoto = false
     @State private var isClearing = false
     @AppStorage("yap.chats.unverified.small") private var isNoteSmall = false
 
@@ -90,23 +90,23 @@ struct YapChatThreadView: View {
             .onChange(of: isLocked) { _, isLocked in
                 guard isLocked else { return }
                 (asking, details, viewing, isClearing, flashing) = (nil, nil, nil, false, nil)
-                isPickingLylaPhoto = false
-                lylaPhotoItem = nil
-                isReadingLylaPhoto = false
+                isPickingMakimaPhoto = false
+                makimaPhotoItem = nil
+                isReadingMakimaPhoto = false
                 // The picker, the list and the camera's turn go, and nobody waits for what was being made.
                 attaching = YapChatAttaching()
             }
-            .photosPicker(isPresented: $isPickingLylaPhoto, selection: $lylaPhotoItem, matching: .images)
-            .onChange(of: lylaPhotoItem) { _, item in
+            .photosPicker(isPresented: $isPickingMakimaPhoto, selection: $makimaPhotoItem, matching: .images)
+            .onChange(of: makimaPhotoItem) { _, item in
                 guard let item else { return }
-                lylaPhotoItem = nil
-                searchLylaWithPhoto(item)
+                makimaPhotoItem = nil
+                searchMakimaWithPhoto(item)
             }
     }
 
     /// What the lines are drawn from. A key in the field, a toast and a tick of what plays change nothing of it.
     private func seen(_ page: CGSize) -> YapChatSeen {
-        let live = (group == nil ? chats.status.live[id] : nil) ?? (thread.lyla.map { $0.isAnswering && $0.partial == nil } == true ? .typing : nil)
+        let live = (group == nil ? chats.status.live[id] : nil) ?? (thread.makima.map { $0.isAnswering && $0.partial == nil } == true ? .typing : nil)
         return YapChatSeen(
             rows: thread.rowsRevision, width: page.width, isLarge: typeSize.isAccessibilitySize, flashing: flashing, typing: live, name: name,
             names: group?.members.map { chats.name($0) } ?? [], near: group == nil ? [] : chats.status.linked, hasMore: thread.hasMore,
@@ -204,8 +204,8 @@ struct YapChatThreadView: View {
                 .safeAreaInset(edge: .bottom, spacing: 0) { foot(scroller) }
                 .onChange(of: thread.hasLoaded, initial: true) { _, hasLoaded in if hasLoaded { land(scroller) } }
                 .onChange(of: thread.messages.last?.id) { old, _ in newest(after: old, scroller) }
-                .onChange(of: thread.lyla?.isAnswering) { was, _ in
-                    guard was == true, hasLanded, let last = thread.lyla?.messages.last, !last.isMine else { return }
+                .onChange(of: thread.makima?.isAnswering) { was, _ in
+                    guard was == true, hasLanded, let last = thread.makima?.messages.last, !last.isMine else { return }
                     AccessibilityNotification.Announcement(YapMeshWords.spoken(last, name: name)).post()
                 }
                 // What is under it grew, and the last message is not to be behind it.
@@ -254,11 +254,11 @@ struct YapChatThreadView: View {
                 Text("It will be removed from their devices when they’re next in reach. A copy they were allowed to keep stays.")
             }
         }
-        .alert("Clear Lyla Chat History?", isPresented: $isClearing) {
-            Button("Clear Chat", role: .destructive) { thread.lyla?.clear() }
+        .alert("Clear Makima Chat History?", isPresented: $isClearing) {
+            Button("Clear Chat", role: .destructive) { thread.makima?.clear() }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("What you asked and what Lyla replied will be deleted. Your recordings, notes, and photos stay where they are.")
+            Text("What you asked and what Makima replied will be deleted. Your recordings, notes, and photos stay where they are.")
         }
     }
 
@@ -273,13 +273,13 @@ struct YapChatThreadView: View {
         attaching.begin(source)
     }
 
-    /// Reads text and visual concepts from a chosen photo strictly on-device via Vision, then asks Lyla.
-    private func searchLylaWithPhoto(_ item: PhotosPickerItem) {
-        guard let lyla = thread.lyla, !thread.isLockedNow, !isLocked else { return }
+    /// Reads text and visual concepts from a chosen photo strictly on-device via Vision, then asks Makima.
+    private func searchMakimaWithPhoto(_ item: PhotosPickerItem) {
+        guard let makima = thread.makima, !thread.isLockedNow, !isLocked else { return }
         let userNote = thread.draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        isReadingLylaPhoto = true
+        isReadingMakimaPhoto = true
         Task {
-            defer { Task { @MainActor in isReadingLylaPhoto = false } }
+            defer { Task { @MainActor in isReadingMakimaPhoto = false } }
             guard let data = try? await item.loadTransferable(type: Data.self),
                   let uiImage = UIImage(data: data),
                   let cgImage = uiImage.cgImage
@@ -317,9 +317,9 @@ struct YapChatThreadView: View {
                 if !userNote.isEmpty {
                     thread.draft = ""
                     thread.keepDraftNow()
-                    lyla.ask("\(userNote) (from photo: \(summary))")
+                    makima.ask("\(userNote) (from photo: \(summary))")
                 } else {
-                    lyla.ask("Search my Yap for anything matching this photo (\(summary))")
+                    makima.ask("Search my Yap for anything matching this photo (\(summary))")
                 }
             }
         }
@@ -336,8 +336,8 @@ struct YapChatThreadView: View {
 
     @ViewBuilder private func answers(_ asked: Asking) -> some View {
         let id = asked.message.id
-        if let lyla = thread.lyla {
-            Button("Delete", role: .destructive) { lyla.delete(id) }
+        if let makima = thread.makima {
+            Button("Delete", role: .destructive) { makima.delete(id) }
         } else if case .takeBack = asked {
             Button("Take Back", role: .destructive) { thread.attempt { try await $0.delete(id) } }
         } else {
@@ -353,10 +353,10 @@ struct YapChatThreadView: View {
     /// As in Messages: who it is in the middle of the bar, and the chat's own page beside it. Their name is on glass
     /// right under it (`title`), over what was said.
     @ToolbarContentBuilder private var bar: some ToolbarContent {
-        if let lyla = thread.lyla {
-            ToolbarItem(placement: .principal) { YapChatAvatar(card: YapLyla.card, size: YapChatTitle<EmptyView>.face) }
+        if let makima = thread.makima {
+            ToolbarItem(placement: .principal) { YapChatAvatar(card: YapMakima.card, size: YapChatTitle<EmptyView>.face) }
             ToolbarItem(placement: .topBarTrailing) {
-                YapChatLylaMenu(lyla: lyla, isClearing: $isClearing)
+                YapChatMakimaMenu(makima: makima, isClearing: $isClearing)
             }
         } else {
             ToolbarItem(placement: .principal) {
@@ -381,7 +381,7 @@ struct YapChatThreadView: View {
     /// The name under the picture, and under that what the chat has to say before anything else.
     private var head: some View {
         VStack(spacing: 0) {
-            if let lyla = thread.lyla { YapChatLylaTitle(lyla: lyla, name: name, service: chats.lyla, isClearing: $isClearing) } else {
+            if let makima = thread.makima { YapChatMakimaTitle(makima: makima, name: name, service: chats.makima, isClearing: $isClearing) } else {
                 Button { model.chatsNavigation.path.append(.info(id)) } label: {
                     YapChatTitle(name: name, line: standing.text, sign: "chevron.right") {
                         if contact?.trust == .verifiedInPerson {
@@ -418,7 +418,7 @@ struct YapChatThreadView: View {
     }
 
     @ViewBuilder private var note: some View {
-        if thread.lyla != nil { EmptyView() } else if let group { YapChatJoinBar(group: group, chats: chats) } else if chats.status.wrongIdentity.contains(id) {
+        if thread.makima != nil { EmptyView() } else if let group { YapChatJoinBar(group: group, chats: chats) } else if chats.status.wrongIdentity.contains(id) {
             line("This isn’t the \(name) you added. Nothing was sent. Ask them in person.") { EmptyView() }
         } else if chats.status.needsUpdate.contains(id) {
             line("\(name)’s Yap is another version. Update Yap to keep chatting.") { EmptyView() }
@@ -461,18 +461,18 @@ struct YapChatThreadView: View {
                 .padding(.horizontal, 14).padding(.vertical, 8).yapChatGlass(in: Capsule(), isInteractive: false).accessibilityIdentifier("chat_preparing")
             }
             if let problem = thread.problem { YapPeopleProblem(text: problem).padding(.horizontal, 16) }
-            if thread.lyla == nil, let questionID = thread.inlineLylaQuestionID {
-                YapInlineLylaCard(
-                    lyla: chats.lyla.chat,
+            if thread.makima == nil, let questionID = thread.inlineMakimaQuestionID {
+                YapInlineMakimaCard(
+                    makima: chats.makima.chat,
                     questionID: questionID,
-                    questionText: thread.inlineLylaQuestionText ?? "",
-                    onSend: { thread.shareInlineLylaToChat($0) },
-                    onInsert: { thread.insertInlineLylaIntoDraft($0) },
-                    onOpenLyla: {
-                        thread.dismissInlineLyla()
-                        model.chatsNavigation.path = [.thread(YapLyla.id)]
+                    questionText: thread.inlineMakimaQuestionText ?? "",
+                    onSend: { thread.shareInlineMakimaToChat($0) },
+                    onInsert: { thread.insertInlineMakimaIntoDraft($0) },
+                    onOpenMakima: {
+                        thread.dismissInlineMakima()
+                        model.chatsNavigation.path = [.thread(YapMakima.id)]
                     },
-                    onDismiss: { thread.dismissInlineLyla() }
+                    onDismiss: { thread.dismissInlineMakima() }
                 )
                 .padding(.horizontal, 16)
                 .transition(.opacity.combined(with: .move(edge: .bottom)))
@@ -480,18 +480,18 @@ struct YapChatThreadView: View {
             if let group, group.isOver {
                 Text("You’re not in this group any more.").font(.yap(14, relativeTo: .subheadline, limit: 2.4)).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, minHeight: 52).background(YapEditorialPalette.canvas)
-            } else if contact == nil, group == nil, thread.lyla == nil {
+            } else if contact == nil, group == nil, thread.makima == nil {
                 Text("\(name) isn’t in your contacts any more.").font(.yap(14, relativeTo: .subheadline, limit: 2.4)).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, minHeight: 52).background(YapEditorialPalette.canvas)
             } else {
                 YapChatComposerView(
                     thread: thread, recorder: thread.recorder, voice: chats.voice, player: player, name: name,
-                    attach: thread.lyla == nil ? { attach($0) } : nil,
-                    attachImageForLyla: thread.lyla != nil ? {
-                        guard !thread.isLockedNow, !isLocked, !isReadingLylaPhoto else { return }
-                        isPickingLylaPhoto = true
+                    attach: thread.makima == nil ? { attach($0) } : nil,
+                    attachImageForMakima: thread.makima != nil ? {
+                        guard !thread.isLockedNow, !isLocked, !isReadingMakimaPhoto else { return }
+                        isPickingMakimaPhoto = true
                     } : nil,
-                    isAttaching: attaching.isWorking || isReadingLylaPhoto)
+                    isAttaching: attaching.isWorking || isReadingMakimaPhoto)
             }
         }
         .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: thread.toast)
@@ -505,7 +505,7 @@ struct YapChatThreadView: View {
     private func land(_ scroller: ScrollViewProxy) {
         guard !hasLanded else { return }
         hasLanded = true
-        if thread.firstNew != nil { DispatchQueue.main.async { scroller.scrollTo("new", anchor: .top) } } else if thread.lyla != nil {
+        if thread.firstNew != nil { DispatchQueue.main.async { scroller.scrollTo("new", anchor: .top) } } else if thread.makima != nil {
             // Her cards are only as high as they are once they are drawn, and the end is further down each time.
             Task {
                 for pause in [0, 60, 160] {
@@ -519,17 +519,17 @@ struct YapChatThreadView: View {
     private func arrivedAtEnd() {
         isAtEnd = true
         cameMeanwhile = 0
-        if thread.lyla != nil { isFollowing = true }
+        if thread.makima != nil { isFollowing = true }
     }
 
     private func newest(after old: Data?, _ scroller: ScrollViewProxy) {
         guard hasLanded, let last = thread.messages.last, let old, let place = thread.messages.lastIndex(where: { $0.id == old }) else { return }
         if last.isMine || isAtEnd {
-            if thread.lyla != nil { (isFollowing, isAtEnd) = (true, true) }
+            if thread.makima != nil { (isFollowing, isAtEnd) = (true, true) }
             withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) { scroller.scrollTo(Self.end, anchor: .bottom) }
         } else { cameMeanwhile += thread.messages[(place + 1)...].filter { !$0.isMine }.count }
         // One that is still being written is read out when it is done.
-        if !last.isMine, thread.lyla == nil { AccessibilityNotification.Announcement(YapMeshWords.spoken(last, name: author(last))).post() }
+        if !last.isMine, thread.makima == nil { AccessibilityNotification.Announcement(YapMeshWords.spoken(last, name: author(last))).post() }
     }
 
     private func toEnd(_ scroller: ScrollViewProxy) {
@@ -538,11 +538,11 @@ struct YapChatThreadView: View {
     }
 
     /// Reliably jumps all the way to the bottom even when scrolled far up in a long LazyVStack
-    /// with unmeasured rows or dynamic-height Lyla cards.
+    /// with unmeasured rows or dynamic-height Makima cards.
     private func jumpToEnd(_ scroller: ScrollViewProxy) {
         jumpTask?.cancel()
         cameMeanwhile = 0
-        if thread.lyla != nil { isFollowing = true }
+        if thread.makima != nil { isFollowing = true }
         let lastRowID = thread.rows.last?.id
         jumpToken &+= 1
         withAnimation(reduceMotion ? nil : .snappy(duration: 0.32)) {
@@ -717,14 +717,14 @@ private struct YapChatHeldAtEnd18: ViewModifier {
 /// What the lines of a chat are drawn from. As long as it is the same, none of them is drawn again: not for a key in
 /// the field, not for a toast, and not for the tenth of a second that a note has played on.
 private struct YapChatSeen: Equatable {
-    /// `YapMeshThread.rowsRevision`: the messages, where the new ones begin, the day, and for Lyla her cards and how
+    /// `YapMeshThread.rowsRevision`: the messages, where the new ones begin, the day, and for Makima her cards and how
     /// far she is.
     var rows: Int
     var width: CGFloat
     var isLarge: Bool
     /// A quote led to this one.
     var flashing: Data?
-    /// Somebody types or records, or Lyla answers.
+    /// Somebody types or records, or Makima answers.
     var typing: YapMeshLive?
     var name: String
     /// Of a group: its people, as the contacts call them.
@@ -774,7 +774,7 @@ private struct YapChatMessageList: View, Equatable {
                 Button("Earlier Messages") { thread.loadOlder() }.buttonStyle(YapQuietActionStyle()).frame(minHeight: 44)
             }
             if seen.isReady, thread.messages.isEmpty {
-                if let lyla = thread.lyla { YapChatLylaStart(lyla: lyla, service: chats.lyla) } else { empty }
+                if let makima = thread.makima { YapChatMakimaStart(makima: makima, service: chats.makima) } else { empty }
             }
             ForEach(thread.rows) { row($0) }
             if let live = seen.typing { typing(live) }
@@ -814,8 +814,8 @@ private struct YapChatMessageList: View, Equatable {
                 .accessibilityIdentifier("chat_event")
         case .message(let message, let isFirst, let isLast):
             bubble(message, isFirst, isLast).padding(.top, isFirst ? YapChatMetrics.apart : YapChatMetrics.together)
-            if let lyla = thread.lyla, !message.isMine, let turn = lyla.turn(message.id) {
-                YapChatLylaSources(turn: turn, lyla: lyla, maxWidth: maxWidth, onGone: { gone in
+            if let makima = thread.makima, !message.isMine, let turn = makima.turn(message.id) {
+                YapChatMakimaSources(turn: turn, makima: makima, maxWidth: maxWidth, onGone: { gone in
                     thread.show(gone.mac.map { "That one is on \($0)." } ?? "That isn’t there any more.")
                 })
                     .equatable()
@@ -831,13 +831,13 @@ private struct YapChatMessageList: View, Equatable {
     }
 
     private func bubble(_ sent: YapMeshMessage, _ isFirst: Bool, _ isLast: Bool) -> some View {
-        let message = shown(sent), isGone = isRemoved(message), isLyla = thread.lyla != nil
+        let message = shown(sent), isGone = isRemoved(message), isMakima = thread.makima != nil
         let doing = YapChatBubbleDoing(thread: thread, chats: chats, player: player, open: does.open, quote: does.quote, menu: { AnyView(menu($0)) })
         return YapChatSwipeToReply(isOn: !isGone, answer: { thread.answering = message }) {
             YapChatBubble(
                 message: message, name: author(message), isFirst: isFirst, isLast: isLast, maxWidth: maxWidth, isFlashing: seen.flashing == message.id,
                 tint: thread.contact.tint, isNear: group == nil ? seen.isNear : seen.near.contains(message.author), isProtected: seen.isProtected,
-                takesHeart: !isGone && !isLyla, isRecording: seen.isRecording, doing: doing)
+                takesHeart: !isGone && !isMakima, isRecording: seen.isRecording, doing: doing)
                 .equatable()
         }
         .modifier(YapChatArrival(since: thread.arrived.flatMap { $0.id == message.id ? $0.at : nil }, isMine: message.isMine))
@@ -861,7 +861,7 @@ private struct YapChatMessageList: View, Equatable {
     // MARK: What can be done
 
     @ViewBuilder private func menu(_ message: YapMeshMessage) -> some View {
-        if thread.lyla != nil {
+        if thread.makima != nil {
             Button("Reply", systemImage: "arrowshape.turn.up.left") { thread.answering = message }
             if isText(message) { Button("Copy", systemImage: "doc.on.doc") { thread.copy(message) } }
         } else if !isRemoved(message), !thread.recorder.isRecording {
@@ -882,7 +882,7 @@ private struct YapChatMessageList: View, Equatable {
     }
 
     @ViewBuilder private func removal(_ message: YapMeshMessage) -> some View {
-        if thread.lyla == nil, message.isMine, case .media = message.body {
+        if thread.makima == nil, message.isMine, case .media = message.body {
             Button("Take Back…", systemImage: "arrow.uturn.backward", role: .destructive) { does.takeBack(message) }
         }
         Button("Delete…", systemImage: "trash", role: .destructive) { does.delete(message) }
@@ -890,7 +890,7 @@ private struct YapChatMessageList: View, Equatable {
 
     /// All of it without a swipe, a double tap or a hold.
     @ViewBuilder private func spokenActions(_ message: YapMeshMessage) -> some View {
-        if thread.lyla != nil {
+        if thread.makima != nil {
             Button("Reply") { thread.answering = message }
             if isText(message) { Button("Copy") { thread.copy(message) } }
         } else if !isRemoved(message) {
@@ -1121,30 +1121,30 @@ struct YapChatMessageInfo: View {
     }
 }
 
-/// Private inline Lyla card shown inside a peer or group chat when the user triggers `@lyla ...`.
-private struct YapInlineLylaCard: View {
-    @ObservedObject var lyla: YapLylaChat
+/// Private inline Makima card shown inside a peer or group chat when the user triggers `@makima ...`.
+private struct YapInlineMakimaCard: View {
+    @ObservedObject var makima: YapMakimaChat
     let questionID: Data
     let questionText: String
     let onSend: (String) -> Void
     let onInsert: (String) -> Void
-    let onOpenLyla: () -> Void
+    let onOpenMakima: () -> Void
     let onDismiss: () -> Void
 
     var body: some View {
-        let state = lyla.replyTurn(for: questionID)
+        let state = makima.replyTurn(for: questionID)
         let answerText = state.turn?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let sourceCount = state.turn?.sources.count ?? 0
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                YapChatAvatar(card: YapLyla.card, size: 22)
+                YapChatAvatar(card: YapMakima.card, size: 22)
                 VStack(alignment: .leading, spacing: 0) {
-                    Text("Lyla").font(.yap(13, .semibold, relativeTo: .footnote))
+                    Text("Makima").font(.yap(13, .semibold, relativeTo: .footnote))
                     Text("Only you can see this").font(.yap(11, relativeTo: .caption2)).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 4)
                 if state.isStreaming {
-                    Button { lyla.stop() } label: {
+                    Button { makima.stop() } label: {
                         Text("Stop").font(.yap(12, .semibold, relativeTo: .caption1))
                             .padding(.horizontal, 10).padding(.vertical, 4)
                             .background(YapEditorialPalette.ink.opacity(0.1), in: Capsule())
@@ -1158,7 +1158,7 @@ private struct YapInlineLylaCard: View {
                         .frame(width: 28, height: 28)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Dismiss Lyla")
+                .accessibilityLabel("Dismiss Makima")
             }
             if !questionText.isEmpty {
                 Text(questionText)
@@ -1178,7 +1178,7 @@ private struct YapInlineLylaCard: View {
             } else {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text(lyla.stage?.words ?? "Looking through your Yap…")
+                    Text(makima.stage?.words ?? "Looking through your Yap…")
                         .font(.yap(13, relativeTo: .footnote))
                         .foregroundStyle(.secondary)
                 }
@@ -1200,8 +1200,8 @@ private struct YapInlineLylaCard: View {
                         .background(YapEditorialPalette.ink.opacity(0.08), in: Capsule())
                         .buttonStyle(.plain)
                     Spacer(minLength: 0)
-                    Button(action: onOpenLyla) {
-                        Text(sourceCount > 0 ? "\(sourceCount) source\(sourceCount == 1 ? "" : "s") ›" : "Open Lyla ›")
+                    Button(action: onOpenMakima) {
+                        Text(sourceCount > 0 ? "\(sourceCount) source\(sourceCount == 1 ? "" : "s") ›" : "Open Makima ›")
                             .font(.yap(12, .medium, relativeTo: .caption1))
                             .foregroundStyle(.secondary)
                     }
@@ -1215,6 +1215,6 @@ private struct YapInlineLylaCard: View {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .strokeBorder(YapEditorialPalette.hairline, lineWidth: 0.6)
         }
-        .accessibilityIdentifier("chat_inline_lyla")
+        .accessibilityIdentifier("chat_inline_makima")
     }
 }

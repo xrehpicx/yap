@@ -264,7 +264,7 @@ enum PhoneSyncSelection {
     ]
 
     static func isBlocked(_ app: PhoneSyncPasteApp, excluded: [String] = []) -> Bool {
-        if LylaControlPrivacy.isExcludedApp(bundleID: app.bundleID, extraExcluded: excluded) { return true }
+        if MakimaControlPrivacy.isExcludedApp(bundleID: app.bundleID, extraExcluded: excluded) { return true }
         if let id = app.bundleID?.lowercased(), passwordManagerMarks.contains(where: id.contains) { return true }
         return app.name.map { passwordManagerNames.contains($0.lowercased()) } ?? false
     }

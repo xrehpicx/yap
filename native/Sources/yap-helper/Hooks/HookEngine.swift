@@ -188,29 +188,29 @@ final class HookEngine: @unchecked Sendable {
         hooksEnabledSetting && load.document.enabled && !load.failedClosed
     }
 
-    private func admitLylaLocked(_ expected: EventHook, matching commands: [EventHook],
-                                 permit: LylaRunPermit, start: TimeInterval) -> Bool {
-        guard isGloballyEnabled, expected.lyla != nil, commands.contains(expected),
+    private func admitMakimaLocked(_ expected: EventHook, matching commands: [EventHook],
+                                 permit: MakimaRunPermit, start: TimeInterval) -> Bool {
+        guard isGloballyEnabled, expected.makima != nil, commands.contains(expected),
               running.count < Self.maxConcurrent, !running.contains(expected.id) else { return false }
         // Re-read under the same policy as startup, even inside watcher debounce.
         let fresh = store.load()
         return !fresh.failedClosed && fresh.invalidEntryCount == 0 && fresh.document.enabled &&
             fresh.document == load.document &&
-            HookEngineSnapshot(document: fresh.document, approvals: approvals).activeLylaCommands == commands &&
-            store.approvalStatus(for: expected).isApproved && !LylaTrigger.rules([expected]).isEmpty &&
-            (expected.lyla?.speaker == nil || permit.voiceProof?.allows(expected.lyla?.speaker) == true) &&
+            HookEngineSnapshot(document: fresh.document, approvals: approvals).activeMakimaCommands == commands &&
+            store.approvalStatus(for: expected).isApproved && !MakimaTrigger.rules([expected]).isEmpty &&
+            (expected.makima?.speaker == nil || permit.voiceProof?.allows(expected.makima?.speaker) == true) &&
             ProcessInfo.processInfo.systemUptime - start < 1 && permit.consume()
     }
 
     /// Check before accessing the window and again before speaking. Only playback
     /// spends the cooldown. Neither the text nor the window enters a shell job.
-    func authorizeLylaNarration(_ expected: EventHook, matching commands: [EventHook],
-                                 permit: LylaRunPermit, step: LylaNarrationStep) async -> Bool {
+    func authorizeMakimaNarration(_ expected: EventHook, matching commands: [EventHook],
+                                 permit: MakimaRunPermit, step: MakimaNarrationStep) async -> Bool {
         let start = ProcessInfo.processInfo.systemUptime
         return await withCheckedContinuation { result in
             stateQueue.async {
-                guard expected.lyla?.action.isNarration == true,
-                      self.admitLylaLocked(expected, matching: commands, permit: permit, start: start),
+                guard expected.makima?.action.isNarration == true,
+                      self.admitMakimaLocked(expected, matching: commands, permit: permit, start: start),
                       self.checkCooldownLocked(expected, coalesceKey: nil, commit: step == .play) else {
                     result.resume(returning: false)
                     return
@@ -222,14 +222,14 @@ final class HookEngine: @unchecked Sendable {
 
     /// Only the one sealed command selected for this utterance can run. Never
     /// queue a voice action behind another job, or deliver it to dictation hooks.
-    func emitLyla(_ expected: EventHook, matching commands: [EventHook], permit: LylaRunPermit) {
+    func emitMakima(_ expected: EventHook, matching commands: [EventHook], permit: MakimaRunPermit) {
         let start = ProcessInfo.processInfo.systemUptime
         stateQueue.async {
-            guard expected.lyla?.action.isNarration == false,
-                  self.admitLylaLocked(expected, matching: commands, permit: permit, start: start) else { return }
+            guard expected.makima?.action.isNarration == false,
+                  self.admitMakimaLocked(expected, matching: commands, permit: permit, start: start) else { return }
             self.dispatchLocked(HookEvent(type: .voiceCommand, data: [
-                "ruleId": .string(expected.id), "source": .string("lyla")
-            ]), lyla: expected)
+                "ruleId": .string(expected.id), "source": .string("makima")
+            ]), makima: expected)
         }
     }
 
@@ -242,14 +242,14 @@ final class HookEngine: @unchecked Sendable {
         return true
     }
 
-    private func dispatchLocked(_ event: HookEvent, lyla: EventHook? = nil) {
+    private func dispatchLocked(_ event: HookEvent, makima: EventHook? = nil) {
         guard isGloballyEnabled else { return }
         for hook in load.document.hooks where hook.enabled && hook.autoDisabledReason == nil
             && hook.events.contains(event.type)
         {
-            if let lyla {
-                guard hook == lyla else { continue }
-            } else if hook.lyla != nil { continue }
+            if let makima {
+                guard hook == makima else { continue }
+            } else if hook.makima != nil { continue }
             guard Self.filterMatches(hook.filter, context: event.context) else { continue }
             if event.type.followsHistorySetting && !historyEnabledSetting && !hook.allowWhenHistoryOff { continue }
             guard approvals[hook.id]?.isApproved == true else {
@@ -330,7 +330,7 @@ final class HookEngine: @unchecked Sendable {
             guard isGloballyEnabled,
                   let current = load.document.hooks.first(where: { $0.id == item.hook.id }),
                   current.enabled, current.autoDisabledReason == nil, current.events.contains(item.event.type),
-                  current.lyla == item.hook.lyla,
+                  current.makima == item.hook.makima,
                   approvals[current.id]?.isApproved == true
             else { continue }
             if tripRateLimitIfNeededLocked(current) { continue }
@@ -503,7 +503,7 @@ final class HookEngine: @unchecked Sendable {
             id: UUID().uuidString, hookId: hook.id, hookName: hook.displayName, event: event.type, eventId: event.id,
             startedAt: startedAt, durationMs: result.durationMs, exitCode: result.exitCode, status: status,
             stdoutSnippet: dropStdout ? nil : (result.stdout.isEmpty ? nil : result.stdout),
-            stderrSnippet: hook.lyla != nil || result.stderr.isEmpty ? nil : result.stderr,
+            stderrSnippet: hook.makima != nil || result.stderr.isEmpty ? nil : result.stderr,
             diagnosticHint: hint, isTestRun: isTest)
         if isTest, let response, !response.isEmpty {
             record.responseActions = response.kinds.map(\.rawValue).sorted()

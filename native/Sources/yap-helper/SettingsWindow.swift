@@ -91,7 +91,7 @@ final class AppStore: ObservableObject {
         var id: String { rawValue }
 
         /// Tabs drawn by the segmented `TabSwitcher`; `.ambient` sits after it.
-        /// Chats is there for everybody: Lyla is in it.
+        /// Chats is there for everybody: Makima is in it.
         static let primary: [Tab] = [.home, .vibes, .chats, .people, .history, .settings]
 
         var showsNearbyAmbientRail: Bool { self == .home || self == .ambient }
@@ -120,7 +120,7 @@ final class AppStore: ObservableObject {
             case .vocabulary: return "Vocabulary"
             case .meetings: return "Meetings"
             case .ambient: return "Ambient"
-            case .voice: return "Read Aloud & LYLA"
+            case .voice: return "Read Aloud & MAKIMA"
             case .devices: return "iPhone & Nearby"
             case .agents: return "Agents"
             case .appearance: return "Appearance & Sound"
@@ -1145,9 +1145,9 @@ final class AppStore: ObservableObject {
     }
 
     // Event hooks (Settings → Agents).
-    @Published var lylaCommands = HookEngineSnapshot()
-    @Published var lylaDiagnostics: LylaDiagnostics?
-    var reloadLylaCommands: (() -> Void)?
+    @Published var makimaCommands = HookEngineSnapshot()
+    @Published var makimaDiagnostics: MakimaDiagnostics?
+    var reloadMakimaCommands: (() -> Void)?
     @Published var hooksSnapshot = HookEngineSnapshot()
     @Published var hookTestResults: [String: HookRunRecord] = [:]
     @Published var testingHookIds: Set<String> = []
@@ -6430,7 +6430,7 @@ private struct SettingsView: View {
         case .ambientNotices: ambientNoticesSection
         case .ambientPower: ambientPowerSection
         case .tts: readAloudVoiceSection
-        case .lyla: LylaSettingsSection(store: store)
+        case .makima: MakimaSettingsSection(store: store)
         case .iphone: PhoneSyncSettingsSection(store: store)
         case .computeServers: ComputeServersSettingsSection()
         case .nearby: NearbySettingsSection(store: store)
@@ -7414,7 +7414,7 @@ private struct SettingsView: View {
                 CaramelVoiceRow()
                 Toggle(isOn: binding(\.caramelAutomaticDelivery)) {
                     Text("Automatic tone and pauses")
-                    Text("Keeps a brisk, conversational pace with brief pauses at changes of thought. Also applies to LYLA narration.")
+                    Text("Keeps a brisk, conversational pace with brief pauses at changes of thought. Also applies to MAKIMA narration.")
                 }
             }
 

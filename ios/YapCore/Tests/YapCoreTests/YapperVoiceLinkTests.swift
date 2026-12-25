@@ -606,9 +606,9 @@ final class YapperVoiceLinkTests: XCTestCase {
         XCTAssertTrue(list.contains(#"Button("Go Ghost", systemImage: "eye.slash") { chats.choose(.nobody) }"#))
         XCTAssertFalse(list.contains("Turn Off Nearby"))
         XCTAssertFalse(list.contains("Find your contacts nearby?"))
-        // Lyla stays at the top: the card that asks is a row under her and the Spaces row.
-        let lyla = try XCTUnwrap(list.range(of: "YapChatLylaRow(")), spaces = try XCTUnwrap(list.range(of: "YapSpacesCard(")), nearby = try XCTUnwrap(list.range(of: "if chats.hasIdentity { nearby }"))
-        XCTAssertLessThan(lyla.lowerBound, spaces.lowerBound)
+        // Makima stays at the top: the card that asks is a row under her and the Spaces row.
+        let makima = try XCTUnwrap(list.range(of: "YapChatMakimaRow(")), spaces = try XCTUnwrap(list.range(of: "YapSpacesCard(")), nearby = try XCTUnwrap(list.range(of: "if chats.hasIdentity { nearby }"))
+        XCTAssertLessThan(makima.lowerBound, spaces.lowerBound)
         XCTAssertLessThan(spaces.lowerBound, nearby.lowerBound)
         XCTAssertTrue(list.contains(#"Text("Chat with people near you")"#))
         // The Mac, the same.

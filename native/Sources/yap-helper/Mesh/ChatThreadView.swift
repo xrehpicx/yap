@@ -25,7 +25,7 @@ struct ChatThreadView: View {
     @State private var isClearing = false
     @State private var isOnScreen = false
     @State private var isAtEnd = true
-    /// The page goes along with what Lyla writes, until somebody moves it.
+    /// The page goes along with what Makima writes, until somebody moves it.
     @State private var isFollowing = false
     /// Before macOS 15 nothing says that somebody moves the page. There the end going out of sight has to stand for it,
     /// or nobody could read further up while she writes.
@@ -51,23 +51,23 @@ struct ChatThreadView: View {
             messages
             if let toast = thread.toast { Text(toast).font(.system(size: 12, weight: .medium)).padding(.horizontal, 12).padding(.vertical, 6).chatGlass(in: Capsule()).padding(4) }
             if let problem = thread.problem { PeopleNote(symbol: "exclamationmark.circle", text: problem, tint: .orange).padding(.horizontal, 14) }
-            if thread.lyla == nil, let questionID = thread.inlineLylaQuestionID {
-                ChatInlineLylaCard(
-                    lyla: desk.lyla,
+            if thread.makima == nil, let questionID = thread.inlineMakimaQuestionID {
+                ChatInlineMakimaCard(
+                    makima: desk.makima,
                     questionID: questionID,
-                    questionText: thread.inlineLylaQuestionText ?? "",
-                    onSend: { thread.shareInlineLylaToChat($0) },
-                    onInsert: { thread.insertInlineLylaIntoDraft($0) },
-                    onOpenLyla: {
-                        thread.dismissInlineLyla()
-                        model.open(YapLyla.id)
+                    questionText: thread.inlineMakimaQuestionText ?? "",
+                    onSend: { thread.shareInlineMakimaToChat($0) },
+                    onInsert: { thread.insertInlineMakimaIntoDraft($0) },
+                    onOpenMakima: {
+                        thread.dismissInlineMakima()
+                        model.open(YapMakima.id)
                     },
-                    onDismiss: { thread.dismissInlineLyla() }
+                    onDismiss: { thread.dismissInlineMakima() }
                 )
                 .padding(.horizontal, 12)
                 .padding(.top, 4)
             }
-            if let group, group.isOver { YapperHint("You’re not in this group any more.").padding(14) } else if contact == nil, group == nil, thread.lyla == nil {
+            if let group, group.isOver { YapperHint("You’re not in this group any more.").padding(14) } else if contact == nil, group == nil, thread.makima == nil {
                 YapperHint("\(name) isn’t in your contacts any more.").padding(14)
             } else { ChatComposerView(thread: thread, recorder: thread.recorder, voice: model.voice, player: model.player, name: name, store: store, isPicking: $isPicking) }
         }
@@ -98,8 +98,8 @@ struct ChatThreadView: View {
             .font(.system(size: 12.5)).padding(18).frame(width: 320).chatShield(!thread.allowsScreenshots)
         }
         .confirmationDialog(question, isPresented: Binding(get: { asking != nil }, set: { if !$0 { asking = nil } }), presenting: asking) { message in
-            if let lyla = thread.lyla {
-                Button("Delete", role: .destructive) { lyla.delete(message.id) }
+            if let makima = thread.makima {
+                Button("Delete", role: .destructive) { makima.delete(message.id) }
             } else if case .media = message.body, message.isMine {
                 Button("Take Back", role: .destructive) { thread.attempt { try await $0.delete(message.id) } }
             } else {
@@ -109,7 +109,7 @@ struct ChatThreadView: View {
                 Button("Delete for Me", role: .destructive) { thread.attempt { try await $0.hide(message.id) } }
             }
         } message: { message in
-            if thread.lyla == nil, case .media = message.body, message.isMine {
+            if thread.makima == nil, case .media = message.body, message.isMine {
                 Text("It will be removed from their devices when they’re next in reach. A copy they were allowed to keep stays.")
             }
         }
@@ -134,7 +134,7 @@ struct ChatThreadView: View {
                     Text(name).font(.system(size: 13, weight: .semibold)).lineLimit(1)
                     if contact?.trust == .verifiedInPerson { Image(systemName: "checkmark.seal").font(.system(size: 10)).foregroundStyle(.secondary) }
                 }
-                if let lyla = thread.lyla { ChatLylaStanding(lyla: lyla) } else {
+                if let makima = thread.makima { ChatMakimaStanding(makima: makima) } else {
                     HStack(spacing: 4) {
                         if group == nil ? standing.isNear : near > 0 { Circle().fill(Palette.accent).frame(width: 6, height: 6) }
                         Text(words).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
@@ -144,8 +144,8 @@ struct ChatThreadView: View {
             Spacer(minLength: 0)
             Button { isFinding.toggle(); isFindFocused = isFinding } label: { Image(systemName: "magnifyingglass").frame(width: 28, height: 26) }
                 .buttonStyle(.plain).keyboardShortcut("f", modifiers: .command).help("Search in This Chat").accessibilityLabel("Search in This Chat")
-            if let lyla = thread.lyla {
-                ChatLylaMenu(lyla: lyla, isClearing: $isClearing)
+            if let makima = thread.makima {
+                ChatMakimaMenu(makima: makima, isClearing: $isClearing)
             } else { Button { model.showsInfo.toggle() } label: { Image(systemName: "info.circle").frame(width: 28, height: 26) }
                 .buttonStyle(.plain).keyboardShortcut("i", modifiers: .command).help("Chat Info").accessibilityLabel("Chat Info") }
         }
@@ -193,7 +193,7 @@ struct ChatThreadView: View {
     private func seen(_ width: CGFloat) -> ChatSeen {
         ChatSeen(
             rows: thread.rowsRevision, finding: finding.trimmingCharacters(in: .whitespaces), width: min(width * 0.72, 520),
-            typing: (group == nil ? desk.status.live[id] : nil) ?? (thread.lyla.map { $0.isAnswering && $0.partial == nil } == true ? .typing : nil), name: name,
+            typing: (group == nil ? desk.status.live[id] : nil) ?? (thread.makima.map { $0.isAnswering && $0.partial == nil } == true ? .typing : nil), name: name,
             names: group?.members.map { desk.contact($0.id)?.name ?? $0.name } ?? [], near: desk.status.linked, hasMore: thread.hasMore,
             isReady: thread.hasLoaded, hasRecord: !store.meetingSessions.isEmpty)
     }
@@ -207,7 +207,7 @@ struct ChatThreadView: View {
                         does: .init(
                             open: { viewing = $0 }, info: { details = $0 }, remove: { asking = $0 },
                             source: { if !store.open($0) { thread.show("That isn’t there any more.") } }, atEnd: { isEnd in
-                                if isEnd { return (isAtEnd, isFollowing) = (true, thread.lyla != nil) }
+                                if isEnd { return (isAtEnd, isFollowing) = (true, thread.makima != nil) }
                                 if !Self.tellsWhoMoves { isFollowing = false }
                                 if !isFollowing { isAtEnd = false }
                             }))
@@ -223,7 +223,7 @@ struct ChatThreadView: View {
                 }
                 .onChange(of: thread.messages.last?.id) { _, _ in
                     // Her answer does not take somebody away from what they read further up. A question does.
-                    if thread.lyla != nil {
+                    if thread.makima != nil {
                         guard isAtEnd || thread.messages.last?.isMine == true else { return }
                         (isFollowing, isAtEnd) = (true, true)
                     }
@@ -235,7 +235,7 @@ struct ChatThreadView: View {
 
     private var question: String {
         guard let asking else { return "" }
-        if thread.lyla == nil, asking.isMine, case .media(let media) = asking.body { return "Take back this \(YapMeshWords.name(media.attachment.kind))?" }
+        if thread.makima == nil, asking.isMine, case .media(let media) = asking.body { return "Take back this \(YapMeshWords.name(media.attachment.kind))?" }
         return "Delete this message?"
     }
 
@@ -269,14 +269,14 @@ struct ChatThreadView: View {
 /// What the lines of a chat are drawn from. As long as it is the same, none of them is drawn again: not for a key in
 /// the field, not for a toast, and not for the tenth of a second that a note has played on.
 private struct ChatSeen: Equatable {
-    /// `YapMeshThread.rowsRevision`: the messages, where the new ones begin, the day, and for Lyla her cards and how
+    /// `YapMeshThread.rowsRevision`: the messages, where the new ones begin, the day, and for Makima her cards and how
     /// far she is.
     var rows: Int
     /// The words that are looked for in this chat.
     var finding: String
     /// How wide a bubble may be.
     var width: CGFloat
-    /// Somebody types or records, or Lyla answers.
+    /// Somebody types or records, or Makima answers.
     var typing: YapMeshLive?
     var name: String
     /// Of a group: its people, as the contacts call them.
@@ -371,8 +371,8 @@ private struct ChatMessageList: View, Equatable {
         let info: (YapMeshMessage) -> Void
         /// Asks before it is deleted or taken back.
         let remove: (YapMeshMessage) -> Void
-        /// To where a card of Lyla's is from.
-        let source: (YapLylaSource) -> Void
+        /// To where a card of Makima's is from.
+        let source: (YapMakimaSource) -> Void
         /// The end came into sight, or went out of it.
         let atEnd: (Bool) -> Void
     }
@@ -403,7 +403,7 @@ private struct ChatMessageList: View, Equatable {
         LazyVStack(spacing: 0) {
             if seen.hasMore { Button("Earlier Messages") { thread.loadOlder() }.buttonStyle(QuietButtonStyle()).padding(8) }
             if seen.isReady, thread.messages.isEmpty {
-                if let lyla = thread.lyla { ChatLylaStart(lyla: lyla, hasMore: seen.hasRecord) } else {
+                if let makima = thread.makima { ChatMakimaStart(makima: makima, hasMore: seen.hasRecord) } else {
                     YapperHint("Say something. It goes when you’re near each other.").padding(40)
                 }
             }
@@ -448,8 +448,8 @@ private struct ChatMessageList: View, Equatable {
             .accessibilityElement(children: .contain)
             .accessibilityLabel(YapMeshWords.spoken(message, name: author(message)))
             .accessibilityActions { menu(message) }
-            if let lyla = thread.lyla, !message.isMine, let turn = lyla.turn(message.id) {
-                ChatLylaSources(turn: turn, lyla: lyla, maxWidth: seen.width, open: does.source).equatable()
+            if let makima = thread.makima, !message.isMine, let turn = makima.turn(message.id) {
+                ChatMakimaSources(turn: turn, makima: makima, maxWidth: seen.width, open: does.source).equatable()
             }
         }
     }
@@ -457,12 +457,12 @@ private struct ChatMessageList: View, Equatable {
     private func isText(_ message: YapMeshMessage) -> Bool { if case .text = message.body { return true } else { return false } }
     private func isRemoved(_ message: YapMeshMessage) -> Bool { if case .removed = message.body { return true } else { return false } }
 
-    /// Reply and React, each 26 by 24. To Lyla there is only Reply, and the pill is as wide as that.
+    /// Reply and React, each 26 by 24. To Makima there is only Reply, and the pill is as wide as that.
     @ViewBuilder private func tools(_ message: YapMeshMessage) -> some View {
         if !isRemoved(message) {
             Button { thread.answering = message } label: { Image(systemName: "arrowshape.turn.up.left").frame(width: 26, height: 24).contentShape(Rectangle()) }
                 .buttonStyle(.plain).help("Reply").accessibilityHidden(true)
-            if thread.lyla == nil { Menu {
+            if thread.makima == nil { Menu {
                 ForEach(ChatInk.emoji, id: \.emoji) { one in Button("\(one.emoji)  \(one.name)") { thread.react(message, one.emoji) } }
             } label: { Image(systemName: "face.smiling") }
             .menuStyle(.borderlessButton).menuIndicator(.hidden).tint(.secondary).frame(width: 26, height: 24).help("React").accessibilityHidden(true) }
@@ -472,13 +472,13 @@ private struct ChatMessageList: View, Equatable {
     @ViewBuilder private func menu(_ message: YapMeshMessage) -> some View {
         if !isRemoved(message) {
             Button("Reply") { thread.answering = message }
-            if thread.lyla == nil { Menu("React") { ForEach(ChatInk.emoji, id: \.emoji) { one in Button("\(one.emoji)  \(one.name)") { thread.react(message, one.emoji) } } } }
+            if thread.makima == nil { Menu("React") { ForEach(ChatInk.emoji, id: \.emoji) { one in Button("\(one.emoji)  \(one.name)") { thread.react(message, one.emoji) } } } }
             if isText(message) { Button("Copy") { thread.copy(message) } }
-            if thread.lyla == nil { Button("Info") { does.info(message) } }
-            if thread.lyla == nil, message.isMine, isText(message) { Button("Edit") { thread.edit(message) } }
+            if thread.makima == nil { Button("Info") { does.info(message) } }
+            if thread.makima == nil, message.isMine, isText(message) { Button("Edit") { thread.edit(message) } }
             Divider()
         }
-        if thread.lyla == nil, message.isMine, case .media = message.body { Button("Take Back…") { does.remove(message) } } else { Button("Delete…") { does.remove(message) } }
+        if thread.makima == nil, message.isMine, case .media = message.body { Button("Take Back…") { does.remove(message) } } else { Button("Delete…") { does.remove(message) } }
     }
 }
 
@@ -496,36 +496,36 @@ private struct ChatHeldAtEnd: ViewModifier {
     }
 }
 
-/// Private inline Lyla card shown inside a peer or group chat on Mac when the user triggers `@lyla ...`.
-private struct ChatInlineLylaCard: View {
-    @ObservedObject var lyla: YapLylaChat
+/// Private inline Makima card shown inside a peer or group chat on Mac when the user triggers `@makima ...`.
+private struct ChatInlineMakimaCard: View {
+    @ObservedObject var makima: YapMakimaChat
     let questionID: Data
     let questionText: String
     let onSend: (String) -> Void
     let onInsert: (String) -> Void
-    let onOpenLyla: () -> Void
+    let onOpenMakima: () -> Void
     let onDismiss: () -> Void
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        let state = lyla.replyTurn(for: questionID)
+        let state = makima.replyTurn(for: questionID)
         let answerText = state.turn?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let sourceCount = state.turn?.sources.count ?? 0
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 7) {
-                ChatAvatar(card: YapLyla.card, size: 20)
-                Text("Lyla").font(.system(size: 12, weight: .semibold))
+                ChatAvatar(card: YapMakima.card, size: 20)
+                Text("Makima").font(.system(size: 12, weight: .semibold))
                 Text("· Only you can see this").font(.system(size: 11)).foregroundStyle(.secondary)
                 Spacer(minLength: 4)
                 if state.isStreaming {
-                    Button("Stop") { lyla.stop() }.buttonStyle(MatteButtonStyle())
+                    Button("Stop") { makima.stop() }.buttonStyle(MatteButtonStyle())
                 }
                 Button(action: onDismiss) {
                     Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)).frame(width: 22, height: 22)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Dismiss Lyla")
+                .accessibilityLabel("Dismiss Makima")
             }
             if !questionText.isEmpty {
                 Text(questionText).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
@@ -541,7 +541,7 @@ private struct ChatInlineLylaCard: View {
             } else {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.small)
-                    Text(lyla.stage?.words ?? "Looking through your Yap…").font(.system(size: 11.5)).foregroundStyle(.secondary)
+                    Text(makima.stage?.words ?? "Looking through your Yap…").font(.system(size: 11.5)).foregroundStyle(.secondary)
                 }
             }
             if !state.isStreaming, !answerText.isEmpty {
@@ -549,7 +549,7 @@ private struct ChatInlineLylaCard: View {
                     Button("Send to Chat") { onSend(answerText) }.buttonStyle(MatteButtonStyle(prominent: true))
                     Button("Edit") { onInsert(answerText) }.buttonStyle(MatteButtonStyle())
                     Spacer(minLength: 0)
-                    Button(sourceCount > 0 ? "\(sourceCount) source\(sourceCount == 1 ? "" : "s") ›" : "Open Lyla ›", action: onOpenLyla)
+                    Button(sourceCount > 0 ? "\(sourceCount) source\(sourceCount == 1 ? "" : "s") ›" : "Open Makima ›", action: onOpenMakima)
                         .buttonStyle(QuietButtonStyle())
                         .font(.system(size: 11))
                 }

@@ -163,8 +163,8 @@ final class YapChatSourceAuditTests: XCTestCase {
             let lock = try XCTUnwrap(sending.range(of: "guard !isLockedNow else { return }"), file)
             let sendRange = try XCTUnwrap(sending.range(of: "send()"), file)
             XCTAssertLessThan(lock.lowerBound, sendRange.lowerBound, file)
-            if let lylaRange = sending.range(of: "askInlineLyla(") {
-                XCTAssertLessThan(lock.lowerBound, lylaRange.lowerBound, file)
+            if let makimaRange = sending.range(of: "askInlineMakima(") {
+                XCTAssertLessThan(lock.lowerBound, makimaRange.lowerBound, file)
             }
         }
     }

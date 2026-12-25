@@ -33,7 +33,7 @@ struct YapChatBubble: View, Equatable {
     var isNear = false
     /// The chat is kept out of screenshots, and so is what a long press lifts off the page.
     var isProtected = true
-    /// A double tap leaves a heart. Not in the chat with Lyla, and not on what is gone.
+    /// A double tap leaves a heart. Not in the chat with Makima, and not on what is gone.
     var takesHeart = false
     /// What a long press offers is less while a note is recorded.
     var isRecording = false

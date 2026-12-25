@@ -16,7 +16,7 @@ import YapTelemetry
 enum YapTab: Int, Hashable, CaseIterable {
     case meetings = 0
     case ambient = 1
-    /// Lyla, and the people of somebody with a Yapper ID (`YapChatsModel.hasIdentity`).
+    /// Makima, and the people of somebody with a Yapper ID (`YapChatsModel.hasIdentity`).
     case chats = 5
     case vibes = 4
     case settings = 3
@@ -347,8 +347,8 @@ final class YapAppModel: ObservableObject {
     // Widgets
     /// The place a widget's link asked for, until the tab that shows it has taken it.
     @Published var widgetDestination: YapWidgetLink.Destination? = nil
-    /// The place in a meeting a card of Lyla's leads to, until the page that shows it has taken it.
-    @Published var tapeDestination: YapLylaSource? = nil
+    /// The place in a meeting a card of Makima's leads to, until the page that shows it has taken it.
+    @Published var tapeDestination: YapMakimaSource? = nil
     /// The place in a meeting a link asked for, until that meeting's page has taken it.
     @Published var linkedPlace: YapSpotlightLink.Destination? = nil
     /// The row of the Ambient timeline a link asked for, until the tab has taken it.
@@ -696,7 +696,7 @@ final class YapAppModel: ObservableObject {
             .sink { [weak self] mode in
                 self?.meetingStem.setMode(mode)
             }
-        notes.onForgotten = { [weak self] in self?.chats.lyla.forget(item: $0) }
+        notes.onForgotten = { [weak self] in self?.chats.makima.forget(item: $0) }
         notes.onDictationLost = { [weak self] in
             self?.cancelNoteDictation()
         }

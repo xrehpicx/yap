@@ -11,7 +11,7 @@ Benchmarked on **Apple M1 Max (64 GB unified memory, macOS 27.2.1)** with `Fluid
 - **Fixture corpus (16 clips, 16 kHz mono WAV):**
   - 8 real human English speech clips (`hf-internal-testing/librispeech_asr_dummy`, LibriSpeech `clean` validation).
   - 4 filler-word & false-start dictation clips containing 6 explicit fillers (`um`/`uh`), stutters (`"can you, can you"`), and developer terms (`PostgreSQL`, `SQLite`, `Kubernetes`, `TypeScript`, `Apple Silicon`, `Safari`).
-  - 4 technical + LYLA computer-control command clips (`Redis`, `GraphQL`, `Xcode`, `"Hey Lyla, scroll down a lot"`, `"Put Safari on the left half"`, `"Select all, then copy"`).
+  - 4 technical + MAKIMA computer-control command clips (`Redis`, `GraphQL`, `Xcode`, `"Hey Makima, scroll down a lot"`, `"Put Safari on the left half"`, `"Select all, then copy"`).
 
 ## Results (Apple M1 Max, 64 GB, macOS 27.2.1)
 
@@ -42,7 +42,7 @@ Input: *"Well, um, Kubernetes and TypeScript are, uh, working great on Apple Sil
 ## Recommendations
 
 1. **Keep the `FluidAudio` `0.18.4` → `0.18.7` package upgrade (Done):**
-   - Zero breaking API changes; Yap compiles and passes LYLA & core tests cleanly on `0.18.7`.
+   - Zero breaking API changes; Yap compiles and passes MAKIMA & core tests cleanly on `0.18.7`.
    - Delivers meaningful upstream improvements across 78 commits: TDT joint top-K output backing (`#1168`), Unified RNNT tensor reuse (`#1174`), `BatchWindowReuseContext` (`#1178`), decode-time custom vocabulary biasing for v3-family models (`#1246`), dropped tail-speech repair (`#1250`), `AVAudioConverter` reuse (`#1163`), and download path-traversal hardening (`#1259`).
 2. **Do NOT expose `phonon2`, `phonon25`, `redux`, or `bark3-clean` in Yap Settings right now:**
    - **`redux`** is disqualified on M1-class Macs due to its 10.4-minute first-compile, 25-second cached load, and 1.6–2.0 GB RAM delta (likely falling off ANE/int-quantized fast path).

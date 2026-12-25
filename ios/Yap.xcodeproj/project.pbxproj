@@ -227,9 +227,9 @@
 		A1D5D4200000000000000002 /* YapPhotoKeeperService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1D5D4100000000000000002 /* YapPhotoKeeperService.swift */; };
 		A1D5D4200000000000000003 /* YapStickerCutoutService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1D5D4100000000000000003 /* YapStickerCutoutService.swift */; };
 		A1D5D4200000000000000004 /* YapShelfTaggerService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1D5D4100000000000000004 /* YapShelfTaggerService.swift */; };
-		A1D5D4200000000000000005 /* YapLylaService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1D5D4100000000000000005 /* YapLylaService.swift */; };
-		A1D5D42000000000000000A5 /* YapLylaAppleEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1D5D41000000000000000A5 /* YapLylaAppleEngine.swift */; };
-		A1D5D4200000000000000006 /* YapChatLylaViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1D5D4100000000000000006 /* YapChatLylaViews.swift */; };
+		A1D5D4200000000000000005 /* YapMakimaService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1D5D4100000000000000005 /* YapMakimaService.swift */; };
+		A1D5D42000000000000000A5 /* YapMakimaAppleEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1D5D41000000000000000A5 /* YapMakimaAppleEngine.swift */; };
+		A1D5D4200000000000000006 /* YapChatMakimaViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1D5D4100000000000000006 /* YapChatMakimaViews.swift */; };
 		A1D5D4200000000000000007 /* YapNodToKeepCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1D5D4100000000000000007 /* YapNodToKeepCard.swift */; };
 		A1D5D4200000000000000008 /* YapLiftedStickerSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1D5D4100000000000000008 /* YapLiftedStickerSheet.swift */; };
 		6057A2000000000000000006 /* YapGhostBluetooth.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6057A1000000000000000006 /* YapGhostBluetooth.swift */; };
@@ -837,9 +837,9 @@
 		A1D5D4100000000000000002 /* YapPhotoKeeperService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapPhotoKeeperService.swift"; path = "Yap/Services/YapPhotoKeeperService.swift"; sourceTree = "<group>"; };
 		A1D5D4100000000000000003 /* YapStickerCutoutService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapStickerCutoutService.swift"; path = "Yap/Services/YapStickerCutoutService.swift"; sourceTree = "<group>"; };
 		A1D5D4100000000000000004 /* YapShelfTaggerService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapShelfTaggerService.swift"; path = "Yap/Services/YapShelfTaggerService.swift"; sourceTree = "<group>"; };
-		A1D5D4100000000000000005 /* YapLylaService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapLylaService.swift"; path = "Yap/Services/YapLylaService.swift"; sourceTree = "<group>"; };
-		A1D5D41000000000000000A5 /* YapLylaAppleEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapLylaAppleEngine.swift"; path = "Yap/Services/YapLylaAppleEngine.swift"; sourceTree = "<group>"; };
-		A1D5D4100000000000000006 /* YapChatLylaViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapChatLylaViews.swift"; path = "Yap/Views/YapChatLylaViews.swift"; sourceTree = "<group>"; };
+		A1D5D4100000000000000005 /* YapMakimaService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMakimaService.swift"; path = "Yap/Services/YapMakimaService.swift"; sourceTree = "<group>"; };
+		A1D5D41000000000000000A5 /* YapMakimaAppleEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMakimaAppleEngine.swift"; path = "Yap/Services/YapMakimaAppleEngine.swift"; sourceTree = "<group>"; };
+		A1D5D4100000000000000006 /* YapChatMakimaViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapChatMakimaViews.swift"; path = "Yap/Views/YapChatMakimaViews.swift"; sourceTree = "<group>"; };
 		A1D5D4100000000000000007 /* YapNodToKeepCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapNodToKeepCard.swift"; path = "Yap/Views/YapNodToKeepCard.swift"; sourceTree = "<group>"; };
 		A1D5D4100000000000000008 /* YapLiftedStickerSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapLiftedStickerSheet.swift"; path = "Yap/Views/YapLiftedStickerSheet.swift"; sourceTree = "<group>"; };
 		6057A1000000000000000006 /* YapGhostBluetooth.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapGhostBluetooth.swift"; path = "Yap/Services/YapGhostBluetooth.swift"; sourceTree = "<group>"; };
@@ -1316,9 +1316,9 @@
 				A1D5D4100000000000000002 /* YapPhotoKeeperService.swift */,
 				A1D5D4100000000000000003 /* YapStickerCutoutService.swift */,
 				A1D5D4100000000000000004 /* YapShelfTaggerService.swift */,
-				A1D5D4100000000000000005 /* YapLylaService.swift */,
-				A1D5D41000000000000000A5 /* YapLylaAppleEngine.swift */,
-				A1D5D4100000000000000006 /* YapChatLylaViews.swift */,
+				A1D5D4100000000000000005 /* YapMakimaService.swift */,
+				A1D5D41000000000000000A5 /* YapMakimaAppleEngine.swift */,
+				A1D5D4100000000000000006 /* YapChatMakimaViews.swift */,
 				A1D5D4100000000000000007 /* YapNodToKeepCard.swift */,
 				A1D5D4100000000000000008 /* YapLiftedStickerSheet.swift */,
 				5A15E0A10000000000000001 /* YapRaiseToTalk.swift */,
@@ -2093,9 +2093,9 @@
 				A1D5D4200000000000000002 /* YapPhotoKeeperService.swift in Sources */,
 				A1D5D4200000000000000003 /* YapStickerCutoutService.swift in Sources */,
 				A1D5D4200000000000000004 /* YapShelfTaggerService.swift in Sources */,
-				A1D5D4200000000000000005 /* YapLylaService.swift in Sources */,
-				A1D5D42000000000000000A5 /* YapLylaAppleEngine.swift in Sources */,
-				A1D5D4200000000000000006 /* YapChatLylaViews.swift in Sources */,
+				A1D5D4200000000000000005 /* YapMakimaService.swift in Sources */,
+				A1D5D42000000000000000A5 /* YapMakimaAppleEngine.swift in Sources */,
+				A1D5D4200000000000000006 /* YapChatMakimaViews.swift in Sources */,
 				A1D5D4200000000000000007 /* YapNodToKeepCard.swift in Sources */,
 				A1D5D4200000000000000008 /* YapLiftedStickerSheet.swift in Sources */,
 				5A15E0A20000000000000001 /* YapRaiseToTalk.swift in Sources */,

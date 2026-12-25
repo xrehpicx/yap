@@ -248,7 +248,7 @@ final class YapHardwareCraftTests: XCTestCase {
     func testNoddingToMusicWhileAPromptOpensIsNoAnswer() {
         var head = Head()
         head.swing(8, pitch: 1.8, yaw: 0.2)
-        head.controller.open(.confirmLylaAction, at: head.now)
+        head.controller.open(.confirmMakimaAction, at: head.now)
         head.swing(24, pitch: 1.8, yaw: 0.2)
         head.rest()
         XCTAssertTrue(head.events.isEmpty)
@@ -260,7 +260,7 @@ final class YapHardwareCraftTests: XCTestCase {
 
     func testALongRunOfNodsFromRestIsNoAnswer() {
         var head = Head()
-        head.controller.open(.confirmLylaAction, at: head.now)
+        head.controller.open(.confirmMakimaAction, at: head.now)
         head.rest()
         head.swing(20, pitch: 1.8, yaw: 0.2)
         head.rest()
@@ -319,7 +319,7 @@ final class YapHardwareCraftTests: XCTestCase {
 
     func testBrokenSamplesAreSkippedAndAGapStartsOver() {
         var head = Head()
-        head.controller.open(.confirmLylaAction, at: head.now)
+        head.controller.open(.confirmMakimaAction, at: head.now)
         head.rest()
         head.swing(2, pitch: 1.8, yaw: 0.1)
         for sample in [

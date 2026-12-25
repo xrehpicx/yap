@@ -2109,7 +2109,7 @@ extension WindowPreviewTests {
 
 extension WindowPreviewTests {
     @MainActor
-    func testLylaSettingsOnAndOff() throws {
+    func testMakimaSettingsOnAndOff() throws {
         let store = Self.sampleStore()
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("yap-window-previews")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -2119,51 +2119,51 @@ extension WindowPreviewTests {
             store.state.accessibility = true
             store.state.modelReady = true
             store.ambientSnapshot = .init(isEnabled: enabled, phase: enabled ? .idleListening : .off)
-            let view = Form { LylaSettingsSection(store: store) }.formStyle(.grouped)
+            let view = Form { MakimaSettingsSection(store: store) }.formStyle(.grouped)
             let rep = try renderView(view, size: CGSize(width: 520, height: 440), appearance: enabled ? .darkAqua : .aqua)
             try XCTUnwrap(rep.representation(using: .png, properties: [:]))
-                .write(to: directory.appendingPathComponent("lyla-\(enabled).png"))
+                .write(to: directory.appendingPathComponent("makima-\(enabled).png"))
         }
     }
 }
 
 extension WindowPreviewTests {
     @MainActor
-    func testLylaCommandSheet() throws {
+    func testMakimaCommandSheet() throws {
         let store = Self.sampleStore()
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("yap-window-previews")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let me = LylaSpeaker.Profile(name: "Sam", centroid: Array(repeating: 0.01, count: 256), isSelf: true)
+        let me = MakimaSpeaker.Profile(name: "Sam", centroid: Array(repeating: 0.01, count: 256), isSelf: true)
         store.setPreviewSpeakerProfiles([me])
-        let calendar = try LylaTrigger(phrase: "open Calendar", mode: .semantic, threshold: 0.94,
-                                       action: .app, value: "Calendar", speaker: LylaSpeaker(me)).hook(id: "calendar")
-        let script = try LylaTrigger(phrase: "begin recording", requiresWake: true, action: .shell,
+        let calendar = try MakimaTrigger(phrase: "open Calendar", mode: .semantic, threshold: 0.94,
+                                       action: .app, value: "Calendar", speaker: MakimaSpeaker(me)).hook(id: "calendar")
+        let script = try MakimaTrigger(phrase: "begin recording", requiresWake: true, action: .shell,
                                      value: "/usr/local/bin/start-recording").hook(id: "record")
         store.config.ambientEnabled = true
         store.config.lylaEnabled = true
-        let screen = try LylaTrigger(phrase: "what is this", action: .narrateScreen).hook(id: "screen")
-        let speak = try LylaTrigger(phrase: "packing checklist", action: .speak, value: "Wallet, keys, phone.").hook(id: "fixed")
+        let screen = try MakimaTrigger(phrase: "what is this", action: .narrateScreen).hook(id: "screen")
+        let speak = try MakimaTrigger(phrase: "packing checklist", action: .speak, value: "Wallet, keys, phone.").hook(id: "fixed")
         for (name, editor) in [("empty", nil), ("one", nil), ("list", nil), ("semantic", calendar), ("script", script),
                                ("screen", screen), ("speak", speak)] {
             if name == "one" {
-                store.lylaCommands.document.hooks = [calendar]
-                store.lylaCommands.approvals = ["calendar": .approved]
+                store.makimaCommands.document.hooks = [calendar]
+                store.makimaCommands.approvals = ["calendar": .approved]
             }
             if name == "list" {
-                store.lylaCommands.document.hooks = [calendar, script]
-                store.lylaCommands.approvals = ["calendar": .approved, "record": .pending]
+                store.makimaCommands.document.hooks = [calendar, script]
+                store.makimaCommands.approvals = ["calendar": .approved, "record": .pending]
             }
             for (theme, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
-                let session = LylaCommandSheet.Session(editor: editor.map { .init($0) })
+                let session = MakimaCommandSheet.Session(editor: editor.map { .init($0) })
                 if name == "semantic" { session.test = "Launch Calendar" }
                 if name == "screen" { session.test = "What is this?" }
-                let view = LylaCommandSheet(store: store, session: session)
+                let view = MakimaCommandSheet(store: store, session: session)
                 let size = NSHostingView(rootView: view).fittingSize
                 XCTAssertEqual(size.width, 540, accuracy: 1)
                 XCTAssertLessThanOrEqual(size.height, 530)
                 let rep = try renderView(view, size: size, appearance: appearance)
                 try XCTUnwrap(rep.representation(using: .png, properties: [:]))
-                    .write(to: directory.appendingPathComponent("lyla-commands-\(name)-\(theme).png"))
+                    .write(to: directory.appendingPathComponent("makima-commands-\(name)-\(theme).png"))
             }
         }
     }
@@ -2173,23 +2173,23 @@ extension WindowPreviewTests {
     /// Exercise teardown with live SwiftUI bindings. Static previews don't catch
     /// a field trying to read its draft again after the editor has gone away.
     @MainActor
-    func testLylaCommandSheetSaveAndCancel() throws {
+    func testMakimaCommandSheetSaveAndCancel() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let commands = HookStore(url: directory.appendingPathComponent("commands.json"),
                                  keyProvider: InMemoryHookKeyProvider())
         let store = Self.sampleStore()
-        let draft = LylaTrigger(phrase: "Start my morning", action: .shortcut, value: "Morning")
-        let session = LylaCommandSheet.Session(editor: .init(template: draft), commands: commands)
-        let host = NSHostingView(rootView: LylaCommandSheet(store: store, session: session))
+        let draft = MakimaTrigger(phrase: "Start my morning", action: .shortcut, value: "Morning")
+        let session = MakimaCommandSheet.Session(editor: .init(template: draft), commands: commands)
+        let host = NSHostingView(rootView: MakimaCommandSheet(store: store, session: session))
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: 530),
                               styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = host
         defer { window.contentView = nil }
-        store.reloadLylaCommands = { [weak store] in
+        store.reloadMakimaCommands = { [weak store] in
             let doc = commands.load().document
-            store?.lylaCommands = HookEngineSnapshot(document: doc,
+            store?.makimaCommands = HookEngineSnapshot(document: doc,
                 approvals: Dictionary(uniqueKeysWithValues: doc.hooks.map { ($0.id, commands.approvalStatus(for: $0)) }))
         }
         func settle() {
@@ -2198,29 +2198,29 @@ extension WindowPreviewTests {
             host.layoutSubtreeIfNeeded()
         }
         func save() throws -> EventHook {
-            session.save(reload: store.reloadLylaCommands)
+            session.save(reload: store.reloadMakimaCommands)
             let deadline = Date().addingTimeInterval(3)
             repeat { settle() } while session.saving && Date() < deadline
             settle()
             XCTAssertNil(session.error)
             XCTAssertFalse(session.editing)
-            let hook = try XCTUnwrap(store.lylaCommands.activeLylaCommands.first)
+            let hook = try XCTUnwrap(store.makimaCommands.activeMakimaCommands.first)
             XCTAssertEqual(commands.approvalStatus(for: hook), .approved)
             return hook
         }
         settle()
         let saved = try save()
-        XCTAssertEqual(saved.lyla, draft)
+        XCTAssertEqual(saved.makima, draft)
         session.edit(.init(saved))
         settle()
-        session.editor.draft = LylaCommandSheet.examples[0].trigger
+        session.editor.draft = MakimaCommandSheet.examples[0].trigger
         session.editor.draft.mode = .semantic
         session.test = "Launch my calendar"
         settle()
         let updated = try save()
         XCTAssertEqual(updated.id, saved.id)
-        XCTAssertEqual(updated.lyla?.action, .app)
-        for example in LylaCommandSheet.examples {
+        XCTAssertEqual(updated.makima?.action, .app)
+        for example in MakimaCommandSheet.examples {
             session.edit(.init(template: example.trigger))
             settle()
             XCTAssertNoThrow(try example.trigger.hook(id: "example"))

@@ -3,7 +3,7 @@ import XCTest
 
 final class IsolatedNameTests: XCTestCase {
     func testConfiguredAppNameUsesWholeTakeAndRetry() throws {
-        let app = try LylaTrigger(phrase: "helium", action: .app, value: "Helium").hook(id: "browser")
+        let app = try MakimaTrigger(phrase: "helium", action: .app, value: "Helium").hook(id: "browser")
         let names = IsolatedName(vocabulary: [], commands: [app])
         for (original, retry, expected) in [
             ("Ilium", "Ilium", "Helium"),
@@ -22,14 +22,14 @@ final class IsolatedNameTests: XCTestCase {
             XCTAssertNil(names.candidate(for: other), other)
         }
         // The ASR correction must never be treated as a voice command alias.
-        let rules = LylaTrigger.rules([app])
-        XCTAssertNil(LylaMatcher.match("Илим.", rules: rules))
-        XCTAssertNil(LylaMatcher.match("Ilium", rules: rules))
+        let rules = MakimaTrigger.rules([app])
+        XCTAssertNil(MakimaMatcher.match("Илим.", rules: rules))
+        XCTAssertNil(MakimaMatcher.match("Ilium", rules: rules))
     }
 
     func testUnconfiguredConflictingOrUnrelatedNamesStayUnchanged() throws {
-        let shortcut = try LylaTrigger(phrase: "helium", action: .shortcut, value: "Helium").hook(id: "shortcut")
-        let otherApp = try LylaTrigger(phrase: "browser", action: .app, value: "Helium").hook(id: "browser")
+        let shortcut = try MakimaTrigger(phrase: "helium", action: .shortcut, value: "Helium").hook(id: "shortcut")
+        let otherApp = try MakimaTrigger(phrase: "browser", action: .app, value: "Helium").hook(id: "browser")
         XCTAssertNil(IsolatedName(vocabulary: [], commands: [shortcut, otherApp]).candidate(for: "Ilium"))
         XCTAssertNil(IsolatedName(vocabulary: [], commands: []).candidate(for: "Илим."))
         let names = IsolatedName(vocabulary: ["Helium", "Ilium"], commands: [])

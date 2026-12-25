@@ -18,8 +18,8 @@ enum MacSettingsSection: String, CaseIterable, Identifiable, Sendable {
     case meetings, recordedApps, meetingSpeakers, meetingNotes, vibesMood, meetingStorage, meetingSurfaces, meetingAdvanced
     // Ambient
     case ambient, subtitles, trace, ambientPrivacy, ambientNotices, ambientPower
-    // Read Aloud & LYLA
-    case tts, lyla
+    // Read Aloud & MAKIMA
+    case tts, makima
     // iPhone & Nearby
     case iphone, computeServers, nearby, spaces
     // Agents
@@ -40,7 +40,7 @@ enum MacSettingsSection: String, CaseIterable, Identifiable, Sendable {
         case .learned, .vocabulary, .replacements, .snippets: return .vocabulary
         case .meetings, .recordedApps, .meetingSpeakers, .meetingNotes, .vibesMood, .meetingStorage, .meetingSurfaces, .meetingAdvanced: return .meetings
         case .ambient, .subtitles, .trace, .ambientPrivacy, .ambientNotices, .ambientPower: return .ambient
-        case .tts, .lyla: return .voice
+        case .tts, .makima: return .voice
         case .iphone, .computeServers, .nearby, .spaces: return .devices
         case .ai, .agentContext: return .agents
         case .hardwareDeck, .sounds, .homeHeader, .vibesLayout, .feedback: return .appearance
@@ -198,11 +198,11 @@ enum MacSettingsCatalog {
         Entry("ambient-loops", .ambientNotices, "Capture open loops & promises", "open loops promises commitments todo follow up remind tasks"),
         Entry("ambient-search", .ambientNotices, "Ambient live search", "live search answers questions topics chip beta"),
         Entry("ambient-defer", .ambientPower, "Defer processing on low battery or high heat", "battery thermal heat low power defer postpone transcription energy advanced"),
-        // Read Aloud & LYLA
-        Entry("models-tts", .tts, "Read Aloud Voice", "model lyla narration caramel voice automatic tone and pauses phonon tts engine emotion language"),
+        // Read Aloud & MAKIMA
+        Entry("models-tts", .tts, "Read Aloud Voice", "model makima narration caramel voice automatic tone and pauses phonon tts engine emotion language"),
         Entry("models-music", .tts, "Background music for long narration", "model music level volume narration read aloud ducking"),
         Entry("models-personal-voice", .tts, "Read Aloud in my Personal Voice", "personal voice own voice read back accessibility speech narration"),
-        Entry("lyla", .lyla, "LYLA assistant (Beta)", "ambient hey lyla hands-free hands free dictate wake word send message read screen narration custom commands semantic exact phrase trigger threshold script shortcut shell computer control"),
+        Entry("makima", .makima, "MAKIMA assistant (Beta)", "ambient hey makima lyla hands-free hands free dictate wake word send message read screen narration custom commands semantic exact phrase trigger threshold script shortcut shell computer control"),
         // iPhone & Nearby
         Entry("general-iphone", .iphone, "iPhone Sync", "iphone ios phone sync pair pairing code pin tailscale wifi bonjour devices unpair dictations vocabulary snippets sync history revert undo"),
         Entry("general-iphone-paste", .iphone, "Allow iPhone Action Button auto-paste", "iphone action button auto-paste autopaste paste"),

@@ -159,7 +159,7 @@ final class SlideCatcher: ObservableObject {
     /// macOS names no app for.
     static func isLeftOut(_ window: SlideWindow, excluded: [String]) -> Bool {
         guard let app = window.bundleID, !app.isEmpty else { return true }
-        return LylaControlPrivacy.isExcludedApp(bundleID: app, extraExcluded: excluded + CallAudioGuard.ownBundleIDs)
+        return MakimaControlPrivacy.isExcludedApp(bundleID: app, extraExcluded: excluded + CallAudioGuard.ownBundleIDs)
     }
 
     // MARK: Main thread
@@ -178,7 +178,7 @@ final class SlideCatcher: ObservableObject {
         generation += 1
         let generation = generation
         phase = .choosing
-        let leftOut = environment.excludedApps() + LylaControlPrivacy.excludedPasswordManagerBundleIDs + CallAudioGuard.ownBundleIDs
+        let leftOut = environment.excludedApps() + MakimaControlPrivacy.excludedPasswordManagerBundleIDs + CallAudioGuard.ownBundleIDs
         source.choose(leavingOut: leftOut) { [weak self] choice in
             self?.chose(choice, generation: generation, pass: pass, meeting: meeting)
         }

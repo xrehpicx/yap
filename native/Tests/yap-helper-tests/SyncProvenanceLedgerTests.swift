@@ -106,7 +106,7 @@ final class SyncProvenanceLedgerTests: XCTestCase {
         XCTAssertThrowsError(try run("revert", receipt.syncId)) { XCTAssertTrue($0.localizedDescription.contains("30 days")) }
         XCTAssertEqual(targets.readConfig().vocabulary, ["Yap"])
         // The old one is gone, and not only its words.
-        let next = try syncConfig(from: phone) { $0.vocabulary = ["Yap", "Lyla"] }
+        let next = try syncConfig(from: phone) { $0.vocabulary = ["Yap", "Makima"] }
         XCTAssertEqual(try ledger.history().map(\.syncId), [next.syncId])
         XCTAssertThrowsError(try ledger.show(receipt.syncId))
         let lines = try String(contentsOf: ledger.directory.appendingPathComponent(SyncProvenanceLedger.fileName), encoding: .utf8)
@@ -129,7 +129,7 @@ final class SyncProvenanceLedgerTests: XCTestCase {
         let held = try XCTUnwrap(try ledger.history().first)
         XCTAssertEqual(held.status, .needsReview)
         clock.now += 86_400
-        let recent = try syncConfig(from: phone) { $0.vocabulary = ["Yap", "Lyla"] }
+        let recent = try syncConfig(from: phone) { $0.vocabulary = ["Yap", "Makima"] }
         try ledger.revert(recent.syncId, items: nil, targets: targets)
 
         // To the second: all four are still there, and then the three of the first day are not.
@@ -146,7 +146,7 @@ final class SyncProvenanceLedgerTests: XCTestCase {
         // What is younger is whole, its decision included.
         XCTAssertEqual(try ledger.history().map(\.syncId), [recent.syncId])
         XCTAssertEqual(try ledger.show(recent.syncId).status, .reverted)
-        XCTAssertEqual(try ledger.show(recent.syncId).items.map(\.key), ["Lyla"])
+        XCTAssertEqual(try ledger.show(recent.syncId).items.map(\.key), ["Makima"])
         XCTAssertEqual(try ledger.show(recent.syncId).operationIds.count, 1)
     }
 
@@ -214,7 +214,7 @@ final class SyncProvenanceLedgerTests: XCTestCase {
         let before = try onDisk(), config = targets.readConfig()
 
         var applied = false
-        let items = SyncLedgerDiff.config(from: Config(), to: { var c = Config(); c.vocabulary = ["Lyla"]; return c }())
+        let items = SyncLedgerDiff.config(from: Config(), to: { var c = Config(); c.vocabulary = ["Makima"]; return c }())
         XCTAssertFalse(items.isEmpty)
         let uses: [(String, () throws -> Void)] = [
             ("read", { _ = try self.ledger.history() }), ("shown", { _ = try self.ledger.show(receipt.syncId) }),

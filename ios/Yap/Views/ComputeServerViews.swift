@@ -92,7 +92,7 @@ struct ComputeServerDetailView: View {
             .accessibilityIdentifier("server_detail_compute")
         } footer: {
             Text(sync.shownComputeGate.allows(server)
-                ? "Yap may send what you dictate to this server, an excerpt of a meeting to give it a title, and, when you ask Lyla something, the lines that fit your question. It keeps none of it. Recordings, photos, and your history never go there."
+                ? "Yap may send what you dictate to this server, an excerpt of a meeting to give it a title, and, when you ask Makima something, the lines that fit your question. It keeps none of it. Recordings, photos, and your history never go there."
                 : "Privacy Lock is on, and nothing is sent here while it is. Privacy Lock Details, in Privacy & Data, can change that.")
         }
 
@@ -221,7 +221,7 @@ struct AddLinuxServerSheet: View {
         } header: {
             Text("From the QR Code")
         } footer: {
-            Text("Tap Pair only if this is a server of yours. It will transcribe what you dictate, can give your meetings a title, and can write Lyla’s answers from the lines that fit your question. It keeps none of it, and never gets your photos or your history.")
+            Text("Tap Pair only if this is a server of yours. It will transcribe what you dictate, can give your meetings a title, and can write Makima’s answers from the lines that fit your question. It keeps none of it, and never gets your photos or your history.")
         }
     }
 

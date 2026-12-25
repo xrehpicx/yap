@@ -1391,7 +1391,7 @@ final class YapVisualCaptureService: ObservableObject {
         images.forget(filename: moment.imageFilename)
         readingIDs.remove(moment.id)
         reload()
-        app?.chats.lyla.forget(item: moment.id)
+        app?.chats.makima.forget(item: moment.id)
         app?.refreshCatchUp()
         yapLog(.app, "camera.deleted", ["kind": moment.kind.rawValue])
         return true
@@ -1494,7 +1494,7 @@ final class YapVisualCaptureService: ObservableObject {
         images.forget(filename: current.imageFilename)
         mediaSync.takeBack(moment.id)
         reload()
-        app?.chats.lyla.forget(item: moment.id)
+        app?.chats.makima.forget(item: moment.id)
         app?.refreshCatchUp()
         yapLog(.app, "camera.locked", ["kind": current.kind.rawValue, "video": current.isVideo])
         return true
@@ -1622,7 +1622,7 @@ final class YapVisualCaptureService: ObservableObject {
         mediaSync.takeBack(moment.id)
         hold.settle(moment.id)
         reload()
-        app?.chats.lyla.forget(item: moment.id)
+        app?.chats.makima.forget(item: moment.id)
         app?.refreshCatchUp()
         // How many blocks, and never where or over what.
         yapLog(.app, "camera.redacted", ["kind": current.kind.rawValue, "blocks": recipe.rects.count])
@@ -1681,7 +1681,7 @@ final class YapVisualCaptureService: ObservableObject {
         }
         readingIDs.removeAll()
         reload()
-        app?.chats.lyla.forget(items: Set(cleared.map(\.id)))
+        app?.chats.makima.forget(items: Set(cleared.map(\.id)))
         app?.refreshCatchUp()
         yapLog(.app, "camera.cleared", ["count": cleared.count])
         // What was still to be taken back is on the list by now.

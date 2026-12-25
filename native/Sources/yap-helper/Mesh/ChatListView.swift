@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// All chats of this Mac's person: search and New Chat at the top, then Lyla, then the people, the pinned ones first.
+/// All chats of this Mac's person: search and New Chat at the top, then Makima, then the people, the pinned ones first.
 struct ChatListView: View {
     @ObservedObject var model: ChatsModel
     @ObservedObject var desk: MeshDesk
@@ -29,8 +29,8 @@ struct ChatListView: View {
             .padding(.top, 10)
             if desk.hasIdentity { notices.padding(.horizontal, 10) }
             ScrollView {
-                if model.search.isEmpty { ChatLylaRow(lyla: desk.lyla, model: model).padding(.horizontal, 6) }
-                // Under Lyla, and never in her place.
+                if model.search.isEmpty { ChatMakimaRow(makima: desk.makima, model: model).padding(.horizontal, 6) }
+                // Under Makima, and never in her place.
                 if desk.hasIdentity, model.search.isEmpty, !desk.isGhost, !desk.isNearbyOn, !desk.hasAnsweredNearby { welcome.padding(.horizontal, 10) }
                 LazyVStack(spacing: 1) { ForEach(model.shown) { row($0) } }.padding(.horizontal, 6)
                 if !desk.hasIdentity || (desk.hasLoaded && desk.conversations.isEmpty) { empty }
@@ -137,7 +137,7 @@ struct ChatListView: View {
                     Button("Be Visible") { MainActor.assumeIsolated { desk.beVisible() } }.buttonStyle(QuietButtonStyle()).font(.system(size: 11.5))
                 }
             } else if !desk.isNearbyOn {
-                // Never asked: the card under Lyla does.
+                // Never asked: the card under Makima does.
                 EmptyView()
             } else if desk.status.isNetworkUnavailable {
                 YapperHint("Yap can’t look for people nearby. Allow it in System Settings → Privacy & Security → Local Network.")

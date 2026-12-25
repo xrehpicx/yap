@@ -19,9 +19,9 @@ final class YapChatThreadModel: YapMeshThread, @unchecked Sendable {
     @Published private(set) var toast: String?
     /// "Yap has no server…", under the first message that ever waited here. Once per install.
     @Published private(set) var showsWaitingNote = false
-    /// When the user triggers `@lyla ...` inside a peer or group chat, this tracks their own private Lyla turn.
-    @Published private(set) var inlineLylaQuestionID: Data?
-    @Published private(set) var inlineLylaQuestionText: String?
+    /// When the user triggers `@makima ...` inside a peer or group chat, this tracks their own private Makima turn.
+    @Published private(set) var inlineMakimaQuestionID: Data?
+    @Published private(set) var inlineMakimaQuestionText: String?
 
     private(set) var recorder: YapMeshVoiceRecorder!
     private unowned let app: YapAppModel
@@ -29,16 +29,16 @@ final class YapChatThreadModel: YapMeshThread, @unchecked Sendable {
     private var observations: Set<AnyCancellable> = []
     /// The note that went without its words.
     private var lastVoice: Task<Data?, Never>?
-    /// The same, to Lyla.
+    /// The same, to Makima.
     private var asked: Data?
     private static let notedKey = "yap.chats.waiting.noted"
 
     /// Privacy Lock as it is saved, and not as this was last told.
     var isLockedNow: Bool { app.yapperLock.isLocked }
 
-    init(contact: YapperCard, group: YapMeshGroup? = nil, chats: YapChatsModel, app: YapAppModel, lyla: YapLylaChat? = nil) {
+    init(contact: YapperCard, group: YapMeshGroup? = nil, chats: YapChatsModel, app: YapAppModel, makima: YapMakimaChat? = nil) {
         self.app = app
-        super.init(contact: contact, group: group, chats: chats, lyla: lyla)
+        super.init(contact: contact, group: group, chats: chats, makima: makima)
         let lock = app.yapperLock
         recorder = YapMeshVoiceRecorder(
             microphone: chats.voice, isLocked: { lock.isLocked }, send: { [weak self] in self?.send(note: $0) },
@@ -64,8 +64,8 @@ final class YapChatThreadModel: YapMeshThread, @unchecked Sendable {
         toastEnd?.cancel()
         toast = nil
         showsWaitingNote = false
-        inlineLylaQuestionID = nil
-        inlineLylaQuestionText = nil
+        inlineMakimaQuestionID = nil
+        inlineMakimaQuestionText = nil
         lastVoice = nil
         asked = nil
     }
@@ -102,11 +102,11 @@ final class YapChatThreadModel: YapMeshThread, @unchecked Sendable {
 
     private func send(note: YapMeshVoiceRecorder.Note) {
         guard let chats = chats as? YapChatsModel, !app.yapperLock.isLocked else { return }
-        if let lyla {
+        if let makima {
             let answered = answering
             answering = nil
             YapHaptics.light()
-            asked = lyla.ask(note: note.audio, duration: note.duration, waveform: note.waveform, words: note.transcript?.text, answering: answered?.id)
+            asked = makima.ask(note: note.audio, duration: note.duration, waveform: note.waveform, words: note.transcript?.text, answering: answered?.id)
             return
         }
         var outgoing = YapMeshOutgoing(
@@ -129,7 +129,7 @@ final class YapChatThreadModel: YapMeshThread, @unchecked Sendable {
 
     /// They were not ready when the note went.
     private func send(words: YapMeshAttachment.Transcript) {
-        if let lyla { return asked.map { lyla.heard(words.text, in: $0) } ?? () }
+        if let makima { return asked.map { makima.heard(words.text, in: $0) } ?? () }
         guard let sent = lastVoice, let chats else { return }
         let engine = chats.engine, address = address
         Task {
@@ -162,8 +162,8 @@ final class YapChatThreadModel: YapMeshThread, @unchecked Sendable {
         switch media.standing {
         case .here:
             chats.player.toggle(
-                id, duration: media.attachment.duration, file: { [lyla] in
-                    if let lyla { return try await lyla.voice(of: id) }
+                id, duration: media.attachment.duration, file: { [makima] in
+                    if let makima { return try await makima.voice(of: id) }
                     return try await engine.file(of: id)
                 }, failed: { [weak self] in self?.show($0) })
             if !media.isPlayed { attempt { try await $0.markPlayed(id) } }
@@ -181,41 +181,41 @@ final class YapChatThreadModel: YapMeshThread, @unchecked Sendable {
     /// Nothing goes under Privacy Lock as it is saved, whatever the chats were last told.
     func sendText() {
         guard !isLockedNow else { return }
-        if lyla == nil, editing == nil, let question = YapLylaMention.question(in: draft), let chats = chats as? YapChatsModel {
-            // Trigger ONLY the sender's own private Lyla — never send the prompt over the mesh.
+        if makima == nil, editing == nil, let question = YapMakimaMention.question(in: draft), let chats = chats as? YapChatsModel {
+            // Trigger ONLY the sender's own private Makima — never send the prompt over the mesh.
             draft = ""
             keepDraftNow()
             tell(.nothing)
             YapHaptics.light()
-            if let qID = chats.lyla.chat.ask(question) {
-                inlineLylaQuestionID = qID
-                inlineLylaQuestionText = question
+            if let qID = chats.makima.chat.ask(question) {
+                inlineMakimaQuestionID = qID
+                inlineMakimaQuestionText = question
             }
             return
         }
         send()
-        if lyla == nil { (chats as? YapChatsModel)?.askToNotify() }
+        if makima == nil { (chats as? YapChatsModel)?.askToNotify() }
     }
 
-    func dismissInlineLyla() {
-        inlineLylaQuestionID = nil
-        inlineLylaQuestionText = nil
+    func dismissInlineMakima() {
+        inlineMakimaQuestionID = nil
+        inlineMakimaQuestionText = nil
     }
 
-    func insertInlineLylaIntoDraft(_ answer: String) {
+    func insertInlineMakimaIntoDraft(_ answer: String) {
         guard !isLockedNow else { return }
         let trimmed = answer.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         draft = trimmed
         keepDraftNow()
-        dismissInlineLyla()
+        dismissInlineMakima()
     }
 
-    func shareInlineLylaToChat(_ answer: String) {
-        guard !isLockedNow, lyla == nil else { return }
+    func shareInlineMakimaToChat(_ answer: String) {
+        guard !isLockedNow, makima == nil else { return }
         let trimmed = answer.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        dismissInlineLyla()
+        dismissInlineMakima()
         draft = trimmed
         send()
         (chats as? YapChatsModel)?.askToNotify()

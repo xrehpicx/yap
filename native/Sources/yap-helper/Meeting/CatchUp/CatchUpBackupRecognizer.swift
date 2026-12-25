@@ -60,11 +60,11 @@ final class CatchUpBackupRecognizer: @unchecked Sendable {
         for clip in clips {
             guard !Task.isCancelled else { break }
             let samples = clip.count > 160_000 ? Array(clip.prefix(160_000)) : clip
-            guard let span = LylaSpeakerVerifier.voiceSpan(samples)?.samples, span.count >= 16_000 else {
+            guard let span = MakimaSpeakerVerifier.voiceSpan(samples)?.samples, span.count >= 16_000 else {
                 found.append(nil)
                 continue
             }
-            found.append(try? await LylaSpeakerVerifier.shared.embeddings(samples, spans: [span]).first)
+            found.append(try? await MakimaSpeakerVerifier.shared.embeddings(samples, spans: [span]).first)
         }
         return found + Array(repeating: nil, count: clips.count - found.count)
     }

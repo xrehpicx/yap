@@ -22,7 +22,7 @@ enum YapChatsRoute: Hashable {
 /// who was near and who writes to whom is nobody's to know.
 @MainActor
 final class YapChatsModel: YapMeshChats, @unchecked Sendable {
-    /// There are chats with people: this iPhone has a Yapper ID. Without one the tab has Lyla in it. Saved: see
+    /// There are chats with people: this iPhone has a Yapper ID. Without one the tab has Makima in it. Saved: see
     /// `YapMeshTab`.
     @Published private(set) var hasIdentity: Bool
     /// The person's own switch. Off until they turn it on.
@@ -44,7 +44,7 @@ final class YapChatsModel: YapMeshChats, @unchecked Sendable {
     let voice: YapChatVoiceService
     let player: YapChatPlayer
     /// A chat like the others, that never leaves this iPhone.
-    let lyla: YapLylaService
+    let makima: YapMakimaService
     private(set) var media: YapChatMediaService!
 
     private unowned let app: YapAppModel
@@ -81,7 +81,7 @@ final class YapChatsModel: YapMeshChats, @unchecked Sendable {
         notifier = YapChatNotifier()
         let defaults = UserDefaults.standard
         hasIdentity = tab.isShown
-        lyla = YapLylaService(app: app)
+        makima = YapMakimaService(app: app)
         isNearbyOn = defaults.bool(forKey: key)
         hasAnsweredNearby = defaults.bool(forKey: Self.answeredKey)
         // The app's own container: the keyboard and the share sheet must find nothing of Chats.
@@ -166,14 +166,14 @@ final class YapChatsModel: YapMeshChats, @unchecked Sendable {
     /// When this returns with the lock on, nothing is seen, heard, open or in memory.
     override func setLocked(_ locked: Bool) {
         // Everybody who calls it is on the main thread, where the class it comes from is held to as well.
-        MainActor.assumeIsolated { lyla.setLocked(locked) }
+        MainActor.assumeIsolated { makima.setLocked(locked) }
         if locked || MainActor.assumeIsolated({ isAwake }) { super.setLocked(locked) }
     }
 
     /// The tab is in front.
     func tabOpened() {
         wake()
-        lyla.chat.open()
+        makima.chat.open()
     }
 
     /// The tab was opened, or Nearby is on.
@@ -265,7 +265,7 @@ final class YapChatsModel: YapMeshChats, @unchecked Sendable {
     func contact(_ id: String) -> YapperContact? { app.yapper.snapshot.book.contact(id) }
 
     /// Their card as the contacts have it now, or as it was when they last wrote.
-    func card(_ id: String) -> YapperCard? { id == YapLyla.id ? YapLyla.card : contact(id)?.card ?? conversation(id)?.card }
+    func card(_ id: String) -> YapperCard? { id == YapMakima.id ? YapMakima.card : contact(id)?.card ?? conversation(id)?.card }
 
     /// The same one as long as it is on the screen, or under another page of the same chat.
     func thread(_ card: YapperCard) -> YapChatThreadModel { thread(.person(card), card, nil) }
@@ -280,7 +280,7 @@ final class YapChatsModel: YapMeshChats, @unchecked Sendable {
     private func thread(_ address: YapMeshAddress, _ card: YapperCard, _ group: YapMeshGroup?) -> YapChatThreadModel {
         if let known = kept[address.key] { return known }
         let made = YapChatThreadModel(
-            contact: card, group: group, chats: self, app: app, lyla: group == nil && card.yapperID == YapLyla.id ? lyla.chat : nil)
+            contact: card, group: group, chats: self, app: app, makima: group == nil && card.yapperID == YapMakima.id ? makima.chat : nil)
         kept[address.key] = made
         return made
     }
@@ -323,11 +323,11 @@ final class YapChatsModel: YapMeshChats, @unchecked Sendable {
     }
 
     /// Her chat, from anywhere: with a question it is asked, and with a draft it waits in the field.
-    func showLyla(asking question: String, draft: String) {
+    func showMakima(asking question: String, draft: String) {
         guard !isLockedNow else { return }
         tabOpened()
-        show(YapLyla.id)
-        if !question.isEmpty { lyla.chat.ask(question) } else if !draft.isEmpty { thread(YapLyla.card).draft = draft }
+        show(YapMakima.id)
+        if !question.isEmpty { makima.chat.ask(question) } else if !draft.isEmpty { thread(YapMakima.card).draft = draft }
     }
 
     /// Under the lock the tab opens on its locked page, and says no more.

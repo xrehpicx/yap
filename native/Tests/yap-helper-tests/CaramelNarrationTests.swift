@@ -82,7 +82,7 @@ final class CaramelNarrationTests: XCTestCase {
     }
 
     func testFileExportDoesNotRequireRealtimeGeneration() throws {
-        var buffer = LylaVoice.Startup()
+        var buffer = MakimaVoice.Startup()
         let chunk = [Float](repeating: 0.1, count: 15360)
         var frames = 0
         for i in 0..<6 {
@@ -94,7 +94,7 @@ final class CaramelNarrationTests: XCTestCase {
     func testMultiPhraseFailureCannotRestartSpeechAndNetworkIsDenied() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { LylaVoice.releaseIdleWorker(); try? FileManager.default.removeItem(at: root) }
+        defer { MakimaVoice.releaseIdleWorker(); try? FileManager.default.removeItem(at: root) }
         let bridge = root.appendingPathComponent("fixture.py")
         try """
         import json, socket, struct, sys
@@ -117,7 +117,7 @@ final class CaramelNarrationTests: XCTestCase {
         assert read()["tone"] == "plain"
         dst.write(b"bad")
         """.write(to: bridge, atomically: true, encoding: .utf8)
-        let voice = LylaVoice(caramelPython: "/usr/bin/python3", bridge: bridge.path, directory: root.path)
+        let voice = MakimaVoice(caramelPython: "/usr/bin/python3", bridge: bridge.path, directory: root.path)
         let opts = SpeakOptions(engine: .caramel)
         let requests = try ["Are you ready for the meeting?", "Warning!"].flatMap { try CaramelNarration.requests($0, voice: opts) }
         var flags: [Bool] = []

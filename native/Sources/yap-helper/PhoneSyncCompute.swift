@@ -14,7 +14,7 @@ enum PhoneSyncComputeRoute {
     static let polish = "/v1/compute/polish"
     /// A title for a meeting an iPhone recorded, from its transcript.
     static let meetingTitle = "/v1/compute/meeting-title"
-    /// A question to Lyla on an iPhone, with the lines it found for it: the same request a Linux server takes.
+    /// A question to Makima on an iPhone, with the lines it found for it: the same request a Linux server takes.
     static let chat = "/v1/compute/chat"
     /// How far the answer to one is that is being written.
     static let chatProgress = "/v1/compute/chat/progress"
@@ -103,10 +103,10 @@ struct PhoneSyncComputeCapabilities: Codable, Equatable, Sendable {
     var supportsRemoteSession: Bool?
     /// This Mac answers `/v1/compute/chat`: it has a language model on its disk. Left out by a Mac from before it did.
     var supportsChat: Bool?
-    /// Whether Lyla does here what an iPhone asks of her now, and why not.
-    var lylaRemote: Lyla?
+    /// Whether Makima does here what an iPhone asks of her now, and why not.
+    var __KEEP_MAKIMA_REMOTE__: Makima?
 
-    struct Lyla: Codable, Equatable, Sendable {
+    struct Makima: Codable, Equatable, Sendable {
         var available: Bool
         var reason: String?
     }
@@ -154,7 +154,7 @@ struct PhoneSyncComputeCapabilities: Codable, Equatable, Sendable {
         try c.encodeIfPresent(maxStreamDictationSeconds, forKey: .maxStreamDictationSeconds)
         try c.encode(supportsRemoteSession ?? false, forKey: .supportsRemoteSession)
         try c.encode(supportsChat ?? false, forKey: .supportsChat)
-        try c.encodeIfPresent(lylaRemote, forKey: .lylaRemote)
+        try c.encodeIfPresent(__KEEP_MAKIMA_REMOTE__, forKey: .__KEEP_MAKIMA_REMOTE__)
     }
 }
 
@@ -508,7 +508,7 @@ final class PhoneSyncComputeJobs: @unchecked Sendable {
         case transcribe
         case polish
         case meetingTitle
-        /// A question to Lyla.
+        /// A question to Makima.
         case chat
         /// A Quick Catch-Up asked for from an iPhone: the recognizer for audio not yet
         /// transcribed, then the LLM.

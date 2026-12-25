@@ -14,7 +14,7 @@ struct AmbientTraceEnvironment {
     var visibleText: (PhoneSyncPasteApp) -> [String]
     var isBrowser: (_ bundleID: String) -> Bool
     var ambientMuted: () -> Bool
-    /// `LylaFocus.allowed`, but for secure input, which is asked for by itself.
+    /// `MakimaFocus.allowed`, but for secure input, which is asked for by itself.
     var allowed: () -> Bool
     var secureInput: () -> Bool
     /// Seconds since the last key, click or move.
@@ -376,7 +376,7 @@ extension AmbientTraceEnvironment {
             },
             ambientMuted: ambientMuted,
             allowed: {
-                LylaFocus.allowed(
+                MakimaFocus.allowed(
                     session: CGSessionCopyCurrentDictionary() as? [String: Any], trusted: AXIsProcessTrusted(), secureInput: false)
             },
             secureInput: { IsSecureEventInputEnabled() },

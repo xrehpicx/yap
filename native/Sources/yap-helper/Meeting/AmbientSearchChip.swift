@@ -9,7 +9,7 @@ struct AmbientSearchSettings: View {
 
     private var owner: String? {
         guard #available(macOS 15, *) else { return nil }
-        return LylaSpeaker.available(in: store.speakerProfiles).first(where: \.isSelfProfile)?.id
+        return MakimaSpeaker.available(in: store.speakerProfiles).first(where: \.isSelfProfile)?.id
     }
 
     var body: some View {

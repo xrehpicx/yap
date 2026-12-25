@@ -69,12 +69,12 @@ final class ChatsModel: ObservableObject {
         return words.isEmpty ? desk.conversations : desk.conversations.filter { name($0.peer).localizedCaseInsensitiveContains(words) }
     }
 
-    func name(_ id: String) -> String { id == YapLyla.id ? YapLyla.card.name : desk.contact(id)?.name ?? desk.conversation(id)?.title ?? "" }
+    func name(_ id: String) -> String { id == YapMakima.id ? YapMakima.card.name : desk.contact(id)?.name ?? desk.conversation(id)?.title ?? "" }
 
-    func showLyla() {
+    func showMakima() {
         desk.wake()
-        desk.lyla.open()
-        open(YapLyla.id)
+        desk.makima.open()
+        open(YapMakima.id)
     }
 
     func open(_ id: String?) {
@@ -88,9 +88,9 @@ final class ChatsModel: ObservableObject {
                 return group.member(group.admin).map { ChatThreadModel(contact: $0.card, group: group, chats: desk, voice: voice, player: player) }
             }
             return desk.card(id).map { ChatThreadModel(
-                contact: $0, group: nil, chats: desk, voice: voice, player: player, lyla: $0.yapperID == YapLyla.id ? desk.lyla : nil) }
+                contact: $0, group: nil, chats: desk, voice: voice, player: player, makima: $0.yapperID == YapMakima.id ? desk.makima : nil) }
         }
-        if id == YapLyla.id { showsInfo = false }
+        if id == YapMakima.id { showsInfo = false }
         inFront = nil
         thread?.reload()
     }
@@ -148,7 +148,7 @@ final class ChatsModel: ObservableObject {
         isShown = shown
         if shown {
             desk.wake()
-            desk.lyla.open()
+            desk.makima.open()
         } else {
             player.stop()
             thread?.recorder.cancel()
@@ -158,7 +158,7 @@ final class ChatsModel: ObservableObject {
 
     /// Command-Down and Command-Up.
     func move(_ by: Int) {
-        let ids = [YapLyla.id] + shown.map(\.peer)
+        let ids = [YapMakima.id] + shown.map(\.peer)
         guard !ids.isEmpty else { return }
         let place = selected.flatMap { ids.firstIndex(of: $0) }.map { min(max($0 + by, 0), ids.count - 1) } ?? 0
         open(ids[place])
@@ -190,16 +190,16 @@ final class ChatThreadModel: YapMeshThread, @unchecked Sendable {
     }
     private var isConfirming = false
     @Published private(set) var toast: String?
-    /// When the user triggers `@lyla ...` inside a peer or group chat, tracks their own private Lyla turn.
-    @Published private(set) var inlineLylaQuestionID: Data?
-    @Published private(set) var inlineLylaQuestionText: String?
+    /// When the user triggers `@makima ...` inside a peer or group chat, tracks their own private Makima turn.
+    @Published private(set) var inlineMakimaQuestionID: Data?
+    @Published private(set) var inlineMakimaQuestionText: String?
     private(set) var recorder: YapMeshVoiceRecorder!
     private let voice: ChatVoice
     private let player: ChatPlayer
     private var toastEnd: DispatchWorkItem?
     private var observations: Set<AnyCancellable> = []
     private var lastVoice: Task<Data?, Never>?
-    /// The same, to Lyla.
+    /// The same, to Makima.
     private var asked: Data?
     /// Open while a photo is being chosen.
     private var panel: NSOpenPanel?
@@ -207,10 +207,10 @@ final class ChatThreadModel: YapMeshThread, @unchecked Sendable {
     /// The lock as it is now, and not as it was last told.
     var isLockedNow: Bool { (chats as? MeshDesk)?.isLockedNow ?? true }
 
-    init(contact: YapperCard, group: YapMeshGroup? = nil, chats: MeshDesk, voice: ChatVoice, player: ChatPlayer, lyla: YapLylaChat? = nil) {
+    init(contact: YapperCard, group: YapMeshGroup? = nil, chats: MeshDesk, voice: ChatVoice, player: ChatPlayer, makima: YapMakimaChat? = nil) {
         self.voice = voice
         self.player = player
-        super.init(contact: contact, group: group, chats: chats, lyla: lyla)
+        super.init(contact: contact, group: group, chats: chats, makima: makima)
         recorder = YapMeshVoiceRecorder(
             microphone: voice, isLocked: { [weak chats] in chats?.isLockedNow ?? true }, send: { [weak self] in self?.send(note: $0) },
             sendWords: { [weak self] in self?.send(words: $0) })
@@ -230,8 +230,8 @@ final class ChatThreadModel: YapMeshThread, @unchecked Sendable {
         stopChoosing()
         sending = nil
         toast = nil
-        inlineLylaQuestionID = nil
-        inlineLylaQuestionText = nil
+        inlineMakimaQuestionID = nil
+        inlineMakimaQuestionText = nil
         lastVoice = nil
         asked = nil
     }
@@ -256,7 +256,7 @@ final class ChatThreadModel: YapMeshThread, @unchecked Sendable {
 
     @MainActor
     private func choose(_ types: [UTType], _ make: @escaping @Sendable (URL) -> ChatDraft?) {
-        guard lyla == nil, !isLockedNow, panel == nil else { return }
+        guard makima == nil, !isLockedNow, panel == nil else { return }
         let panel = NSOpenPanel()
         panel.allowedContentTypes = types
         self.panel = panel
@@ -279,7 +279,7 @@ final class ChatThreadModel: YapMeshThread, @unchecked Sendable {
 
     /// The one look at it before it goes. Nil when it was no picture.
     func preview(_ draft: ChatDraft?) {
-        guard lyla == nil, !isLockedNow, chats?.isLocked == false else {
+        guard makima == nil, !isLockedNow, chats?.isLocked == false else {
             draft?.discard()
             return
         }
@@ -289,40 +289,40 @@ final class ChatThreadModel: YapMeshThread, @unchecked Sendable {
     /// Nothing goes under the lock as it is now, whatever the chats were last told.
     func sendText() {
         guard !isLockedNow else { return }
-        if lyla == nil, editing == nil, let question = YapLylaMention.question(in: draft), let desk = chats as? MeshDesk {
-            // Trigger ONLY the sender's own private Lyla — never send the prompt over the mesh.
+        if makima == nil, editing == nil, let question = YapMakimaMention.question(in: draft), let desk = chats as? MeshDesk {
+            // Trigger ONLY the sender's own private Makima — never send the prompt over the mesh.
             draft = ""
             keepDraftNow()
             tell(.nothing)
-            if let qID = desk.lyla.ask(question) {
-                inlineLylaQuestionID = qID
-                inlineLylaQuestionText = question
+            if let qID = desk.makima.ask(question) {
+                inlineMakimaQuestionID = qID
+                inlineMakimaQuestionText = question
             }
             return
         }
         send()
-        if lyla == nil { ChatNotifier.ask() }
+        if makima == nil { ChatNotifier.ask() }
     }
 
-    func dismissInlineLyla() {
-        inlineLylaQuestionID = nil
-        inlineLylaQuestionText = nil
+    func dismissInlineMakima() {
+        inlineMakimaQuestionID = nil
+        inlineMakimaQuestionText = nil
     }
 
-    func insertInlineLylaIntoDraft(_ answer: String) {
+    func insertInlineMakimaIntoDraft(_ answer: String) {
         guard !isLockedNow else { return }
         let trimmed = answer.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         draft = trimmed
         keepDraftNow()
-        dismissInlineLyla()
+        dismissInlineMakima()
     }
 
-    func shareInlineLylaToChat(_ answer: String) {
-        guard !isLockedNow, lyla == nil else { return }
+    func shareInlineMakimaToChat(_ answer: String) {
+        guard !isLockedNow, makima == nil else { return }
         let trimmed = answer.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        dismissInlineLyla()
+        dismissInlineMakima()
         draft = trimmed
         send()
         ChatNotifier.ask()
@@ -348,10 +348,10 @@ final class ChatThreadModel: YapMeshThread, @unchecked Sendable {
 
     private func send(note: YapMeshVoiceRecorder.Note) {
         guard let chats, !chats.isLocked else { return }
-        if let lyla {
+        if let makima {
             let answered = answering
             answering = nil
-            asked = lyla.ask(note: note.audio, duration: note.duration, waveform: note.waveform, words: note.transcript?.text, answering: answered?.id)
+            asked = makima.ask(note: note.audio, duration: note.duration, waveform: note.waveform, words: note.transcript?.text, answering: answered?.id)
             return
         }
         var outgoing = YapMeshOutgoing(
@@ -368,7 +368,7 @@ final class ChatThreadModel: YapMeshThread, @unchecked Sendable {
     }
 
     private func send(words: YapMeshAttachment.Transcript) {
-        if let lyla { return asked.map { lyla.heard(words.text, in: $0) } ?? () }
+        if let makima { return asked.map { makima.heard(words.text, in: $0) } ?? () }
         guard let sent = lastVoice, let engine = chats?.engine else { return }
         let address = address
         Task {
@@ -395,8 +395,8 @@ final class ChatThreadModel: YapMeshThread, @unchecked Sendable {
         let id = message.id
         switch media.standing {
         case .here:
-            player.toggle(id, duration: media.attachment.duration, file: { [lyla] in
-                if let lyla { return try await lyla.voice(of: id) }
+            player.toggle(id, duration: media.attachment.duration, file: { [makima] in
+                if let makima { return try await makima.voice(of: id) }
                 return try await engine.file(of: id)
             }, failed: { [weak self] in self?.show($0) })
             if !media.isPlayed { attempt { try await $0.markPlayed(id) } }

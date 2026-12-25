@@ -208,8 +208,8 @@ public extension YapPeerSyncClient {
 public enum YapComputeWork: Sendable {
     case dictation
     case meetingTitle
-    /// A question to Lyla, with the lines that were found for it. Never under Privacy Lock.
-    case lyla
+    /// A question to Makima, with the lines that were found for it. Never under Privacy Lock.
+    case makima
 }
 
 public extension YapPairedMac {
@@ -218,11 +218,11 @@ public extension YapPairedMac {
     func does(_ work: YapComputeWork) -> Bool {
         guard let capabilities else { return true }
         // A Mac from before it could says nothing about it.
-        if work == .lyla { return capabilities.supportsChat == true }
+        if work == .makima { return capabilities.supportsChat == true }
         guard kind == .linuxServer else { return true }
         switch work {
         case .dictation: return capabilities.asrModel?.isEmpty == false
-        case .meetingTitle, .lyla: return capabilities.polishModel != nil
+        case .meetingTitle, .makima: return capabilities.polishModel != nil
         }
     }
 }

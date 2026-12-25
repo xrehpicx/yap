@@ -37,7 +37,7 @@ final class YapGlobalSearchIndex: @unchecked Sendable {
     static let didStartOver = Notification.Name("yap.globalSearch.didStartOver")
 
     /// Who is asking. A new query interrupts the last one of the same lane and no other.
-    enum Lane: Int, CaseIterable, Sendable { case overlay, ambient, sessions, lyla }
+    enum Lane: Int, CaseIterable, Sendable { case overlay, ambient, sessions, makima }
 
     struct AmbientResults: Equatable, Sendable {
         var days: [YapSearchDay] = []
@@ -1281,14 +1281,14 @@ final class YapGlobalSearchIndex: @unchecked Sendable {
         return hits
     }
 
-    // MARK: - For Lyla
+    // MARK: - For Makima
 
     /// Whole rows, the newest first: turns, what was noted of a session, pictures and marks. Nil when something was
     /// withheld meanwhile. `rule` is one more condition, with its `values`.
-    func lylaHits(
+    func makimaHits(
         _ rule: String, _ values: [YapSearchDatabase.Value], _ spans: [ClosedRange<Double>]?, limit: Int
     ) async -> [YapSearchHit]? {
-        await ask(.lyla, nil) { [self] db in
+        await ask(.makima, nil) { [self] db in
             let asOf = state.withLock { shared.withdrawals }
             var hits: [YapSearchHit] = []
             guard db.query("""

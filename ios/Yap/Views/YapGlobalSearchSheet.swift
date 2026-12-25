@@ -63,7 +63,7 @@ struct YapGlobalSearchSheet: View {
 
     @ViewBuilder
     private var content: some View {
-        if board.isAsking, !board.words.isEmpty { YapAskLylaRow(question: board.words).padding(.vertical, 4) }
+        if board.isAsking, !board.words.isEmpty { YapAskMakimaRow(question: board.words).padding(.vertical, 4) }
         if !board.isAsking {
             start
         } else if board.isUnavailable {

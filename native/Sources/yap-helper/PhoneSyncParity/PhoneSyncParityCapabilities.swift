@@ -39,7 +39,7 @@ struct PhoneSyncParityCapabilities: Codable, Equatable, Sendable {
     var fluxImageGen: PhoneSyncParityFeature
     var mlxEnrich: PhoneSyncParityFeature
     var memoryAsk: PhoneSyncParityFeature
-    var lylaRemote: PhoneSyncParityFeature
+    var __KEEP_MAKIMA_REMOTE__: PhoneSyncParityFeature
     var openLoopClosure: PhoneSyncParityFeature
     var voiceIsolation: PhoneSyncParityFeature
     var emotionMoodRibbon: PhoneSyncParityFeature
@@ -84,7 +84,7 @@ struct PhoneSyncParityCapabilities: Codable, Equatable, Sendable {
         mlxEnrich = llmFeature(.ownContent, PhoneSyncParityRoute.enrich)
         memoryAsk = llmFeature(.macMemory, PhoneSyncParityRoute.ask)
         openLoopClosure = llmFeature(.macMemory, PhoneSyncParityRoute.resolveOpenLoops)
-        lylaRemote = feature(.control, missing: nil, endpoint: PhoneSyncParityRoute.lyla)
+        __KEEP_MAKIMA_REMOTE__ = feature(.control, missing: nil, endpoint: PhoneSyncParityRoute.makima)
         voiceIsolation = feature(.ownContent, missing: installed(inventory.voiceIsolationInstalled))
         emotionMoodRibbon = feature(.ownContent, missing: installed(inventory.emotionInstalled))
         voiceprintSync = feature(.ownContent, missing: inventory.hasVoiceprints ? nil : "not_set_up")

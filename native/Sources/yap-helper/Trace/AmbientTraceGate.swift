@@ -29,7 +29,7 @@ enum AmbientTraceGate {
     struct State {
         var paused = true
         var ambientMuted = false
-        /// `LylaFocus.allowed`: this user's own unlocked screen, with Accessibility access.
+        /// `MakimaFocus.allowed`: this user's own unlocked screen, with Accessibility access.
         var allowed = false
         var secureInput = false
         /// `ambientExcludedApps` and `traceExcludedApps`.

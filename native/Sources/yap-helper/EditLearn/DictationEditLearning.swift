@@ -15,7 +15,7 @@ extension YapEditLearnGate {
         let isLocked = gate.isLocked
         self.init(
             isPrivacyLocked: isLocked, isPrivacyMuted: gate.privacyMuted(), isVaultLocked: gate.vaultOn(),
-            isSecureField: isLocked || LylaControlPrivacy.isPasswordManager(bundleID: bundleID))
+            isSecureField: isLocked || MakimaControlPrivacy.isPasswordManager(bundleID: bundleID))
     }
 }
 

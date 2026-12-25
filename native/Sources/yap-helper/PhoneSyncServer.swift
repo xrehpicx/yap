@@ -653,7 +653,7 @@ final class YapPhoneSyncServer: @unchecked Sendable {
         let isLong = PhoneSyncComputeRoute.isWork(path) || PhoneSyncParityExtraRoute.isServed(path)
             || PhoneSyncRemoteRoute.isRemote(path) || path == PhoneSyncPairV2.finishPath
             || path == YapperHandoff.path
-            || path == PhoneSyncParityRoute.lyla
+            || path == PhoneSyncParityRoute.makima
             // An older recording may have to be put together before it can be listened to.
             || PhoneSyncMeetingAudio.handles(path)
         return isLong ? computeResponseTimeout : responseTimeout
@@ -778,7 +778,7 @@ final class YapPhoneSyncServer: @unchecked Sendable {
                 PhoneSyncParityExtraRoute.served.contains($0) && $0.needsCompute
             } == true
         // Watching or steering this Mac's session: someone is looking at an iPhone, waiting.
-        let isRemote = PhoneSyncRemoteRoute.isRemote(request.path) || request.path == PhoneSyncParityRoute.lyla
+        let isRemote = PhoneSyncRemoteRoute.isRemote(request.path) || request.path == PhoneSyncParityRoute.makima
         setDeadline(session, after: Self.responseTimeout(for: request.path)) { [weak self, weak session] in
             guard let self, let session else { return }
             self.close(session)
@@ -799,7 +799,7 @@ final class YapPhoneSyncServer: @unchecked Sendable {
             session.work = work
             // A clean-up nobody waits for any more would keep the compute slot, and the only place
             // for a large body, for as long as ten minutes.
-            // So would an answer of Lyla's that was stopped on the iPhone.
+            // So would an answer of Makima's that was stopped on the iPhone.
             if asksSomebody || request.path == PhoneSyncParityExtraRoute.isolateVoice.rawValue || request.path == PhoneSyncComputeRoute.chat {
                 watchForHangUp(session)
             }

@@ -58,7 +58,7 @@ final class AmbientSearchStream {
     }
 
     private let model = StreamingEouAsrManager(chunkSize: .ms160)
-    private let owner: LylaSpeaker?
+    private let owner: MakimaSpeaker?
     private let webEngine: AmbientWebEngine?
     private let includeTopics: Bool
     private let localAnswers: Bool
@@ -76,7 +76,7 @@ final class AmbientSearchStream {
     private var quiet = 0
     private var ready = false
     private var lastSpeech = 0.0
-    private var proof: LylaVoiceProof?
+    private var proof: MakimaVoiceProof?
     private var dismissedUntil = 0.0
     private var lifetime: Double { chip.expanded ? 25 : 8 }
     private var now: Double { ProcessInfo.processInfo.systemUptime }
@@ -84,7 +84,7 @@ final class AmbientSearchStream {
     init(ownerID: String, localAnswers: Bool = false, webEngine: AmbientWebEngine? = nil,
          webAnswers: Bool = false, includeTopics: Bool = false, allowed: @escaping () -> Bool, savedIDs: @escaping () -> [String],
          status: @escaping (String) -> Void, open: @escaping (AmbientSearchHit.Bookmark) -> Void) {
-        owner = ownerID.isEmpty ? nil : LylaSpeaker(ownerID: ownerID)
+        owner = ownerID.isEmpty ? nil : MakimaSpeaker(ownerID: ownerID)
         self.includeTopics = includeTopics
         self.webEngine = webEngine
         self.webAnswers = webAnswers && webEngine != nil
@@ -136,10 +136,10 @@ final class AmbientSearchStream {
 
     static func screenAllowed(excluded: [String]) -> Bool {
         guard CGDisplayIsAsleep(CGMainDisplayID()) == 0,
-              LylaFocus.allowed(session: CGSessionCopyCurrentDictionary() as? [String: Any],
+              MakimaFocus.allowed(session: CGSessionCopyCurrentDictionary() as? [String: Any],
                                 trusted: true, secureInput: IsSecureEventInputEnabled()),
               let app = NSWorkspace.shared.frontmostApplication?.bundleIdentifier else { return false }
-        return LylaFocus.eligible(bundle: app, excluded: excluded)
+        return MakimaFocus.eligible(bundle: app, excluded: excluded)
     }
 
     private func canShow(_ target: AmbientSearchHit.Bookmark) -> Bool {
@@ -241,15 +241,15 @@ final class AmbientSearchStream {
         }
     }
 
-    static func run(_ stream: AsyncStream<Block>, model: StreamingEouAsrManager, owner: LylaSpeaker?, ids: [String],
+    static func run(_ stream: AsyncStream<Block>, model: StreamingEouAsrManager, owner: MakimaSpeaker?, ids: [String],
                     webEngine: AmbientWebEngine? = nil, localAnswers: Bool = false, webAnswers: Bool = false,
-                    includeTopics: Bool = false, verify: (LylaSpeaker, [Float]) async -> LylaSpeakerResult = { owner, pcm in
-                        await LylaSpeakerVerifier.shared.verify(owner, pcm: pcm)
+                    includeTopics: Bool = false, verify: (MakimaSpeaker, [Float]) async -> MakimaSpeakerResult = { owner, pcm in
+                        await MakimaSpeakerVerifier.shared.verify(owner, pcm: pcm)
                     },
-                    publish: @MainActor (AmbientSearchHit?, LylaVoiceProof?, Double) -> Void) async throws {
+                    publish: @MainActor (AmbientSearchHit?, MakimaVoiceProof?, Double) -> Void) async throws {
         var search: AmbientLiveSearch?
         var window: [Block] = []
-        var proof: LylaVoiceProof?
+        var proof: MakimaVoiceProof?
         var count = 0
         for await block in stream {
             try Task.checkCancellation()

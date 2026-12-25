@@ -4,7 +4,7 @@ import XCTest
 @testable import yap_helper
 
 /// What this Mac's local models do for a paired iPhone: `/v1/compute/{speak,image,enrich,ask}`,
-/// `/v1/compute/open-loops/resolve` and `/v1/remote/lyla`. No model is loaded here and nothing
+/// `/v1/compute/open-loops/resolve` and `/v1/remote/makima`. No model is loaded here and nothing
 /// touches this Mac's own data: every handler is driven with a host of the test's own.
 final class PhoneSyncComputeParityTests: XCTestCase {
     private var tmp: URL!
@@ -158,7 +158,7 @@ final class PhoneSyncComputeParityTests: XCTestCase {
             (PhoneSyncParityRoute.enrich, ["text": "A page about soup"]),
             (PhoneSyncParityRoute.ask, ["question": "Where are the keys?"]),
             (PhoneSyncParityRoute.resolveOpenLoops, ["messages": [[String: Any]]()]),
-            (PhoneSyncParityRoute.lyla, ["command": "scroll down"]),
+            (PhoneSyncParityRoute.makima, ["command": "scroll down"]),
         ]
     }
 
@@ -198,9 +198,9 @@ final class PhoneSyncComputeParityTests: XCTestCase {
                 }), macName: "Studio"
             ).respond(to: request, device: device)
         default:
-            return await PhoneSyncRemoteLylaHandler(
-                host: PhoneSyncLylaHost(
-                    state: { state.now }, route: { LylaControlRouter().route($0) }, gate: { _ in .allow },
+            return await PhoneSyncRemoteMakimaHandler(
+                host: PhoneSyncMakimaHost(
+                    state: { state.now }, route: { MakimaControlRouter().route($0) }, gate: { _ in .allow },
                     execute: { _ in
                         touched.with { $0 += 1 }
                         return .done("Scrolled down.")
@@ -290,8 +290,8 @@ final class PhoneSyncComputeParityTests: XCTestCase {
         for policy in [PhoneSyncParityPolicy.ownContent, .macMemory, .control] {
             XCTAssertEqual(policy.refusal(state), .paused)
         }
-        let response = await PhoneSyncRemoteLylaHandler(host: PhoneSyncLylaHost(), macName: "Studio")
-            .respond(to: post(PhoneSyncParityRoute.lyla, ["command": "scroll down"]), device: device)
+        let response = await PhoneSyncRemoteMakimaHandler(host: PhoneSyncMakimaHost(), macName: "Studio")
+            .respond(to: post(PhoneSyncParityRoute.makima, ["command": "scroll down"]), device: device)
         assertRefused(response, 403, "paused")
     }
 
@@ -345,7 +345,7 @@ final class PhoneSyncComputeParityTests: XCTestCase {
         XCTAssertEqual(all.fluxImageGen.model, "flux2-klein-4b")
         XCTAssertEqual(all.mlxEnrich.model, "gemma4-e2b")
         for feature in [
-            all.neuralTTS, all.fluxImageGen, all.mlxEnrich, all.memoryAsk, all.lylaRemote, all.openLoopClosure,
+            all.neuralTTS, all.fluxImageGen, all.mlxEnrich, all.memoryAsk, all.__KEEP_MAKIMA_REMOTE__, all.openLoopClosure,
             all.voiceIsolation, all.emotionMoodRibbon, all.voiceprintSync, all.hooksTrigger,
         ] {
             XCTAssertTrue(feature.available)
@@ -378,7 +378,7 @@ final class PhoneSyncComputeParityTests: XCTestCase {
         XCTAssertTrue(locked.mlxEnrich.available, "a dictation passes; it is not a capability")
         XCTAssertEqual(locked.memoryAsk.reason, "vault_locked")
         XCTAssertEqual(locked.openLoopClosure.reason, "vault_locked")
-        XCTAssertEqual(locked.lylaRemote.reason, "vault_locked")
+        XCTAssertEqual(locked.__KEEP_MAKIMA_REMOTE__.reason, "vault_locked")
         inventory.llmEnabled = false
         XCTAssertEqual(PhoneSyncParityCapabilities(inventory: inventory, state: Self.open).mlxEnrich.reason, "off")
     }
@@ -1021,17 +1021,17 @@ final class PhoneSyncComputeParityTests: XCTestCase {
         assertRefused(await resolve(Array(repeating: message("a", "x"), count: 41)), 413, "too_large")
     }
 
-    // MARK: - 10. LYLA
+    // MARK: - 10. MAKIMA
 
     /// A gate of the test's own and what was done past it.
-    private func lyla(
+    private func makima(
         state: Box<PhoneSyncParityState> = Box(open), done: Box<[String]> = Box([]), clock: Box<TimeInterval> = Box(0),
-        gate: @escaping @Sendable (LylaControlAction) -> LylaSafetyDecision = { _ in .allow }
-    ) -> PhoneSyncRemoteLylaHandler {
-        let armed = Box([UUID: LylaControlAction]())
-        return PhoneSyncRemoteLylaHandler(
-            host: PhoneSyncLylaHost(
-                state: { state.now }, route: { LylaControlRouter().route($0) }, gate: { gate($0) },
+        gate: @escaping @Sendable (MakimaControlAction) -> MakimaSafetyDecision = { _ in .allow }
+    ) -> PhoneSyncRemoteMakimaHandler {
+        let armed = Box([UUID: MakimaControlAction]())
+        return PhoneSyncRemoteMakimaHandler(
+            host: PhoneSyncMakimaHost(
+                state: { state.now }, route: { MakimaControlRouter().route($0) }, gate: { gate($0) },
                 execute: { action in
                     done.with { $0.append(action.dslLine) }
                     return .done("Done.")
@@ -1047,28 +1047,28 @@ final class PhoneSyncComputeParityTests: XCTestCase {
                     return .done("Done.")
                 },
                 stop: { done.with { $0.append("STOP") } }),
-            macName: "Studio", tickets: PhoneSyncLylaTickets(clock: { clock.now }))
+            macName: "Studio", tickets: PhoneSyncMakimaTickets(clock: { clock.now }))
     }
 
     private func say(
-        _ command: String, token: String? = nil, to handler: PhoneSyncRemoteLylaHandler,
+        _ command: String, token: String? = nil, to handler: PhoneSyncRemoteMakimaHandler,
         from sender: PhoneSyncDevice? = nil
     ) async -> PhoneSyncHTTPResponse {
         var body: [String: Any] = ["command": command]
         body["confirmationToken"] = token
-        return await handler.respond(to: post(PhoneSyncParityRoute.lyla, body), device: sender ?? device)
+        return await handler.respond(to: post(PhoneSyncParityRoute.makima, body), device: sender ?? device)
     }
 
     private func status(_ response: PhoneSyncHTTPResponse) -> String? { object(response)["status"] as? String }
 
-    private static let asksAboutClicks: @Sendable (LylaControlAction) -> LylaSafetyDecision = { action in
+    private static let asksAboutClicks: @Sendable (MakimaControlAction) -> MakimaSafetyDecision = { action in
         if case .clickLabel = action { return .confirm(reason: "Clicking matches 'delete'.", riskLevel: .high) }
         return .allow
     }
 
-    func testLylaDoesWhatTheGateAllows() async {
+    func testMakimaDoesWhatTheGateAllows() async {
         let done = Box([String]())
-        let handler = lyla(done: done)
+        let handler = makima(done: done)
         let response = await say("scroll down then open Safari", to: handler)
         XCTAssertEqual(status(response), "done")
         XCTAssertEqual(object(response)["requiresConfirmation"] as? Bool, false)
@@ -1081,19 +1081,19 @@ final class PhoneSyncComputeParityTests: XCTestCase {
         XCTAssertEqual(done.now.count, 2)
     }
 
-    func testLylaDenialsNeitherActNorExplainTheScreen() async {
+    func testMakimaDenialsNeitherActNorExplainTheScreen() async {
         let done = Box([String]())
         let response = await say(
             "click \(Self.canary)",
-            to: lyla(done: done, gate: { _ in .deny(reason: "Blocked inside protected app (\(Self.canary)).") }))
+            to: makima(done: done, gate: { _ in .deny(reason: "Blocked inside protected app (\(Self.canary)).") }))
         XCTAssertEqual(status(response), "refused")
         XCTAssertFalse(String(decoding: response.body, as: UTF8.self).contains(Self.canary))
         XCTAssertEqual(done.now, [])
     }
 
-    func testLylaRiskyActionsNeedATokenAndItWorksOnce() async throws {
+    func testMakimaRiskyActionsNeedATokenAndItWorksOnce() async throws {
         let done = Box([String]())
-        let handler = lyla(done: done, gate: Self.asksAboutClicks)
+        let handler = makima(done: done, gate: Self.asksAboutClicks)
         let first = await say("click delete", to: handler)
         XCTAssertEqual(status(first), "needs_confirmation")
         XCTAssertEqual(object(first)["requiresConfirmation"] as? Bool, true)
@@ -1110,10 +1110,10 @@ final class PhoneSyncComputeParityTests: XCTestCase {
         XCTAssertEqual(done.now.count, 1)
     }
 
-    func testLylaTokensAreForOneCommandOneIPhoneAndTenSeconds() async throws {
+    func testMakimaTokensAreForOneCommandOneIPhoneAndTenSeconds() async throws {
         let done = Box([String]())
         let clock = Box<TimeInterval>(0)
-        let handler = lyla(done: done, clock: clock, gate: Self.asksAboutClicks)
+        let handler = makima(done: done, clock: clock, gate: Self.asksAboutClicks)
         func token() async throws -> String {
             let asked = await say("click delete", to: handler)
             return try XCTUnwrap(object(asked)["confirmationToken"] as? String)
@@ -1129,7 +1129,7 @@ final class PhoneSyncComputeParityTests: XCTestCase {
             await say("click delete", token: issued, to: handler, from: otherDevice), 409, "confirmation_invalid")
 
         issued = try await token()
-        clock.with { $0 += LylaSafetyGate.confirmationTTLSeconds }
+        clock.with { $0 += MakimaSafetyGate.confirmationTTLSeconds }
         assertRefused(await say("click delete", token: issued, to: handler), 409, "confirmation_invalid")
 
         issued = try await token()
@@ -1145,7 +1145,7 @@ final class PhoneSyncComputeParityTests: XCTestCase {
         ]
         for change in changes {
             let (state, done) = (Box(Self.open), Box([String]()))
-            let handler = lyla(state: state, done: done, gate: Self.asksAboutClicks)
+            let handler = makima(state: state, done: done, gate: Self.asksAboutClicks)
             let asked = await say("click delete", to: handler)
             let token = try XCTUnwrap(object(asked)["confirmationToken"] as? String)
             state.with { change(&$0) }
@@ -1154,7 +1154,7 @@ final class PhoneSyncComputeParityTests: XCTestCase {
             XCTAssertEqual(done.now, [])
         }
         let (denies, done) = (Box(false), Box([String]()))
-        let handler = lyla(done: done, gate: { denies.now ? .deny(reason: "") : Self.asksAboutClicks($0) })
+        let handler = makima(done: done, gate: { denies.now ? .deny(reason: "") : Self.asksAboutClicks($0) })
         let asked = await say("click delete", to: handler)
         denies.with { $0 = true }
         let response = await say("click delete", token: object(asked)["confirmationToken"] as? String, to: handler)
@@ -1162,19 +1162,19 @@ final class PhoneSyncComputeParityTests: XCTestCase {
         XCTAssertEqual(done.now, [])
     }
 
-    func testLylaChainsAndScripts() async {
+    func testMakimaChainsAndScripts() async {
         let done = Box([String]())
-        let handler = lyla(done: done, gate: Self.asksAboutClicks)
+        let handler = makima(done: done, gate: Self.asksAboutClicks)
         let chain = await say("scroll down then click delete", to: handler)
         XCTAssertEqual(status(chain), "refused")
         XCTAssertEqual(done.now, [], "a chain that cannot finish does not start")
 
         // The gate lets these through for somebody at this Mac.
-        XCTAssertNotEqual(PhoneSyncRemoteLylaHandler.decision(.allow, on: .shortcut("Backup", input: nil)), .allow)
-        XCTAssertNotEqual(PhoneSyncRemoteLylaHandler.decision(.allow, on: .raycast("raycast://x")), .allow)
-        XCTAssertEqual(PhoneSyncRemoteLylaHandler.decision(.allow, on: .openApp("Safari")), .allow)
+        XCTAssertNotEqual(PhoneSyncRemoteMakimaHandler.decision(.allow, on: .shortcut("Backup", input: nil)), .allow)
+        XCTAssertNotEqual(PhoneSyncRemoteMakimaHandler.decision(.allow, on: .raycast("raycast://x")), .allow)
+        XCTAssertEqual(PhoneSyncRemoteMakimaHandler.decision(.allow, on: .openApp("Safari")), .allow)
         XCTAssertEqual(
-            PhoneSyncRemoteLylaHandler.decision(.deny(reason: "no"), on: .raycast("raycast://x")), .deny(reason: "no"))
+            PhoneSyncRemoteMakimaHandler.decision(.deny(reason: "no"), on: .raycast("raycast://x")), .deny(reason: "no"))
     }
 
     func testStopIsNeverRefused() async throws {
@@ -1182,47 +1182,47 @@ final class PhoneSyncComputeParityTests: XCTestCase {
         locked.screenLocked = true
         locked.dictating = true
         let done = Box([String]())
-        let handler = lyla(state: Box(locked), done: done)
+        let handler = makima(state: Box(locked), done: done)
         let response = await say("stop", to: handler)
         XCTAssertEqual(status(response), "done")
         XCTAssertEqual(done.now, ["STOP"])
     }
 
-    // MARK: - 11. LYLA with the real gate and engine
+    // MARK: - 11. MAKIMA with the real gate and engine
 
     @MainActor
-    private func realLyla(
-        screen: Box<LylaControlSnapshot>, done: Box<[LylaControlAction]>, unlocked: Box<Bool> = Box(true)
-    ) -> (handler: PhoneSyncRemoteLylaHandler, engine: LylaControlEngine) {
-        let engine = LylaControlEngine(
+    private func realMakima(
+        screen: Box<MakimaControlSnapshot>, done: Box<[MakimaControlAction]>, unlocked: Box<Bool> = Box(true)
+    ) -> (handler: PhoneSyncRemoteMakimaHandler, engine: MakimaControlEngine) {
+        let engine = MakimaControlEngine(
             mode: { .drive }, sessionUnlocked: { unlocked.now }, snapshotProvider: { screen.now },
             liveTargetVerifier: { _, _ in true },
             executor: { action, _, _ in
                 done.with { $0.append(action) }
-                return LylaControlExecutor.ExecutionResult(ok: true, message: "OK", usedBackgroundAX: true, dispatchMs: 0)
+                return MakimaControlExecutor.ExecutionResult(ok: true, message: "OK", usedBackgroundAX: true, dispatchMs: 0)
             })
-        let host = PhoneSyncLylaHost.live(
+        let host = PhoneSyncMakimaHost.live(
             state: { Self.open }, engine: { engine }, mode: { .drive }, snapshot: { screen.now },
             sessionUnlocked: { unlocked.now })
-        return (PhoneSyncRemoteLylaHandler(host: host, macName: "Studio"), engine)
+        return (PhoneSyncRemoteMakimaHandler(host: host, macName: "Studio"), engine)
     }
 
-    private func mail(title: String = "Inbox", secure: Bool = false) -> LylaControlSnapshot {
-        LylaControlSnapshot(
+    private func mail(title: String = "Inbox", secure: Bool = false) -> MakimaControlSnapshot {
+        MakimaControlSnapshot(
             appName: "Mail", bundleIdentifier: "com.apple.mail", pid: 4_242, windowTitle: title,
             elements: [
-                LylaControlElement(
+                MakimaControlElement(
                     index: 1, role: "AXButton", label: "Delete",
-                    frame: LylaScreenRect(x: 10, y: 10, width: 60, height: 20), source: .accessibility),
-                LylaControlElement(
+                    frame: MakimaScreenRect(x: 10, y: 10, width: 60, height: 20), source: .accessibility),
+                MakimaControlElement(
                     index: 2, role: "AXButton", label: "Reply",
-                    frame: LylaScreenRect(x: 90, y: 10, width: 60, height: 20), source: .accessibility),
+                    frame: MakimaScreenRect(x: 90, y: 10, width: 60, height: 20), source: .accessibility),
             ], focusedIsSecure: secure)
     }
 
     func testTheRealGateConfirmsAndNoticesAChangedWindow() async throws {
-        let (screen, done) = (Box(mail()), Box([LylaControlAction]()))
-        let (handler, engine) = await realLyla(screen: screen, done: done)
+        let (screen, done) = (Box(mail()), Box([MakimaControlAction]()))
+        let (handler, engine) = await realMakima(screen: screen, done: done)
 
         let plain = await say("click reply", to: handler)
         XCTAssertEqual(status(plain), "done")
@@ -1256,8 +1256,8 @@ final class PhoneSyncComputeParityTests: XCTestCase {
     }
 
     func testTheRealGateRefusesALockedSession() async {
-        let (done, unlocked) = (Box([LylaControlAction]()), Box(false))
-        let (handler, _) = await realLyla(screen: Box(mail()), done: done, unlocked: unlocked)
+        let (done, unlocked) = (Box([MakimaControlAction]()), Box(false))
+        let (handler, _) = await realMakima(screen: Box(mail()), done: done, unlocked: unlocked)
         for command in ["scroll down", "click delete", "open Safari"] {
             let response = await say(command, to: handler)
             XCTAssertEqual(status(response), "refused", command)
@@ -1323,15 +1323,15 @@ final class PhoneSyncComputeParityTests: XCTestCase {
                 to: self.post(PhoneSyncParityRoute.resolveOpenLoops, [
                     "messages": [self.message("a", "Just sent the \(word) deck")],
                 ]), device: self.device)
-            let lyla = self.lyla(gate: Self.asksAboutClicks)
-            _ = await self.say("open \(word)", to: lyla)
-            _ = await self.say("click \(word)", to: lyla)
-            _ = await self.say("click \(word)", token: word, to: lyla)
+            let makima = self.makima(gate: Self.asksAboutClicks)
+            _ = await self.say("open \(word)", to: makima)
+            _ = await self.say("click \(word)", to: makima)
+            _ = await self.say("click \(word)", token: word, to: makima)
         }
         XCTAssertFalse(log.lowercased().contains(word), log)
         for line in [
             "compute speak", "compute image", "compute enrich", "compute ask", "1 messages → 1 closed",
-            "remote lyla (needs_confirmation)", "declined (failed, Loud)",
+            "remote makima (needs_confirmation)", "declined (failed, Loud)",
         ] {
             XCTAssertTrue(log.contains(line), "missing from the log: \(line)\n\(log)")
         }

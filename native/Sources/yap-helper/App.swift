@@ -137,8 +137,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private let speaker = Speaker()
     private let meetingController = MeetingController()
     private let ambientController = AmbientRecordingController()
-    private var lylaAssistant: LylaAssistant?
-    private var lylaControlEngine: LylaControlEngine?
+    private var makimaAssistant: MakimaAssistant?
+    private var makimaControlEngine: MakimaControlEngine?
     private var ambientSearch: AmbientSearchStream?
     private lazy var meetingSearch = MeetingQuestionSearch { [weak self] in
         guard let self, self.config.meetingQuestionSearch != .off, !self.config.paused,
@@ -169,8 +169,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var ambientMarkCount = 0
     /// Local event hooks (`~/.config/yap/hooks.json`). Only this daemon emits hook events.
     private let hookEngine = HookEngine()
-    private let lylaEngine = HookEngine(
-        store: .lylaCommands,
+    private let makimaEngine = HookEngine(
+        store: .makimaCommands,
         history: HookRunHistory(url: Paths.support.appendingPathComponent("lyla-runs.jsonl")))
     /// Watches the open meeting's `agent_panels.json` while the window shows it.
     private var panelWatcher: MeetingPanelWatcher?
@@ -362,7 +362,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var quickVoiceCheckLevelTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        Speaker.configureLylaLogging(environment: ProcessInfo.processInfo.environment, enabled: config.lylaEnabled)
+        Speaker.configureMakimaLogging(environment: ProcessInfo.processInfo.environment, enabled: config.lylaEnabled)
         Log.info("Yap starting (pid \(state.pid))")
         ResourceUsageMonitor.shared.start()
         CallAudioGuard.startWatching()
@@ -586,7 +586,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             guard let self else { return }
             self.quickRecapController.refreshSpeakingState(speaking)
             self.syncTTSSpan()
-            self.lylaAssistant?.playbackChanged()
+            self.makimaAssistant?.playbackChanged()
             self.syncAmbientDictationFlag()
             if speaking {
                 self.systemPacks.stopSpeaking()
@@ -685,7 +685,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             }
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
-                    self?.lylaAssistant?.reset()
+                    self?.makimaAssistant?.reset()
                     self?.ambientSearch?.reset()
                     self?.meetingSearch.reset()
                     self?.liveTyper.handleAppSwitch(toPID: newPID)
@@ -719,7 +719,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
         ) { [weak self] _ in
             guard let self else { return }
-            self.lylaAssistant?.reset()
+            self.makimaAssistant?.reset()
             self.ambientSearch?.reset()
             self.meetingSearch.reset()
             self.ambientController.handleSystemSleep()
@@ -797,7 +797,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         collab.shutdown()
         phoneSync?.shutdown()
         meetingIPCServer?.stop()
-        lylaAssistant?.reset()
+        makimaAssistant?.reset()
         ambientSearch?.stop()
         ambientController.stop()
         meetingController.stopForShutdown(
@@ -1053,12 +1053,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             store?.yapper.wantsPage = true
         }
         chatsObservation = store.mesh.$unreadChats.removeDuplicates().dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in self?.refresh() }
-        let writers = LylaChatWriters.live(
+        let writers = MakimaChatWriters.live(
             keepsModelWarm: { [weak self] in self?.config.localPolish ?? false }, isOpen: { [weak desk = store.mesh] in desk?.isLockedNow == false })
-        let actions = LylaChatActions(
-            commands: { [weak store] in store?.lylaCommands.activeLylaCommands ?? [] },
-            run: { [weak self] in self?.lylaEngine.emitLyla($0, matching: $1, permit: LylaRunPermit()) }, engine: { [weak self] in self?.lylaControlEngine })
-        var means = YapLylaMeans(
+        let actions = MakimaChatActions(
+            commands: { [weak store] in store?.makimaCommands.activeMakimaCommands ?? [] },
+            run: { [weak self] in self?.makimaEngine.emitMakima($0, matching: $1, permit: MakimaRunPermit()) }, engine: { [weak self] in self?.makimaControlEngine })
+        var means = YapMakimaMeans(
             known: { [weak store] in
                 guard let store, !store.mesh.isLockedNow else { return [] }
                 return Array(Set(store.meetingSessions.lazy.flatMap(\.speakerNames)).union(store.yapper.model.snapshot.book.contacts.map(\.name)))
@@ -1067,7 +1067,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             // On the main actor, where the lock comes on. It may have since somebody asked.
             act: { [weak self, weak store] text in
                 guard let self, store?.mesh.isLockedNow == false else { return nil }
-                self.tellLylaWhereYapIs()
+                self.tellMakimaWhereYapIs()
                 return actions.act(text)
             },
             confirm: { [weak store] isYes in
@@ -1075,9 +1075,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 return actions.confirm(isYes)
             })
         means.isCommand = { actions.command($0) != nil }
-        means.priority = { YapLylaPriority.saved() }
-        means.mac = { [weak self] in self?.lylaControlEngine == nil ? nil : "this Mac" }
-        store.mesh.lyla.means = means
+        means.priority = { YapMakimaPriority.saved() }
+        means.mac = { [weak self] in self?.makimaControlEngine == nil ? nil : "this Mac" }
+        store.mesh.makima.means = means
         let voice = store.chats.voice
         voice.obstacle = { [weak self] in
             guard let self else { return "Yap isn’t ready to record yet." }
@@ -1843,7 +1843,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         if previous.paused != normalized.paused || previous.ambientEnabled != normalized.ambientEnabled
             || previous.hooksEnabled != normalized.hooksEnabled
             || previous.screenContext != normalized.screenContext || previous.ambientExcludedApps != normalized.ambientExcludedApps {
-            lylaAssistant?.reset()
+            makimaAssistant?.reset()
         }
         if previous.meetingQuestionSearch != normalized.meetingQuestionSearch ||
             previous.ambientLocalAnswers != normalized.ambientLocalAnswers ||
@@ -1868,7 +1868,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             || previous.lylaComputerControlMode != normalized.lylaComputerControlMode
             || previous.ambientExcludedApps != normalized.ambientExcludedApps
         {
-            configureLyla()
+            configureMakima()
         }
         if persist { config.save() }
         systemPacks.configChanged(from: previous, to: normalized)
@@ -1876,8 +1876,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         if previous.meetingReminderSync != normalized.meetingReminderSync { configureReminderSync() }
         if previous.hooksEnabled != normalized.hooksEnabled || previous.history != normalized.history {
             hookEngine.updateSettings(hooksEnabled: normalized.hooksEnabled, historyEnabled: normalized.history)
-            lylaEngine.updateSettings(hooksEnabled: normalized.hooksEnabled, historyEnabled: normalized.history)
-            lylaEngine.reload()
+            makimaEngine.updateSettings(hooksEnabled: normalized.hooksEnabled, historyEnabled: normalized.history)
+            makimaEngine.reload()
         }
 
         if previous.collabEnabled != normalized.collabEnabled
@@ -2341,7 +2341,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             let next = Config.load()
             self.applyConfig(next, persist: false)
             self.hookEngine.reload()
-            self.lylaEngine.reload()
+            self.makimaEngine.reload()
             Log.info("config reloaded from disk (SIGHUP)")
         }
         reload.resume()
@@ -2361,7 +2361,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         state.paused = paused
         configureAmbientSearch()
         if paused {
-            lylaAssistant?.reset()
+            makimaAssistant?.reset()
             systemPacks.stopSpeaking()
             take += 1
             pendingHandsFreeStop = false
@@ -2601,7 +2601,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             },
             compute: phoneSyncComputeHost(),
             parity: phoneSyncParityHost(),
-            lyla: phoneSyncLylaHost(),
+            makima: phoneSyncMakimaHost(),
             remote: phoneSyncRemoteHost(),
             meetingAudio: phoneSyncMeetingAudioHost(),
             selectionEnvironment: .live(),
@@ -2727,12 +2727,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         })
     }
 
-    /// What an iPhone may have Lyla do here: what she may do when she is asked on this Mac, and only with
+    /// What an iPhone may have Makima do here: what she may do when she is asked on this Mac, and only with
     /// computer control on, the screen unlocked, and Privacy Mute and the Vault off. Her safety rules decide each
     /// step, and what they want confirmed is confirmed on the iPhone.
-    private func phoneSyncLylaHost() -> PhoneSyncLylaHost {
+    private func phoneSyncMakimaHost() -> PhoneSyncMakimaHost {
         let ambient = ambientController
-        var host = PhoneSyncLylaHost.live(
+        var host = PhoneSyncMakimaHost.live(
             state: { [weak self] in
                 guard let self else { return PhoneSyncParityState() }
                 return await MainActor.run {
@@ -2742,22 +2742,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                         session: CGSessionCopyCurrentDictionary() as? [String: Any], dictating: !self.phase.isIdle)
                 }
             },
-            engine: { [weak self] in self?.lylaControlEngine },
+            engine: { [weak self] in self?.makimaControlEngine },
             mode: { [weak self] in self?.config.lylaComputerControlMode ?? .assist },
             snapshot: { [weak self] in
-                self?.tellLylaWhereYapIs()
-                return LylaAXLiveCache.shared.snapshotFrontmost(excludedBundleIDs: self?.config.ambientExcludedApps ?? [])
+                self?.tellMakimaWhereYapIs()
+                return MakimaAXLiveCache.shared.snapshotFrontmost(excludedBundleIDs: self?.config.ambientExcludedApps ?? [])
             })
-        host.search = { await PhoneSyncLylaSearch.live($0) }
+        host.search = { await PhoneSyncMakimaSearch.live($0) }
         return host
     }
 
     /// Yap's own windows, which nothing of hers may click through.
-    private func tellLylaWhereYapIs() {
+    private func tellMakimaWhereYapIs() {
         let height = NSScreen.screens.first?.frame.height ?? 900
-        lylaControlEngine?.safetyGate.updateOverlayFrames(NSApp.windows.filter(\.isVisible).map { window in
+        makimaControlEngine?.safetyGate.updateOverlayFrames(NSApp.windows.filter(\.isVisible).map { window in
             let frame = window.frame
-            return LylaScreenRect(x: frame.origin.x, y: height - frame.origin.y - frame.height, width: frame.width, height: frame.height)
+            return MakimaScreenRect(x: frame.origin.x, y: height - frame.origin.y - frame.height, width: frame.width, height: frame.height)
         })
     }
 
@@ -3280,7 +3280,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         // Install live streaming chunk tap before starting the microphone so the very first
         // audio buffer is never dropped before the stream is attached.
         dictationNames = IsolatedName(vocabulary: config.vocabulary,
-            commands: config.lylaEnabled ? store?.lylaCommands.activeLylaCommands ?? [] : [])
+            commands: config.lylaEnabled ? store?.makimaCommands.activeMakimaCommands ?? [] : [])
         startLiveStreamingIfSupported()
         let started = Date()
         do {
@@ -4686,7 +4686,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         guard let pid = targetFocus?.pid ?? front?.processIdentifier,
             let bundleID = targetFocus?.bundleID ?? front?.bundleIdentifier,
             bundleID != Bundle.main.bundleIdentifier,
-            !LylaControlPrivacy.isPasswordManager(bundleID: bundleID),
+            !MakimaControlPrivacy.isPasswordManager(bundleID: bundleID),
             // Void from the first lock on, so an edit watched before it is never learned after it.
             let permit = learningGate.permit()
         else { return }
@@ -5351,7 +5351,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     /// Text the user asked to hear, from the hotkey, the menu or a Service. Everything else that
-    /// speaks (LYLA, hooks, recaps, samples) goes to `speaker` itself.
+    /// speaks (MAKIMA, hooks, recaps, samples) goes to `speaker` itself.
     private func readAloud(_ text: String, mode: Speaker.Mode) {
         if systemPacks.readAloud(text) {
             if speaker.isSpeaking { speaker.stop() }
@@ -5760,7 +5760,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     /// Main thread: pushes dictation / TTS state into the ambient controller (thread-safe flag +
     /// `SIGSTOP`/`SIGCONT` of its finalizer worker) instead of letting it read `phase` off-main.
     private func syncAmbientDictationFlag() {
-        if !phase.isIdle { lylaAssistant?.reset() }
+        if !phase.isIdle { makimaAssistant?.reset() }
         let busy = !phase.isIdle || speaker.isSpeaking || readBackSpanStartUptime != nil || store?.chats.voice.isRecording == true
             || store?.spaces.voice.isRecording == true
         if busy {
@@ -5770,40 +5770,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         ambientController.setDictationOrTTSActive(busy)
     }
 
-    private func configureLyla() {
-        lylaAssistant?.reset()
-        lylaAssistant = nil
-        lylaControlEngine?.stop()
-        lylaControlEngine = nil
-        store?.lylaDiagnostics = nil
+    private func configureMakima() {
+        makimaAssistant?.reset()
+        makimaAssistant = nil
+        makimaControlEngine?.stop()
+        makimaControlEngine = nil
+        store?.makimaDiagnostics = nil
         guard config.lylaEnabled else {
             connectAmbientListeners()
             return
         }
-        Speaker.configureLylaLogging(environment: ProcessInfo.processInfo.environment, enabled: true)
+        Speaker.configureMakimaLogging(environment: ProcessInfo.processInfo.environment, enabled: true)
         if config.lylaComputerControlEnabled {
-            let engine = LylaControlEngine(
+            let engine = MakimaControlEngine(
                 mode: { [weak self] in self?.config.lylaComputerControlMode ?? .assist },
-                sessionUnlocked: { LylaFocus.unlocked },
+                sessionUnlocked: { MakimaFocus.unlocked },
                 snapshotProvider: { [weak self] in
                     let excluded = self?.config.ambientExcludedApps ?? []
-                    return LylaAXLiveCache.shared.snapshotFrontmost(excludedBundleIDs: excluded)
+                    return MakimaAXLiveCache.shared.snapshotFrontmost(excludedBundleIDs: excluded)
                 },
                 notify: { [weak self] message in self?.hud.flash(symbol: "cursorarrow.click.2", message, for: 3) }
             )
-            LylaAXLiveCache.shared.updateExcludedBundleIDs(config.ambientExcludedApps)
+            MakimaAXLiveCache.shared.updateExcludedBundleIDs(config.ambientExcludedApps)
             engine.safetyGate.updateExcludedBundleIDs(config.ambientExcludedApps)
             engine.start()
-            lylaControlEngine = engine
+            makimaControlEngine = engine
         }
-        let assistant = LylaAssistant(
+        let assistant = MakimaAssistant(
             speaker: speaker, allowSend: config.lylaAllowSend,
             focus: { [weak self] in
                 guard let self, self.config.lylaEnabled, self.config.ambientEnabled, !self.config.paused, self.phase.isIdle,
                       self.ambientController.snapshot.isActivelyListening,
                       self.ambientController.activeMutedPeers.isEmpty,
                       AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return nil }
-                return LylaFocus.capture(excluded: self.config.ambientExcludedApps)
+                return MakimaFocus.capture(excluded: self.config.ambientExcludedApps)
             },
             transcribe: { [weak self] pcm in
                 guard let self, self.state.modelReady else { return nil }
@@ -5812,25 +5812,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             canRead: { [weak self] in self?.config.screenContext == true },
             notify: { [weak self] message in self?.hud.flash(symbol: "mic", message, for: 3) }
         )
-        assistant.customCommands = { [weak self] in self?.store?.lylaCommands.activeLylaCommands ?? [] }
+        assistant.customCommands = { [weak self] in self?.store?.makimaCommands.activeMakimaCommands ?? [] }
         assistant.runCommand = { [weak self] hook, commands, permit in
-            self?.lylaEngine.emitLyla(hook, matching: commands, permit: permit)
+            self?.makimaEngine.emitMakima(hook, matching: commands, permit: permit)
         }
         assistant.authorizeNarration = { [weak self] hook, commands, permit, step in
-            await self?.lylaEngine.authorizeLylaNarration(hook, matching: commands, permit: permit, step: step) ?? false
+            await self?.makimaEngine.authorizeMakimaNarration(hook, matching: commands, permit: permit, step: step) ?? false
         }
-        if let engine = lylaControlEngine {
+        if let engine = makimaControlEngine {
             assistant.handleComputerControl = { [weak self, weak engine] transcript in
                 guard let engine else { return false }
-                self?.tellLylaWhereYapIs()
+                self?.tellMakimaWhereYapIs()
                 return engine.handleUtterance(transcript) != nil
             }
             assistant.onComputerControlReset = { [weak engine] in
                 engine?.safetyGate.resetTask()
             }
         }
-        lylaAssistant = assistant
-        store?.lylaDiagnostics = assistant.diagnostics
+        makimaAssistant = assistant
+        store?.makimaDiagnostics = assistant.diagnostics
         connectAmbientListeners()
     }
 
@@ -5864,7 +5864,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     private func connectAmbientListeners() {
-        let assistant = lylaAssistant
+        let assistant = makimaAssistant
         let search = ambientSearch
         guard assistant != nil || search != nil else {
             ambientController.setAssistantCallbacks(mic: nil, reset: nil)
@@ -5954,7 +5954,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private func setupAmbientController() {
         ambientController.onPrivacyClosing = { [weak self] in self?.systemPrivacyClosed() }
         syncAmbientDictationFlag()
-        configureLyla()
+        configureMakima()
         ambientController.onSnapshotChange = { [weak self] snapshot in
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -6270,11 +6270,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     }
                     reply(MeetingIPCResponse(
                         ok: true, sessionId: loop.sessionId, message: "\(change.rawValue): \(loop.text)", error: nil))
-                case "lyla-status":
-                    let info = self.lylaAssistant?.diagnostics
+                case "makima-status":
+                    let info = self.makimaAssistant?.diagnostics
                     let snap = self.ambientController.snapshot
                     let status: String
-                    if info == nil { status = "LYLA is off" }
+                    if info == nil { status = "MAKIMA is off" }
                     else if self.config.paused || !snap.isActivelyListening { status = "Ambient is paused or off" }
                     else if !self.ambientController.activeMutedPeers.isEmpty { status = "Nearby privacy mute" }
                     else if !self.state.modelReady { status = "Loading speech model" }
@@ -6283,7 +6283,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     else if !self.config.hooksEnabled { status = "Event Hooks are off" }
                     else { status = "Ambient microphone active" }
                     var result: [String: Any] = ["status": status,
-                        "activeCommands": self.store?.lylaCommands.activeLylaCommands.count ?? 0,
+                        "activeCommands": self.store?.makimaCommands.activeMakimaCommands.count ?? 0,
                         "counts": info?.counts ?? [:]]
                     if let info, let last = info.last, let at = info.lastAt {
                         result["last"] = last.rawValue
@@ -7118,12 +7118,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private func setupHooksAndPanels() {
         configureReminderSync()
         guard let store else { return }
-        lylaEngine.onSnapshot = { [weak store] snapshot in
-            if store?.lylaCommands != snapshot { store?.lylaCommands = snapshot }
+        makimaEngine.onSnapshot = { [weak store] snapshot in
+            if store?.makimaCommands != snapshot { store?.makimaCommands = snapshot }
         }
-        store.lylaDiagnostics = lylaAssistant?.diagnostics
-        store.reloadLylaCommands = { [weak self] in self?.lylaEngine.reload() }
-        lylaEngine.start(hooksEnabled: config.hooksEnabled, historyEnabled: config.history)
+        store.makimaDiagnostics = makimaAssistant?.diagnostics
+        store.reloadMakimaCommands = { [weak self] in self?.makimaEngine.reload() }
+        makimaEngine.start(hooksEnabled: config.hooksEnabled, historyEnabled: config.history)
         hookEngine.onSnapshot = { [weak self] snapshot in
             guard let store = self?.store, store.hooksSnapshot != snapshot else { return }
             store.hooksSnapshot = snapshot

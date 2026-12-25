@@ -13,7 +13,7 @@ struct ComputeSettingsView: View {
     @State private var isAddingServer = false
     @State private var showsTestResults = false
     @State private var editMode: EditMode = .inactive
-    @AppStorage(YapLylaPriority.key) private var lylaPriority = YapLylaPriority.standard
+    @AppStorage(YapMakimaPriority.key) private var makimaPriority = YapMakimaPriority.standard
 
     private var macs: [YapPairedMac] {
         sync.pairedMacs
@@ -35,7 +35,7 @@ struct ComputeSettingsView: View {
         Form {
             modeSection
             streamingSection
-            lylaSection
+            makimaSection
             macsSection
             serversSection
             fallbackSection
@@ -212,37 +212,37 @@ struct ComputeSettingsView: View {
         return "Streams Ambient Listening and meetings to your reachable paired Mac instead of loading speech models on this iPhone, saving memory and battery. If your Mac goes out of reach, Yap loads its own models and carries on."
     }
 
-    // MARK: - Lyla
+    // MARK: - Makima
 
-    /// Who writes Lyla's answers, and who when that one cannot. The same choice as in her chat.
-    private var lylaSection: some View {
-        let lyla = model.chats.lyla, chosen = lylaPriority.offered(mayUseCloud: YapLylaAppleEngine.mayUseCloud)
+    /// Who writes Makima's answers, and who when that one cannot. The same choice as in her chat.
+    private var makimaSection: some View {
+        let makima = model.chats.makima, chosen = makimaPriority.offered(mayUseCloud: YapMakimaAppleEngine.mayUseCloud)
         return Section {
-            YapLylaPriorityPicker(lyla: lyla.chat).pickerStyle(.menu).yapSettingRow("compute_lyla")
+            YapMakimaPriorityPicker(makima: makima.chat).pickerStyle(.menu).yapSettingRow("compute_makima")
             ForEach(chosen.order, id: \.self) { one in
-                LabeledContent(lylaName(one)) { Text(lyla.obstacle(one) ?? "Ready").multilineTextAlignment(.trailing) }
-                    .accessibilityIdentifier("compute_lyla_\(one.rawValue)")
+                LabeledContent(makimaName(one)) { Text(makima.obstacle(one) ?? "Ready").multilineTextAlignment(.trailing) }
+                    .accessibilityIdentifier("compute_makima_\(one.rawValue)")
             }
         } header: {
-            Text("Lyla in Chats")
+            Text("Makima in Chats")
         } footer: {
-            Text(lylaFooter(chosen))
+            Text(makimaFooter(chosen))
         }
     }
 
-    private func lylaName(_ one: YapLylaBackend) -> String {
+    private func makimaName(_ one: YapMakimaBackend) -> String {
         switch one {
-        case .mac: return model.chats.lyla.computer ?? "Mac"
-        case .cloud: return YapLylaPlace.cloudName
+        case .mac: return model.chats.makima.computer ?? "Mac"
+        case .cloud: return YapMakimaPlace.cloudName
         case .device: return "On-Device"
         }
     }
 
-    private func lylaFooter(_ chosen: YapLylaPriority) -> String {
+    private func makimaFooter(_ chosen: YapMakimaPriority) -> String {
         if chosen == .deviceOnly { return "Answers are written on this iPhone, and your Mac isn’t searched for them." }
         return chosen.usesCloud
-            ? "Lyla asks the first one, and the next when it can’t answer. Private Cloud Compute is Apple’s own servers: they get your question, what was said just before, and the lines that fit."
-            : "Lyla asks the first one, and the next when it can’t answer. Each answer says who wrote it."
+            ? "Makima asks the first one, and the next when it can’t answer. Private Cloud Compute is Apple’s own servers: they get your question, what was said just before, and the lines that fit."
+            : "Makima asks the first one, and the next when it can’t answer. Each answer says who wrote it."
     }
 
     // MARK: - Paired Macs
@@ -348,7 +348,7 @@ struct ComputeSettingsView: View {
         } header: {
             Text("Linux Servers")
         } footer: {
-            Text("Your own Linux machine, running yap server, can transcribe, title meetings, and write Lyla’s answers too. For those it gets the lines that fit your question. It keeps nothing, and your photos and history are never sent to it.")
+            Text("Your own Linux machine, running yap server, can transcribe, title meetings, and write Makima’s answers too. For those it gets the lines that fit your question. It keeps nothing, and your photos and history are never sent to it.")
         }
     }
 

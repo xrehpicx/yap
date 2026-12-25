@@ -12,7 +12,7 @@ public enum YapMacParityFeature: String, CaseIterable, Codable, Sendable {
     case fluxImageGen
     case mlxEnrich
     case memoryAsk
-    case lylaRemote
+    case __KEEP_MAKIMA_REMOTE__
     case openLoopClosure
     case voiceIsolation
     case emotionMoodRibbon
@@ -27,7 +27,7 @@ public struct YapMacParityCapabilities: Codable, Equatable, Sendable {
     public var fluxImageGen: Bool
     public var mlxEnrich: Bool
     public var memoryAsk: Bool
-    public var lylaRemote: Bool
+    public var __KEEP_MAKIMA_REMOTE__: Bool
     public var openLoopClosure: Bool
     public var voiceIsolation: Bool
     public var emotionMoodRibbon: Bool
@@ -42,7 +42,7 @@ public struct YapMacParityCapabilities: Codable, Equatable, Sendable {
         fluxImageGen: Bool = false,
         mlxEnrich: Bool = false,
         memoryAsk: Bool = false,
-        lylaRemote: Bool = false,
+        __KEEP_MAKIMA_REMOTE__: Bool = false,
         openLoopClosure: Bool = false,
         voiceIsolation: Bool = false,
         emotionMoodRibbon: Bool = false,
@@ -55,7 +55,7 @@ public struct YapMacParityCapabilities: Codable, Equatable, Sendable {
         self.fluxImageGen = fluxImageGen
         self.mlxEnrich = mlxEnrich
         self.memoryAsk = memoryAsk
-        self.lylaRemote = lylaRemote
+        self.__KEEP_MAKIMA_REMOTE__ = __KEEP_MAKIMA_REMOTE__
         self.openLoopClosure = openLoopClosure
         self.voiceIsolation = voiceIsolation
         self.emotionMoodRibbon = emotionMoodRibbon
@@ -81,7 +81,7 @@ public struct YapMacParityCapabilities: Codable, Equatable, Sendable {
         fluxImageGen = has(.fluxImageGen)
         mlxEnrich = has(.mlxEnrich)
         memoryAsk = has(.memoryAsk)
-        lylaRemote = has(.lylaRemote)
+        __KEEP_MAKIMA_REMOTE__ = has(.__KEEP_MAKIMA_REMOTE__)
         openLoopClosure = has(.openLoopClosure)
         voiceIsolation = has(.voiceIsolation)
         emotionMoodRibbon = has(.emotionMoodRibbon)
@@ -107,7 +107,7 @@ public struct YapMacParityCapabilities: Codable, Equatable, Sendable {
         case .fluxImageGen: return fluxImageGen
         case .mlxEnrich: return mlxEnrich
         case .memoryAsk: return memoryAsk
-        case .lylaRemote: return lylaRemote
+        case .__KEEP_MAKIMA_REMOTE__: return __KEEP_MAKIMA_REMOTE__
         case .openLoopClosure: return openLoopClosure
         case .voiceIsolation: return voiceIsolation
         case .emotionMoodRibbon: return emotionMoodRibbon
@@ -208,8 +208,8 @@ public struct YapMacParityStatus: Equatable, Sendable {
     public func unavailability(for feature: YapMacParityFeature, now: Date = Date()) -> YapMacParityFailure? {
         if isStale(now: now) { return .notChecked }
         guard isReachable else { return .offline }
-        // Lyla has a switch of its own on the Mac, and does not need its compute.
-        if let refusal, !(refusal == .disabled && feature == .lylaRemote) { return refusal }
+        // Makima has a switch of its own on the Mac, and does not need its compute.
+        if let refusal, !(refusal == .disabled && feature == .__KEEP_MAKIMA_REMOTE__) { return refusal }
         guard let capabilities else { return .updateMac }
         if capabilities.supports(feature) { return nil }
         return capabilities.reasons[feature.rawValue].flatMap(YapMacParityFailure.named) ?? .featureMissing

@@ -295,7 +295,7 @@ final class Speaker: @unchecked Sendable {
     private var phononReady = false
     private var warmedPhononVoice: String?
 
-    /// Resolved on the main thread at the time LYLA is authorized to speak.
+    /// Resolved on the main thread at the time MAKIMA is authorized to speak.
     var privateNarrationVoice: () -> SpeakOptions? = { nil }
 
     /// Begins reading `text` aloud. Stops any currently playing speech first.
@@ -337,12 +337,12 @@ final class Speaker: @unchecked Sendable {
         activeTask = Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
             let caramel = voice?.engine == .caramel
-            let preferLyla = !caramel && mode == .verbatim && ProcessInfo.processInfo.environment["YAP_LYLA_VOICE"] == "1"
-            let worker = caramel ? try? CaramelNarration.worker() : (preferLyla ? LylaVoice() : nil)
+            let preferMakima = !caramel && mode == .verbatim && ProcessInfo.processInfo.environment["YAP_MAKIMA_VOICE"] == "1"
+            let worker = caramel ? try? CaramelNarration.worker() : (preferMakima ? MakimaVoice() : nil)
             if let worker {
                 let requests: [String]
                 if let voice, caramel {
-                    // LYLA already formatted the screen or authorized a literal saved message.
+                    // MAKIMA already formatted the screen or authorized a literal saved message.
                     var text = trimmed
                     if !privateReading {
                         let spoken = await self.textForVoice(trimmed, mode: mode, voice: voice, generation: myGen)
@@ -372,7 +372,7 @@ final class Speaker: @unchecked Sendable {
                     DispatchQueue.main.async {
                         guard self.isCurrent(myGen) else { return }
                         self.stop()
-                        self.onStatusMessage?("exclamationmark.triangle", caramel ? "Caramel narration interrupted" : "LYLA playback interrupted", nil)
+                        self.onStatusMessage?("exclamationmark.triangle", caramel ? "Caramel narration interrupted" : "MAKIMA playback interrupted", nil)
                     }
                     return
                 case .fallback:
@@ -387,7 +387,7 @@ final class Speaker: @unchecked Sendable {
             }
             await self.runSpeakPipeline(text: trimmed, mode: mode, voiceName: phononVoice,
                                         generation: myGen, privateReading: privateReading,
-                                        offlineOnly: privateReading || preferLyla)
+                                        offlineOnly: privateReading || preferMakima)
         }
     }
 
@@ -600,7 +600,7 @@ final class Speaker: @unchecked Sendable {
     /// Stops playback and terminates the local rewriter subprocess on app quit.
     func shutdown() {
         stop(notify: false)
-        LylaVoice.releaseIdleWorker()
+        MakimaVoice.releaseIdleWorker()
         audioQueue.sync {
             idleStopWorkItem?.cancel()
             idleStopWorkItem = nil
@@ -726,7 +726,7 @@ final class Speaker: @unchecked Sendable {
                     }
                 }
             } else {
-                // LYLA supplies speech-ready screen text or an exact saved message.
+                // MAKIMA supplies speech-ready screen text or an exact saved message.
                 let cleaned = privateReading ? text : SpeechFormatter.clean(text)
                 for chunk in SpeechFormatter.chunkForTTS(cleaned) {
                     session.enqueue(chunk)
@@ -1645,11 +1645,11 @@ struct NarrationInterruptionTracker: Equatable {
     }
 }
 
-extension Speaker: LylaPlayback {
+extension Speaker: MakimaPlayback {
     /// FluidAudio 0.18.4 logs normalized TTS chunks at info level. Its logging
     /// threshold is process-wide. Set it before any opt-in ASR or TTS can start.
-    static func configureLylaLogging(environment: [String: String], enabled: Bool = false) {
-        guard enabled || environment["YAP_LYLA_HANDSFREE"] == "1" || environment["YAP_LYLA_VOICE"] == "1" else { return }
+    static func configureMakimaLogging(environment: [String: String], enabled: Bool = false) {
+        guard enabled || environment["YAP_MAKIMA_HANDSFREE"] == "1" || environment["YAP_MAKIMA_VOICE"] == "1" else { return }
         AppLogger.minimumLevel = max(AppLogger.minimumLevel, .warning)
     }
 

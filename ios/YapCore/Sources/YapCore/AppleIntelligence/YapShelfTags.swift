@@ -141,7 +141,7 @@ public struct YapShelfDocument: Equatable, Identifiable, Sendable, YapPrivateCon
         guard !entry.isLocked, !entry.isRecording, !entry.isAmbient else { return nil }
         self.init(
             id: entry.id, kind: .meeting, date: entry.startedAt,
-            // As for Lyla: what is said about the words only stands in for them.
+            // As for Makima: what is said about the words only stands in for them.
             lines: entry.turns.map(\.text) + (entry.notes.isEmpty ? [] : [entry.notes])
                 + (entry.turns.isEmpty ? [entry.brief.summary].compactMap { $0 } + (entry.vibes?.highlights ?? []) : []),
             moods: entry.turns.compactMap(\.moodTag)

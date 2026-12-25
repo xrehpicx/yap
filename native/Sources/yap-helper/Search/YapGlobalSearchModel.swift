@@ -66,7 +66,7 @@ final class YapGlobalSearchModel: ObservableObject {
 
     func toggle() { isPresented ? close() : open() }
 
-    func askLyla() { store?.askLyla(trimmedQuery) }
+    func askMakima() { store?.askMakima(trimmedQuery) }
 
     /// Somebody else may be in front of the Mac when it wakes.
     private func leave() {

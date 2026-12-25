@@ -38,7 +38,7 @@
 - **Sub-millisecond key-up to paste — even with local AI polish.** Persistent KV/SSM prefix caching + exact greedy prompt-lookup speculative decoding (`yap-mlx`) + decoupled pre-key-up speculation push full AI-LLM-formatted dictation to **`0.2 ms` median** on Qwen 3.5 0.8B and **`~16 ms`** on Gemma 4 E2B at key-up (enabled by default, zero quality loss).
 - **Built-in MLX local intelligence.** Ships with an isolated `yap-mlx` engine (no Homebrew setup) that auto-picks **Qwen 3.5 0.8B** on 8 GB Macs or **Gemma 4 E2B** on 16 GB+ Macs (with optional **LFM 2.5 8B-A1B MoE**) for dictation polish, titles, open-loop context, Read Aloud rewording, and Voice DNA personas — releasing RAM when idle.
 - **Bot-free meeting notes & Nearby rooms.** Record Zoom, Google Meet, and Teams directly from your Mac (dual-channel mic + system audio, LocalVQE voice isolation, CAM++ speaker stitching, SenseVoice mood/sound cues, and playable speaker voice samples). Pair nearby Macs over local Wi-Fi with **Yap Chime** and automatic meeting-scoped Voice ID sync.
-- **LYLA assistant (Beta).** Opt into hands-free dictation and screen reading in Settings → Ambient. Voice-confirmed sending has its own switch.
+- **MAKIMA assistant (Beta).** Opt into hands-free dictation and screen reading in Settings → Ambient. Voice-confirmed sending has its own switch.
 - **Ambient timeline & contextual Open Loops.** Opt-in passive conversation capture that keeps AirPods in full-quality audio, splits long episodes into clean chapters, tracks promises with surrounding turn context, and includes one-click Privacy Mute and Forget.
 - **Live search (Beta).** See local answers while you speak and optionally search the web from the chip. Turn it on in Settings → Ambient.
 - **Voice Vibes & Voice DNA.** Total speaking time, speaking pace (WPM), turn length, talk share, peak hours, signature phrases, an on-device LLM persona, and a print-grade share card.
@@ -114,49 +114,49 @@ Everyday words are only replaced when the audio strongly suggests it: "refactor"
 
 Words you always want recognised, whatever is on screen: `yap config set vocabulary '["xrehpicx", "Pooja"]'`. Turn screen reading off with **Use Screen Context** in the menu bar or `yap config set screenContext false`. The first time it is used, Yap downloads the small model it needs (106 MB).
 
-## LYLA assistant (Beta)
+## MAKIMA assistant (Beta)
 
 Enable Ambient recording and “Listen for voice commands” in Settings → Ambient. Allow microphone and Accessibility access. The assistant uses the existing Ambient microphone and local dictation model. Ambient can retain what you say, including commands and drafts. Other people and recordings can trigger it. Use it in private and keep sending off in shared spaces.
 
-- Focus an empty editable field and say “Hey Lyla, dictate I’ll arrive in ten minutes.”
-- Say “Hey Lyla, what’s going on?” to hear the latest accessible reply or visible text in the focused window. Say “Hey Lyla, stop” to interrupt. This requires macOS 15+, “Use what’s on screen” in Dictation, and an installed local voice (Phonon or Caramel-2). Some apps expose only part of a conversation.
-- If you separately enable voice-confirmed sending, check the recipient and draft. Say “Hey Lyla, send message” within 30 seconds, then “Hey Lyla, confirm send” within 8 seconds of the prompt. “Hey Lyla, cancel” leaves the draft in place. Only apps with an identifiable Send button beside the same field are supported.
+- Focus an empty editable field and say “Hey Makima, dictate I’ll arrive in ten minutes.”
+- Say “Hey Makima, what’s going on?” to hear the latest accessible reply or visible text in the focused window. Say “Hey Makima, stop” to interrupt. This requires macOS 15+, “Use what’s on screen” in Dictation, and an installed local voice (Phonon or Caramel-2). Some apps expose only part of a conversation.
+- If you separately enable voice-confirmed sending, check the recipient and draft. Say “Hey Makima, send message” within 30 seconds, then “Hey Makima, confirm send” within 8 seconds of the prompt. “Hey Makima, cancel” leaves the draft in place. Only apps with an identifiable Send button beside the same field are supported.
 
 ### Caramel-2 narration (Beta)
 
 On Apple silicon with macOS 15 or later, open **Settings → Models → Individual Models → Read Aloud Voice**. Choose **Caramel-2 (Beta)** and click **Download**. Setup requires [uv](https://docs.astral.sh/uv/getting-started/installation/) and around 4 GB of free space for a separate Python environment and 2.4 GB of model files. Pick an English voice and click **Test voice**.
 
-**Automatic tone and pauses** uses a brisk, conversational delivery and adds short pauses at changes of thought. Switch it off for neutral delivery. The choice applies to Read Aloud, Narrate screen and saved voice messages. Caramel runs locally and can take a few seconds to start. If it cannot start, Yap tries Phonon. Private LYLA commands can use only installed voices. Playback stops on a mid-sentence failure so you don't hear the same passage twice.
+**Automatic tone and pauses** uses a brisk, conversational delivery and adds short pauses at changes of thought. Switch it off for neutral delivery. The choice applies to Read Aloud, Narrate screen and saved voice messages. Caramel runs locally and can take a few seconds to start. If it cannot start, Yap tries Phonon. Private MAKIMA commands can use only installed voices. Playback stops on a mid-sentence failure so you don't hear the same passage twice.
 
 To save a sample without playing it, run `yap speak "Your meeting starts in five minutes. Want me to read the notes?" --tts-engine caramel --speaker female --output sample.wav --no-play`. Use `--speaker male` for the other voice or `--no-auto-delivery` for neutral speech.
 
 ### Custom commands
 
-Open **Settings → Ambient → LYLA assistant → Manage Commands**. Enter a phrase like “open Calendar”, choose an app, website, Apple Shortcut or shell command, then try the phrase in **Test without running**. After approval, switch to another app and say “open Calendar.” The phrase works on its own. Turn on **Require “Hey Lyla” first** for any command that needs it, or add `--require-wake` in the CLI. Built-in dictation, reading and send commands still start with “Hey Lyla”. Keep Event Hooks enabled in Settings → Agents.
+Open **Settings → Ambient → MAKIMA assistant → Manage Commands**. Enter a phrase like “open Calendar”, choose an app, website, Apple Shortcut or shell command, then try the phrase in **Test without running**. After approval, switch to another app and say “open Calendar.” The phrase works on its own. Turn on **Require “Hey Makima” first** for any command that needs it, or add `--require-wake` in the CLI. Built-in dictation, reading and send commands still start with “Hey Makima”. Keep Event Hooks enabled in Settings → Agents.
 
 Under **Who can trigger**, choose **Anyone** (default), **Only me** or an enrolled speaker. On macOS 15+, Yap compares the command locally with the chosen Voice ID after the words match. A missing profile, an unavailable model or an uncertain match blocks the command. Use a longer phrase if one word is too short to verify. Voice ID can mistake similar voices or replayed audio for the selected speaker. This setting applies only to custom commands.
 
-For a custom reading command, choose **Narrate screen** and enter “what is this” with **Exact** matching. Leave **Require “Hey Lyla” first** off to use that phrase alone. It uses the same focused-window reader as “Hey Lyla, what’s going on?” and requires **Use what’s on screen**. Choose **Read text aloud** to speak a fixed message instead, even with screen context off. Both actions use the local voice on macOS 15+. Say “Hey Lyla, stop” to interrupt.
+For a custom reading command, choose **Narrate screen** and enter “what is this” with **Exact** matching. Leave **Require “Hey Makima” first** off to use that phrase alone. It uses the same focused-window reader as “Hey Makima, what’s going on?” and requires **Use what’s on screen**. Choose **Read text aloud** to speak a fixed message instead, even with screen context off. Both actions use the local voice on macOS 15+. Say “Hey Makima, stop” to interrupt.
 
 **Exact** uses the whole phrase. **Semantic** recognizes a limited set of English paraphrases on this Mac. The minimum score is a rule setting. At 0.98 you can add “please”, at 0.94 “launch Calendar” works, and at 0.90 you can also reorder “turn on the lights” to “turn the lights on”. A score of 1.00 requires the same words. Numbers and named targets must match. Exact matches win and ambiguous paraphrases do nothing.
 
 Agents can propose and preview a command from the CLI. Replace `yap` with `/Applications/Yap.app/Contents/MacOS/Yap` on a DMG-only install.
 
 ```sh
-yap lyla add --id calendar --phrase "open Calendar" --app Calendar --match semantic --threshold 0.94
-yap lyla test "launch Calendar"
-yap lyla status
-yap lyla speakers
-yap lyla add --id notes --phrase "open my notes" --app Notes --speaker me
-yap lyla add --id screen --phrase "what is this" --narrate-screen
-yap lyla add --id reminder --phrase "packing checklist" --speak "Wallet, keys, phone."
-yap lyla test "what is this?"
-yap lyla help
+yap makima add --id calendar --phrase "open Calendar" --app Calendar --match semantic --threshold 0.94
+yap makima test "launch Calendar"
+yap makima status
+yap makima speakers
+yap makima add --id notes --phrase "open my notes" --app Notes --speaker me
+yap makima add --id screen --phrase "what is this" --narrate-screen
+yap makima add --id reminder --phrase "packing checklist" --speak "Wallet, keys, phone."
+yap makima test "what is this?"
+yap makima help
 ```
 
-If a command seems silent, check **Manage Commands** or run `yap lyla status`. It reports listener state and recent outcomes since LYLA started, without saving speech or screen contents in diagnostics. Background conversations can obscure the phrase. Pause other audio and say the command on its own.
+If a command seems silent, check **Manage Commands** or run `yap makima status`. It reports listener state and recent outcomes since MAKIMA started, without saving speech or screen contents in diagnostics. Background conversations can obscure the phrase. Pause other audio and say the command on its own.
 
-Use `--speaker ID` for another saved speaker. `--replace` preserves the current speaker unless you specify a new one or `--speaker anyone`. Text tests check the phrase only. New and edited proposals need approval in Yap. The test includes enabled proposals and never runs actions. Approved actions run immediately when triggered. By default, anyone nearby or a recording can trigger them. Choose distinctive phrases. Even Exact can trigger on everyday speech like “sounds good”. For common phrases, enable **Require “Hey Lyla” first**. Shell commands run as you with a 30-second timeout. Spoken text is never inserted into the action. Keep sensitive operations behind a separate confirmation in your Shortcut or script.
+Use `--speaker ID` for another saved speaker. `--replace` preserves the current speaker unless you specify a new one or `--speaker anyone`. Text tests check the phrase only. New and edited proposals need approval in Yap. The test includes enabled proposals and never runs actions. Approved actions run immediately when triggered. By default, anyone nearby or a recording can trigger them. Choose distinctive phrases. Even Exact can trigger on everyday speech like “sounds good”. For common phrases, enable **Require “Hey Makima” first**. Shell commands run as you with a 30-second timeout. Spoken text is never inserted into the action. Keep sensitive operations behind a separate confirmation in your Shortcut or script.
 
 ## Live search (Beta)
 

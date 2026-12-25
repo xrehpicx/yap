@@ -81,13 +81,13 @@ enum PhoneSyncPasteTarget {
         guard environment.sessionUnlocked() else { return .decline(.screenLocked) }
         guard environment.accessibilityTrusted() else { return .decline(.noAccessibility) }
         guard let front = environment.frontmostApp() else { return .decline(.noFocusedInput) }
-        guard !LylaControlPrivacy.isPasswordManager(bundleID: front.bundleID) else {
+        guard !MakimaControlPrivacy.isPasswordManager(bundleID: front.bundleID) else {
             return .decline(.passwordManager)
         }
         guard let element = environment.focusedElement(front) else { return .decline(.noFocusedInput) }
         // The keystroke goes to whoever owns the focused element, which a floating panel can
         // make a different app from the frontmost one.
-        if let owner = element.owner, LylaControlPrivacy.isPasswordManager(bundleID: owner.bundleID) {
+        if let owner = element.owner, MakimaControlPrivacy.isPasswordManager(bundleID: owner.bundleID) {
             return .decline(.passwordManager)
         }
         guard !isSecure(element) else { return .decline(.secureField) }

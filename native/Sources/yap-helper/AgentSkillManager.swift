@@ -169,7 +169,7 @@ struct AgentSkillConfig: Codable, Equatable {
 
 /// Manages coding-agent detection and global `SKILL.md` installation.
 struct AgentSkillManager {
-    static let skillVersion = "1.5.1"
+    static let skillVersion = "1.5.2"
     static let versionMarkerPrefix = "<!-- yap-skill-version: "
     static let versionMarkerSuffix = " -->"
 
@@ -1161,24 +1161,24 @@ struct AgentSkillManager {
         - `[MM:SS]` or `[H:MM:SS]` in text, and `timestampSeconds` on items, become clickable chips that play the meeting from that moment.
         - Links open only for `https`, `http`, and `mailto` (plus schemes the user lists in `allowedAgentURLSchemes` in `config.json`); anything else is shown as plain text.
 
-        ## LYLA hands-free commands (Beta)
+        ## MAKIMA hands-free commands (Beta)
 
-        Propose fixed actions when the user asks for voice automation. The user approves each new or changed command in **Settings → Read Aloud & LYLA → LYLA assistant → Manage Commands**. Never enable listening or approve a proposal on someone’s behalf. Other voices and recordings can trigger approved commands. Avoid secrets in arguments and use a script with its own confirmation for sensitive effects.
+        Propose fixed actions when the user asks for voice automation. The user approves each new or changed command in **Settings → Read Aloud & MAKIMA → MAKIMA assistant → Manage Commands**. Never enable listening or approve a proposal on someone’s behalf. Other voices and recordings can trigger approved commands. Avoid secrets in arguments and use a script with its own confirmation for sensitive effects.
 
         ```bash
-        yap lyla add --id calendar --phrase "open Calendar" --app Calendar --match semantic --threshold 0.94
-        yap lyla test "launch Calendar"
-        yap lyla list
-        yap lyla status
-        yap lyla speakers
-        yap lyla disable calendar
+        yap makima add --id calendar --phrase "open Calendar" --app Calendar --match semantic --threshold 0.94
+        yap makima test "launch Calendar"
+        yap makima list
+        yap makima status
+        yap makima speakers
+        yap makima disable calendar
         ```
 
         - Use one fixed action per ID, choosing `--narrate-screen`, `--speak "fixed text"`, `--app NAME`, `--shortcut NAME`, `--url HTTPS_URL` or `--cmd '/absolute/path/to/script'`. Shell actions run as the user under `/bin/sh` with a 30-second limit. No speech is inserted into the action.
-        - For example, `yap lyla add --id screen --phrase "what is this" --narrate-screen` proposes reading the latest accessible reply or visible text. Both narration actions need macOS 15+ and a local voice. Only screen narration needs “Use what’s on screen” in Dictation.
-        - To restrict a custom command on macOS 15+, use `--speaker me` or `--speaker ID` from `yap lyla speakers`. Replacing a command keeps its speaker unless explicitly changed. Use `--speaker anyone` to remove the filter only on request. Text tests cannot verify a speaker. Prefer longer phrases. Recordings can also match Voice ID.
-        - Set the phrase without “Hey Lyla”. `--match exact` is the default. `--match semantic` supports a limited set of English paraphrases of the entire command. The score is a rule tier. Use `--threshold` from 0.90 (default) to 1.00 (exact words). Targets and numbers must match. Use Exact for unsupported phrases.
-        - `test` is a dry run including enabled proposals. Supply the entire spoken phrase. It works on its own by default. Add `--require-wake` when creating a command to require “Hey Lyla” for that command. It never executes actions. `add --replace` resets approval. Use `enable ID`, `disable ID` or `remove ID` to manage existing commands.
+        - For example, `yap makima add --id screen --phrase "what is this" --narrate-screen` proposes reading the latest accessible reply or visible text. Both narration actions need macOS 15+ and a local voice. Only screen narration needs “Use what’s on screen” in Dictation.
+        - To restrict a custom command on macOS 15+, use `--speaker me` or `--speaker ID` from `yap makima speakers`. Replacing a command keeps its speaker unless explicitly changed. Use `--speaker anyone` to remove the filter only on request. Text tests cannot verify a speaker. Prefer longer phrases. Recordings can also match Voice ID.
+        - Set the phrase without “Hey Makima”. `--match exact` is the default. `--match semantic` supports a limited set of English paraphrases of the entire command. The score is a rule tier. Use `--threshold` from 0.90 (default) to 1.00 (exact words). Targets and numbers must match. Use Exact for unsupported phrases.
+        - `test` is a dry run including enabled proposals. Supply the entire spoken phrase. It works on its own by default. Add `--require-wake` when creating a command to require “Hey Makima” for that command. It never executes actions. `add --replace` resets approval. Use `enable ID`, `disable ID` or `remove ID` to manage existing commands.
         - Listening requires Ambient, Accessibility, “Listen for voice commands” and Event Hooks for custom actions. Use the bundled helper in place of `yap` if needed.
 
         ## Event Hooks (Run Agents When Things Happen)

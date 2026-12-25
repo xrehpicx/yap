@@ -45,7 +45,7 @@ final class YapperPagesTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
         let mesh = MeshDesk(
-            gate: gate, yapper: yapper.model, folder: MeshFolder(directory: folder()), lylaFolder: MeshFolder(directory: folder()),
+            gate: gate, yapper: yapper.model, folder: MeshFolder(directory: folder()), makimaFolder: MeshFolder(directory: folder()),
             secrets: YapperMemorySecrets(), transport: YapMeshLoopbackTransport(room: room), defaults: defaults,
             ghostFile: folder().appendingPathComponent("ghost.json"), isMuted: { false })
         mesh.setGhost(GhostState())

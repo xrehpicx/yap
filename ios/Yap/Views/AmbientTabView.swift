@@ -834,7 +834,7 @@ struct AmbientTabView: View {
     private var searchPage: some View {
         LazyVStack(alignment: .leading, spacing: 0) {
             if !isPrivacyLocked, !timelineSearch.words.isEmpty {
-                YapAskLylaRow(question: timelineSearch.words)
+                YapAskMakimaRow(question: timelineSearch.words)
                     .padding(.bottom, 8)
             }
             if !timelineSearch.isAsking {
@@ -1076,8 +1076,8 @@ struct AmbientTabView: View {
                 .accessibilityIdentifier("ambient_day_sheet")
             }
             if hasTimeline, !isPrivacyLocked {
-                Button { model.askLyla() } label: { Label("Ask Lyla", systemImage: "bubble.left") }
-                    .accessibilityIdentifier("ambient_ask_lyla")
+                Button { model.askMakima() } label: { Label("Ask Makima", systemImage: "bubble.left") }
+                    .accessibilityIdentifier("ambient_ask_makima")
             }
             Section {
                 Toggle(isOn: Binding(

@@ -162,8 +162,8 @@ public enum YapComputeTiming {
     /// a Mac may have to load its language model first; but it is made as the meeting is
     /// saved, and of the half minute iOS gives Yap for that, some is left for this iPhone.
     public static let meetingTitleDeadline: TimeInterval = 18.0
-    /// How long the Macs and servers get between them for an answer of Lyla's. A cold model has to load first.
-    public static let lylaDeadline: TimeInterval = 40.0
+    /// How long the Macs and servers get between them for an answer of Makima's. A cold model has to load first.
+    public static let makimaDeadline: TimeInterval = 40.0
     /// How long finding a Mac may take for a title.
     public static let meetingTitleReachTimeout: TimeInterval = 2.5
 
@@ -335,7 +335,7 @@ public final class YapExchangeTimer: @unchecked Sendable {
 /// The HTTP side of Paired Mac Compute, over the same transport as Yap Sync.
 public struct YapMacComputeAPI: Sendable {
     private let transport: YapSyncTransport
-    /// For what is never sent in the clear, however old the pairing is: what was said, for Lyla.
+    /// For what is never sent in the clear, however old the pairing is: what was said, for Makima.
     private let sealed: YapSyncTransport
 
     public init(transport: YapSyncTransport) {
@@ -518,7 +518,7 @@ public struct YapMacComputeAPI: Sendable {
         return await send(http, to: endpoint, timeout: timeout, connectTimeout: connectTimeout, as: YapComputeMeetingTitleResponse.self)
     }
 
-    /// `POST /v1/compute/chat`: Lyla's question with the lines found for it in, what the language model of a Mac
+    /// `POST /v1/compute/chat`: Makima's question with the lines found for it in, what the language model of a Mac
     /// or a server writes out. Neither keeps any of it. Sealed, or not sent.
     public func chat(
         _ endpoint: YapSyncEndpoint, token: String, request: YapComputeChatRequest, timeout: TimeInterval, connectTimeout: TimeInterval

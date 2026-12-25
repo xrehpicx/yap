@@ -19,7 +19,7 @@ enum PersonalVoiceAuthorization: Equatable {
 /// for text they asked to hear by hand.
 ///
 /// It only ever plays. The voice is in no buffer, file, export or sync of Yap's, and nothing that
-/// speaks for itself (LYLA, hooks, agents) can reach it. When it may not speak it says why, and
+/// speaks for itself (MAKIMA, hooks, agents) can reach it. When it may not speak it says why, and
 /// neither puts another voice in its place nor steps in for one. Main thread.
 final class PersonalVoiceReader {
     enum Call: Equatable { case none, active, unknown }
@@ -29,7 +29,7 @@ final class PersonalVoiceReader {
 
         var message: (title: String, detail: String?) {
             switch self {
-            case .notAllowed: return ("Personal Voice isn’t allowed yet", "Settings → Read Aloud & LYLA")
+            case .notAllowed: return ("Personal Voice isn’t allowed yet", "Settings → Read Aloud & MAKIMA")
             case .noVoice: return ("No Personal Voice on this Mac", "Make one in System Settings → Accessibility")
             case .onCall: return ("Not during a call", "Personal Voice stays silent")
             case .callUnknown: return ("Personal Voice stays silent", "Yap can’t tell if you’re on a call")

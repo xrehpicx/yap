@@ -115,7 +115,7 @@ final class YapShelfTaggerService: ObservableObject {
     private var mustWait: Bool {
         guard let app, !isLocked else { return true }
         return UIApplication.shared.applicationState != .active || app.isDictating || app.activeMeeting != nil
-            || app.chats.lyla.chat.isAnswering
+            || app.chats.makima.chat.isAnswering
             || ProcessInfo.processInfo.isLowPowerModeEnabled
             || ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue
             // The saved lock, read again now: it may have been turned on outside the app.

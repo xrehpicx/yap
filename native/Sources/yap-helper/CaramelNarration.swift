@@ -86,9 +86,9 @@ enum CaramelNarration {
                 .allSatisfy { fm.isReadableFile(atPath: root.appendingPathComponent($0).path) }
     }
 
-    static func worker() throws -> LylaVoice {
+    static func worker() throws -> MakimaVoice {
         guard installed, let bridge = resource("caramel-voice.py") else { throw SpeakError.caramelUnavailable }
-        return LylaVoice(caramelPython: python.path, bridge: bridge.path, directory: root.path)
+        return MakimaVoice(caramelPython: python.path, bridge: bridge.path, directory: root.path)
     }
 
     static func requests(_ text: String, voice: SpeakOptions) throws -> [String] {

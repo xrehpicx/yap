@@ -15,7 +15,7 @@ import Foundation
 /// What Yap is asking.
 public enum YapHeadGesturePrompt: String, Codable, CaseIterable, Sendable {
     case confirmOpenLoopReminder
-    case confirmLylaAction
+    case confirmMakimaAction
     case dismissANCAlert
     case cancelDictation
 }

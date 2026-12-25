@@ -49,7 +49,7 @@ final class CaretCapsule {
         end()
         guard let pid, system.trusted(), !system.secureInput(),
               !CaretBounds.isKnownUnreliable(bundleID: bundleID),
-              !LylaControlPrivacy.isPasswordManager(bundleID: bundleID)
+              !MakimaControlPrivacy.isPasswordManager(bundleID: bundleID)
         else {
             hud.releaseCaret()
             return

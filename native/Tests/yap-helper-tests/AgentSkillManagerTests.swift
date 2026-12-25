@@ -268,12 +268,12 @@ final class AgentSkillManagerTests: XCTestCase {
     }
 
     func testSkillVersionAndDocsCoverHooksAndPanels() {
-        XCTAssertEqual(AgentSkillManager.skillVersion, "1.5.1")
+        XCTAssertEqual(AgentSkillManager.skillVersion, "1.5.2")
         let md = AgentSkillManager.skillMarkdown
-        XCTAssertTrue(md.contains("<!-- yap-skill-version: 1.5.1 -->"))
+        XCTAssertTrue(md.contains("<!-- yap-skill-version: 1.5.2 -->"))
         for needle in [
             "yap meeting panel upsert", "yap meeting panel get", "agent_panel_state.json", "\"type\": \"checklist\"",
-            "yap lyla add", "yap lyla test", "--match semantic", "--threshold",
+            "yap makima add", "yap makima test", "--match semantic", "--threshold",
             "yap hook add", "yap hook test", "--dry-run", "YAP_HOOK_DEPTH", "YAP_BIN", "meeting.todo_toggled",
             "ambient.episode_finalized", "Settings → Agents", "Prompt-injection hygiene", "untrusted data",
             "yap ambient search", "nextOffset", "lockedSkipped", "yap transcribe", "acousticVocabularyTerms", "whisper-cli", "configured dictation model",

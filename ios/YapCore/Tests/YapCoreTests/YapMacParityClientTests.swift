@@ -74,7 +74,7 @@ final class YapMacParityClientTests: XCTestCase {
 
     private let everything = YapMacParityCapabilities(
         neuralTTS: true, ttsEngines: ["phonon", "caramel"], fluxImageGen: true, mlxEnrich: true, memoryAsk: true,
-        lylaRemote: true, openLoopClosure: true
+        __KEEP_MAKIMA_REMOTE__: true, openLoopClosure: true
     )
 
     private func fleet(
@@ -135,14 +135,14 @@ final class YapMacParityClientTests: XCTestCase {
         status.isReachable = true
         status.capabilities = nil
         XCTAssertEqual(status.unavailability(for: .neuralTTS, now: now), .updateMac)
-        status.capabilities = YapMacParityCapabilities(reasons: ["memoryAsk": "vault_locked", "lylaRemote": "screen_locked", "fluxImageGen": "not_installed"])
+        status.capabilities = YapMacParityCapabilities(reasons: ["memoryAsk": "vault_locked", "__KEEP_MAKIMA_REMOTE__": "screen_locked", "fluxImageGen": "not_installed"])
         XCTAssertEqual(status.unavailability(for: .memoryAsk, now: now), .vaultLocked)
-        XCTAssertEqual(status.unavailability(for: .lylaRemote, now: now), .screenLocked)
+        XCTAssertEqual(status.unavailability(for: .__KEEP_MAKIMA_REMOTE__, now: now), .screenLocked)
         XCTAssertEqual(status.unavailability(for: .fluxImageGen, now: now), .featureMissing)
         status.capabilities = everything
         status.refusal = .disabled
         XCTAssertEqual(status.unavailability(for: .mlxEnrich, now: now), .disabled)
-        XCTAssertTrue(status.isMacReady(for: .lylaRemote, now: now), "Lyla has its own switch")
+        XCTAssertTrue(status.isMacReady(for: .__KEEP_MAKIMA_REMOTE__, now: now), "Makima has its own switch")
     }
 
     func testStatusCheckReadsTheMacsAnswer() async {
@@ -711,11 +711,11 @@ final class YapMacParityClientTests: XCTestCase {
         XCTAssertEqual(result, .failure(.vaultLocked))
     }
 
-    // MARK: - Lyla
+    // MARK: - Makima
 
-    private func lyla(_ transport: FakeMac, privacy: YapMacParityPrivacyCheck? = nil, clock: Box<Date>? = nil) -> YapRemoteLylaClient {
+    private func makima(_ transport: FakeMac, privacy: YapMacParityPrivacyCheck? = nil, clock: Box<Date>? = nil) -> YapRemoteMakimaClient {
         let clock = clock ?? Box(now)
-        return YapRemoteLylaClient(api: YapMacParityAPI(transport: transport, versions: lenient), privacy: privacy ?? unlocked, now: { clock.value })
+        return YapRemoteMakimaClient(api: YapMacParityAPI(transport: transport, versions: lenient), privacy: privacy ?? unlocked, now: { clock.value })
     }
 
     /// Asks before it acts, and acts when it is given the token.
@@ -730,7 +730,7 @@ final class YapMacParityClientTests: XCTestCase {
     func testASafeCommandIsDoneInOneStep() async throws {
         let transport = FakeMac { _, _ in Self.reply(200, ["status": "done", "summary": "Opened Safari."]) }
         let mac = mac()
-        let state = await lyla(transport).send(" open Safari ", to: mac, fleet: fleet([mac]))
+        let state = await makima(transport).send(" open Safari ", to: mac, fleet: fleet([mac]))
         XCTAssertEqual(state, .done(summary: "Opened Safari."))
         XCTAssertEqual(try transport.body(0)["command"] as? String, "open Safari")
         XCTAssertNil(try transport.body(0)["confirmationToken"])
@@ -740,7 +740,7 @@ final class YapMacParityClientTests: XCTestCase {
     func testASensitiveCommandTakesTwoStepsAndTheTokenIsUsedOnce() async throws {
         let transport = carefulMac()
         let mac = mac(), clock = Box(now)
-        let client = lyla(transport, clock: clock)
+        let client = makima(transport, clock: clock)
         let asked = await client.send("send it", to: mac, fleet: fleet([mac]))
         guard case .needsConfirmation(let pending) = asked else { return XCTFail("\(asked)") }
         XCTAssertEqual(pending.summary, "Send to Sarah?")
@@ -757,7 +757,7 @@ final class YapMacParityClientTests: XCTestCase {
         for elapsed in [30.0, -60] {
             let transport = carefulMac()
             let mac = mac(), clock = Box(now)
-            let client = lyla(transport, clock: clock)
+            let client = makima(transport, clock: clock)
             await client.send("send it", to: mac, fleet: fleet([mac]))
             clock.mutate { $0.addTimeInterval(elapsed) }
             let late = await client.confirm(on: mac)
@@ -771,7 +771,7 @@ final class YapMacParityClientTests: XCTestCase {
             Self.reply(200, ["status": "needs_confirmation", "summary": "Send?", "requiresConfirmation": true, "confirmationToken": "t", "expiresInSeconds": 10])
         }
         let mac = mac(), clock = Box(now)
-        let client = lyla(transport, clock: clock)
+        let client = makima(transport, clock: clock)
         await client.send("send it", to: mac, fleet: fleet([mac]))
         clock.mutate { $0.addTimeInterval(10) }
         let late = await client.confirm(on: mac)
@@ -782,7 +782,7 @@ final class YapMacParityClientTests: XCTestCase {
     func testAConfirmationIsForTheMacThatAskedAndCanBeCalledOff() async {
         let transport = carefulMac()
         let mac = mac(), other = self.mac("other.local")
-        let client = lyla(transport)
+        let client = makima(transport)
         await client.send("send it", to: mac, fleet: fleet([mac, other]))
         let wrong = await client.confirm(on: other)
         XCTAssertEqual(wrong, .failed(.invalidRequest))
@@ -794,7 +794,7 @@ final class YapMacParityClientTests: XCTestCase {
     }
 
     func testLocksOnTheMacAndUnclearAnswersAreToldApart() async {
-        let cases: [(YapHTTPResponse, YapLylaState)] = [
+        let cases: [(YapHTTPResponse, YapMakimaState)] = [
             (Self.reply(423, ["code": "screen_locked"]), .failed(.screenLocked)),
             (Self.reply(403, ["error": "On.", "code": "vault_locked"]), .failed(.vaultLocked)),
             (Self.reply(403, ["code": "privacy_locked"]), .failed(.macMuted)),
@@ -807,7 +807,7 @@ final class YapMacParityClientTests: XCTestCase {
         ]
         for (answer, expected) in cases {
             let mac = mac()
-            let state = await lyla(FakeMac { _, _ in answer }).send("do it", to: mac, fleet: fleet([mac]))
+            let state = await makima(FakeMac { _, _ in answer }).send("do it", to: mac, fleet: fleet([mac]))
             XCTAssertEqual(state, expected)
         }
     }
@@ -816,7 +816,7 @@ final class YapMacParityClientTests: XCTestCase {
         let transport = FakeMac { _, _ in throw YapPeerSyncError.timedOut }
         var mac = mac()
         mac.manualHost = "studio.tail.ts.net"
-        let state = await lyla(transport).send("send it", to: mac, fleet: fleet([mac, self.mac("other.local")]))
+        let state = await makima(transport).send("send it", to: mac, fleet: fleet([mac, self.mac("other.local")]))
         XCTAssertEqual(state, .unknown)
         XCTAssertEqual(transport.hosts, ["studio.local"])
     }
@@ -828,7 +828,7 @@ final class YapMacParityClientTests: XCTestCase {
     }
 
     /// The transport says `.unreachable` for a connection that broke after it took the
-    /// command as well. Lyla may have acted on it by then.
+    /// command as well. Makima may have acted on it by then.
     func testACommandIsNeverSentAgainOnceItMayHaveArrived() async {
         let troubles: [any Error] = [
             YapPeerSyncError.unreachable("Connection reset by peer"), YapPeerSyncError.timedOut, YapPeerSyncError.badResponse,
@@ -837,7 +837,7 @@ final class YapMacParityClientTests: XCTestCase {
         for trouble in troubles {
             let transport = FakeMac { _, _ in throw trouble }
             let mac = macWithTwoAddresses()
-            let state = await lyla(transport).send("send it", to: mac, fleet: fleet([mac, self.mac("other.local")]))
+            let state = await makima(transport).send("send it", to: mac, fleet: fleet([mac, self.mac("other.local")]))
             XCTAssertEqual(state, .unknown, "\(trouble)")
             XCTAssertEqual(state.message(macName: "Mac", privacy: .unlocked), "Mac didn’t answer. Check there before asking again.")
             XCTAssertEqual(transport.hosts, ["studio.local"], "\(trouble)")
@@ -850,7 +850,7 @@ final class YapMacParityClientTests: XCTestCase {
             return Self.reply(200, ["status": "needs_confirmation", "summary": "Send?", "requiresConfirmation": true, "confirmationToken": "tok-1"])
         }
         let mac = macWithTwoAddresses()
-        let client = lyla(transport)
+        let client = makima(transport)
         await client.send("send it", to: mac, fleet: fleet([mac]))
         let state = await client.confirm(on: mac)
         XCTAssertEqual(state, .unknown)
@@ -863,13 +863,13 @@ final class YapMacParityClientTests: XCTestCase {
             if host == "studio.local" { throw YapPeerSyncError.unreachable("No route to host") }
         })
         let mac = macWithTwoAddresses()
-        let state = await lyla(transport).send("send it", to: mac, fleet: fleet([mac]))
+        let state = await makima(transport).send("send it", to: mac, fleet: fleet([mac]))
         XCTAssertEqual(state, .done(summary: "Sent."))
         XCTAssertEqual(transport.pinged.value, ["studio.local", "studio.tail.ts.net"])
         XCTAssertEqual(transport.hosts, ["studio.tail.ts.net"])
 
         let away = FakeMac({ _, _ in Self.reply(200, ["status": "done"]) }, ping: { _ in throw YapPeerSyncError.unreachable("") })
-        let failed = await lyla(away).send("send it", to: mac, fleet: fleet([mac]))
+        let failed = await makima(away).send("send it", to: mac, fleet: fleet([mac]))
         XCTAssertEqual(failed, .failed(.offline))
         XCTAssertTrue(away.sent.value.isEmpty)
     }
@@ -880,7 +880,7 @@ final class YapMacParityClientTests: XCTestCase {
         let transport = FakeMac({ _, _ in
             Self.reply(200, ["status": "needs_confirmation", "summary": "Send?", "requiresConfirmation": true, "confirmationToken": "t"])
         }, ping: { _ in await duringPing.value() })
-        let client = lyla(transport, privacy: { YapMacParityPrivacy(isLocked: isLocked.value) }, clock: clock)
+        let client = makima(transport, privacy: { YapMacParityPrivacy(isLocked: isLocked.value) }, clock: clock)
 
         duringPing.value = { await client.cancel() }
         let cancelled = await client.send("send it", to: mac, fleet: fleet([mac]))
@@ -899,10 +899,10 @@ final class YapMacParityClientTests: XCTestCase {
         XCTAssertEqual(transport.sent.value.count, 1, "the token never left")
     }
 
-    func testLylaIsNotAskedUnderPrivacyLock() async {
+    func testMakimaIsNotAskedUnderPrivacyLock() async {
         let transport = carefulMac()
         let mac = mac(), isLocked = Box(false)
-        let client = lyla(transport, privacy: { YapMacParityPrivacy(isLocked: isLocked.value) })
+        let client = makima(transport, privacy: { YapMacParityPrivacy(isLocked: isLocked.value) })
         await client.send("send it", to: mac, fleet: fleet([mac]))
         isLocked.value = true
         let confirmed = await client.confirm(on: mac)
@@ -910,7 +910,7 @@ final class YapMacParityClientTests: XCTestCase {
         let sent = await client.send("again", to: mac, fleet: fleet([mac]))
         XCTAssertEqual(sent, .failed(.privacyLocked))
         XCTAssertEqual(transport.sent.value.count, 1)
-        XCTAssertEqual(YapLylaState.done(summary: "Sent.").message(macName: "Mac", privacy: locked()), YapMacParityPrivacy.redactedText)
+        XCTAssertEqual(YapMakimaState.done(summary: "Sent.").message(macName: "Mac", privacy: locked()), YapMacParityPrivacy.redactedText)
     }
 
     // MARK: - Open Loops

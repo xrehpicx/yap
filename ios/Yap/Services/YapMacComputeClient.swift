@@ -258,7 +258,7 @@ final class YapMacComputeClient: @unchecked Sendable {
         return report.title
     }
 
-    // MARK: - Lyla
+    // MARK: - Makima
 
     /// Has the first Mac or server of a route that answers write something, and says which it was. `nil` when none
     /// did: this iPhone then does it itself. The log hears how long it took, and never a word.
@@ -273,18 +273,18 @@ final class YapMacComputeClient: @unchecked Sendable {
         guard route.usesMac else { return nil }
         let routes = knownRoutes(), api = api, body = YapComputeChatRequest(messages: messages, maxTokens: maxTokens)
         let report = await YapComputeTextWalk(api: api).run(
-            route: route, knownEndpoints: routes.endpoints, unreachable: routes.unreachable, deadline: YapComputeTiming.lylaDeadline,
-            maySend: { route.macs.allSatisfy { gate().allows($0, for: .lyla) } }
+            route: route, knownEndpoints: routes.endpoints, unreachable: routes.unreachable, deadline: YapComputeTiming.makimaDeadline,
+            maySend: { route.macs.allSatisfy { gate().allows($0, for: .makima) } }
         ) { endpoint, token, timeout, connectTimeout in
             await api.chat(
                 endpoint, token: token, request: body, timeout: timeout, connectTimeout: connectTimeout,
-                maySend: { route.macs.allSatisfy { gate().allows($0, for: .lyla) } }, onText: onText)
+                maySend: { route.macs.allSatisfy { gate().allows($0, for: .makima) } }, onText: onText)
         }
         for (id, endpoint) in report.reachedEndpoints { remember(id, endpoint: endpoint) }
         for attempt in report.attempts where attempt.failure == .unreachable && !routes.unreachable.contains(attempt.macID) {
             remember(attempt.macID, endpoint: nil)
         }
-        yapLog(.sync, "compute.lyla", [
+        yapLog(.sync, "compute.makima", [
             "transport": report.transport?.rawValue, "result": report.answer == nil ? report.attempts.last?.failure.logValue ?? "skipped" : "ok",
             "ms": report.ms
         ])

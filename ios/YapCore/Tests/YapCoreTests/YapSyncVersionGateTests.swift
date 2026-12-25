@@ -492,7 +492,7 @@ final class YapSyncVersionGateTests: XCTestCase {
     private func fleet(_ macs: [YapPairedMac]) -> YapMacParityFleet {
         let all = YapMacParityCapabilities(
             neuralTTS: true, ttsEngines: ["phonon"], fluxImageGen: true, mlxEnrich: true, memoryAsk: true,
-            lylaRemote: true, openLoopClosure: true)
+            __KEEP_MAKIMA_REMOTE__: true, openLoopClosure: true)
         return YapMacParityFleet(route: YapComputeRoute(macs: macs), statuses: macs.map {
             YapMacParityStatus(macID: $0.id, macName: $0.macName, capabilities: all, isReachable: true, checkedAt: Date())
         })
@@ -538,9 +538,9 @@ final class YapSyncVersionGateTests: XCTestCase {
         for peer in [nil, oldMac, mac] {
             let wire = Wire(peer), mac = studio
             wire.answer = { _ in YapHTTPResponse(status: 200, body: Data(#"{"status":"done","summary":"Opened Safari."}"#.utf8)) }
-            let lyla = YapRemoteLylaClient(
+            let makima = YapRemoteMakimaClient(
                 api: YapMacParityAPI(transport: wire, versions: strictCheck()), privacy: { .unlocked })
-            let state = await lyla.send("open Safari", to: mac, fleet: fleet([mac]))
+            let state = await makima.send("open Safari", to: mac, fleet: fleet([mac]))
             if peer == self.mac {
                 XCTAssertEqual(wire.paths, ["/v1/ping", "/v1/update/status", "/v1/remote/lyla"])
             } else {
@@ -569,9 +569,9 @@ final class YapSyncVersionGateTests: XCTestCase {
         for looks in 0...3 {
             let wire = Wire(mac), lock = Lock(opensFor: looks)
             wire.answer = { _ in YapHTTPResponse(status: 200, body: Data(#"{"status":"done","summary":"Opened Safari."}"#.utf8)) }
-            let lyla = YapRemoteLylaClient(
+            let makima = YapRemoteMakimaClient(
                 api: YapMacParityAPI(transport: wire, versions: strictCheck()), privacy: { lock.look() })
-            let state = await lyla.send("open Safari", to: target, fleet: fleet([target]))
+            let state = await makima.send("open Safari", to: target, fleet: fleet([target]))
             XCTAssertEqual(state, looks < 3 ? .failed(.privacyLocked) : .done(summary: "Opened Safari."), "\(looks)")
             XCTAssertEqual(wire.payloads.count, looks < 3 ? 0 : 1, "\(looks)")
         }
@@ -579,7 +579,7 @@ final class YapSyncVersionGateTests: XCTestCase {
         let wire = Wire(mac), check = strictCheck()
         XCTAssertNil(check.note(mac, from: address, token: "t"))
         let answer = await YapMacParityAPI(transport: wire, versions: check).postOnce(
-            YapRemoteLylaClient.path, body: Something(), to: target, at: address,
+            YapRemoteMakimaClient.path, body: Something(), to: target, at: address,
             privacy: { YapMacParityPrivacy(isLocked: true) }, timeout: 5, maxResponseBytes: 1_000, as: Something.self)
         guard case .failure(.privacyLocked) = answer else { return XCTFail("\(answer)") }
         XCTAssertTrue(wire.paths.isEmpty)

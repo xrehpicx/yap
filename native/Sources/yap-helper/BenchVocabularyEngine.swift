@@ -516,7 +516,7 @@ enum BenchContextReader {
     /// that says it holds something private. Also when `isLocked` turns true on the way.
     static func read(_ app: NSRunningApplication?, timeout: Float = 0.05, isLocked: () -> Bool) -> BenchContext? {
         guard !isLocked(), let app, app.processIdentifier != getpid(), AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
-              !LylaControlPrivacy.isPasswordManager(bundleID: app.bundleIdentifier) else { return nil }
+              !MakimaControlPrivacy.isPasswordManager(bundleID: app.bundleIdentifier) else { return nil }
         let root = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(root, timeout)
         if let field = ScreenContext.element(root, kAXFocusedUIElementAttribute) {

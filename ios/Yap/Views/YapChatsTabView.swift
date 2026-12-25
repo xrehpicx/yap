@@ -2,7 +2,7 @@ import SwiftUI
 import YapCore
 import YapMesh
 
-/// The Chats tab: Lyla, and the people of somebody with a Yapper ID. Nothing but the locked page under Privacy Lock.
+/// The Chats tab: Makima, and the people of somebody with a Yapper ID. Nothing but the locked page under Privacy Lock.
 struct YapChatsTabView: View {
     @ObservedObject var chats: YapChatsModel
     @EnvironmentObject private var model: YapAppModel

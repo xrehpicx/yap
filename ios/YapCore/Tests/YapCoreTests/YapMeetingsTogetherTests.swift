@@ -245,12 +245,12 @@ final class YapMeetingsTogetherTests: XCTestCase {
         XCTAssertTrue(try text("native/Sources/yap-helper/SettingsWindow.swift").contains("MeetingWithContactsBar(store: store)"))
     }
 
-    /// No line over the first chat, under the last one, or next to Lyla.
+    /// No line over the first chat, under the last one, or next to Makima.
     func testALineIsOnlyBetweenTwoChats() throws {
         let list = try text("ios/Yap/Views/YapChatListView.swift")
-        let lyla = try body("YapChatLylaRow(lyla:", in: list, end: "            Group {")
-        XCTAssertTrue(lyla.contains(".listRowSeparator(.hidden)"))
-        XCTAssertFalse(lyla.contains("listRowSeparatorTint"))
+        let makima = try body("YapChatMakimaRow(makima:", in: list, end: "            Group {")
+        XCTAssertTrue(makima.contains(".listRowSeparator(.hidden)"))
+        XCTAssertFalse(makima.contains("listRowSeparatorTint"))
         let row = try body("    private func row(_ chat: YapMeshConversation, isLast: Bool) -> some View {", in: list)
         XCTAssertTrue(row.contains(".listRowSeparator(.hidden, edges: isLast ? .all : .top)"))
         XCTAssertTrue(row.contains(".alignmentGuide(.listRowSeparatorLeading) { _ in 64 }"))

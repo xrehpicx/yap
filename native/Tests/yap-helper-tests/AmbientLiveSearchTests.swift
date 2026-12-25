@@ -219,7 +219,7 @@ final class AmbientLiveSearchTests: XCTestCase {
         input.finish()
         var checked = false
         do {
-            try await AmbientSearchStream.run(stream, model: model, owner: LylaSpeaker(ownerID: "test"), ids: [],
+            try await AmbientSearchStream.run(stream, model: model, owner: MakimaSpeaker(ownerID: "test"), ids: [],
                                               verify: { speaker, pcm in
                 XCTAssertTrue(speaker.isSelf)
                 XCTAssertEqual(pcm.count, 5 * 4096)

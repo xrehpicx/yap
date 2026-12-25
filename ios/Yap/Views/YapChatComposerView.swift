@@ -13,10 +13,10 @@ struct YapChatComposerView: View {
     let voice: YapChatVoiceService
     let player: YapChatPlayer
     let name: String
-    /// Nil where there is nothing to attach for: to Lyla.
+    /// Nil where there is nothing to attach for: to Makima.
     let attach: ((YapChatAttachSource) -> Void)?
-    /// Image-based search attachment for Lyla (on-device Vision OCR + visual labels).
-    var attachImageForLyla: (() -> Void)? = nil
+    /// Image-based search attachment for Makima (on-device Vision OCR + visual labels).
+    var attachImageForMakima: (() -> Void)? = nil
     /// Something that was chosen is being made ready.
     var isAttaching = false
     @FocusState private var isWriting: Bool
@@ -24,12 +24,12 @@ struct YapChatComposerView: View {
     /// What the chat was last told from here. When it says the same, that is no news for the field.
     @State private var told: String?
     @State private var settling: Task<Void, Never>?
-    /// Lyla is on an answer, which can be stopped.
+    /// Makima is on an answer, which can be stopped.
     @State private var isAnswering = false
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    /// For every chat but Lyla's. One for all of them: another publisher with every drawing would be listened to anew.
+    /// For every chat but Makima's. One for all of them: another publisher with every drawing would be listened to anew.
     private static let neverAnswering = Empty<Bool, Never>(completeImmediately: false).eraseToAnyPublisher()
     /// How long the fingers rest before the chat is told what is in the field.
     private static let rest: Duration = .milliseconds(150)
@@ -37,22 +37,22 @@ struct YapChatComposerView: View {
     private var canSend: Bool { !Self.isBlank(text) }
     private static func isBlank(_ text: String) -> Bool { text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
-    private var showsLylaSuggestion: Bool {
-        thread.lyla == nil && thread.editing == nil && recorder.phase == .idle && YapLylaMention.suggestsCompletion(in: text)
+    private var showsMakimaSuggestion: Bool {
+        thread.makima == nil && thread.editing == nil && recorder.phase == .idle && YapMakimaMention.suggestsCompletion(in: text)
     }
 
     var body: some View {
         VStack(spacing: 6) {
-            if showsLylaSuggestion {
+            if showsMakimaSuggestion {
                 HStack(spacing: 0) {
                     Button {
-                        text = "@Lyla "
+                        text = "@Makima "
                         isWriting = true
                     } label: {
                         HStack(spacing: 8) {
-                            YapChatAvatar(card: YapLyla.card, size: 22)
-                            Text("@Lyla").font(.yap(14, .semibold, relativeTo: .subheadline))
-                            Text("Ask your Lyla · only you see it")
+                            YapChatAvatar(card: YapMakima.card, size: 22)
+                            Text("@Makima").font(.yap(14, .semibold, relativeTo: .subheadline))
+                            Text("Ask your Makima · only you see it")
                                 .font(.yap(12, relativeTo: .caption1))
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
@@ -62,7 +62,7 @@ struct YapChatComposerView: View {
                         .yapChatGlass(in: Capsule())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityIdentifier("chat_mention_lyla")
+                    .accessibilityIdentifier("chat_mention_makima")
                     Spacer(minLength: 0)
                 }
                 .transition(.opacity)
@@ -73,8 +73,8 @@ struct YapChatComposerView: View {
                     // By itself beside the field, as in Messages. Not there while a note is recorded: there is nothing to attach to one.
                     if let attach, recorder.phase == .idle {
                         YapChatAttachMenu(isWorking: isAttaching, choose: attach).yapChatGlass(in: Circle()).transition(turn)
-                    } else if let attachImageForLyla, recorder.phase == .idle {
-                        Button(action: attachImageForLyla) {
+                    } else if let attachImageForMakima, recorder.phase == .idle {
+                        Button(action: attachImageForMakima) {
                             ZStack {
                                 if isAttaching {
                                     ProgressView()
@@ -90,7 +90,7 @@ struct YapChatComposerView: View {
                         .disabled(isAttaching)
                         .yapChatGlass(in: Circle())
                         .accessibilityLabel(isAttaching ? "Reading image" : "Search by Photo")
-                        .accessibilityIdentifier("lyla_attach_photo")
+                        .accessibilityIdentifier("makima_attach_photo")
                         .transition(turn)
                     }
                     // The field stays under a note: without it the keyboard would go, and the microphone slide from under the finger.
@@ -132,7 +132,7 @@ struct YapChatComposerView: View {
         .onChange(of: isWriting) { _, isWriting in if !isWriting { settle() } }
         .onChange(of: scenePhase) { _, phase in if phase != .active { settle() } }
         .onDisappear(perform: settle)
-        .onReceive(thread.lyla?.answering ?? Self.neverAnswering) { isAnswering = $0 }
+        .onReceive(thread.makima?.answering ?? Self.neverAnswering) { isAnswering = $0 }
     }
 
     /// One symbol in the place of the other. Without motion, it fades.
@@ -180,7 +180,7 @@ struct YapChatComposerView: View {
 
     private var field: some View {
         HStack(alignment: .bottom, spacing: 0) {
-            TextField(thread.lyla == nil ? "Message" : "Ask Lyla", text: $text, axis: .vertical)
+            TextField(thread.makima == nil ? "Message" : "Ask Makima", text: $text, axis: .vertical)
                 .lineLimit(1...6)
                 .font(.yap(17, relativeTo: .body, limit: 2.6))
                 .focused($isWriting)
@@ -221,7 +221,7 @@ struct YapChatComposerView: View {
     private var stopButton: some View {
         Button {
             YapHaptics.light()
-            thread.lyla?.stop()
+            thread.makima?.stop()
         } label: {
             RoundedRectangle(cornerRadius: 3, style: .continuous).fill(canSend ? YapEditorialPalette.ink : YapEditorialPalette.canvas)
                 .frame(width: 14, height: 14)

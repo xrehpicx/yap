@@ -256,11 +256,11 @@ struct RetainedCaretTarget {
         guard let front = environment.frontmostApp() else { return .failure(.notEditable) }
         // Yap's own window: there is no other app's cursor to go back to.
         guard front.pid != getpid() else { return .failure(pid == nil ? .notEditable : .appChanged) }
-        guard !LylaControlPrivacy.isPasswordManager(bundleID: front.bundleID) else { return .failure(.secure) }
+        guard !MakimaControlPrivacy.isPasswordManager(bundleID: front.bundleID) else { return .failure(.secure) }
         guard let element = environment.focusedElement(front, pid == nil),
               let description = environment.describe(front, element)
         else { return .failure(pid == nil ? .notEditable : .fieldChanged) }
-        if let owner = description.owner, LylaControlPrivacy.isPasswordManager(bundleID: owner.bundleID) {
+        if let owner = description.owner, MakimaControlPrivacy.isPasswordManager(bundleID: owner.bundleID) {
             return .failure(.secure)
         }
         // A helper process of the app in front has no name, and the keys go to the app.

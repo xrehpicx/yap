@@ -22,12 +22,12 @@ struct ChatComposerView: View {
     @State private var told: String?
     @State private var settling: Task<Void, Never>?
     @State private var isDown = false
-    /// Lyla is on an answer, which can be stopped.
+    /// Makima is on an answer, which can be stopped.
     @State private var isAnswering = false
     /// Falls back by itself, also when the system takes the press away and the gesture never ends.
     @GestureState private var isTouched = false
     private static let preview = Data("preview".utf8)
-    /// For every chat but Lyla's. One for all of them: another publisher with every drawing would be listened to anew.
+    /// For every chat but Makima's. One for all of them: another publisher with every drawing would be listened to anew.
     private static let neverAnswering = Empty<Bool, Never>(completeImmediately: false).eraseToAnyPublisher()
     /// How long the fingers rest before the chat is told what is in the field.
     private static let rest: Duration = .milliseconds(150)
@@ -37,22 +37,22 @@ struct ChatComposerView: View {
     /// One symbol in the place of the other. Without motion, it fades.
     private var turn: AnyTransition { reduceMotion ? .opacity : .scale(scale: 0.6).combined(with: .opacity) }
 
-    private var showsLylaSuggestion: Bool {
-        thread.lyla == nil && thread.editing == nil && recorder.phase == .idle && YapLylaMention.suggestsCompletion(in: text)
+    private var showsMakimaSuggestion: Bool {
+        thread.makima == nil && thread.editing == nil && recorder.phase == .idle && YapMakimaMention.suggestsCompletion(in: text)
     }
 
     var body: some View {
         VStack(spacing: 6) {
-            if showsLylaSuggestion {
+            if showsMakimaSuggestion {
                 HStack(spacing: 0) {
                     Button {
-                        text = "@Lyla "
+                        text = "@Makima "
                         isWriting = true
                     } label: {
                         HStack(spacing: 6) {
-                            ChatAvatar(card: YapLyla.card, size: 18)
-                            Text("@Lyla").font(.system(size: 12, weight: .semibold))
-                            Text("Ask your Lyla · only you see it")
+                            ChatAvatar(card: YapMakima.card, size: 18)
+                            Text("@Makima").font(.system(size: 12, weight: .semibold))
+                            Text("Ask your Makima · only you see it")
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
                         }
@@ -82,11 +82,11 @@ struct ChatComposerView: View {
             Button("Record a Voice Note") { recorder.isRecording ? recorder.stopForPreview() : start(isHeld: false) }
                 .keyboardShortcut("r", modifiers: [.command, .shift]).opacity(0).accessibilityHidden(true)
             // Also while a note is recorded, when the button is not there.
-            if isAnswering { Button("Stop") { thread.lyla?.stop() }.keyboardShortcut(".", modifiers: .command).opacity(0).accessibilityHidden(true) }
+            if isAnswering { Button("Stop") { thread.makima?.stop() }.keyboardShortcut(".", modifiers: .command).opacity(0).accessibilityHidden(true) }
         }
         .sheet(isPresented: $isPicking) { ChatConversationPicker(store: store, thread: thread) { isPicking = false } }
         .onAppear { isWriting = true }
-        .onReceive(thread.lyla?.answering ?? Self.neverAnswering) { isAnswering = $0 }
+        .onReceive(thread.makima?.answering ?? Self.neverAnswering) { isAnswering = $0 }
         .onChange(of: thread.answering?.id) { _, _ in isWriting = true }
         .onChange(of: thread.editing?.id) { _, _ in isWriting = true }
         // What the chat puts into the field: what was kept, the words of one that is edited, nothing after Send or the lock.
@@ -142,13 +142,13 @@ struct ChatComposerView: View {
 
     private var field: some View {
         HStack(alignment: .bottom, spacing: 4) {
-            if thread.lyla == nil { Menu {
+            if thread.makima == nil { Menu {
                 Button("Photo…") { thread.choosePhoto() }
                 Button("Video or File…") { thread.chooseFile() }
                 Button("Meeting, or a Moment…") { if !thread.isLockedNow { isPicking = true } }
             } label: { Image(systemName: "plus").font(.system(size: 13, weight: .medium)) }
             .menuStyle(.borderlessButton).menuIndicator(.hidden).tint(Palette.ink(scheme)).frame(width: 26, height: 30).accessibilityLabel("Attach") }
-            TextField(thread.lyla == nil ? "Message" : "Ask Lyla", text: $text, axis: .vertical).lineLimit(1...6).textFieldStyle(.plain).font(.system(size: 13))
+            TextField(thread.makima == nil ? "Message" : "Ask Makima", text: $text, axis: .vertical).lineLimit(1...6).textFieldStyle(.plain).font(.system(size: 13))
                 .focused($isWriting).padding(.vertical, 7)
                 .onKeyPress(keys: [.return], phases: .down) { press in
                     guard !press.modifiers.contains(.shift) else { return .ignored }
@@ -162,7 +162,7 @@ struct ChatComposerView: View {
                     return .handled
                 }
         }
-        .padding(.leading, thread.lyla == nil ? 6 : 12).padding(.trailing, 10)
+        .padding(.leading, thread.makima == nil ? 6 : 12).padding(.trailing, 10)
         .chatGlass(in: RoundedRectangle(cornerRadius: 15, style: .continuous))
     }
 
@@ -176,7 +176,7 @@ struct ChatComposerView: View {
 
     /// Beside Send it is the quieter of the two.
     private var stop: some View {
-        Button { thread.lyla?.stop() } label: {
+        Button { thread.makima?.stop() } label: {
             RoundedRectangle(cornerRadius: 2.5, style: .continuous).fill(canSend ? Palette.ink(scheme) : Palette.paper(scheme)).frame(width: 10, height: 10)
                 .frame(width: 30, height: 30).background(Circle().fill(Palette.ink(scheme).opacity(canSend ? 0.12 : 1))).contentShape(Circle())
         }

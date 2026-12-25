@@ -2147,8 +2147,8 @@ final class PhoneSyncEngine: @unchecked Sendable {
         var compute = PhoneSyncComputeHost()
         /// What this Mac's other models do for a paired iPhone. Closed until the app says otherwise.
         var parity = PhoneSyncParityHost()
-        /// Lyla's computer control, for what an iPhone asks of her. Off and locked until the app says otherwise.
-        var lyla = PhoneSyncLylaHost()
+        /// Makima's computer control, for what an iPhone asks of her. Off and locked until the app says otherwise.
+        var makima = PhoneSyncMakimaHost()
         /// The meeting or Ambient session on this Mac, for an iPhone to watch and steer.
         var remote = PhoneSyncRemoteHost()
         /// This Mac's saved meetings, to be listened to on an iPhone. Closed until the app says otherwise.
@@ -2203,7 +2203,7 @@ final class PhoneSyncEngine: @unchecked Sendable {
     /// Saved meetings, a piece at a time. See `PhoneSyncMeetingAudio.swift`.
     private(set) lazy var meetingAudio = PhoneSyncMeetingAudioHandler(host: host.meetingAudio)
     /// One command at a time, and none of them needs a model.
-    private(set) lazy var remoteLyla = PhoneSyncRemoteLylaHandler(host: host.lyla, macName: macName)
+    private(set) lazy var remoteMakima = PhoneSyncRemoteMakimaHandler(host: host.makima, macName: macName)
     /// Audio paired iPhones are sending a piece at a time. See `PhoneSyncCompute.swift`.
     let streams: PhoneSyncStreamStore
     /// What paired iPhones changed on this Mac, and the way back. Beside the sync state.
@@ -2386,22 +2386,22 @@ final class PhoneSyncEngine: @unchecked Sendable {
             }
             guard let device = request.openedFor else { return Self.needsEncryption }
             return await computeChatProgress(request, device: device)
-        case PhoneSyncLylaSearch.path:
+        case PhoneSyncMakimaSearch.path:
             guard request.method == "POST" else { return .error(405, "Method not allowed", headers: ["Allow": "POST"]) }
             guard authenticate(request) != nil else {
                 return .error(401, "Unauthorized", headers: ["WWW-Authenticate": "Bearer"])
             }
             // What this Mac heard is in the answer.
             guard request.openedFor != nil else { return Self.needsEncryption }
-            return await PhoneSyncLylaSearch.respond(to: request, host: host.lyla)
-        case PhoneSyncParityRoute.lyla:
+            return await PhoneSyncMakimaSearch.respond(to: request, host: host.makima)
+        case PhoneSyncParityRoute.makima:
             guard request.method == "POST" else { return .error(405, "Method not allowed", headers: ["Allow": "POST"]) }
             guard authenticate(request) != nil else {
                 return .error(401, "Unauthorized", headers: ["WWW-Authenticate": "Bearer"])
             }
             // Whoever listens on the network could read a token in the clear, and command this Mac with it.
             guard let device = request.openedFor else { return Self.needsEncryption }
-            return await remoteLyla.respond(to: request, device: device)
+            return await remoteMakima.respond(to: request, device: device)
         case PhoneSyncComputeRoute.streamChunk, PhoneSyncComputeRoute.streamFinish, PhoneSyncComputeRoute.streamCancel:
             guard request.method == "POST" else { return .error(405, "Method not allowed", headers: ["Allow": "POST"]) }
             guard let device = authenticate(request) else {
@@ -2808,8 +2808,8 @@ final class PhoneSyncEngine: @unchecked Sendable {
         case PhoneSyncComputeRoute.meetingTitle: return PhoneSyncProtocol.maxMeetingTitleBodyBytes
         case PhoneSyncComputeRoute.chat: return PhoneSyncChatRequest.maxBodyBytes
         case PhoneSyncComputeRoute.chatProgress: return PhoneSyncChatProgressRequest.maxBodyBytes
-        case PhoneSyncLylaSearch.path: return PhoneSyncLylaSearch.maxBodyBytes
-        case PhoneSyncParityRoute.lyla: return PhoneSyncParityRoute.maxBodyBytes(head.path)
+        case PhoneSyncMakimaSearch.path: return PhoneSyncMakimaSearch.maxBodyBytes
+        case PhoneSyncParityRoute.makima: return PhoneSyncParityRoute.maxBodyBytes(head.path)
         // Neither has anything to say in its body.
         case YapMacUpdateReport.statusPath, YapMacUpdateReport.triggerPath: return PhoneSyncUpdateHost.maxBodyBytes
         // Resource samples are small. Nobody gets more than half a megabyte for them.
@@ -2854,7 +2854,7 @@ final class PhoneSyncEngine: @unchecked Sendable {
              AmbientTraceSyncRequest.path, YapperHandoff.path,
              PhoneSyncMeetingAudio.playbackPath, PhoneSyncMeetingAudio.audioPath,
              PhoneSyncComputeRoute.capabilities, PhoneSyncComputeRoute.transcribe, PhoneSyncComputeRoute.polish,
-             PhoneSyncComputeRoute.meetingTitle, PhoneSyncComputeRoute.chat, PhoneSyncComputeRoute.chatProgress, PhoneSyncLylaSearch.path, PhoneSyncParityRoute.lyla, PhoneSyncComputeRoute.streamChunk, PhoneSyncComputeRoute.streamFinish, PhoneSyncComputeRoute.streamCancel,
+             PhoneSyncComputeRoute.meetingTitle, PhoneSyncComputeRoute.chat, PhoneSyncComputeRoute.chatProgress, PhoneSyncMakimaSearch.path, PhoneSyncParityRoute.makima, PhoneSyncComputeRoute.streamChunk, PhoneSyncComputeRoute.streamFinish, PhoneSyncComputeRoute.streamCancel,
              PhoneSyncRemoteRoute.status, PhoneSyncRemoteRoute.action, PhoneSyncRemoteRoute.selection,
              YapMacUpdateReport.statusPath, YapMacUpdateReport.triggerPath:
             return true
@@ -2883,10 +2883,10 @@ final class PhoneSyncEngine: @unchecked Sendable {
     private func computeCapabilities(enabled: Bool) async -> PhoneSyncComputeCapabilities {
         var capabilities = PhoneSyncComputeCapabilities(
             enabled: enabled, macName: macName, status: await host.compute.status(), busy: await computeIsBusy())
-        var idle = await host.lyla.state()
+        var idle = await host.makima.state()
         idle.dictating = false
         let why = PhoneSyncParityPolicy.control.refusal(idle)?.rawValue
-        capabilities.lylaRemote = .init(available: why == nil, reason: why)
+        capabilities.__KEEP_MAKIMA_REMOTE__ = .init(available: why == nil, reason: why)
         return capabilities
     }
 
@@ -3236,10 +3236,10 @@ final class PhoneSyncEngine: @unchecked Sendable {
         }
     }
 
-    /// Writes an answer of Lyla's for an iPhone, from the lines the iPhone sent and nothing else: no archive of this
+    /// Writes an answer of Makima's for an iPhone, from the lines the iPhone sent and nothing else: no archive of this
     /// Mac's is opened for it. Nothing of it is kept, and the log hears how long it took.
     ///
-    /// Held to E2EE and `phoneSyncComputeEnabled` alone, like transcribe and polish: only `/v1/remote/lyla/search` reads this Mac's archive, and so only that one asks `PhoneSyncParityPolicy`.
+    /// Held to E2EE and `phoneSyncComputeEnabled` alone, like transcribe and polish: only `/v1/remote/makima/search` reads this Mac's archive, and so only that one asks `PhoneSyncParityPolicy`.
     private func computeChat(_ request: PhoneSyncHTTPRequest) async -> PhoneSyncHTTPResponse {
         let started = Date()
         guard await MainActor.run(body: { host.readConfig().phoneSyncComputeEnabled }) else { return Self.computeDisabled }

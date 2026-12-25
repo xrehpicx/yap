@@ -52,7 +52,7 @@ final class MacSettingsCatalogTests: XCTestCase {
         ])
         XCTAssertEqual(Group.allCases.flatMap(\.categories), AppStore.SettingsCategory.allCases)
         XCTAssertEqual(AppStore.SettingsCategory.allCases.map(\.title), [
-            "Shortcuts", "Dictation", "Vocabulary", "Meetings", "Ambient", "Read Aloud & LYLA", "iPhone & Nearby",
+            "Shortcuts", "Dictation", "Vocabulary", "Meetings", "Ambient", "Read Aloud & MAKIMA", "iPhone & Nearby",
             "Agents", "Appearance & Sound", "Models", "General",
         ])
         for page in AppStore.SettingsCategory.allCases {
@@ -106,7 +106,7 @@ final class MacSettingsCatalogTests: XCTestCase {
             (.ambientNotices, .ambient, ["ambient-alerts", "ambient-names", "ambient-loops", "ambient-search"]),
             (.ambientPower, .ambient, ["ambient-defer"]),
             (.tts, .voice, ["models-tts", "models-music", "models-personal-voice"]),
-            (.lyla, .voice, ["lyla"]),
+            (.makima, .voice, ["makima"]),
             (.iphone, .devices, ["general-iphone", "general-iphone-paste", "general-iphone-compute"]),
             (.computeServers, .devices, ["compute-servers"]),
             (.nearby, .devices, ["meetings-nearby"]),
@@ -297,7 +297,7 @@ final class MacSettingsCatalogTests: XCTestCase {
         config.ambientEnabled = true
         let store = AppStore(config: config, state: DaemonState())
         for (query, category) in [
-            ("lyla", AppStore.SettingsCategory.voice), ("voice commands", .dictation), ("vault", .ambient),
+            ("makima", AppStore.SettingsCategory.voice), ("voice commands", .dictation), ("vault", .ambient),
             ("voice vibes", .appearance), ("cam++", .meetings), ("nearby", .devices), ("resources", .models),
         ] {
             var search = query

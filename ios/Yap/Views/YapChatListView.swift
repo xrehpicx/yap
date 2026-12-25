@@ -2,7 +2,7 @@ import SwiftUI
 import YapCore
 import YapMesh
 
-/// All chats: Lyla, then who is nearby, and then the people, the pinned ones first.
+/// All chats: Makima, then who is nearby, and then the people, the pinned ones first.
 struct YapChatListView: View {
     @ObservedObject var chats: YapChatsModel
     /// The one that is open beside it, where there is room for both.
@@ -73,10 +73,10 @@ struct YapChatListView: View {
     private var list: some View {
         List(selection: $picked) {
             if !isPicking, filter.isEmpty {
-                YapChatLylaRow(lyla: chats.lyla.chat, chats: chats, isSelected: selected == YapLyla.id) { chats.show(YapLyla.id) }
+                YapChatMakimaRow(makima: chats.makima.chat, chats: chats, isSelected: selected == YapMakima.id) { chats.show(YapMakima.id) }
                     .selectionDisabled()
                     .listRowInsets(EdgeInsets(top: 0, leading: YapEditorialPalette.margin, bottom: 0, trailing: YapEditorialPalette.margin))
-                    .listRowBackground(selected == YapLyla.id ? YapEditorialPalette.control : Color.clear)
+                    .listRowBackground(selected == YapMakima.id ? YapEditorialPalette.control : Color.clear)
                     // The card under her is edge enough.
                     .listRowSeparator(.hidden)
             }
@@ -214,7 +214,7 @@ struct YapChatListView: View {
         .accessibilityIdentifier("chats_nearby_strip")
     }
 
-    /// Under Lyla and Spaces, and never in their place: what chats with people are, and the one tap that starts them.
+    /// Under Makima and Spaces, and never in their place: what chats with people are, and the one tap that starts them.
     private var welcome: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Chat with people near you").font(.yap(17, .semibold, relativeTo: .headline, limit: 3))

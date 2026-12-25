@@ -108,11 +108,11 @@ final class SpacesDesk: YapSpaceDesk, @unchecked Sendable {
 
     /// Whether this is the voice of the user of this Mac. Only when they enrolled it, and the model is here.
     private static func recognize(_ samples: [Float]) async -> YapTableVoice {
-        let profiles = LylaSpeaker.available(in: SpeakerVoiceprintStore.load())
-        guard let own = profiles.first(where: \.isSelfProfile), let span = LylaSpeakerVerifier.voiceSpan(samples),
-              let embedding = try? await LylaSpeakerVerifier.shared.embeddings(samples, spans: [span.samples]).first else { return .unknown }
-        if LylaSpeaker(own).matches(embedding, against: profiles, seconds: span.seconds) { return .mine }
-        return profiles.contains { !$0.isSelfProfile && LylaSpeaker($0).matches(embedding, against: profiles, seconds: span.seconds) } ? .somebodyElse : .unknown
+        let profiles = MakimaSpeaker.available(in: SpeakerVoiceprintStore.load())
+        guard let own = profiles.first(where: \.isSelfProfile), let span = MakimaSpeakerVerifier.voiceSpan(samples),
+              let embedding = try? await MakimaSpeakerVerifier.shared.embeddings(samples, spans: [span.samples]).first else { return .unknown }
+        if MakimaSpeaker(own).matches(embedding, against: profiles, seconds: span.seconds) { return .mine }
+        return profiles.contains { !$0.isSelfProfile && MakimaSpeaker($0).matches(embedding, against: profiles, seconds: span.seconds) } ? .somebodyElse : .unknown
     }
 
     private func chime(_ token: UInt32) {

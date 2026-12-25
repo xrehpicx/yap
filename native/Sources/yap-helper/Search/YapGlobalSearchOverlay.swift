@@ -105,7 +105,7 @@ private struct YapGlobalSearchPanel: View {
     @ViewBuilder
     private var results: some View {
         if !model.trimmedQuery.isEmpty {
-            AskLylaRow(question: model.trimmedQuery) { model.askLyla() }.padding(.horizontal, 10).padding(.vertical, 4)
+            AskMakimaRow(question: model.trimmedQuery) { model.askMakima() }.padding(.horizontal, 10).padding(.vertical, 4)
         }
         if model.trimmedQuery.isEmpty {
             start

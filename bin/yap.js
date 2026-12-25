@@ -119,7 +119,7 @@ Usage: yap <command>
   ambient search <terms>   Search saved Ambient speech (yap ambient search --help)
   meeting <subcommand>     Record, list, show, rename, recover, or diarize long meetings
                            (start | stop | status | list | show <id> | transcribe <file> | rename | recover | panel)
-  lyla <subcommand>        Manage hands-free commands and dry-run a spoken sentence (yap lyla help)
+  makima <subcommand>        Manage hands-free commands and dry-run a spoken sentence (yap makima help)
   hook <subcommand>        Run local commands when meetings and dictations happen (approved in Yap)
                            (list | add | remove | enable | disable | on | off | test | logs)
   loops [list|complete|reopen|dismiss <id>]
@@ -1223,9 +1223,10 @@ switch (command) {
     }
     break
   }
+  case 'makima':
   case 'lyla': {
     requireHelper()
-    const result = spawnSync(helper, ['lyla', ...args], { stdio: 'inherit' })
+    const result = spawnSync(helper, ['makima', ...args], { stdio: 'inherit' })
     process.exit(result.status ?? 1)
     break
   }
