@@ -3,45 +3,40 @@ import YapCore
 import YapMesh
 import YapSpaces
 
-/// Above the chats: the rooms one is in, and the table one sits at.
-struct YapTogetherRow: View {
-    static let height: CGFloat = 76
+/// Above the chats: the rooms with something pinned in them.
+struct YapSpacesCard: View {
     @ObservedObject var spaces: YapSpacesModel
-    @ObservedObject var session: YapTableSession
     @EnvironmentObject private var model: YapAppModel
 
     var body: some View {
-        HStack(spacing: 10) {
-            tile("Spaces", spaces.isHosting ? "Shared nearby" : "Pins in a room", "cube.transparent", "chats_spaces", isLive: spaces.isHosting) {
-                model.chatsNavigation.path.append(.spaces)
-            }
-            tile(
-                session.isSeated ? session.title : "Table", session.isSeated ? "\(session.present.count) here" : "Who said what",
-                "person.3", "chats_table", isLive: session.isSeated) { model.chatsNavigation.path.append(.table) }
-        }
-        .padding(.vertical, 4)
-    }
-
-    private func tile(_ title: String, _ detail: String, _ symbol: String, _ id: String, isLive: Bool, _ open: @escaping () -> Void) -> some View {
-        Button(action: open) {
-            HStack(spacing: 10) {
-                Image(systemName: symbol).font(.system(size: 17, weight: .medium)).frame(width: 24)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(title).font(.yap(15, .semibold, relativeTo: .subheadline, limit: 1.5)).lineLimit(1)
-                    Text(detail).font(.yap(12, relativeTo: .caption1, limit: 1.4)).foregroundStyle(YapEditorialPalette.ink2).lineLimit(1)
+        Button { model.chatsNavigation.path.append(.spaces) } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "cube.transparent").font(.system(size: 17, weight: .medium)).frame(width: 40, height: 40)
+                    .background(YapEditorialPalette.control, in: Circle()).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Spaces").font(.yap(16, .semibold, relativeTo: .body, limit: 1.8))
+                    Text(line).font(.yap(13, relativeTo: .footnote, limit: 1.8)).foregroundStyle(YapEditorialPalette.ink2).lineLimit(1)
                 }
                 Spacer(minLength: 0)
-                if isLive { Circle().fill(YapEditorialPalette.accent).frame(width: 7, height: 7).accessibilityHidden(true) }
+                if spaces.isHosting { Circle().fill(YapEditorialPalette.accent).frame(width: 8, height: 8).accessibilityHidden(true) }
+                Image(systemName: "chevron.right").font(.system(size: 13, weight: .semibold)).foregroundStyle(.tertiary).accessibilityHidden(true)
             }
             .foregroundStyle(YapEditorialPalette.ink)
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 14).padding(.vertical, 10)
             .frame(maxWidth: .infinity, minHeight: 60)
             .yapEditorialCard()
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .padding(.vertical, 4)
         .accessibilityElement(children: .combine)
-        .accessibilityIdentifier(id)
+        .accessibilityIdentifier("chats_spaces")
+    }
+
+    private var line: String {
+        if spaces.isHosting { return "Shared nearby" }
+        let rooms = spaces.contents.rooms
+        return rooms.isEmpty ? "Pin things in a room you scan" : rooms.count == 1 ? rooms[0].space.name : "\(rooms.count) rooms"
     }
 }
 
@@ -51,7 +46,6 @@ struct YapSpacesView: View {
     @EnvironmentObject private var model: YapAppModel
     @State private var isScanning = false
     @State private var removing: YapSpaceRoom?
-    @State private var reading: YapTableRecord?
 
     /// Asked of both: whichever hears of the lock first hides the page.
     private var isLocked: Bool { spaces.isLocked || model.settings.privacyLockEnabled }
@@ -63,7 +57,7 @@ struct YapSpacesView: View {
             .toolbar(.hidden, for: .tabBar)
             .onAppear { spaces.setShown(true) }
             .onDisappear { if !model.chatsNavigation.path.contains(where: \.isSpace) { spaces.setShown(false) } }
-            .onChange(of: isLocked) { _, isLocked in if isLocked { (isScanning, removing, reading) = (false, nil, nil) } }
+            .onChange(of: isLocked) { _, isLocked in if isLocked { (isScanning, removing) = (false, nil) } }
     }
 
     private var list: some View {
@@ -108,15 +102,6 @@ struct YapSpacesView: View {
                     : "People nearby get your Spaces from this iPhone while Yap is open. A Mac with Host on does it all the time.")
             }
             .listRowBackground(YapEditorialPalette.card)
-            if !spaces.contents.tables.isEmpty {
-                Section("Tables") {
-                    ForEach(spaces.contents.tables) { table in
-                        Button { reading = table } label: { YapTableRow(table: table) }.buttonStyle(.plain).accessibilityIdentifier("table_row")
-                            .swipeActions { Button("Delete", systemImage: "trash", role: .destructive) { spaces.attempt { try $0.removeTable(table.id) } } }
-                    }
-                }
-                .listRowBackground(YapEditorialPalette.card)
-            }
         }
         .scrollContentBackground(.hidden)
         .yapEditorialCanvas()
@@ -132,7 +117,6 @@ struct YapSpacesView: View {
         ) { room in
             Button("Remove from This iPhone", role: .destructive) { spaces.attempt { try $0.removeSpace(room.id) } }
         } message: { _ in Text("With everything you put into it. Others keep what they have.") }
-        .sheet(item: $reading) { YapTableRecordView(table: $0, spaces: spaces, player: model.chats.player) }
     }
 }
 
@@ -186,26 +170,12 @@ struct YapSpaceTightLabel: LabelStyle {
     }
 }
 
-struct YapTableRow: View {
-    let table: YapTableRecord
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(table.title).font(.yap(16, .medium, relativeTo: .body, limit: 2))
-            Text("\(table.startedAt.formatted(date: .abbreviated, time: .shortened)) · \(YapSpaceWords.names(table.names.values.sorted()))")
-                .font(.yap(13, relativeTo: .footnote, limit: 2)).foregroundStyle(YapEditorialPalette.ink2).lineLimit(2)
-        }
-        .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
-        .contentShape(Rectangle())
-    }
-}
-
 /// Privacy Lock is on: no name of a room, and not how many there are.
 struct YapSpacesLockedView: View {
     var body: some View {
         ContentUnavailableView(
             "Privacy Lock Is On", systemImage: "lock.fill",
-            description: Text("Spaces and tables are hidden, and nobody nearby gets anything from this iPhone. Turn Privacy Lock off to see them."))
+            description: Text("Spaces are hidden, and nobody nearby gets anything from this iPhone. Turn Privacy Lock off to see them."))
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .yapEditorialCanvas()
             .accessibilityIdentifier("spaces_locked")

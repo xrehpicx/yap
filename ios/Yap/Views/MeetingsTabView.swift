@@ -1,9 +1,10 @@
 import SwiftUI
 import YapCore
+import YapSpaces
 
 /// The Meetings tab. One navigation stack, and at its top a switch between its two halves:
 ///
-///   Meetings    record one, and every meeting there is: recorded here or sent by the Mac
+///   Meetings    record one, alone or with contacts, and every meeting there is
 ///   Dictation   the microphone, what was dictated, and the notes
 ///
 /// A meeting opens `MeetingDetailView`; the one being recorded opens `LiveMeetingView`. Notes
@@ -44,6 +45,10 @@ struct MeetingsTabView: View {
                 switch route {
                 case .live:
                     LiveMeetingView(path: $model.meetingsNavigation.path)
+                case .together:
+                    YapTableView(spaces: model.spaces, table: model.spaces.table, session: model.spaces.table.session)
+                case .togetherRecord(let id):
+                    YapTableRecordView(id: id, spaces: model.spaces, player: model.chats.player)
                 case .meeting(let id):
                     MeetingDetailView(meetingID: id)
                         .environment(\.yapTakesLinkedPlace, true)
@@ -99,102 +104,46 @@ private struct MeetingsLibraryView: View {
     @State private var deleting: YapMeetingLibraryEntry?
     /// Some of the recorder deck is still below the navigation bar.
     @State private var isDeckUnderBar = true
+    /// With contacts, as they were kept. Not read from the model here: it speaks up with every sound at the table.
+    @State private var together: [YapTableRecord] = []
+    @State private var isChoosing = false
+    /// Where the picker leads, once it is gone.
+    @State private var way: YapMeetingContactsPicker.Way?
+    @State private var removing: YapTableRecord?
 
-    private static let page = "meetings-page"
+    private static let space = "meetings-page"
+    private static let top = "meetings-top"
+
+    /// As it was said, and as it is saved.
+    private var isLocked: Bool {
+        model.settings.privacyLockEnabled || model.yapperLock.isLocked || model.spaces.isLocked || model.spaces.gate.isLocked
+    }
 
     /// Meetings only: an Ambient moment is on the Ambient tab and in Vibes.
     private var meetings: [YapMeetingLibraryEntry] {
         library.entries.filter { !$0.isAmbient && !$0.isRecording }
     }
 
+    /// What it asks, over the page. Apart from it: the compiler gives up on both in one.
     var body: some View {
-        let all = meetings
-        let shown = YapMeetingLibrary.filtered(all, filter: filter)
-        let deck = model.deck
-        ScrollView {
-            VStack(spacing: 0) {
-                // Not in the lazy stack: taken out of it by a quick scroll, the deck could not
-                // say that it had left, and the bar would stay the housing's over the list.
-                YapMeetingsRecorderDeckView(path: $path, isOnScreen: isDeckUnderBar)
-                    .yapDeckPullDown(deck)
-                    .onGeometryChange(for: Bool.self) { proxy in
-                        proxy.frame(in: .named(Self.page)).maxY > 1
-                    } action: { isUnder in
-                        withAnimation(.easeInOut(duration: 0.18)) { isDeckUnderBar = isUnder }
-                    }
-
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    if let message = model.ambientStatusMessage {
-                        Label(message, systemImage: "exclamationmark.triangle")
-                            .font(.yap(13, relativeTo: .footnote))
-                            .foregroundStyle(YapTheme.danger)
-                            .padding(.top, 14)
-                            .accessibilityIdentifier("meetings_status_message")
-                    }
-
-                    YapWhisperBriefCard()
-
-                    YapSortReminderCard(people: model.people)
-
-                    if let remote = model.remoteMacSession {
-                        YapRemoteMacSessionCard(session: remote)
-                            .padding(.top, 14)
-                    }
-
-                    header(count: all.count)
-                        .padding(.top, 22)
-
-                    if all.isEmpty {
-                        emptyLibrary
-                    } else if shown.isEmpty {
-                        noMatches
-                    } else {
-                        ForEach(YapMeetingLibrary.days(shown)) { day in
-                            dayHeader(day)
-                            ForEach(Array(day.entries.enumerated()), id: \.element.id) { index, entry in
-                                if index > 0 {
-                                    YapHairline(faint: true)
-                                        // Past the sleeve, so the covers stand in one column.
-                                        .padding(.leading, 68)
-                                }
-                                row(entry)
-                            }
-                        }
-                    }
-                }
-                .padding(.horizontal, YapEditorialPalette.margin)
-            }
+        ScrollViewReader { scroller in
+            // Somebody who joins from another page is to see how that goes.
+            page.onReceive(model.spaces.cardIsWanted.receive(on: DispatchQueue.main)) { scroller.scrollTo(Self.top, anchor: .top) }
         }
-        .yapFloatingBarClearance()
-        .refreshable {
-            await Task { await model.sync.refreshVibes() }.value
+        .onChange(of: isDeckUnderBar, initial: true) { _, isUnder in model.spaces.isCardOnScreen = isUnder }
+        .onReceive(model.spaces.$contents) { if $0.tables != together { together = $0.tables } }
+        .sheet(isPresented: $isChoosing, onDismiss: follow) {
+            YapMeetingContactsPicker(spaces: model.spaces, chats: model.chats, yapper: model.yapper) { way = $0 }
         }
-        .coordinateSpace(.named(Self.page))
-        .task { await model.nameRecentMeetings() }
-        .yapEditorialCanvas()
-        .yapDeckHeadBar(deck, isDeckUnderBar: isDeckUnderBar)
-        .toolbar {
-            // Two items here too, for the colour.
-            if isDeckUnderBar {
-                ToolbarItem(placement: .topBarLeading) { peopleButton }
-            } else {
-                ToolbarItem(placement: .topBarLeading) { peopleButton }
-            }
-            if isDeckUnderBar {
-                ToolbarItem(placement: .topBarTrailing) { searchButton }
-            } else {
-                ToolbarItem(placement: .topBarTrailing) { searchButton }
-            }
-            #if DEBUG
-            // Two items, for the bar to make a new button when it goes from the housing's to
-            // the page's: the one it has keeps the colour it was first drawn in.
-            if isDeckUnderBar {
-                ToolbarItem(placement: .topBarTrailing) { debugMenu }
-            } else {
-                ToolbarItem(placement: .topBarTrailing) { debugMenu }
-            }
-            #endif
+        .onChange(of: model.settings.privacyLockEnabled) { _, isLocked in
+            if isLocked { (isChoosing, way, removing) = (false, nil, nil) }
         }
+        .confirmationDialog(
+            "Delete Meeting?", isPresented: isRemoving, titleVisibility: .visible,
+            presenting: removing
+        ) { table in
+            Button("Delete Meeting", role: .destructive) { remove(table) }
+        } message: { table in Text("“\(table.title)” is removed from this iPhone. The others keep theirs.") }
         .alert("Meeting Title", isPresented: Binding(
             get: { renaming != nil },
             set: { if !$0 { renaming = nil } }
@@ -220,6 +169,141 @@ private struct MeetingsLibraryView: View {
         } message: { entry in
             Text("“\(entry.title)”, its transcript and its marked moments are removed from this iPhone. This can't be undone.")
         }
+    }
+
+    private var page: some View {
+        let all = meetings
+        let shown = YapMeetingLibrary.filtered(all, filter: filter)
+        // Kept on this iPhone, which wrote its part of them.
+        let together: [YapTableRecord] = isLocked ? [] : self.together
+        let shownTogether = filter == .all || filter == .recordedHere ? together : []
+        let count = all.count + together.count
+        let deck = model.deck
+        return ScrollView {
+            VStack(spacing: 0) {
+                // Not in the lazy stack: taken out of it by a quick scroll, the deck could not
+                // say that it had left, and the bar would stay the housing's over the list.
+                YapMeetingsRecorderDeckView(path: $path, isOnScreen: isDeckUnderBar)
+                    .id(Self.top)
+                    .yapDeckPullDown(deck)
+                    .onGeometryChange(for: Bool.self) { proxy in
+                        proxy.frame(in: .named(Self.space)).maxY > 1
+                    } action: { isUnder in
+                        withAnimation(.easeInOut(duration: 0.18)) { isDeckUnderBar = isUnder }
+                    }
+
+                // Under the key that records alone, which asks nothing.
+                YapMeetingsTogetherCard(spaces: model.spaces, chats: model.chats, yapper: model.yapper, choose: choose) { path = [.together] }
+                    .padding(.horizontal, YapEditorialPalette.margin)
+                    .padding(.top, 14)
+
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    if let message = model.ambientStatusMessage {
+                        Label(message, systemImage: "exclamationmark.triangle")
+                            .font(.yap(13, relativeTo: .footnote))
+                            .foregroundStyle(YapTheme.danger)
+                            .padding(.top, 14)
+                            .accessibilityIdentifier("meetings_status_message")
+                    }
+
+                    YapWhisperBriefCard()
+
+                    YapSortReminderCard(people: model.people)
+
+                    if let remote = model.remoteMacSession {
+                        YapRemoteMacSessionCard(session: remote)
+                            .padding(.top, 14)
+                    }
+
+                    header(count: count)
+                        .padding(.top, 22)
+
+                    if count == 0 {
+                        emptyLibrary
+                    } else if shown.isEmpty, shownTogether.isEmpty {
+                        noMatches
+                    } else {
+                        ForEach(YapMeetingsDay.days(shown, shownTogether)) { day in
+                            dayHeader(day)
+                            ForEach(Array(day.rows.enumerated()), id: \.element.id) { index, one in
+                                if index > 0 {
+                                    YapHairline(faint: true)
+                                        // Past the sleeve, so the covers stand in one column.
+                                        .padding(.leading, 68)
+                                }
+                                switch one {
+                                case .alone(let entry): row(entry)
+                                case .together(let table): row(table)
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, YapEditorialPalette.margin)
+            }
+        }
+        .yapFloatingBarClearance()
+        .refreshable {
+            await Task { await model.sync.refreshVibes() }.value
+        }
+        .coordinateSpace(.named(Self.space))
+        .task { await model.nameRecentMeetings() }
+        .yapEditorialCanvas()
+        .yapDeckHeadBar(deck, isDeckUnderBar: isDeckUnderBar)
+        .toolbar {
+            // Two items here too, for the colour.
+            if isDeckUnderBar {
+                ToolbarItem(placement: .topBarLeading) { peopleButton }
+            } else {
+                ToolbarItem(placement: .topBarLeading) { peopleButton }
+            }
+            if isDeckUnderBar {
+                ToolbarItem(placement: .topBarTrailing) { searchButton }
+            } else {
+                ToolbarItem(placement: .topBarTrailing) { searchButton }
+            }
+            #if DEBUG
+            // Two items, for the bar to make a new button when it goes from the housing's to
+            // the page's: the one it has keeps the colour it was first drawn in.
+            if isDeckUnderBar {
+                ToolbarItem(placement: .topBarTrailing) { debugMenu }
+            } else {
+                ToolbarItem(placement: .topBarTrailing) { debugMenu }
+            }
+            #endif
+        }
+    }
+
+    // MARK: With Contacts
+
+    private var isRemoving: Binding<Bool> {
+        Binding(get: { removing != nil && !isLocked }, set: { if !$0 { removing = nil } })
+    }
+
+    private func remove(_ table: YapTableRecord) { model.spaces.attempt { try $0.removeTable(table.id) } }
+
+    /// The lock is read as it is saved: no name is shown before it has been.
+    private func choose() {
+        guard !model.yapperLock.isLocked else { return }
+        isChoosing = true
+    }
+
+    private func follow() {
+        defer { way = nil }
+        switch way {
+        case .identity: model.isSettingUpYapperID = true
+        case .contacts: path.append(.people)
+        case nil: break
+        }
+    }
+
+    private func row(_ table: YapTableRecord) -> some View {
+        NavigationLink(value: YapMeetingsRoute.togetherRecord(table.id)) { YapMeetingTogetherRow(table: table) }
+            .buttonStyle(MeetingRowButtonStyle())
+            .accessibilityIdentifier("meetings_row_together")
+            .contextMenu {
+                Button(role: .destructive) { removing = table } label: { Label("Delete", systemImage: "trash") }
+            }
     }
 
     private var peopleButton: some View {
@@ -281,19 +365,19 @@ private struct MeetingsLibraryView: View {
         .padding(.bottom, 6)
     }
 
-    private func dayHeader(_ day: YapMeetingLibraryDay) -> some View {
+    private func dayHeader(_ day: YapMeetingsDay) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
             Text(day.label)
                 .font(.yap(12, .semibold, relativeTo: .caption1, limit: 1.3))
                 .foregroundStyle(.secondary)
-            Text("\(day.entries.count)")
+            Text("\(day.rows.count)")
                 .font(.yap(12, mono: true, relativeTo: .caption1, limit: 1.3))
                 .foregroundStyle(.tertiary)
         }
         .padding(.top, 18)
         .padding(.bottom, 6)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(day.label), \(VibeFormat.count(day.entries.count, "meeting"))")
+        .accessibilityLabel("\(day.label), \(VibeFormat.count(day.rows.count, "meeting"))")
         .accessibilityAddTraits(.isHeader)
     }
 

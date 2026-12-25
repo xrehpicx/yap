@@ -288,6 +288,7 @@
 		5EA2CA400000000000000002 /* YapSearch in Frameworks */ = {isa = PBXBuildFile; productRef = 5EA2CA300000000000000002 /* YapSearch */; };
 		4E5AA20000000000000000A0 /* YapChatSamples.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E5AA10000000000000000A0 /* YapChatSamples.swift */; };
 		4E5AA2000000000000000020 /* YapChatsModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E5AA1000000000000000020 /* YapChatsModel.swift */; };
+		57ACA2000000000000000010 /* YapMeetingsTogetherView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 57ACA1000000000000000010 /* YapMeetingsTogetherView.swift */; };
 		57ACA2000000000000000008 /* YapTableView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 57ACA1000000000000000008 /* YapTableView.swift */; };
 		57ACA2000000000000000007 /* YapSpaceCameraView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 57ACA1000000000000000007 /* YapSpaceCameraView.swift */; };
 		57ACA2000000000000000006 /* YapSpacePinSheets.swift in Sources */ = {isa = PBXBuildFile; fileRef = 57ACA1000000000000000006 /* YapSpacePinSheets.swift */; };
@@ -328,6 +329,7 @@
 		4E5AA2000000000000000036 /* YapChatAttributionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E5AA1000000000000000036 /* YapChatAttributionTests.swift */; };
 		4E5AA2000000000000000037 /* YapChatNotifierTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E5AA1000000000000000037 /* YapChatNotifierTests.swift */; };
 		4E5AA2000000000000000038 /* YapChatsModelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4E5AA1000000000000000038 /* YapChatsModelTests.swift */; };
+		57ACA2000000000000000011 /* YapMeetingsTogetherTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 57ACA1000000000000000011 /* YapMeetingsTogetherTests.swift */; };
 		57ACA200000000000000000D /* YapSpaceExtensionLeakTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 57ACA100000000000000000D /* YapSpaceExtensionLeakTests.swift */; };
 		57ACA200000000000000000C /* YapTableDeskTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 57ACA100000000000000000C /* YapTableDeskTests.swift */; };
 		57ACA200000000000000000B /* YapTableSessionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 57ACA100000000000000000B /* YapTableSessionTests.swift */; };
@@ -614,6 +616,7 @@
 		CA4D5A100000000000000001 /* YapDayCardsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapDayCardsTests.swift"; path = "YapCore/Tests/YapCoreTests/YapDayCardsTests.swift"; sourceTree = "<group>"; };
 		4E5AA10000000000000000A0 /* YapChatSamples.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapChatSamples.swift"; path = "Yap/Services/YapChatSamples.swift"; sourceTree = "<group>"; };
 		4E5AA1000000000000000020 /* YapChatsModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapChatsModel.swift"; path = "Yap/Services/YapChatsModel.swift"; sourceTree = "<group>"; };
+		57ACA1000000000000000010 /* YapMeetingsTogetherView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMeetingsTogetherView.swift"; path = "Yap/Views/YapMeetingsTogetherView.swift"; sourceTree = "<group>"; };
 		57ACA1000000000000000008 /* YapTableView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapTableView.swift"; path = "Yap/Views/YapTableView.swift"; sourceTree = "<group>"; };
 		57ACA1000000000000000007 /* YapSpaceCameraView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapSpaceCameraView.swift"; path = "Yap/Views/YapSpaceCameraView.swift"; sourceTree = "<group>"; };
 		57ACA1000000000000000006 /* YapSpacePinSheets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapSpacePinSheets.swift"; path = "Yap/Views/YapSpacePinSheets.swift"; sourceTree = "<group>"; };
@@ -654,6 +657,7 @@
 		4E5AA1000000000000000036 /* YapChatAttributionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapChatAttributionTests.swift"; path = "YapCore/Tests/YapCoreTests/YapChatAttributionTests.swift"; sourceTree = "<group>"; };
 		4E5AA1000000000000000037 /* YapChatNotifierTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapChatNotifierTests.swift"; path = "YapCore/Tests/YapCoreTests/YapChatNotifierTests.swift"; sourceTree = "<group>"; };
 		4E5AA1000000000000000038 /* YapChatsModelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapChatsModelTests.swift"; path = "YapCore/Tests/YapCoreTests/YapChatsModelTests.swift"; sourceTree = "<group>"; };
+		57ACA1000000000000000011 /* YapMeetingsTogetherTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapMeetingsTogetherTests.swift"; path = "YapCore/Tests/YapCoreTests/YapMeetingsTogetherTests.swift"; sourceTree = "<group>"; };
 		57ACA100000000000000000D /* YapSpaceExtensionLeakTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapSpaceExtensionLeakTests.swift"; path = "YapCore/Tests/YapCoreTests/YapSpaceExtensionLeakTests.swift"; sourceTree = "<group>"; };
 		57ACA100000000000000000C /* YapTableDeskTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapTableDeskTests.swift"; path = "YapCore/Tests/YapCoreTests/YapTableDeskTests.swift"; sourceTree = "<group>"; };
 		57ACA100000000000000000B /* YapTableSessionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YapTableSessionTests.swift"; path = "YapCore/Tests/YapCoreTests/YapTableSessionTests.swift"; sourceTree = "<group>"; };
@@ -1131,6 +1135,7 @@
 				7ACEA1000000000000000003 /* YapTraceService.swift */,
 				4E5AA10000000000000000A0 /* YapChatSamples.swift */,
 				4E5AA1000000000000000020 /* YapChatsModel.swift */,
+				57ACA1000000000000000010 /* YapMeetingsTogetherView.swift */,
 				57ACA1000000000000000008 /* YapTableView.swift */,
 				57ACA1000000000000000007 /* YapSpaceCameraView.swift */,
 				57ACA1000000000000000006 /* YapSpacePinSheets.swift */,
@@ -1547,6 +1552,7 @@
 				4E5AA1000000000000000036 /* YapChatAttributionTests.swift */,
 				4E5AA1000000000000000037 /* YapChatNotifierTests.swift */,
 				4E5AA1000000000000000038 /* YapChatsModelTests.swift */,
+				57ACA1000000000000000011 /* YapMeetingsTogetherTests.swift */,
 				57ACA100000000000000000D /* YapSpaceExtensionLeakTests.swift */,
 				57ACA100000000000000000C /* YapTableDeskTests.swift */,
 				57ACA100000000000000000B /* YapTableSessionTests.swift */,
@@ -1915,6 +1921,7 @@
 				7ACEA2000000000000000003 /* YapTraceService.swift in Sources */,
 				4E5AA20000000000000000A0 /* YapChatSamples.swift in Sources */,
 				4E5AA2000000000000000020 /* YapChatsModel.swift in Sources */,
+				57ACA2000000000000000010 /* YapMeetingsTogetherView.swift in Sources */,
 				57ACA2000000000000000008 /* YapTableView.swift in Sources */,
 				57ACA2000000000000000007 /* YapSpaceCameraView.swift in Sources */,
 				57ACA2000000000000000006 /* YapSpacePinSheets.swift in Sources */,
@@ -2324,6 +2331,7 @@
 				4E5AA2000000000000000036 /* YapChatAttributionTests.swift in Sources */,
 				4E5AA2000000000000000037 /* YapChatNotifierTests.swift in Sources */,
 				4E5AA2000000000000000038 /* YapChatsModelTests.swift in Sources */,
+				57ACA2000000000000000011 /* YapMeetingsTogetherTests.swift in Sources */,
 				57ACA200000000000000000D /* YapSpaceExtensionLeakTests.swift in Sources */,
 				57ACA200000000000000000C /* YapTableDeskTests.swift in Sources */,
 				57ACA200000000000000000B /* YapTableSessionTests.swift in Sources */,

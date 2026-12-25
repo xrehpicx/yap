@@ -18,7 +18,7 @@ struct YapChatGroupAvatar: View {
             } else {
                 YapChatAvatar(card: others[1].card, size: size * 0.68).offset(x: size * 0.16, y: -size * 0.16)
                 YapChatAvatar(card: others[0].card, size: size * 0.68)
-                    .padding(2).background(YapEditorialPalette.canvas, in: Circle()).offset(x: -size * 0.14, y: size * 0.14)
+                    .padding(2).background(YapEditorialPalette.canvas, in: Circle()).offset(x: -size * 0.16, y: size * 0.16)
             }
         }
         .frame(width: size, height: size)

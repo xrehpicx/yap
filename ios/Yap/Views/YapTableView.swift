@@ -4,24 +4,24 @@ import YapCore
 import YapMesh
 import YapSpaces
 
-/// The table: begin one, or the one that is going on.
+/// The meeting with contacts that goes on, with everybody round one table. It is begun and joined on the Meetings tab
+/// (`YapMeetingsTogetherView`), and this page goes with it.
 struct YapTableView: View {
     @ObservedObject var spaces: YapSpacesModel
     @ObservedObject var table: YapTableDesk
     @ObservedObject var session: YapTableSession
-    @ObservedObject var chats: YapChatsModel
     @EnvironmentObject private var model: YapAppModel
 
-    /// Asked of both: whichever hears of the lock first hides the page.
-    private var isLocked: Bool { spaces.isLocked || model.settings.privacyLockEnabled }
+    /// Asked of all three, the saved one too: whichever hears of the lock first hides the page.
+    private var isLocked: Bool { spaces.isLocked || spaces.gate.isLocked || model.settings.privacyLockEnabled }
 
     var body: some View {
         Group {
-            if isLocked { YapSpacesLockedView() } else if session.isSeated { YapTableSessionView(table: table, session: session) } else {
-                YapTableStartView(table: table, session: session, chats: chats, book: model.yapper.snapshot.book)
+            if isLocked { YapMeetingsLockedView() } else if session.isSeated { YapTableSessionView(table: table, session: session, asked: spaces.asked) } else {
+                Color.clear.yapEditorialCanvas()
             }
         }
-        .navigationTitle(isLocked ? "" : session.isSeated ? session.title : "Table")
+        .navigationTitle(isLocked ? "" : session.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
         .sheet(isPresented: Binding(get: { !isLocked && table.ending != nil }, set: { if !$0 { table.carryOn() } })) {
@@ -69,7 +69,7 @@ private struct YapTableLayout {
     /// All the way along the edge.
     private var around: CGFloat { 2 * .pi * down + 4 * straight }
     /// What the chairs at the two ends leave free between them.
-    var middle: CGFloat { across * 2 - seat - 40 }
+    var middle: CGFloat { max(0, across * 2 - seat - 40) }
 
     /// Whether the name of a chair is on the far side of it from the table, so that none lies across the middle.
     func isAbove(_ place: CGPoint) -> Bool { place.y < center.y - 1 }
@@ -114,6 +114,8 @@ struct YapTableTop<Middle: View>: View {
         let name: String
         var level: Double = 0
         var sharesVoice = false
+        /// Asked, and not here yet: a pale face on a dashed chair.
+        var isAsked = false
 
         var isSpeaking: Bool { card != nil && level >= 0.15 }
     }
@@ -164,7 +166,7 @@ struct YapTableTop<Middle: View>: View {
                     }
                 }
                 .clipShape(Capsule())
-                .animation(.easeOut(duration: 0.25), value: people.map(\.level))
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: people.map(\.level))
             }
             .overlay { Capsule().strokeBorder(YapEditorialPalette.hairline, lineWidth: 1) }
             .overlay {
@@ -186,7 +188,10 @@ struct YapTableTop<Middle: View>: View {
             if let card = person.card {
                 YapTableVoiceRings(isOn: person.isSpeaking, size: whole)
                 Circle().fill(YapEditorialPalette.canvas)
-                YapChatAvatar(card: card, size: seat)
+                YapChatAvatar(card: card, size: seat).opacity(person.isAsked ? 0.45 : 1)
+                if person.isAsked {
+                    Circle().strokeBorder(YapEditorialPalette.ink.opacity(0.3), style: StrokeStyle(lineWidth: 1, lineCap: .round, dash: [1.5, 4.5]))
+                }
                 Circle().strokeBorder(YapEditorialPalette.accent, lineWidth: 2).opacity(person.isSpeaking ? 1 : 0)
             } else {
                 // A place let into the edge: dashed while nobody was asked to it, and somebody's outline while they sit out.
@@ -216,15 +221,16 @@ struct YapTableTop<Middle: View>: View {
         .overlay(alignment: isAbove ? .top : .bottom) {
             if !person.name.isEmpty {
                 Text(person.name).font(.yap(12, .semibold, relativeTo: .caption1, limit: 1.3)).lineLimit(1)
-                    .foregroundStyle(person.card == nil ? YapEditorialPalette.ink2 : YapEditorialPalette.ink)
+                    .foregroundStyle(person.card == nil || person.isAsked ? YapEditorialPalette.ink2 : YapEditorialPalette.ink)
                     .padding(.horizontal, 7).padding(.vertical, 1)
                     .background(YapEditorialPalette.canvas, in: Capsule())
                     // No height of its own, so that it hangs outside the chair rather than over the face.
                     .frame(width: name).frame(height: 0, alignment: isAbove ? .bottom : .top).offset(y: isAbove ? -3 : 3)
             }
         }
-        .animation(.easeOut(duration: 0.15), value: person.isSpeaking)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: person.isSpeaking)
         .accessibilityElement(children: .combine)
+        .accessibilityValue(person.isAsked ? "Asked, not here yet" : "")
         .accessibilityHidden(person.name.isEmpty)
     }
 }
@@ -260,176 +266,12 @@ private struct YapTableVoiceRings: View {
     }
 }
 
-private struct YapTableStartView: View {
-    @ObservedObject var table: YapTableDesk
-    @ObservedObject var session: YapTableSession
-    @ObservedObject var chats: YapChatsModel
-    let book: YapperBook
-    @EnvironmentObject private var model: YapAppModel
-    @State private var title = ""
-    @State private var chosen: [String] = []
-
-    private var near: [YapperContact] { book.sorted.filter { chats.status.linked.contains($0.id) || isSample } }
-    private var isSample: Bool {
-        #if DEBUG && targetEnvironment(simulator)
-        return YapSpaceSamples.isAsked
-        #else
-        return false
-        #endif
-    }
-
-    /// A team, when exactly its people were chosen.
-    private var team: YapperTeam? { book.teams.first { Set($0.members) == Set(chosen) } }
-
-    private var people: [YapTableTop<AnyView>.Person] {
-        var people = [YapTableTop<AnyView>.Person(id: "me", card: model.yapper.snapshot.card, name: "You")]
-        people += chosen.compactMap { book.contact($0) }.map { .init(id: $0.id, card: $0.card, name: $0.name) }
-        // Always somewhere left to sit.
-        while people.count < 4 { people.append(.init(id: "chair-\(people.count)", card: nil, name: "")) }
-        return people
-    }
-
-    var body: some View {
-        ScrollView {
-            VStack(spacing: 20) {
-                if let problem = table.problem { YapPeopleProblem(text: problem) }
-                ForEach(session.invitations) { YapTableInvitationRow(invitation: $0, table: table, session: session) }
-                YapTableTop(people: people) {
-                    AnyView(VStack(spacing: 4) {
-                        TextField("", text: $title, prompt: Text("Name this table").foregroundStyle(YapEditorialPalette.ink2)).font(.yap(20, .bold, relativeTo: .title3, limit: 1.4)).multilineTextAlignment(.center)
-                            .submitLabel(.done).frame(minHeight: 44).padding(.vertical, -7).accessibilityLabel("Name this table").accessibilityIdentifier("table_title")
-                        Text(chosen.isEmpty ? "Who’s sitting with you?" : "\(chosen.count + 1) at the table").font(.yap(14, relativeTo: .subheadline, limit: 1.4))
-                            .foregroundStyle(YapEditorialPalette.ink2)
-                    })
-                }
-                // As high as it is wide, with the chairs and their names: a circle.
-                .frame(height: 386)
-                nearby
-            }
-            .padding(YapEditorialPalette.margin)
-        }
-        .scrollDismissesKeyboard(.interactively)
-        .yapEditorialCanvas()
-        .safeAreaInset(edge: .bottom) {
-            VStack(spacing: 8) {
-                Button("Start") { table.start(title: title, group: team?.name ?? "", inviting: chosen.compactMap { book.contact($0)?.card }) }
-                    .buttonStyle(YapPrimaryButtonStyle()).disabled(chosen.isEmpty).accessibilityIdentifier("table_start")
-                Text("A chime invites the devices in this room. They share words, not sound.")
-                    .font(.yap(12, relativeTo: .caption1, limit: 1.6)).foregroundStyle(YapEditorialPalette.ink2).multilineTextAlignment(.center)
-            }
-            .padding(.horizontal, YapEditorialPalette.margin).padding(.vertical, 10)
-            .background(YapEditorialPalette.canvas)
-        }
-    }
-
-    @ViewBuilder private var nearby: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Nearby").font(.yap(15, .semibold, relativeTo: .subheadline, limit: 1.6))
-            if chats.isGhost {
-                Text("Nobody can find you in Ghost Mode.").foregroundStyle(YapEditorialPalette.ink2)
-            } else if !chats.isNearbyOn {
-                Button("Be Visible") { chats.startChatting() }.buttonStyle(YapMatteButtonStyle(height: 44)).fixedSize()
-            } else if near.isEmpty { Text("Nobody you know is here yet.").foregroundStyle(YapEditorialPalette.ink2) }
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 10)], spacing: 10) {
-                ForEach(book.teams.filter { team in team.members.contains { id in near.contains { $0.id == id } } }) { team in
-                    choice(team.name, isOn: Set(team.members) == Set(chosen)) {
-                        Image(systemName: "person.3.fill").font(.system(size: 13)).frame(width: 36, height: 36).background(YapEditorialPalette.control, in: Circle())
-                    } act: { chosen = team.members.filter { book.contact($0) != nil } }
-                }
-                ForEach(near) { contact in
-                    choice(contact.name, isOn: chosen.contains(contact.id)) { YapChatAvatar(card: contact.card, size: 36) } act: {
-                        if let place = chosen.firstIndex(of: contact.id) { chosen.remove(at: place) } else { chosen.append(contact.id) }
-                    }
-                    .accessibilityIdentifier("table_person")
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func choice(_ name: String, isOn: Bool, @ViewBuilder _ picture: () -> some View, act: @escaping () -> Void) -> some View {
-        Button {
-            YapHaptics.selection()
-            act()
-        } label: {
-            HStack(spacing: 10) {
-                picture()
-                Text(name).font(.yap(15, .medium, relativeTo: .subheadline, limit: 1.6)).lineLimit(1)
-                Spacer(minLength: 0)
-                Image(systemName: isOn ? "checkmark.circle.fill" : "plus.circle").foregroundStyle(isOn ? YapEditorialPalette.accent : YapEditorialPalette.ink2)
-            }
-            .foregroundStyle(YapEditorialPalette.ink)
-            .padding(.horizontal, 12).frame(minHeight: 56)
-            .yapEditorialCard()
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(isOn ? .isSelected : [])
-    }
-}
-
-private struct YapTableInvitationRow: View {
-    let invitation: YapTableInvitation
-    @ObservedObject var table: YapTableDesk
-    @ObservedObject var session: YapTableSession
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 12) {
-                YapChatAvatar(card: invitation.from, size: 40)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(invitation.title).font(.headline)
-                    Text("\(invitation.from.name) is asking you").font(.subheadline).foregroundStyle(.secondary)
-                }
-            }
-            switch session.phase {
-            case .knocking: Label("Listening for the chime…", systemImage: "ear").foregroundStyle(.secondary)
-            case .unheard:
-                Text("The chime wasn’t made out. Come closer and try again, or have \(invitation.from.name) let you in.").foregroundStyle(.secondary)
-                Button("Try Again") { table.join(invitation) }.buttonStyle(YapPrimaryButtonStyle()).accessibilityIdentifier("table_join_again")
-            default: Button("Sit Down") { table.join(invitation) }.buttonStyle(YapPrimaryButtonStyle()).accessibilityIdentifier("table_join")
-            }
-            Button("Not Now") { table.session.decline(invitation) }.buttonStyle(YapQuietActionStyle()).frame(minHeight: 44)
-        }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .yapEditorialCard()
-    }
-}
-
-/// Over whichever page is open: somebody nearby asks this person to their table.
-struct YapTableInvitationHost: ViewModifier {
-    @ObservedObject var session: YapTableSession
-    let spaces: YapSpacesModel
-    @EnvironmentObject private var model: YapAppModel
-    @State private var seen: Set<UUID> = []
-
-    private var invitation: YapTableInvitation? {
-        guard !model.settings.privacyLockEnabled, session.phase == .idle, !model.chatsNavigation.path.contains(.table) else { return nil }
-        return session.invitations.first { !seen.contains($0.id) }
-    }
-
-    func body(content: Content) -> some View {
-        content.alert(
-            invitation?.title ?? "", isPresented: Binding(get: { invitation != nil }, set: { if !$0, let id = invitation?.id { seen.insert(id) } }),
-            presenting: invitation
-        ) { invitation in
-            Button("Sit Down") {
-                seen.insert(invitation.id)
-                model.selectedTab = .chats
-                model.chatsNavigation.show(.table)
-                spaces.table.join(invitation)
-            }
-            Button("Not Now", role: .cancel) { seen.insert(invitation.id) }
-        } message: { Text("\($0.from.name) is asking you to the table. Your iPhone writes down what you say, and nobody gets any sound.") }
-    }
-}
-
 // MARK: - At the table
 
 private struct YapTableSessionView: View {
     @ObservedObject var table: YapTableDesk
     @ObservedObject var session: YapTableSession
+    let asked: [YapperCard]
     @EnvironmentObject private var model: YapAppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
@@ -444,7 +286,19 @@ private struct YapTableSessionView: View {
                 level: seat.id == loudest ? session.levels[seat.id] ?? 0 : 0, sharesVoice: seat.audio != .off)
         }
         let absent = session.absent - (session.isOut ? 1 : 0)
-        return here + (0..<max(0, absent)).map { .init(id: "out-\($0)", card: nil, name: "Sitting out") }
+        return here + waiting.map { .init(id: $0.yapperID, card: $0, name: $0.name, isAsked: true) } + (0..<max(0, absent)).map { .init(id: "out-\($0)", card: nil, name: "Sitting out") }
+    }
+
+    /// Until something was said. Whoever sat down once is in the seats, whatever became of them.
+    private var waiting: [YapperCard] {
+        guard lines.isEmpty, !session.isOut else { return [] }
+        let seated = Set(session.seats.map(\.id))
+        return asked.filter { !seated.contains($0.yapperID) }
+    }
+
+    private var hint: String {
+        guard session.present.count < 2, !waiting.isEmpty else { return "Just talk. What each of you says is written down here." }
+        return "\(YapSpaceWords.names(waiting.map(\.name))) \(waiting.count == 1 ? "was" : "were") asked to join."
     }
 
     private var loudest: String? { session.levels.max { $0.value < $1.value }.flatMap { $0.value > 0.2 ? $0.key : nil } }
@@ -495,7 +349,7 @@ private struct YapTableSessionView: View {
                 Text(status).font(.yap(14, .medium, relativeTo: .subheadline, limit: 1.3)).lineLimit(1).minimumScaleFactor(0.8)
             }
             if lines.isEmpty, !session.isOut {
-                Text("Just talk. What each of you says is written down here.").font(.yap(14, relativeTo: .subheadline, limit: 1.3))
+                Text(hint).font(.yap(14, relativeTo: .subheadline, limit: 1.3))
                     .foregroundStyle(YapEditorialPalette.ink2).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true).padding(.top, 4)
             }
         }
@@ -523,7 +377,7 @@ private struct YapTableSessionView: View {
     private func door(_ guest: YapTableSession.Guest) -> some View {
         HStack {
             YapChatAvatar(card: guest.card, size: 32)
-            Text(guest.isUnheard ? "\(guest.card.name)’s device didn’t hear the chime" : "\(guest.card.name) is sitting down…")
+            Text(guest.isUnheard ? "\(guest.card.name)’s device didn’t hear the chime" : "\(guest.card.name) is joining…")
                 .font(.yap(14, relativeTo: .subheadline, limit: 1.8))
             Spacer()
             if guest.isUnheard { Button("Let In") { session.letIn(guest) }.buttonStyle(YapMatteButtonStyle(height: 44)).fixedSize() }
@@ -692,7 +546,7 @@ private struct YapTableChoicesView: View {
                     }
                     .pickerStyle(.inline).labelsHidden().accessibilityIdentifier("table_audio")
                 } header: { Text("My Voice") } footer: {
-                    Text(session.audio == .wholeTable && session.mayRecordWholeTable ? "Everybody agreed. The table is being recorded." : session.audio.explanation)
+                    Text(session.audio == .wholeTable && session.mayRecordWholeTable ? "Everybody agreed. All of it is being recorded." : session.audio.explanation)
                 }
                 Section {
                     Picker("Who Reads It", selection: Binding(get: { session.reader }, set: { session.setReader($0) })) {
@@ -702,8 +556,8 @@ private struct YapTableChoicesView: View {
                     .pickerStyle(.inline).labelsHidden().accessibilityIdentifier("table_reader")
                 } header: { Text("Who Turns My Voice into Words") } footer: {
                     Text(macs.isEmpty
-                        ? "Your own Mac when it’s nearby, and this iPhone otherwise. If somebody here offers theirs, you can choose it for this table."
-                        : "Somebody else’s Mac hears what you say, and keeps none of it. Only for this table.")
+                        ? "Your own Mac when it’s nearby, and this iPhone otherwise. If somebody here offers theirs, you can choose it for this meeting."
+                        : "Somebody else’s Mac hears what you say, and keeps none of it. Only for this meeting.")
                 }
             }
             .navigationTitle("My Voice")
@@ -729,48 +583,53 @@ private struct YapTableEndView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(spacing: 16) {
-                    VStack(alignment: .leading, spacing: 10) {
+                VStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 8) {
                         Text(session.title).font(.yap(22, .bold, relativeTo: .title2, limit: 2))
                         Text("\(Self.minutes(Date().timeIntervalSince(session.startedAt))) · \(session.turns.count == 1 ? "1 line" : "\(session.turns.count) lines")\(session.photos.isEmpty ? "" : " · \(session.photos.count == 1 ? "1 photo" : "\(session.photos.count) photos")")")
                             .font(.yap(14, relativeTo: .subheadline, limit: 2)).foregroundStyle(YapEditorialPalette.ink2)
                         if !names.isEmpty { Text(YapSpaceWords.names(names)).font(.yap(15, relativeTo: .subheadline, limit: 2)) }
-                        if let last = session.turns.last {
-                            YapHairline(faint: true)
-                            Text("“\(last.text)”").font(.yap(15, relativeTo: .subheadline, limit: 2)).foregroundStyle(YapEditorialPalette.ink2).lineLimit(3)
-                        }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(16)
+                    .padding(.horizontal, 16).padding(.vertical, 12)
                     .yapEditorialCard()
-                    if table.ending?.canShare == true, !session.turns.isEmpty {
+                    if table.ending?.canShare == true, !session.turns.isEmpty, let label = table.shareLabel {
                         VStack(alignment: .leading, spacing: 6) {
-                            Toggle("Share to \(session.group)", isOn: Binding(get: { table.ending?.isShared ?? false }, set: { table.setShared($0) }))
+                            Toggle(label, isOn: Binding(get: { table.ending?.isShared ?? false }, set: { table.setShared($0) }))
                                 .font(.yap(16, .medium, relativeTo: .body, limit: 2)).frame(minHeight: 44)
                                 .accessibilityIdentifier("table_share")
-                            Text("As a card in the chat, with what everybody said. No sound.").font(.yap(13, relativeTo: .footnote, limit: 2))
+                            Text(YapSpaceWords.shareNote).font(.yap(13, relativeTo: .footnote, limit: 2))
                                 .foregroundStyle(YapEditorialPalette.ink2)
                         }
-                        .padding(16)
+                        .padding(.horizontal, 16).padding(.top, 4).padding(.bottom, 12)
                         .yapEditorialCard()
                     }
                     if session.absent > 0 {
                         Text("Nothing of whoever is sitting out is in here.").font(.yap(13, relativeTo: .footnote, limit: 2)).foregroundStyle(YapEditorialPalette.ink2)
                     }
+                }
+                .padding(.horizontal, YapEditorialPalette.margin).padding(.vertical, 8)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            // Both ways out are there at half height too, whatever is above them.
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                VStack(spacing: 10) {
                     Button(session.wasEnded ? "Keep" : "End for Everybody") { table.finish() }.buttonStyle(YapPrimaryButtonStyle())
                         .accessibilityIdentifier("table_finish")
-                    Button(session.wasEnded ? "Don’t Keep It" : "Just Leave") { if session.wasEnded { table.discard() } else { table.leave() } }
+                    Button(session.wasEnded ? "Don’t Keep It" : "Leave Without Keeping") { if session.wasEnded { table.discard() } else { table.leave() } }
                         .buttonStyle(YapSecondaryButtonStyle())
                         .accessibilityIdentifier("table_leave")
                 }
-                .padding(YapEditorialPalette.margin)
+                .padding(.horizontal, YapEditorialPalette.margin).padding(.vertical, 8)
+                .background(YapEditorialPalette.canvas)
             }
             .toggleStyle(YapSwitchStyle())
             .yapEditorialCanvas()
-            .navigationTitle(session.wasEnded ? "The Table Is Over" : "End the Table?")
+            .navigationTitle(session.wasEnded ? "The Meeting Is Over" : "End the Meeting?")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { if !session.wasEnded { ToolbarItem(placement: .cancellationAction) { Button("Go On") { table.carryOn() } } } }
         }
+        .presentationDetents([.medium, .large])
         .interactiveDismissDisabled(session.wasEnded)
         .accessibilityIdentifier("table_end_sheet")
     }
@@ -781,47 +640,54 @@ private struct YapTableEndView: View {
     }
 }
 
-/// A table that is over, as it was kept.
+/// A meeting with contacts that is over, as it was kept.
 struct YapTableRecordView: View {
-    let table: YapTableRecord
+    let id: UUID
     @ObservedObject var spaces: YapSpacesModel
     let player: YapChatPlayer
-    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var model: YapAppModel
+
+    private var isLocked: Bool { spaces.isLocked || spaces.gate.isLocked || model.settings.privacyLockEnabled }
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 16) {
-                    Text("\(table.startedAt.formatted(date: .long, time: .shortened)) · \(YapTableEndView.minutes(table.duration))")
-                        .font(.yap(13, relativeTo: .footnote, limit: 2)).foregroundStyle(YapEditorialPalette.ink2)
-                    ForEach(table.photos, id: \.id) { photo in
-                        if let image = spaces.data(of: photo.asset).flatMap({ YapSpacePicture.decode($0, side: 900) }) {
-                            Image(decorative: image, scale: 1).resizable().scaledToFit().clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                .accessibilityElement().accessibilityLabel("Photo by \(table.names[photo.author] ?? "somebody")")
-                        }
-                    }
-                    ForEach(table.turns) { turn in
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack {
-                                Text(table.name(of: turn)).font(.yap(13, .semibold, relativeTo: .footnote, limit: 2))
-                                if let sound = table.sound(of: turn.id) { YapTablePlayButton(turn: turn.id, player: player) { spaces.data(of: sound) } }
-                            }
-                            Text(turn.text).font(.yap(16, relativeTo: .body, limit: 3)).textSelection(.enabled)
-                        }
-                    }
-                    if table.hasGaps {
-                        Text("Some of it was taken back, or is of somebody who sat out.").font(.yap(13, relativeTo: .footnote, limit: 2))
-                            .foregroundStyle(YapEditorialPalette.ink2)
+        Group {
+            if isLocked { YapMeetingsLockedView() } else if let table = spaces.contents.tables.first(where: { $0.id == id }) { page(table) } else {
+                ContentUnavailableView("Not Here Any More", systemImage: "person.2.slash").yapEditorialCanvas()
+            }
+        }
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func page(_ table: YapTableRecord) -> some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 16) {
+                Text("\(table.startedAt.formatted(date: .long, time: .shortened)) · \(YapTableEndView.minutes(table.duration))")
+                    .font(.yap(13, relativeTo: .footnote, limit: 2)).foregroundStyle(YapEditorialPalette.ink2)
+                ForEach(table.photos, id: \.id) { photo in
+                    if let image = spaces.data(of: photo.asset).flatMap({ YapSpacePicture.decode($0, side: 900) }) {
+                        Image(decorative: image, scale: 1).resizable().scaledToFit().clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .accessibilityElement().accessibilityLabel("Photo by \(table.names[photo.author] ?? "somebody")")
                     }
                 }
-                .padding(YapEditorialPalette.margin)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                ForEach(table.turns) { turn in
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack {
+                            Text(table.name(of: turn)).font(.yap(13, .semibold, relativeTo: .footnote, limit: 2))
+                            if let sound = table.sound(of: turn.id) { YapTablePlayButton(turn: turn.id, player: player) { spaces.data(of: sound) } }
+                        }
+                        Text(turn.text).font(.yap(16, relativeTo: .body, limit: 3)).textSelection(.enabled)
+                    }
+                }
+                if table.hasGaps {
+                    Text("Some of it was taken back, or is of somebody who sat out.").font(.yap(13, relativeTo: .footnote, limit: 2))
+                        .foregroundStyle(YapEditorialPalette.ink2)
+                }
             }
-            .yapEditorialCanvas()
-            .navigationTitle(table.title)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+            .padding(YapEditorialPalette.margin)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .onChange(of: spaces.isLocked) { _, isLocked in if isLocked { dismiss() } }
+        .yapFloatingBarClearance()
+        .yapEditorialCanvas()
+        .navigationTitle(table.title)
     }
 }

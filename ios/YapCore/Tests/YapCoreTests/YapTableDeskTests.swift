@@ -208,6 +208,110 @@ final class YapTableDeskTests: XCTestCase {
         }
     }
 
+    /// The switch names those who get the card, and is not there when nobody would.
+    func testTheSwitchSaysWhoGetsTheCard() throws {
+        func desk(_ table: YapTableBench, _ index: Int) throws -> YapTableDesk {
+            let ear = YapTableEar(microphone: Microphone(), now: { table.clock.now }, after: { _, _ in })
+            let desk = YapTableDesk(
+                session: table[index], engine: try YapSpaceBench(table.seats[index].person, clock: table.clock).engine, gate: table.seats[index].gate, ear: ear,
+                after: { _, body in body() })
+            addTeardownBlock { desk.setLocked(true) }
+            return desk
+        }
+        let two = try YapTableBench("Ada Lovelace", "Ben Okri"), ada = try desk(two, 0), ben = try desk(two, 1)
+        try two[0].start(title: "Planning", group: "", inviting: [two.seats[1].person.card])
+        XCTAssertNil(ada.shareLabel, "nobody has joined")
+        try two[1].knock(XCTUnwrap(two[1].invitations.first))
+        two[1].heard(YapTableChime.synthesize(token: try XCTUnwrap(two.seats[0].chimes.last), sampleRate: 16_000))
+        XCTAssertEqual(ada.shareLabel, "Share with Ben")
+        XCTAssertEqual(ben.shareLabel, "Share with Ada", "whoever began it, and not Ben himself")
+        two[1].leave()
+        XCTAssertEqual(ada.shareLabel, "Share with Ben", "they were there")
+        let three = try YapTableBench("Ada", "Ben", "Cat"), her = try desk(three, 0)
+        try three.sit("")
+        XCTAssertEqual(her.shareLabel, "Share with Ben and Cat")
+        three[2].setOut(true)
+        XCTAssertEqual(her.shareLabel, "Share with Ben", "whoever sits out gets nothing")
+        three[1].setOut(true)
+        XCTAssertNil(her.shareLabel)
+        let four = try YapTableBench("Ada", "Ben", "Cat", "Dan"), all = try desk(four, 0)
+        try four.sit("")
+        XCTAssertEqual(all.shareLabel, "Share with Everybody")
+        all.hasChat = { $0 != four.seats[3].id }
+        XCTAssertEqual(all.shareLabel, "Share with Ben and Cat", "Dan is nobody she has a chat with")
+        let team = try YapTableBench("Ada", "Ben"), club = try desk(team, 0)
+        try team.sit()
+        XCTAssertEqual(club.shareLabel, "Share with Dinner Club")
+        XCTAssertEqual(YapSpaceWords.firstNames(["Sam Hill", "Sam Reid"]), "Sam Hill and Sam Reid")
+    }
+
+    func testNothingIsSharedWithNobody() throws {
+        let rig = try rig()
+        var shared = 0
+        rig.desk.share = { _ in shared += 1 }
+        rig.desk.hasChat = { _ in false }
+        rig.table.say("hello", by: 0)
+        rig.desk.askToEnd()
+        XCTAssertNil(rig.desk.shareLabel)
+        rig.desk.finish()
+        XCTAssertEqual(shared, 0)
+        XCTAssertEqual(try rig.bench.engine.contents().tables.count, 1, "and it is kept here all the same")
+    }
+
+    /// Whoever asked is gone before they answer. Without an end to that this device could never record on its own again.
+    func testAKnockThatNobodyAnswersIsOver() throws {
+        let table = try YapTableBench("Ada", "Ben"), microphone = Microphone()
+        let ear = YapTableEar(microphone: microphone, now: { table.clock.now }, after: { _, body in
+            microphone.samples = YapTableChime.synthesize(token: table.seats[0].chimes.last ?? 0, sampleRate: 16_000)
+            table.setLinked(0, false)
+            body()
+        })
+        var later: [() -> Void] = []
+        let desk = YapTableDesk(
+            session: table[1], engine: try YapSpaceBench(table.seats[1].person, clock: table.clock).engine, gate: table.seats[1].gate, ear: ear,
+            after: { _, body in later.append(body) })
+        addTeardownBlock { desk.setLocked(true) }
+        try table[0].start(title: "Planning", group: "", inviting: [table.seats[1].person.card])
+        desk.join(try XCTUnwrap(table[1].invitations.first))
+        XCTAssertEqual(table[1].phase, .knocking)
+        later.forEach { $0() }
+        XCTAssertEqual(table[1].phase, .unheard)
+        desk.setGhost(true)
+        XCTAssertEqual(table[1].phase, .idle, "and nobody lets a ghost in")
+    }
+
+    /// Turning on Ghost Mode or Privacy Lock during the chime listen window cancels the microphone immediately.
+    func testGhostModeAndPrivacyLockCancelChimeRecordingImmediately() throws {
+        for isLock in [false, true] {
+            let table = try YapTableBench("Ada", "Ben"), microphone = Microphone()
+            var earLater: [() -> Void] = []
+            let ear = YapTableEar(microphone: microphone, now: { table.clock.now }, after: { _, body in earLater.append(body) })
+            let desk = YapTableDesk(
+                session: table[1], engine: try YapSpaceBench(table.seats[1].person, clock: table.clock).engine, gate: table.seats[1].gate, ear: ear,
+                after: { _, _ in })
+            addTeardownBlock { desk.setLocked(true) }
+            try table[0].start(title: "Planning", group: "", inviting: [table.seats[1].person.card])
+            desk.join(try XCTUnwrap(table[1].invitations.first))
+            XCTAssertEqual(table[1].phase, .knocking)
+            XCTAssertTrue(microphone.isOpen)
+
+            if isLock {
+                desk.setLocked(true)
+            } else {
+                desk.setGhost(true)
+            }
+            XCTAssertEqual(table[1].phase, .idle)
+            XCTAssertFalse(microphone.isOpen)
+            XCTAssertEqual(microphone.cancels, 1)
+
+            // Late lost/timer callbacks after cancel must be ignored and set no stale problem.
+            microphone.lost?("taken")
+            earLater.forEach { $0() }
+            XCTAssertNil(desk.problem)
+            XCTAssertEqual(table[1].phase, .idle)
+        }
+    }
+
     func testWhatIsTakenBackAfterTheEndWasAskedForIsNotKept() throws {
         let rig = try rig()
         rig.table.say("from Ada", by: 0)

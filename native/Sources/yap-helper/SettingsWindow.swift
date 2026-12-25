@@ -4862,6 +4862,7 @@ private struct HomeLibraryDashboardView: View {
                     if useSplitRail {
                         VStack(spacing: 8) {
                             HomeRecordComposerCard(store: store, railWidth: railWidth)
+                            MeetingWithContactsBar(store: store)
                             HomeCompactAmbientBar(store: store)
                             if store.historyEntries.isEmpty {
                                 Stage {

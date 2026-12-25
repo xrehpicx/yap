@@ -14,6 +14,12 @@ import YapSpaces
 final class YapSpacesModel: YapSpaceDesk, @unchecked Sendable {
     let table: YapTableDesk
     let players: YapSpacePlayers
+    /// Those who were asked to the meeting that goes on, and may still come. Gone with it.
+    @Published private(set) var asked: [YapperCard] = []
+    /// The card of the Meetings tab is not scrolled away.
+    var isCardOnScreen = true
+    /// The card has something to say to somebody who may have scrolled away from it.
+    let cardIsWanted = PassthroughSubject<Void, Never>()
 
     private unowned let app: YapAppModel
     private let lock: YapYapperLock
@@ -50,6 +56,8 @@ final class YapSpacesModel: YapSpaceDesk, @unchecked Sendable {
         })
         YapSpaceTemporary.empty()
         wire(chats, session)
+        // It begins shut. The lock as it was when Yap opened was said before this was made, and nobody says it again.
+        if !lock.isLocked { setLocked(false) }
     }
 
     private nonisolated static let tableTopic: UInt8 = 1
@@ -64,6 +72,16 @@ final class YapSpacesModel: YapSpaceDesk, @unchecked Sendable {
             if YapSpaceSamples.isAsked { return }
             #endif
             session?.setNear(near.filter { !$0.isOwn }.map { .init(identity: $0.identity, device: $0.device) })
+        }.store(in: &observations)
+        session.$phase.sink { [weak self] phase in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if phase != .seated, !self.asked.isEmpty { self.asked = [] }
+                // So no longer, or taken away by the lock, under which it would say that there was one.
+                for was in [YapTableSession.Phase.knocking, .seated] where was != phase && self.app.ambientStatusMessage == YapSpaceWords.recordingObstacle(was) {
+                    self.app.ambientStatusMessage = nil
+                }
+            }
         }.store(in: &observations)
         session.onGuests = { [weak chats] in chats?.engine.setGuests($0) }
         session.playChime = { [weak chats] in chats?.player.chime($0) }
@@ -80,6 +98,7 @@ final class YapSpacesModel: YapSpaceDesk, @unchecked Sendable {
         table.recognize = { [weak self] in await self?.recognize($0) ?? .unknown }
         table.learn = { [weak self] in self?.voices.learn() }
         table.share = { [weak self] in self?.share($0) }
+        table.hasChat = { [weak chats] in chats?.contact($0) != nil }
         table.onListening = { [weak self] in self?.listening($0) }
     }
 
@@ -96,12 +115,55 @@ final class YapSpacesModel: YapSpaceDesk, @unchecked Sendable {
     }
 
     override func letGo() {
-        MainActor.assumeIsolated { players.stop() }
+        MainActor.assumeIsolated {
+            players.stop()
+            // The pages with somebody's name on them.
+            if app.meetingsNavigation.path.contains(where: \.isTogether) { app.meetingsNavigation.path.removeAll(where: \.isTogether) }
+        }
         super.letGo()
     }
 
     /// Somebody nearby asked not to be recorded. The table goes on: this iPhone is only more careful whose words it takes.
     func somebodyNearbyIsOut(_ isOut: Bool, since cutoff: Date) { table.session.setSomebodyNearbyOut(isOut, since: cutoff) }
+
+    // MARK: A meeting with contacts
+
+    /// Whom this person can ask right now, and who asks them. The lock and Ghost Mode are read as they are saved.
+    func circle() -> YapTableCircle {
+        let chats = app.chats, book = app.yapper.snapshot.book
+        var linked = chats.status.linked
+        #if DEBUG && targetEnvironment(simulator)
+        if YapSpaceSamples.isAsked { linked = YapSpaceSamples.near }
+        #endif
+        return YapTableCircle(
+            book: book, linked: linked, invitations: table.session.invitations, isLocked: isLocked || lock.isLocked, hasIdentity: chats.hasIdentity,
+            isGhost: !isOutOfGhostMode, isLooking: chats.isNearbyOn)
+    }
+
+    /// Asks those of the chosen who are still here. Nothing is asked of anybody else, and nobody is in it before they
+    /// have said yes themselves.
+    func meet(title: String, with chosen: [String]) -> Bool {
+        let circle = circle(), cards = circle.cards(chosen)
+        guard isOutOfGhostMode, app.activeMeeting == nil, !cards.isEmpty else { return false }
+        // Of one that was not heard. It can still be joined later.
+        if table.session.phase == .unheard { table.session.leave() }
+        table.start(title: title.trimmingCharacters(in: .whitespacesAndNewlines), group: circle.group(chosen), inviting: cards)
+        guard table.session.isSeated else { return false }
+        asked = cards
+        return true
+    }
+
+    /// Why this iPhone does not record on its own now.
+    var recordingObstacle: String? { YapSpaceWords.recordingObstacle(table.session.phase) }
+
+    /// As it is saved. When that cannot be read it counts as on.
+    private var isOutOfGhostMode: Bool { !app.chats.isGhost && app.store.ghostModeIfKnown() == false }
+
+    /// This person said yes.
+    func join(_ invitation: YapTableInvitation) {
+        guard isOutOfGhostMode, app.activeMeeting == nil, circle().invitations.contains(where: { $0.id == invitation.id }) else { return }
+        table.join(invitation)
+    }
 
     // MARK: The table
 
@@ -141,9 +203,8 @@ final class YapSpacesModel: YapSpaceDesk, @unchecked Sendable {
         let me = app.yapper.snapshot.card?.yapperID
         guard let card = record.card(me: me) else { return }
         let engine = app.chats.engine
-        let members = table.session.seats.dropFirst().filter { $0.state == .here || $0.state == .left }.map(\.id)
-        for id in members {
-            guard let contact = app.chats.contact(id) else { continue }
+        for seat in table.recipients {
+            guard let contact = app.chats.contact(seat.id) else { continue }
             Task { _ = try? await engine.send(card, to: contact.card) }
         }
     }
@@ -174,7 +235,7 @@ final class YapTableMicrophone: @preconcurrency YapMeshMicrophone {
     init(app: YapAppModel) { self.app = app }
 
     private var obstacle: String? {
-        if app.activeMeeting != nil { return "A meeting is being recorded. The table hears you again when it ends." }
+        if app.activeMeeting != nil { return "You’re recording another meeting. This one hears you again when that ends." }
         if app.isDictating || app.islandDictation != nil || (app.speechService.isDictating && !isMine) { return "The microphone is in use." }
         return nil
     }
