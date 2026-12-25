@@ -210,6 +210,20 @@ public enum YapChangelog {
     public static let entries: [YapChangelogEntry] = [
         YapChangelogEntry(
             version: "0.1.88",
+            build: 27,
+            date: "2026-12-25",
+            headline: "Lyla Chat Engine v2 with live replies and compute priority, Table folded into Meetings as With Contacts, Apple Messages–style Chats, Contacts Hub & My Card, Spaces RoomPlan furniture scanner, and Locked Camera reliability fixes.",
+            highlights: [
+                YapChangelogHighlight("Lyla Chat Engine v2", "Watch Lyla write answers live with Stop always beside Send, ask follow-ups with grounded citations, confirm before running Shortcuts, and pick who answers under strict Privacy Lock.", category: .compute),
+                YapChangelogHighlight("Meetings With Contacts", "Table now lives in Meetings as With Contacts with a circular seat layout, single-mic arbitration, accurate end-sheet sharing, and immediate Ghost Mode and Privacy Lock chime cancellation.", category: .sync),
+                YapChangelogHighlight("Native Chats & Attachments", "Crisp vector delivery ticks, tighter message bubbles, cleaner chat-list dividers, and a native plus menu for photos, camera, moments, and files.", category: .sync),
+                YapChangelogHighlight("Contacts Hub, My Card & Avatars", "Real profile avatars across tabs, redesigned Contacts and My Card setup, and tap-confirmed sealed voice-link sync.", category: .privacy),
+                YapChangelogHighlight("Spaces RoomPlan Scanner & AR Fix", "Scan rooms and furniture directly into encrypted 3D Spaces with the blank AR camera fixed and clean background teardown.", category: .capture),
+                YapChangelogHighlight("Locked Camera Reliability", "Eliminates blank black launches when capturing from a locked iPhone with explicit privacy-lock states.", category: .capture)
+            ]
+        ),
+        YapChangelogEntry(
+            version: "0.1.88",
             build: 26,
             date: "2026-12-24",
             headline: "Spaces, Dimensions & Table Session, Offline Group Chats & No Screenshots, Lyla Chat in Chats, Visual Suite Day Cards (Glimpse, Postcard, Day Sheet, Day Chord), Meeting Audio Playback with Speaker Tracks, and Heritage & Reel Camera Themes.",

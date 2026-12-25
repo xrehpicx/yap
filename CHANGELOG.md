@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.97 · Dec 25, 2026
+
+- **Lyla Chat Engine v2 (macOS + iOS):** Lyla now streams answers live with Stop always beside Send (and `⌘.` on Mac), follows up across turns with grounded citations, asks before running Shortcuts, and lets you choose who answers (`Mac → On-Device` on iPhone, `Yap’s Model → Apple Intelligence` on Mac) with fail-closed Privacy Lock cancellation and instant scrubbing when items are deleted mid-answer.
+- **Meetings With Contacts & Circular Table UI (macOS + iOS):** Table Sessions now live inside Meetings as **With Contacts** — pick nearby contacts, see live seats around a true circular table, share a no-audio transcript card at the end with the people you actually chat with, and enforce one microphone at a time with instant Ghost Mode and Privacy Lock chime cancellation.
+- **Native iOS 26 Chats Polish (macOS + iOS):** Refreshed Chats with Apple Messages–style bubbles, crisp vector delivery ticks, clean chat-list separators, and a native `+` attachment menu for photos, camera, moments, and files.
+- **Contacts Hub, Profile Avatars, My Card & Sealed Voice Links (macOS + iOS):** Unified People & Contacts with real EXIF-stripped profile avatars across tabs, redesigned My Card and Yapper ID setup, and tap-to-confirm sealed voice-link sync.
+- **Spaces RoomPlan Furniture Scanner & Camera Fix (macOS + iOS):** Scan rooms and furniture directly into encrypted 3D Spaces, fixed the blank black AR camera view, and ensured clean background teardown.
+- **Yap for iOS `0.1.88` (Build 27):**
+  - **Locked Camera Reliability:** Eliminates the blank black screen on Lock Screen camera launch with clear privacy-lock status states.
+  - Includes Lyla Chat Engine v2, Meetings With Contacts, Native iOS 26 Chats, Contacts Hub & My Card, and Spaces RoomPlan Furniture Scanner.
+
 ## 0.1.96 · Dec 24, 2026
 
 - **Yap Spaces, Dimensions & Table Session (macOS + iOS):** Scan rooms into private encrypted 3D Spaces, switch between personal and shared Group Dimensions with pinned photos, audio, notes, and clips, host opt-in Spaces from your Mac, and gather around a live AR Table Session with Ghost Mode instant retraction, speaker highlights, and fail-closed Privacy Lock.
