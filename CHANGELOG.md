@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.100 · Dec 25, 2026
+
+- **Spaces AR & Yap Camera Single-Row Polish + Live AR Zoom (iOS):** Spaces AR now runs truly edge-to-edge full screen with a single-row Space & Dimension dropdown header (`Plan` + `X`), non-truncating round Update Map / Save Room and Snapshot controls flanking `+ Add Pin`, and pinch/pill zoom up to 5× in Spaces AR and 3× in Room Scanner (fail-closed under Privacy Lock). Yap Camera drops its second row in favor of one Spaces dropdown button beside `X`.
+- **Private `@lyla` Trigger in Any Chat or Group (macOS + iOS):** Type `@lyla <question>` (with 1-tap `@Lyla` autocomplete) inside any 1-to-1 or group chat to invoke only your own local Lyla privately (`"Only you can see this"`), with live streaming, Stop, Send to Chat, Edit into Draft, and Open Lyla. Nothing leaves your device unless you explicitly send it.
+- **Lyla On-Device Image Search (iOS):** Attach a photo inside Lyla chat to search your Yap journal by on-device OCR text and visual elements (fail-closed under Privacy Lock).
+- **Always-Public `"Everyone"` Nearby Discovery by Default (macOS + iOS):** `Who Can Find You` now defaults to **Everyone** with no 10-minute auto-expiry and zero extra battery/radio cost versus Contacts Only; switch to Contacts Only or Nobody (Ghost) anytime.
+- **macOS Desktop Screenshot Recovery & Agent Voice-Sort Verification (macOS):** Fixed `ChatShield` leaving macOS 26/27 windows un-screenshottable after switching away from the Chats tab by observing active tab visibility directly and swapping sticky windows on tab leave, window focus, and reopen. Rebuilt the People & Voices `"An agent sorted N voices"` approval queue with inline audio clip playback, transcript quotes, Voice ID match/mismatch badges, person filter chips, conversation jump links, and per-item or per-person Approve / Reassign / Not a Person / Undo controls.
+- **Yap for iOS `0.1.88` (Build 31):**
+  - Includes the edge-to-edge Spaces AR & Yap Camera single-row polish, live Spaces AR & Room Scanner zoom, private `@lyla` in any chat or group, on-device Lyla photo search, and always-public Everyone discovery by default.
+
 ## 0.1.99 · Dec 25, 2026
 
 - **Spaces AR Relocalization & Compact Finder (iOS):** Fixed ARKit stalling in relocalization on RoomPlan maps by disabling incompatible mesh reconstruction during initial world-map matching, checking tracking state per-frame, and snapshotting the richest `ARWorldMap` during scanning. While locating a room, the camera stays inside a compact rounded finder card with clear guidance, **Open 3D Plan**, and **Use Here** (plus **Update Map** to refresh the anchor) before smoothly expanding to full-screen AR once matched.

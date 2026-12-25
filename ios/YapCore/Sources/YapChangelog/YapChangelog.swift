@@ -210,6 +210,19 @@ public enum YapChangelog {
     public static let entries: [YapChangelogEntry] = [
         YapChangelogEntry(
             version: "0.1.88",
+            build: 31,
+            date: "2026-12-25",
+            headline: "Edge-to-edge Spaces AR with single-row headers and live zoom, private @lyla in any chat or group, on-device Lyla photo search, and always-public Everyone nearby discovery by default.",
+            highlights: [
+                YapChangelogHighlight("Edge-to-Edge Spaces AR & Single-Row Camera Headers", "Spaces AR now fills the entire screen edge to edge with a single-row Space & Dimension dropdown header, clean round bottom bar buttons, and a single Spaces button inside Yap Camera.", category: .design),
+                YapChangelogHighlight("Live Zoom in Spaces AR & Room Scanner", "Pinch or tap zoom pills up to 5× in Spaces AR and 3× while scanning a room, resetting cleanly on close and respecting Privacy Lock.", category: .capture),
+                YapChangelogHighlight("Private @lyla in Any Chat or Group", "Type @lyla inside any 1:1 or group chat to ask only your own local Lyla privately, then optionally send or edit the answer into the chat.", category: .compute),
+                YapChangelogHighlight("Lyla On-Device Image Search", "Pick a photo in Lyla chat to search your Yap journal by on-device text and visual details, strictly fail-closed under Privacy Lock.", category: .capture),
+                YapChangelogHighlight("Everyone Nearby Discovery by Default", "Who Can Find You now defaults to always-on Everyone with no 10-minute timeout and zero extra battery overhead, with Contacts Only and Ghost Mode still one tap away.", category: .sync)
+            ]
+        ),
+        YapChangelogEntry(
+            version: "0.1.88",
             build: 30,
             date: "2026-12-25",
             headline: "Rock-solid chat scroll-to-bottom button, crystal-clear translucent iOS 26 chat blur, and easy Lyla chat history clearing from the header menu, More menu, and Chats swipe.",
