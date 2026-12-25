@@ -168,7 +168,7 @@ struct YapMeetingsRecorderDeckView: View {
                     .padding(.horizontal, 4)
             }
             .padding(.horizontal, 14)
-            .padding(.top, 4)
+            .padding(.top, 10)
             .padding(.bottom, 10)
         }
     }
@@ -195,7 +195,7 @@ struct YapMeetingsRecorderDeckView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.horizontal, 16)
-        .padding(.top, 4)
+        .padding(.top, 10)
         .padding(.bottom, 12)
     }
 

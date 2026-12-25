@@ -37,7 +37,7 @@ struct MeetingsTabView: View {
                         }
                     }
                     .pickerStyle(.segmented)
-                    .frame(width: 228)
+                    .frame(width: 192)
                     .accessibilityIdentifier("meetings_segment_picker")
                 }
             }

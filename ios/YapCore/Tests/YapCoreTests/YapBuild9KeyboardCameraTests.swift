@@ -1,4 +1,5 @@
 import XCTest
+@testable import YapChangelog
 @testable import YapCore
 
 /// Build 9, track 1: the keyboard that no longer falls back to the system's, its two modes,

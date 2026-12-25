@@ -41,8 +41,9 @@ const native = path.join(root, 'native')
 const outDir = process.env.YAP_APP_DIR ?? (installMode ? '/Applications' : path.join(root, 'dist'))
 const target = path.join(outDir, 'Yap.app')
 const support = path.join(homedir(), 'Library', 'Application Support', 'yap')
+const useWMO = process.env.YAP_WMO === '1' || process.env.YAP_WMO === 'true'
 // Keep Swift's build folder in Caches so incremental rebuilds stay fast.
-const scratch = path.join(homedir(), 'Library', 'Caches', 'yap', 'build')
+const scratch = path.join(homedir(), 'Library', 'Caches', 'yap', useWMO ? 'build' : 'build-fast')
 const staging = path.join(tmpdir(), `yap-build-${process.pid}`)
 const app = path.join(staging, 'Yap.app')
 const { version: pkgVersion } = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'))
@@ -69,19 +70,27 @@ const quickLookEntitlements = path.join(native, 'Resources', 'YapQuickLook.entit
 const constValues = path.join(scratch, 'yap-intents.swiftconstvalues')
 const constProtocols = path.join(scratch, 'yap-intents-protocols.json')
 mkdirSync(scratch, { recursive: true })
-writeFileSync(
-  constProtocols,
+const constProtocolsContent =
   JSON.stringify([
     'AnyResolverProviding', 'AppEntity', 'AppEnum', 'AppExtension', 'AppIntent', 'AppIntentsPackage',
     'AppShortcutProviding', 'AppShortcutsProvider', 'AppUnionValue', 'AppUnionValueCasesProviding', 'DynamicMigration_v1',
     'DynamicOptionsProvider', 'EntityQuery', 'ExtensionPointDefining', 'IntentValueQuery', 'Resolver', 'StaticMigration_v1',
     'TransientEntity', '_AssistantIntentsProvider', '_GenerativeFunctionExtractable', '_IntentValueRepresentable',
-  ]) + '\n',
-)
-const buildEnv = { ...process.env, YAP_CONST_VALUES: constValues, YAP_CONST_PROTOCOLS: constProtocols }
+  ]) + '\n'
+if (!existsSync(constProtocols) || readFileSync(constProtocols, 'utf8') !== constProtocolsContent) {
+  writeFileSync(constProtocols, constProtocolsContent)
+}
+const buildEnv = useWMO
+  ? { ...process.env, YAP_CONST_VALUES: constValues, YAP_CONST_PROTOCOLS: constProtocols }
+  : { ...process.env, YAP_CONST_PROTOCOLS: constProtocols }
 
 // `--product yap-helper` skips the CLI/test products, so app rebuilds compile only what ships.
-const buildArgs = ['build', '-c', 'release', '--arch', 'arm64', '--product', 'yap-helper', '--scratch-path', scratch]
+// Per-file `-O` (`--build-system native -Xswiftc -no-whole-module-optimization`) avoids Swift's
+// single-threaded WMO SIL pass (5-7+ min on 1 core) and keeps incremental Release rebuilds ~25s.
+const buildArgs = [
+  'build', '-c', 'release', '--arch', 'arm64', '--product', 'yap-helper', '--scratch-path', scratch,
+  ...(useWMO ? [] : ['--build-system', 'native', '-Xswiftc', '-incremental', '-Xswiftc', '-no-whole-module-optimization']),
+]
 const build = spawnSync('swift', buildArgs, { cwd: native, stdio: 'inherit', env: buildEnv })
 if (build.error?.code === 'ENOENT') {
   console.error('yap: `swift` was not found. Install the Xcode Command Line Tools: xcode-select --install')
@@ -303,14 +312,29 @@ function writeIntentsMetadata() {
   const xcode = run('xcodebuild', ['-version'])?.match(/Build version (\S+)/)?.[1]
   const sdk = run('xcrun', ['--sdk', 'macosx', '--show-sdk-path'])
   if (!processor || !xcode || !sdk) return 'it takes Xcode, and only the Command Line Tools were found'
-  if (!existsSync(constValues)) return `the compiler left no ${constValues}; delete ${scratch} and build again`
+  let constValueFiles = []
+  if (useWMO) {
+    if (!existsSync(constValues)) return `the compiler left no ${constValues}; delete ${scratch} and build again`
+    constValueFiles = [constValues]
+  } else {
+    const buildIntermediates = path.join(binDir, 'yap_helper.build')
+    if (existsSync(buildIntermediates)) {
+      constValueFiles = readdirSync(buildIntermediates, { recursive: true })
+        .filter((name) => name.endsWith('.swiftconstvalues'))
+        .sort()
+        .map((name) => path.join(buildIntermediates, name))
+    }
+    if (constValueFiles.length === 0) {
+      return `the compiler left no .swiftconstvalues in ${buildIntermediates}; delete ${scratch} and build again`
+    }
+  }
 
   const sources = path.join(native, 'Sources', 'yap-helper')
   const sourceList = path.join(staging, 'intents-sources.txt')
   const valuesList = path.join(staging, 'intents-values.txt')
   const swiftFiles = readdirSync(sources, { recursive: true }).filter((name) => name.endsWith('.swift')).sort()
   writeFileSync(sourceList, swiftFiles.map((name) => path.join(sources, name)).join('\n') + '\n')
-  writeFileSync(valuesList, constValues + '\n')
+  writeFileSync(valuesList, constValueFiles.join('\n') + '\n')
   const result = spawnSync(
     processor,
     [

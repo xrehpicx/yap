@@ -204,13 +204,13 @@ try {
       end tell
     end tell
   `
-  const osa = spawnSync('osascript', ['-e', finderScript], { encoding: 'utf8' })
+  const osa = spawnSync('osascript', ['-e', finderScript], { encoding: 'utf8', timeout: 15_000 })
   if (osa.status !== 0) {
     console.warn('yap: Finder DMG layout AppleScript warning (continuing):', (osa.stderr ?? '').trim())
   }
   spawnSync('sync', [], { stdio: 'ignore' })
 
-  // Detach cleanly before compressing to final UDZO.
+  // Detach cleanly before compressing to final ULFO (Apple LZFSE: multi-threaded, faster & smaller than UDZO zlib-9).
   const detachTarget = mountedDev || actualMount
   for (let attempt = 0; attempt < 5; attempt++) {
     const det = spawnSync('hdiutil', ['detach', detachTarget], { encoding: 'utf8' })
@@ -226,16 +226,11 @@ try {
   }
 
   rmSync(dmgPath, { force: true })
-  run('hdiutil', [
-    'convert',
-    rwDmgPath,
-    '-format',
-    'UDZO',
-    '-imagekey',
-    'zlib-level=9',
-    '-o',
-    dmgPath,
-  ])
+  const dmgFormat = process.env.YAP_DMG_FORMAT || 'ULFO'
+  const convertArgs = ['convert', rwDmgPath, '-format', dmgFormat]
+  if (dmgFormat === 'UDZO') convertArgs.push('-imagekey', 'zlib-level=6')
+  convertArgs.push('-o', dmgPath)
+  run('hdiutil', convertArgs)
 } finally {
   if (mountedDev) spawnSync('hdiutil', ['detach', '-force', mountedDev], { stdio: 'ignore' })
   rmSync(rwDmgPath, { force: true })

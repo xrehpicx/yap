@@ -1,4 +1,5 @@
 import SwiftUI
+import YapChangelog
 import YapCore
 
 /// Settings → What's New: every build of Yap for iPhone and what it brought, newest first.

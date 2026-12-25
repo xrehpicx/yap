@@ -1,4 +1,5 @@
 import XCTest
+@testable import YapChangelog
 @testable import YapCore
 
 /// Build 8 (0.1.87), put together: what joins the four branches.

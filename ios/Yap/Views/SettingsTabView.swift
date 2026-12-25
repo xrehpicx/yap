@@ -1,4 +1,5 @@
 import SwiftUI
+import YapChangelog
 import YapCore
 
 /// The Settings tab: how Yap looks and sounds, and then a list of pages, one for each part of

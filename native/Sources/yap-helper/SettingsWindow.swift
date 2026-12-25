@@ -3931,10 +3931,10 @@ private struct TabSwitcher: View {
     @State private var hovered: AppStore.Tab?
 
     private var activeThumb: some View {
-        RoundedRectangle(cornerRadius: 5.5, style: .continuous)
-            .fill(scheme == .dark ? Color.white.opacity(0.13) : Color.white)
+        RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+            .fill(scheme == .dark ? Color.white.opacity(0.14) : Color.white)
             .overlay(
-                RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                RoundedRectangle(cornerRadius: 6.5, style: .continuous)
                     .strokeBorder(Surface.faintHairline(scheme), lineWidth: 0.5)
             )
             .shadow(color: .black.opacity(scheme == .dark ? 0.25 : 0.1), radius: 1, y: 0.5)
@@ -3942,7 +3942,7 @@ private struct TabSwitcher: View {
     }
 
     var body: some View {
-        HStack(spacing: 1) {
+        HStack(spacing: 2) {
             ForEach(AppStore.Tab.primary) { tab in
                 let active = selection == tab
                 Button {
@@ -3954,7 +3954,8 @@ private struct TabSwitcher: View {
                         .foregroundStyle(
                             active ? Color.primary : hovered == tab ? Color.primary.opacity(0.8) : Color.secondary
                         )
-                        .frame(width: 53, height: 22)
+                        .padding(.horizontal, 10)
+                        .frame(minWidth: 52, minHeight: 24, maxHeight: 24)
                         .overlay(alignment: .topTrailing) {
                             if tab == .chats, desk.unreadChats > 0 {
                                 Circle().fill(Palette.accent).frame(width: 5, height: 5).padding(4)
@@ -3971,15 +3972,21 @@ private struct TabSwitcher: View {
                 .accessibilityLabel(tab == .chats && desk.unreadChats > 0 ? "Chats, \(desk.unreadChats) unread" : tab.rawValue)
             }
 
+            Rectangle()
+                .fill(Surface.faintHairline(scheme))
+                .frame(width: 1, height: 13)
+                .padding(.horizontal, 3)
+                .opacity((selection == .settings || selection == .ambient) ? 0.35 : 1)
+
             ambientEndSegment
         }
-        .padding(2)
+        .padding(2.5)
         .background(
-            RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
                 .fill(scheme == .dark ? Color.black.opacity(0.22) : Color.black.opacity(0.06))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
                 .strokeBorder(Surface.faintHairline(scheme), lineWidth: 0.5)
         )
         .animation(.easeOut(duration: 0.12), value: hovered)
@@ -3994,11 +4001,11 @@ private struct TabSwitcher: View {
             return false
         }()
         let showsStatusDot = ambientSnapshot.isCapturing || ambientSnapshot.isPrivacyMuted
-        return HStack(spacing: 5) {
+        return HStack(spacing: 6) {
             Button {
                 withAnimation(.snappy(duration: 0.24)) { selection = .ambient }
             } label: {
-                HStack(spacing: 4.5) {
+                HStack(spacing: 5) {
                     if isFinalizing {
                         ProgressView()
                             .controlSize(.mini)
@@ -4017,8 +4024,8 @@ private struct TabSwitcher: View {
                                 : ambientEnabled ? Color.primary.opacity(0.88) : Color.secondary
                         )
                 }
-                .padding(.leading, 8)
-                .frame(height: 22)
+                .padding(.leading, 9)
+                .frame(height: 24)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -4031,10 +4038,10 @@ private struct TabSwitcher: View {
                 .tint(Palette.accent)
                 .labelsHidden()
                 .focusable(false)
-                .scaleEffect(0.84)
-                .padding(.trailing, 4)
+                .scaleEffect(0.82)
+                .padding(.trailing, 5)
         }
-        .frame(height: 22)
+        .frame(height: 24)
         .background {
             if active { activeThumb }
         }

@@ -50,6 +50,7 @@
     "build:app": "node scripts/build-native.mjs",
     "build:dmg": "node scripts/build-dmg.mjs",
     "install:app": "node scripts/build-native.mjs --install",
+    "release": "node scripts/release.mjs",
     "test": "cd native && swift test",
     "test:server": "node --test lib/server/test/*.test.mjs"
   },

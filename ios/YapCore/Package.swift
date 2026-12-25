@@ -62,6 +62,12 @@ let package = Package(
         .library(
             name: "YapSpaces",
             targets: ["YapSpaces"]
+        ),
+        // What's New release history: linked by the Yap app only so release changelog bumps
+        // never recompile YapCore or any extension target.
+        .library(
+            name: "YapChangelog",
+            targets: ["YapChangelog"]
         )
     ],
     targets: [
@@ -109,9 +115,13 @@ let package = Package(
             dependencies: ["YapCore", "YapMesh"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
+        .target(
+            name: "YapChangelog",
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
         .testTarget(
             name: "YapCoreTests",
-            dependencies: ["YapCore", "YapVision", "YapTelemetry", "YapSemantics", "YapTrace", "YapSearch", "YapMesh", "YapCards", "YapSpaces"],
+            dependencies: ["YapCore", "YapVision", "YapTelemetry", "YapSemantics", "YapTrace", "YapSearch", "YapMesh", "YapCards", "YapSpaces", "YapChangelog"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         )
     ]

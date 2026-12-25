@@ -353,9 +353,11 @@
 		4E5AA4000000000000000001 /* YapMesh in Frameworks */ = {isa = PBXBuildFile; productRef = 4E5AA3000000000000000001 /* YapMesh */; };
 		CA4D5A400000000000000001 /* YapCards in Frameworks */ = {isa = PBXBuildFile; productRef = CA4D5A300000000000000001 /* YapCards */; };
 		57ACA4000000000000000001 /* YapSpaces in Frameworks */ = {isa = PBXBuildFile; productRef = 57ACA3000000000000000001 /* YapSpaces */; };
+		C4A106400000000000000001 /* YapChangelog in Frameworks */ = {isa = PBXBuildFile; productRef = C4A106300000000000000001 /* YapChangelog */; };
 		4E5AA4000000000000000002 /* YapMesh in Frameworks */ = {isa = PBXBuildFile; productRef = 4E5AA3000000000000000002 /* YapMesh */; };
 		CA4D5A400000000000000002 /* YapCards in Frameworks */ = {isa = PBXBuildFile; productRef = CA4D5A300000000000000002 /* YapCards */; };
 		57ACA4000000000000000002 /* YapSpaces in Frameworks */ = {isa = PBXBuildFile; productRef = 57ACA3000000000000000002 /* YapSpaces */; };
+		C4A106400000000000000002 /* YapChangelog in Frameworks */ = {isa = PBXBuildFile; productRef = C4A106300000000000000002 /* YapChangelog */; };
 		5E3AA2000000000000000002 /* YapSemanticSearchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E3AA1000000000000000002 /* YapSemanticSearchTests.swift */; };
 		C7A0A2000000000000000006 /* YapVisualCaptureTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7A0A1000000000000000006 /* YapVisualCaptureTests.swift */; };
 		C7A0A4000000000000000002 /* YapVision in Frameworks */ = {isa = PBXBuildFile; productRef = C7A0A3000000000000000002 /* YapVision */; };
@@ -1044,6 +1046,7 @@
 				4E5AA4000000000000000001 /* YapMesh in Frameworks */,
 				CA4D5A400000000000000001 /* YapCards in Frameworks */,
 				57ACA4000000000000000001 /* YapSpaces in Frameworks */,
+				C4A106400000000000000001 /* YapChangelog in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1068,6 +1071,7 @@
 				4E5AA4000000000000000002 /* YapMesh in Frameworks */,
 				CA4D5A400000000000000002 /* YapCards in Frameworks */,
 				57ACA4000000000000000002 /* YapSpaces in Frameworks */,
+				C4A106400000000000000002 /* YapChangelog in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1659,6 +1663,7 @@
 				4E5AA3000000000000000001 /* YapMesh */,
 				CA4D5A300000000000000001 /* YapCards */,
 				57ACA3000000000000000001 /* YapSpaces */,
+				C4A106300000000000000001 /* YapChangelog */,
 			);
 			productName = Yap;
 			productReference = 9D8F6BCAD6B0A8FD2C9A5271 /* Yap.app */;
@@ -1768,6 +1773,7 @@
 				4E5AA3000000000000000002 /* YapMesh */,
 				CA4D5A300000000000000002 /* YapCards */,
 				57ACA3000000000000000002 /* YapSpaces */,
+				C4A106300000000000000002 /* YapChangelog */,
 			);
 			productName = YapCoreTests;
 			productReference = 52809249494931068925CA93 /* YapCoreTests.xctest */;
@@ -2947,6 +2953,11 @@
 			package = 2185270D5F04079B87144F3C /* XCLocalSwiftPackageReference "YapCore" */;
 			productName = YapSpaces;
 		};
+		C4A106300000000000000001 /* YapChangelog */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 2185270D5F04079B87144F3C /* XCLocalSwiftPackageReference "YapCore" */;
+			productName = YapChangelog;
+		};
 		5E3AA3000000000000000002 /* YapSemantics */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = 2185270D5F04079B87144F3C /* XCLocalSwiftPackageReference "YapCore" */;
@@ -2976,6 +2987,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = 2185270D5F04079B87144F3C /* XCLocalSwiftPackageReference "YapCore" */;
 			productName = YapSpaces;
+		};
+		C4A106300000000000000002 /* YapChangelog */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 2185270D5F04079B87144F3C /* XCLocalSwiftPackageReference "YapCore" */;
+			productName = YapChangelog;
 		};
 		ADD796D0F0394A7862ADC3EF /* YapCore */ = {
 			isa = XCSwiftPackageProductDependency;
