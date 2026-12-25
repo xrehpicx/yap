@@ -159,15 +159,16 @@ enum YapSpaceSamples {
         }
         // Nobody answers for a while: `-YapSampleTableWait 1`.
         let answers = Date().addingTimeInterval(UserDefaults.standard.bool(forKey: "YapSampleTableWait") ? 60 : 0)
-        // Maya asks first: `-YapSampleTableInvite 1`.
-        if UserDefaults.standard.bool(forKey: "YapSampleTableInvite"), let maya = people.first, let hers = others[maya.keys.deviceID] {
+        // Maya asks first: `-YapSampleTableInvite 1`, or after so many seconds.
+        if UserDefaults.standard.double(forKey: "YapSampleTableInvite") > 0, let maya = people.first, let hers = others[maya.keys.deviceID] {
             hers.playChime = { token in
                 let samples = YapTableChime.synthesize(token: token, sampleRate: 16_000)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
                     ([session] + others.values).forEach { if $0.phase == .knocking { $0.heard(samples) } }
                 }
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { try? hers.start(title: "Friday Planning", group: "Movie Night", inviting: [me.card] + people.dropFirst().map(\.card)) }
+            let wait = max(3, UserDefaults.standard.double(forKey: "YapSampleTableInvite"))
+            DispatchQueue.main.asyncAfter(deadline: .now() + wait) { try? hers.start(title: "Friday Planning", group: "Movie Night", inviting: [me.card] + people.dropFirst().map(\.card)) }
         }
         var said = 0, wait = 0
         let lines = [

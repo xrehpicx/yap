@@ -37,7 +37,7 @@ struct YapMeetingsTogetherCard: View {
 
     private var table: YapTableDesk { spaces.table }
     private var session: YapTableSession { spaces.table.session }
-    private var isLocked: Bool { spaces.isLocked || model.settings.privacyLockEnabled }
+    private var isLocked: Bool { spaces.isLocked || spaces.gate.isLocked || model.settings.privacyLockEnabled }
 
     var body: some View {
         VStack(spacing: 10) {
@@ -90,7 +90,7 @@ struct YapMeetingsTogetherCard: View {
             YapHaptics.light()
             open()
         } label: {
-            row(nil, session.title, session.isOut ? "You’re sitting out" : "\(session.present.count) here") {
+            row(nil, session.title, liveLine) {
                 TimelineView(.periodic(from: session.startedAt, by: 1)) { context in
                     Text(YapEditorialFormat.clock(max(0, context.date.timeIntervalSince(session.startedAt))))
                         .font(.yap(15, .medium, relativeTo: .subheadline, limit: 1.3)).monospacedDigit()
@@ -102,6 +102,13 @@ struct YapMeetingsTogetherCard: View {
         .accessibilityElement(children: .combine)
         .accessibilityHint("Opens the meeting")
         .accessibilityIdentifier("meetings_with_contacts_live")
+    }
+
+    private var liveLine: String {
+        if session.isOut { return "You’re sitting out" }
+        // Nobody has sat down yet but the one who asked.
+        if session.seats.count == 1, !spaces.asked.isEmpty { return "Waiting for \(YapSpaceWords.firstNames(spaces.asked.map(\.name)))" }
+        return "\(session.present.count) here"
     }
 
     /// Nobody's name, and not that there is somebody.
@@ -237,7 +244,7 @@ struct YapMeetingContactsPicker: View {
 
     private var table: YapTableDesk { spaces.table }
     private var session: YapTableSession { spaces.table.session }
-    private var isLocked: Bool { spaces.isLocked || model.settings.privacyLockEnabled }
+    private var isLocked: Bool { spaces.isLocked || spaces.gate.isLocked || model.settings.privacyLockEnabled }
 
     var body: some View {
         let circle = spaces.circle()
@@ -279,6 +286,8 @@ struct YapMeetingContactsPicker: View {
         }
         // It has begun, or somebody else's was joined.
         .onChange(of: session.isSeated) { _, isSeated in if isSeated { dismiss() } }
+        // A recording was begun from outside, by the Action Button for one.
+        .onChange(of: model.activeMeeting != nil) { _, isRecording in if isRecording { dismiss() } }
     }
 
     private func leave(_ way: Way) {
@@ -289,7 +298,7 @@ struct YapMeetingContactsPicker: View {
     // MARK: Whom
 
     private func people(_ circle: YapTableCircle) -> some View {
-        let near = found(circle.near), away = found(circle.away), teams = search.isEmpty ? circle.teams : []
+        let near = found(circle.near), away = found(circle.away), isSearching = !words.isEmpty, teams = isSearching ? [] : circle.teams
         return List {
             Group {
                 YapMeetingInvitations(spaces: spaces, invitations: circle.invitations)
@@ -300,7 +309,13 @@ struct YapMeetingContactsPicker: View {
             .listRowSeparator(.hidden)
             .listRowBackground(Color.clear)
             .listRowInsets(EdgeInsets(top: 4, leading: YapEditorialPalette.margin, bottom: 4, trailing: YapEditorialPalette.margin))
-            Section {
+            if isSearching, near.isEmpty, away.isEmpty {
+                Text("No matches").font(.yap(17, .semibold, relativeTo: .headline, limit: 2)).foregroundStyle(YapEditorialPalette.ink2)
+                    .frame(maxWidth: .infinity).padding(.top, 40)
+                    .listRowSeparator(.hidden).listRowBackground(Color.clear)
+                    .accessibilityIdentifier("with_contacts_no_matches")
+            }
+            if !isSearching || !near.isEmpty { Section {
                 ForEach(teams) { team in
                     let members = circle.members(of: team).map(\.id)
                     choice(team.name, YapSpaceWords.names(circle.members(of: team).map(\.name)), isOn: Set(chosen) == Set(members), isLast: near.isEmpty && team.id == teams.last?.id) {
@@ -313,12 +328,12 @@ struct YapMeetingContactsPicker: View {
                     }
                     .accessibilityIdentifier("table_person")
                 }
-                if near.isEmpty, circle.obstacle == nil, search.isEmpty {
-                    Text("Nobody you know is nearby yet. They need Yap open.")
+                if near.isEmpty, circle.obstacle == nil {
+                    Text("Nobody you know is nearby yet.")
                         .font(.yap(15, relativeTo: .subheadline, limit: 2)).foregroundStyle(YapEditorialPalette.ink2).frame(minHeight: 44)
                         .listRowSeparator(.hidden).listRowBackground(Color.clear)
                 }
-            } header: { heading("Nearby") }
+            } header: { heading("Nearby") } }
             if !away.isEmpty {
                 Section {
                     ForEach(away) { contact in
@@ -331,7 +346,7 @@ struct YapMeetingContactsPicker: View {
                         .accessibilityElement(children: .combine)
                         .accessibilityValue("Not nearby")
                     }
-                } header: { heading("Not Nearby") }
+                } header: { heading("Not Nearby", "They need Yap open, and to be near.") }
             }
         }
         .listStyle(.plain)
@@ -344,22 +359,27 @@ struct YapMeetingContactsPicker: View {
         .safeAreaInset(edge: .bottom) { foot(circle.cards(chosen)) }
     }
 
+    private var words: String { search.trimmingCharacters(in: .whitespaces) }
+
     private func found(_ contacts: [YapperContact]) -> [YapperContact] {
-        let words = search.trimmingCharacters(in: .whitespaces)
-        return words.isEmpty ? contacts : contacts.filter { $0.name.localizedCaseInsensitiveContains(words) }
+        words.isEmpty ? contacts : contacts.filter { $0.name.localizedCaseInsensitiveContains(words) }
     }
 
     private func avatar(_ contact: YapperContact) -> some View { YapYapperAvatarView(yapper: yapper, card: contact.card, avatar: contact.avatar, size: 44) }
 
-    private func heading(_ text: String) -> some View {
-        Text(text).font(.yap(13, .semibold, relativeTo: .footnote, limit: 2)).foregroundStyle(YapEditorialPalette.ink2).textCase(nil)
-            .listRowInsets(EdgeInsets(top: 8, leading: YapEditorialPalette.margin, bottom: 4, trailing: YapEditorialPalette.margin))
+    private func heading(_ text: String, _ line: String? = nil) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(text).font(.yap(13, .semibold, relativeTo: .footnote, limit: 2))
+            if let line { Text(line).font(.yap(13, relativeTo: .footnote, limit: 2)).fixedSize(horizontal: false, vertical: true) }
+        }
+        .foregroundStyle(YapEditorialPalette.ink2).textCase(nil)
+        .listRowInsets(EdgeInsets(top: 8, leading: YapEditorialPalette.margin, bottom: 4, trailing: YapEditorialPalette.margin))
     }
 
     /// What it is called, and who is in it so far. A tap on a face takes it out again.
     private func header(_ circle: YapTableCircle) -> some View {
         VStack(alignment: .leading, spacing: 14) {
-            TextField("Meeting title", text: $title, prompt: Text("Meeting title").foregroundStyle(YapEditorialPalette.ink2))
+            TextField("Meeting title", text: $title, prompt: Text("Meeting title").foregroundStyle(YapEditorialPalette.ink.opacity(0.3)))
                 .font(.yap(22, .bold, relativeTo: .title2, limit: 1.6)).submitLabel(.done).frame(minHeight: 44)
                 .accessibilityHint("Optional").accessibilityIdentifier("table_title")
             ScrollView(.horizontal, showsIndicators: false) {
@@ -435,7 +455,7 @@ struct YapMeetingContactsPicker: View {
                 if spaces.meet(title: title, with: chosen) { YapHaptics.medium() }
             }
             .buttonStyle(YapPrimaryButtonStyle()).lineLimit(1).minimumScaleFactor(0.75)
-            .disabled(cards.isEmpty || session.phase == .knocking)
+            .disabled(cards.isEmpty || session.phase == .knocking || model.activeMeeting != nil)
             .accessibilityIdentifier("table_start")
             Text("They’re asked on their own phone. Nobody is recorded unless they join, and only words are shared.")
                 .font(.yap(12, relativeTo: .caption1, limit: 1.6)).foregroundStyle(YapEditorialPalette.ink2).multilineTextAlignment(.center)
@@ -493,7 +513,6 @@ private struct YapMeetingPersonRow: ViewModifier {
             .listRowSeparatorTint(YapEditorialPalette.hairline)
             .listRowSeparator(.hidden, edges: isLast ? .all : .top)
             .alignmentGuide(.listRowSeparatorLeading) { _ in 56 }
-            .alignmentGuide(.listRowSeparatorTrailing) { $0.width + YapEditorialPalette.margin }
     }
 }
 
@@ -613,9 +632,12 @@ struct YapMeetingInvitationHost: ViewModifier {
                 seen.insert(invitation.id)
                 model.showMeetingsTab(.meetings)
                 spaces.join(invitation)
+                // How it goes is said on the card, which may be scrolled away.
+                spaces.cardIsWanted.send()
             }
+            .keyboardShortcut(.defaultAction)
             Button("Not Now", role: .cancel) { seen.insert(invitation.id) }
-        } message: { Text("\($0.from.name) is asking you to a meeting. Your iPhone writes down what you say, and nobody gets any sound.") }
+        } message: { Text("\($0.from.name) is asking you to join a meeting. Your iPhone writes down what you say, and nobody gets any sound.") }
         // Read on the card already: not asked a second time on the next page.
         .onChange(of: session.invitations.map(\.id)) { _, ids in if isListed { seen.formUnion(ids) } }
         .onChange(of: session.isSeated) { _, isSeated in

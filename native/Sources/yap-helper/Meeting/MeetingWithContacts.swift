@@ -4,11 +4,11 @@ import SwiftUI
 // and all of them have the one transcript. What goes on underneath is the table (`YapTableSession`).
 
 extension SpacesDesk {
-    /// Whom this person can ask right now, and who asks them. The lock is asked as it is.
+    /// Whom this person can ask right now, and who asks them. The lock and Ghost Mode are asked as they are.
     func circle() -> YapTableCircle {
         YapTableCircle(
             book: mesh.yapper.snapshot.book, linked: mesh.status.linked, invitations: table.session.invitations, isLocked: isLocked || gate.isLocked,
-            hasIdentity: mesh.hasIdentity, isGhost: mesh.isGhost, isLooking: mesh.isNearbyOn)
+            hasIdentity: mesh.hasIdentity, isGhost: !isOutOfGhostMode, isLooking: mesh.isNearbyOn)
     }
 
     /// Nobody can tell whether this Mac may be seen counts as that it may not.
@@ -17,14 +17,14 @@ extension SpacesDesk {
     /// Asks those of the chosen who are still here, and nobody else. Nobody is in it before they have said yes.
     func meet(title: String, with chosen: [String]) {
         let circle = circle(), cards = circle.cards(chosen)
-        guard isOutOfGhostMode, !cards.isEmpty else { return }
+        guard isOutOfGhostMode, !isRecordingAlone(), !cards.isEmpty else { return }
         if table.session.phase == .unheard { table.session.leave() }
         table.start(title: title.trimmingCharacters(in: .whitespacesAndNewlines), group: circle.group(chosen), inviting: cards)
     }
 
     /// This person said yes.
     func join(_ invitation: YapTableInvitation) {
-        guard isOutOfGhostMode, circle().invitations.contains(where: { $0.id == invitation.id }) else { return }
+        guard isOutOfGhostMode, !isRecordingAlone(), circle().invitations.contains(where: { $0.id == invitation.id }) else { return }
         table.join(invitation)
     }
 }
@@ -43,9 +43,11 @@ struct MeetingWithContactsRow: View {
     @ObservedObject var mesh: MeshDesk
     let isRecording: Bool
     @Environment(\.colorScheme) private var scheme
-    @State private var isOpen = false
+    @State var isOpen = false
 
     private var session: YapTableSession { desk.table.session }
+    /// As it was said, and as it is.
+    private var isLocked: Bool { desk.isLocked || desk.gate.isLocked }
 
     private struct Words: Equatable {
         var title = "With Contacts", line = "", action = "Choose…"
@@ -54,9 +56,9 @@ struct MeetingWithContactsRow: View {
 
     private var words: Words {
         // Nobody's name, and not that there is somebody.
-        if desk.isLocked { return Words(line: "Off while Yap is locked", action: "") }
+        if isLocked { return Words(line: "Off while Yap is locked", action: "") }
         if session.isSeated {
-            return Words(title: session.title, line: session.isOut ? "Sitting out" : "\(session.present.count) here", action: "Open", isLive: true)
+            return Words(title: session.title, line: session.isOut ? "Sitting out" : session.seats.count == 1 ? "Waiting for the others" : "\(session.present.count) here", action: "Open", isLive: true)
         }
         let circle = desk.circle()
         if let asking = circle.invitations.first { return Words(title: asking.title, line: "\(asking.from.name) is asking you", action: "Answer…", isLive: true) }
@@ -65,7 +67,7 @@ struct MeetingWithContactsRow: View {
     }
 
     var body: some View {
-        let words = words, shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        let isLocked = isLocked, words = words, shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         Group {
             if !isRecording || session.isSeated {
                 Button { if !desk.gate.isLocked { isOpen = true } } label: {
@@ -73,7 +75,7 @@ struct MeetingWithContactsRow: View {
                         if words.isLive {
                             Circle().fill(Palette.accent).frame(width: 6, height: 6).frame(width: 15)
                         } else {
-                            Image(systemName: desk.isLocked ? "lock.fill" : "person.2").font(.system(size: 10.5, weight: .medium)).foregroundStyle(.secondary).frame(width: 15)
+                            Image(systemName: isLocked ? "lock.fill" : "person.2").font(.system(size: 10.5, weight: .medium)).foregroundStyle(.secondary).frame(width: 15)
                         }
                         Text(words.title).font(.system(size: 11, weight: .semibold)).lineLimit(1).layoutPriority(1)
                         Text(words.line).font(.system(size: 10.5)).foregroundStyle(.secondary).lineLimit(1)
@@ -87,14 +89,14 @@ struct MeetingWithContactsRow: View {
                     .contentShape(shape)
                 }
                 .buttonStyle(.plain)
-                .disabled(desk.isLocked)
+                .disabled(isLocked)
                 .help("Record with people here. Everybody’s own device writes down its own person.")
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("meeting_with_contacts")
             }
         }
-        .sheet(isPresented: $isOpen) { MeetingWithContactsSheet(desk: desk, table: desk.table, session: session, mesh: mesh) { isOpen = false } }
-        .onChange(of: desk.isLocked) { _, isLocked in if isLocked { isOpen = false } }
+        .sheet(isPresented: $isOpen) { MeetingWithContactsSheet(desk: desk, table: desk.table, session: session, mesh: mesh, isRecording: isRecording) { isOpen = false } }
+        .onChange(of: isLocked) { _, isLocked in if isLocked { isOpen = false } }
     }
 }
 
@@ -104,21 +106,26 @@ struct MeetingWithContactsSheet: View {
     @ObservedObject var table: YapTableDesk
     @ObservedObject var session: YapTableSession
     @ObservedObject var mesh: MeshDesk
+    /// This Mac records on its own.
+    let isRecording: Bool
     let onClose: () -> Void
     @Environment(\.colorScheme) private var scheme
     @State private var title = ""
     @State private var chosen: [String] = []
 
+    private var isLocked: Bool { desk.isLocked || desk.gate.isLocked }
+
     var body: some View {
-        VStack(spacing: 0) {
+        let isLocked = isLocked
+        return VStack(spacing: 0) {
             HStack {
-                Text(desk.isLocked || !session.isSeated ? "With Contacts" : session.title).font(.system(size: 15, weight: .semibold))
+                Text(isLocked || !session.isSeated ? "With Contacts" : session.title).font(.system(size: 15, weight: .semibold))
                 Spacer()
                 Button("Close", action: onClose).buttonStyle(MatteButtonStyle()).keyboardShortcut(.cancelAction)
             }
             .padding(.horizontal, 16).padding(.vertical, 12)
             Divider()
-            if desk.isLocked { Color.clear } else if !session.isSeated { start } else if let ending = table.ending { end(ending) } else { going }
+            if isLocked { Color.clear } else if !session.isSeated { start } else if let ending = table.ending { end(ending) } else { going }
         }
         .frame(width: 560, height: 560)
         .background(Surface.windowTint(scheme))
@@ -126,7 +133,10 @@ struct MeetingWithContactsSheet: View {
             guard !desk.gate.isLocked else { return onClose() }
             mesh.wake()
         }
-        .onChange(of: desk.isLocked, initial: true) { _, isLocked in
+        // One microphone. The row that opened this goes too, and must not have it open when it is back.
+        .onChange(of: isRecording, initial: true) { _, isRecording in if isRecording, !session.isSeated { onClose() } }
+        .onDisappear(perform: onClose)
+        .onChange(of: isLocked, initial: true) { _, isLocked in
             guard isLocked else { return }
             (title, chosen) = ("", [])
             onClose()
@@ -172,7 +182,7 @@ struct MeetingWithContactsSheet: View {
                         LabeledContent {
                             Button("Not Now") { session.decline(invitation) }.buttonStyle(MatteButtonStyle())
                             Button(session.phase == .unheard ? "Try Again" : "Join") { desk.join(invitation) }.buttonStyle(MatteButtonStyle(prominent: true))
-                                .disabled(session.phase == .knocking)
+                                .disabled(session.phase == .knocking || isRecording)
                         } label: {
                             Text(invitation.title)
                             Text(session.phase == .knocking ? "Listening for the chime…" : session.phase == .unheard
@@ -180,7 +190,7 @@ struct MeetingWithContactsSheet: View {
                         }
                     }
                 }
-                Section { TextField("Title", text: $title, prompt: Text("Optional")) }
+                Section { TextField("Meeting title", text: $title, prompt: Text("Meeting title").foregroundStyle(.tertiary)).labelsHidden() }
                 Section("Nearby") {
                     if circle.obstacle == .notLooking {
                         LabeledContent {
@@ -211,7 +221,7 @@ struct MeetingWithContactsSheet: View {
                 YapperHint("They’re asked on their own device. Nobody is recorded unless they join, and only words are shared.")
                 Spacer(minLength: 0)
                 Button("Start") { desk.meet(title: title, with: chosen) }.buttonStyle(MatteButtonStyle(prominent: true))
-                    .disabled(cards.isEmpty || session.phase == .knocking).keyboardShortcut(.defaultAction)
+                    .disabled(cards.isEmpty || session.phase == .knocking || isRecording).keyboardShortcut(.defaultAction)
             }
             .padding(.horizontal, 16).padding(.vertical, 12)
         }
@@ -277,15 +287,15 @@ struct MeetingWithContactsSheet: View {
         VStack(alignment: .leading, spacing: 14) {
             Text(session.wasEnded ? "The Meeting Is Over" : "End the meeting?").font(.system(size: 17, weight: .semibold))
             Text(session.turns.count == 1 ? "1 line" : "\(session.turns.count) lines").foregroundStyle(.secondary)
-            if ending.canShare, !session.turns.isEmpty {
-                Toggle("Share to \(session.group)", isOn: Binding(get: { ending.isShared }, set: { table.setShared($0) })).toggleStyle(.switch)
-                Text("As a card in the chat, with what everybody said. No sound.").font(.system(size: 11.5)).foregroundStyle(.secondary)
+            if ending.canShare, !session.turns.isEmpty, let label = table.shareLabel {
+                Toggle(label, isOn: Binding(get: { ending.isShared }, set: { table.setShared($0) })).toggleStyle(.switch)
+                Text(YapSpaceWords.shareNote).font(.system(size: 11.5)).foregroundStyle(.secondary)
             }
             Spacer()
             HStack {
                 if !session.wasEnded { Button("Go On") { table.carryOn() }.buttonStyle(MatteButtonStyle()) }
                 Spacer()
-                Button(session.wasEnded ? "Don’t Keep It" : "Just Leave") { if session.wasEnded { table.discard() } else { table.leave() } }.buttonStyle(MatteButtonStyle())
+                Button(session.wasEnded ? "Don’t Keep It" : "Leave Without Keeping") { if session.wasEnded { table.discard() } else { table.leave() } }.buttonStyle(MatteButtonStyle())
                 Button(session.wasEnded ? "Keep" : "End for Everybody") { table.finish() }.buttonStyle(MatteButtonStyle(prominent: true))
             }
         }

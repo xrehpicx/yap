@@ -18,6 +18,8 @@ final class YapSpacesModel: YapSpaceDesk, @unchecked Sendable {
     @Published private(set) var asked: [YapperCard] = []
     /// The card of the Meetings tab is not scrolled away.
     var isCardOnScreen = true
+    /// The card has something to say to somebody who may have scrolled away from it.
+    let cardIsWanted = PassthroughSubject<Void, Never>()
 
     private unowned let app: YapAppModel
     private let lock: YapYapperLock
@@ -59,8 +61,6 @@ final class YapSpacesModel: YapSpaceDesk, @unchecked Sendable {
     }
 
     private nonisolated static let tableTopic: UInt8 = 1
-    /// Why this iPhone does not record alone now.
-    static let togetherMessage = "You’re in a meeting with contacts. End it before you record on your own."
 
     private func wire(_ chats: YapChatsModel, _ session: YapTableSession) {
         chats.engine.observeAsides { [weak session] aside in
@@ -75,10 +75,12 @@ final class YapSpacesModel: YapSpaceDesk, @unchecked Sendable {
         }.store(in: &observations)
         session.$phase.sink { [weak self] phase in
             MainActor.assumeIsolated {
-                guard phase != .seated, let self else { return }
-                if !self.asked.isEmpty { self.asked = [] }
-                // Over, or taken away by the lock, under which it would say that there was one.
-                if self.app.ambientStatusMessage == Self.togetherMessage { self.app.ambientStatusMessage = nil }
+                guard let self else { return }
+                if phase != .seated, !self.asked.isEmpty { self.asked = [] }
+                // So no longer, or taken away by the lock, under which it would say that there was one.
+                for was in [YapTableSession.Phase.knocking, .seated] where was != phase && self.app.ambientStatusMessage == YapSpaceWords.recordingObstacle(was) {
+                    self.app.ambientStatusMessage = nil
+                }
             }
         }.store(in: &observations)
         session.onGuests = { [weak chats] in chats?.engine.setGuests($0) }
@@ -96,6 +98,7 @@ final class YapSpacesModel: YapSpaceDesk, @unchecked Sendable {
         table.recognize = { [weak self] in await self?.recognize($0) ?? .unknown }
         table.learn = { [weak self] in self?.voices.learn() }
         table.share = { [weak self] in self?.share($0) }
+        table.hasChat = { [weak chats] in chats?.contact($0) != nil }
         table.onListening = { [weak self] in self?.listening($0) }
     }
 
@@ -125,7 +128,7 @@ final class YapSpacesModel: YapSpaceDesk, @unchecked Sendable {
 
     // MARK: A meeting with contacts
 
-    /// Whom this person can ask right now, and who asks them. The lock is read as it is saved.
+    /// Whom this person can ask right now, and who asks them. The lock and Ghost Mode are read as they are saved.
     func circle() -> YapTableCircle {
         let chats = app.chats, book = app.yapper.snapshot.book
         var linked = chats.status.linked
@@ -134,7 +137,7 @@ final class YapSpacesModel: YapSpaceDesk, @unchecked Sendable {
         #endif
         return YapTableCircle(
             book: book, linked: linked, invitations: table.session.invitations, isLocked: isLocked || lock.isLocked, hasIdentity: chats.hasIdentity,
-            isGhost: chats.isGhost, isLooking: chats.isNearbyOn)
+            isGhost: !isOutOfGhostMode, isLooking: chats.isNearbyOn)
     }
 
     /// Asks those of the chosen who are still here. Nothing is asked of anybody else, and nobody is in it before they
@@ -149,6 +152,9 @@ final class YapSpacesModel: YapSpaceDesk, @unchecked Sendable {
         asked = cards
         return true
     }
+
+    /// Why this iPhone does not record on its own now.
+    var recordingObstacle: String? { YapSpaceWords.recordingObstacle(table.session.phase) }
 
     /// As it is saved. When that cannot be read it counts as on.
     private var isOutOfGhostMode: Bool { !app.chats.isGhost && app.store.ghostModeIfKnown() == false }
@@ -197,9 +203,8 @@ final class YapSpacesModel: YapSpaceDesk, @unchecked Sendable {
         let me = app.yapper.snapshot.card?.yapperID
         guard let card = record.card(me: me) else { return }
         let engine = app.chats.engine
-        let members = table.session.seats.dropFirst().filter { $0.state == .here || $0.state == .left }.map(\.id)
-        for id in members {
-            guard let contact = app.chats.contact(id) else { continue }
+        for seat in table.recipients {
+            guard let contact = app.chats.contact(seat.id) else { continue }
             Task { _ = try? await engine.send(card, to: contact.card) }
         }
     }

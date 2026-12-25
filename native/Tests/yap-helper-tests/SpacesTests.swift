@@ -198,12 +198,32 @@ final class SpacesTests: XCTestCase {
         await eventually("linked again") { ada.desk.circle().near.map(\.name) == ["Ben"] }
         ada.desk.meet(title: " ", with: [cat.card.yapperID])
         XCTAssertFalse(session.isSeated, "Cat is not here")
+        // This Mac records on its own: one microphone, and nobody said yes to that.
+        ada.desk.isRecordingAlone = { true }
+        ada.desk.meet(title: " ", with: ids)
+        XCTAssertFalse(session.isSeated)
+        ada.desk.isRecordingAlone = { false }
+        // Saved as on, or damaged, and not yet said to anybody.
+        for saved in [try JSONEncoder().encode(GhostState(active: true)), Data("{".utf8)] {
+            try saved.write(to: ada.ghostFile)
+            XCTAssertFalse(ada.mesh.isGhost)
+            XCTAssertEqual(ada.desk.circle().obstacle, .ghost)
+            XCTAssertTrue(ada.desk.circle().near.isEmpty)
+        }
+        try JSONEncoder().encode(GhostState()).write(to: ada.ghostFile)
         ada.desk.meet(title: " ", with: ids)
         XCTAssertTrue(session.isSeated)
         XCTAssertEqual(session.title, "Meeting")
-        XCTAssertEqual(session.group, "Ben")
+        XCTAssertEqual(session.group, "", "no team")
         await eventually("asked") { ben.desk.circle().invitations.map(\.from.name) == ["Ada"] }
         XCTAssertFalse(ben.desk.table.session.isSeated, "and in it only once he says so")
+        let asked = try XCTUnwrap(ben.desk.circle().invitations.first)
+        ben.desk.isRecordingAlone = { true }
+        ben.desk.join(asked)
+        XCTAssertEqual(ben.desk.table.session.phase, .idle)
+        ben.desk.isRecordingAlone = { false }
+        ben.desk.join(asked)
+        XCTAssertEqual(ben.desk.table.session.phase, .knocking)
         // Privacy Mute ends it here, and hides who asked.
         for mac in [ada, ben] {
             mac.isMuted.set(true)
@@ -211,6 +231,31 @@ final class SpacesTests: XCTestCase {
             XCTAssertFalse(mac.desk.table.session.isSeated)
             XCTAssertTrue(mac.desk.table.session.invitations.isEmpty)
         }
+    }
+
+    private final class Recording: ObservableObject { @Published var isOn = false }
+    private struct Row: View {
+        let mac: Mac
+        @ObservedObject var recording: Recording
+        var body: some View { VStack { MeetingWithContactsRow(desk: mac.desk, mesh: mac.mesh, isRecording: recording.isOn, isOpen: true); Text("Below") } }
+    }
+
+    /// It is open when a recording is begun with the hotkey, and does not come back by itself after it.
+    @MainActor
+    func testThePickerGoesWhenARecordingBegins() async throws {
+        let mac = try Mac("Ada", YapMeshLoopbackRoom(), in: folder), recording = Recording()
+        defer { mac.desk.stop() }
+        let window = NSWindow(contentRect: .init(x: -3_000, y: -3_000, width: 300, height: 100), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: Row(mac: mac, recording: recording))
+        window.orderBack(nil)
+        defer { window.close() }
+        await eventually("open") { window.attachedSheet != nil }
+        recording.isOn = true
+        await eventually("gone") { window.attachedSheet == nil }
+        recording.isOn = false
+        try await Task.sleep(nanoseconds: 800_000_000)
+        XCTAssertNil(window.attachedSheet)
     }
 
     // MARK: The table
@@ -228,7 +273,7 @@ final class SpacesTests: XCTestCase {
         var chimes: [UInt32] = []
         sessions[0].playChime = { chimes.append($0) }
         ada.desk.table.start(title: "Planning", group: "", inviting: [ben.card, cat.card])
-        XCTAssertEqual(sessions[0].group, "Ben and Cat")
+        XCTAssertEqual(sessions[0].group, "", "no team")
         for other in sessions.dropFirst() {
             await eventually("asked") { !other.invitations.isEmpty }
             let before = chimes.count
@@ -510,7 +555,7 @@ final class SpacesTests: XCTestCase {
             func shoot(_ state: String) async throws {
                 let row = MeetingWithContactsRow(desk: mac.desk, mesh: mac.mesh, isRecording: false).frame(width: 276).padding(12)
                 try await save(row, CGSize(width: 300, height: 56), appearance, directory.appendingPathComponent("mac-with-contacts-row-\(state)-\(name).png"))
-                let sheet = MeetingWithContactsSheet(desk: mac.desk, table: mac.desk.table, session: mac.desk.table.session, mesh: mac.mesh) {}
+                let sheet = MeetingWithContactsSheet(desk: mac.desk, table: mac.desk.table, session: mac.desk.table.session, mesh: mac.mesh, isRecording: false) {}
                 try await save(sheet, CGSize(width: 560, height: 560), appearance, directory.appendingPathComponent("mac-with-contacts-sheet-\(state)-\(name).png"))
             }
             try await shoot("idle")

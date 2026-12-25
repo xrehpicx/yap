@@ -129,10 +129,9 @@ struct YapChatListView: View {
         .listRowInsets(EdgeInsets(top: 0, leading: YapEditorialPalette.margin, bottom: 0, trailing: YapEditorialPalette.margin))
         .listRowBackground(selected == chat.peer ? YapEditorialPalette.control : Color.clear)
         .listRowSeparatorTint(YapEditorialPalette.hairline)
-        // As in Messages: only between two chats, from under the words to the edge of the screen.
+        // As in Messages: only between two chats, from under the words to the margin.
         .listRowSeparator(.hidden, edges: isLast ? .all : .top)
         .alignmentGuide(.listRowSeparatorLeading) { _ in 64 }
-        .alignmentGuide(.listRowSeparatorTrailing) { $0.width + YapEditorialPalette.margin }
         .accessibilityIdentifier("chat_row")
         .swipeActions(edge: .leading, allowsFullSwipe: true) {
             if chat.unreadCount > 0 { readButton(chat) }
@@ -195,10 +194,12 @@ struct YapChatListView: View {
             Divider()
             Button("Go Ghost", systemImage: "eye.slash") { chats.choose(.nobody) }
         } label: {
-            HStack(alignment: .top, spacing: 10) {
+            HStack(alignment: .top, spacing: 12) {
                 HStack(spacing: -8) {
                     ForEach(people.prefix(5)) { YapYapperAvatarView(yapper: model.yapper, card: $0.card, avatar: $0.avatar, size: 26) }
                 }
+                // As wide as the picture of a chat, so that the words begin under each other.
+                .frame(minWidth: 52)
                 Text(YapperReach.nearbyLine(people.map(\.name))).font(.yap(14, .medium, relativeTo: .subheadline, limit: 3))
                     .foregroundStyle(YapEditorialPalette.ink).multilineTextAlignment(.leading)
                     .fixedSize(horizontal: false, vertical: true)

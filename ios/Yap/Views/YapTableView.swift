@@ -12,8 +12,8 @@ struct YapTableView: View {
     @ObservedObject var session: YapTableSession
     @EnvironmentObject private var model: YapAppModel
 
-    /// Asked of both: whichever hears of the lock first hides the page.
-    private var isLocked: Bool { spaces.isLocked || model.settings.privacyLockEnabled }
+    /// Asked of all three, the saved one too: whichever hears of the lock first hides the page.
+    private var isLocked: Bool { spaces.isLocked || spaces.gate.isLocked || model.settings.privacyLockEnabled }
 
     var body: some View {
         Group {
@@ -583,41 +583,45 @@ private struct YapTableEndView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(spacing: 16) {
-                    VStack(alignment: .leading, spacing: 10) {
+                VStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 8) {
                         Text(session.title).font(.yap(22, .bold, relativeTo: .title2, limit: 2))
                         Text("\(Self.minutes(Date().timeIntervalSince(session.startedAt))) · \(session.turns.count == 1 ? "1 line" : "\(session.turns.count) lines")\(session.photos.isEmpty ? "" : " · \(session.photos.count == 1 ? "1 photo" : "\(session.photos.count) photos")")")
                             .font(.yap(14, relativeTo: .subheadline, limit: 2)).foregroundStyle(YapEditorialPalette.ink2)
                         if !names.isEmpty { Text(YapSpaceWords.names(names)).font(.yap(15, relativeTo: .subheadline, limit: 2)) }
-                        if let last = session.turns.last {
-                            YapHairline(faint: true)
-                            Text("“\(last.text)”").font(.yap(15, relativeTo: .subheadline, limit: 2)).foregroundStyle(YapEditorialPalette.ink2).lineLimit(3)
-                        }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(16)
+                    .padding(.horizontal, 16).padding(.vertical, 12)
                     .yapEditorialCard()
-                    if table.ending?.canShare == true, !session.turns.isEmpty {
+                    if table.ending?.canShare == true, !session.turns.isEmpty, let label = table.shareLabel {
                         VStack(alignment: .leading, spacing: 6) {
-                            Toggle(session.group.isEmpty ? "Share with Everybody" : "Share to \(session.group)", isOn: Binding(get: { table.ending?.isShared ?? false }, set: { table.setShared($0) }))
+                            Toggle(label, isOn: Binding(get: { table.ending?.isShared ?? false }, set: { table.setShared($0) }))
                                 .font(.yap(16, .medium, relativeTo: .body, limit: 2)).frame(minHeight: 44)
                                 .accessibilityIdentifier("table_share")
-                            Text("As a card in the chat, with what everybody said. No sound.").font(.yap(13, relativeTo: .footnote, limit: 2))
+                            Text(YapSpaceWords.shareNote).font(.yap(13, relativeTo: .footnote, limit: 2))
                                 .foregroundStyle(YapEditorialPalette.ink2)
                         }
-                        .padding(16)
+                        .padding(.horizontal, 16).padding(.top, 4).padding(.bottom, 12)
                         .yapEditorialCard()
                     }
                     if session.absent > 0 {
                         Text("Nothing of whoever is sitting out is in here.").font(.yap(13, relativeTo: .footnote, limit: 2)).foregroundStyle(YapEditorialPalette.ink2)
                     }
+                }
+                .padding(.horizontal, YapEditorialPalette.margin).padding(.vertical, 8)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            // Both ways out are there at half height too, whatever is above them.
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                VStack(spacing: 10) {
                     Button(session.wasEnded ? "Keep" : "End for Everybody") { table.finish() }.buttonStyle(YapPrimaryButtonStyle())
                         .accessibilityIdentifier("table_finish")
-                    Button(session.wasEnded ? "Don’t Keep It" : "Just Leave") { if session.wasEnded { table.discard() } else { table.leave() } }
+                    Button(session.wasEnded ? "Don’t Keep It" : "Leave Without Keeping") { if session.wasEnded { table.discard() } else { table.leave() } }
                         .buttonStyle(YapSecondaryButtonStyle())
                         .accessibilityIdentifier("table_leave")
                 }
-                .padding(YapEditorialPalette.margin)
+                .padding(.horizontal, YapEditorialPalette.margin).padding(.vertical, 8)
+                .background(YapEditorialPalette.canvas)
             }
             .toggleStyle(YapSwitchStyle())
             .yapEditorialCanvas()
@@ -625,6 +629,7 @@ private struct YapTableEndView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { if !session.wasEnded { ToolbarItem(placement: .cancellationAction) { Button("Go On") { table.carryOn() } } } }
         }
+        .presentationDetents([.medium, .large])
         .interactiveDismissDisabled(session.wasEnded)
         .accessibilityIdentifier("table_end_sheet")
     }
@@ -642,7 +647,7 @@ struct YapTableRecordView: View {
     let player: YapChatPlayer
     @EnvironmentObject private var model: YapAppModel
 
-    private var isLocked: Bool { spaces.isLocked || model.settings.privacyLockEnabled }
+    private var isLocked: Bool { spaces.isLocked || spaces.gate.isLocked || model.settings.privacyLockEnabled }
 
     var body: some View {
         Group {

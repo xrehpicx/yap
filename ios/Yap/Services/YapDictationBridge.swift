@@ -3374,8 +3374,9 @@ final class YapAppModel: ObservableObject {
     private func beginMeetingRecording() -> Bool {
         guard activeMeeting == nil else { return false }
         // Whoever is in a meeting with contacts was told that only words are taken down. This would take their voices.
-        guard !spaces.table.session.isSeated else {
-            ambientStatusMessage = YapSpacesModel.togetherMessage
+        // Nor while they are being let into one.
+        if let obstacle = spaces.recordingObstacle {
+            ambientStatusMessage = obstacle
             publishMeetingActivity(false, forcesReload: true)
             YapHaptics.warning()
             return false
@@ -3395,6 +3396,8 @@ final class YapAppModel: ObservableObject {
             YapHaptics.warning()
             return false
         }
+        // Nobody can let them in any more once this records. They can still join afterwards.
+        if spaces.table.session.phase == .unheard { spaces.table.session.leave() }
         yapLog(.app, "meeting.toggle", ["on": true])
         let now = Date()
         let meeting = YapMeetingSession(

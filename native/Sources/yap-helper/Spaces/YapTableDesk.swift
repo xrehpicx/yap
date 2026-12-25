@@ -141,6 +141,8 @@ open class YapTableDesk: ObservableObject, @unchecked Sendable {
 
     /// Long enough for a chime, and for the word that asked for it.
     static let chimeWait: TimeInterval = 4
+    /// For whoever played it to answer. They may be gone by then.
+    static let answerWait: TimeInterval = 6
     /// Until the others have told how loud it was at theirs.
     static let levelWait: TimeInterval = 1.4
 
@@ -156,8 +158,10 @@ open class YapTableDesk: ObservableObject, @unchecked Sendable {
     public var recognize: ([Float]) async -> YapTableVoice = { _ in .unknown }
     /// The piece that was asked about last is this person's own, by more than its voice.
     public var learn: () -> Void = {}
-    /// Sends the card of a table that is over to its group.
+    /// Sends the card of a table that is over to `recipients`.
     public var share: (YapTableRecord) -> Void = { _ in }
+    /// Whether there is a chat with somebody, by Yapper ID. A guest of somebody else's gets no card.
+    public var hasChat: (String) -> Bool = { _ in true }
     /// Something is being taken down at a table, or no longer.
     public var onListening: (Bool) -> Void = { _ in }
 
@@ -253,6 +257,8 @@ open class YapTableDesk: ObservableObject, @unchecked Sendable {
 
     /// This person's Ghost Mode went on or off.
     public func setGhost(_ isOn: Bool) {
+        // Nobody sits down as a ghost.
+        if isOn, session.phase == .knocking || session.phase == .unheard { session.leave() }
         session.setOut(isOn)
         settle()
     }
@@ -267,13 +273,15 @@ open class YapTableDesk: ObservableObject, @unchecked Sendable {
             guard let self else { return }
             if samples == nil { self.problem = "The microphone isn’t free. Try again in a moment." }
             self.session.heard(samples ?? [])
+            guard self.session.phase == .knocking else { return }
+            let stay = self.session.stay
+            self.after(Self.answerWait) { [weak self] in if self?.session.stay == stay { self?.session.stopWaiting() } }
         }
     }
 
     public func start(title: String, group: String, inviting cards: [YapperCard]) {
         problem = nil
-        let named = group.isEmpty ? YapSpaceWords.names(cards.map(\.name)) : group
-        do { try session.start(title: title.isEmpty ? "Meeting" : title, group: named, inviting: cards) } catch {
+        do { try session.start(title: title.isEmpty ? "Meeting" : title, group: group, inviting: cards) } catch {
             problem = YapSpaceWords.problem(error)
         }
         settle()
@@ -340,12 +348,25 @@ open class YapTableDesk: ObservableObject, @unchecked Sendable {
         settle()
     }
 
+    /// Who gets the card.
+    public var recipients: [YapTableSeat] { session.others.filter { hasChat($0.id) } }
+
+    /// What the switch says. Nil when nobody would get it, and then there is none.
+    public var shareLabel: String? {
+        let to = recipients
+        guard !to.isEmpty else { return nil }
+        if !session.group.isEmpty { return "Share with \(session.group)" }
+        return "Share with \(to.count > 2 && to.count == session.others.count ? "Everybody" : YapSpaceWords.firstNames(to.map(\.name)))"
+    }
+
     public func setShared(_ isShared: Bool) { if ending?.canShare == true { ending?.isShared = isShared } }
 
     /// Keeps it on this device, sealed, and sends the card if that was left on. What was being read is waited for,
     /// but not for long.
     public func finish() {
-        guard let ending else { return }
+        guard var ending else { return }
+        // Somebody who comes back while the last of it is read was never on the switch.
+        if recipients.isEmpty { ending.isShared = false }
         if ending.canShare, !session.wasEnded { session.end() }
         finish(ending, tries: 20)
     }
@@ -384,6 +405,26 @@ open class YapTableDesk: ObservableObject, @unchecked Sendable {
         ending = nil
         problem = nil
         settle()
+    }
+}
+
+extension YapSpaceWords {
+    /// Why this device does not record on its own now. Whoever sits at a table was told that only words are taken down,
+    /// and a recording would take their voices.
+    public static func recordingObstacle(_ phase: YapTableSession.Phase) -> String? {
+        switch phase {
+        case .seated: return "You’re in a meeting with contacts. End it before you record on your own."
+        case .knocking: return "You’re joining a meeting with contacts. Wait a moment before you record on your own."
+        case .idle, .unheard: return nil
+        }
+    }
+
+    public static let shareNote = "Each of them gets a card in your chat with them, with what everybody said. No sound."
+
+    /// "Maya and Dev". In full when two of them have the same first name.
+    public static func firstNames(_ names: [String]) -> String {
+        let first = names.map { $0.split(separator: " ").first.map(String.init) ?? $0 }
+        return self.names(Set(first).count == first.count ? first : names)
     }
 }
 

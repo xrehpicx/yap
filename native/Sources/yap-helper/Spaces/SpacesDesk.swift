@@ -13,6 +13,8 @@ final class SpacesDesk: YapSpaceDesk, @unchecked Sendable {
     let chimes: ChatPlayer
     private(set) lazy var player = ChatPlayer(isLocked: { [gate] in gate.isLocked })
     let mesh: MeshDesk
+    /// This Mac records a meeting on its own. Nobody joins one with contacts then: their voices would be in it.
+    var isRecordingAlone: () -> Bool = { false }
     private var observations: Set<AnyCancellable> = []
     private var ends: [NSObjectProtocol] = []
     private var players: [AVPlayer] = []
@@ -69,6 +71,7 @@ final class SpacesDesk: YapSpaceDesk, @unchecked Sendable {
         table.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }.store(in: &observations)
         table.recognize = { await Self.recognize($0) }
         table.share = { [weak self] in self?.share($0) }
+        table.hasChat = { [weak mesh] in mesh?.contact($0) != nil }
     }
 
     /// How this Mac turns a voice into words. The same for its owner and for somebody at the table it was offered to.
@@ -123,7 +126,7 @@ final class SpacesDesk: YapSpaceDesk, @unchecked Sendable {
     /// Into the chat with each of them. There are no group chats yet: everybody gets the same card.
     private func share(_ record: YapTableRecord) {
         guard let card = record.card(me: mesh.yapper.snapshot.card?.yapperID) else { return }
-        for seat in table.session.seats.dropFirst() where seat.state == .here || seat.state == .left {
+        for seat in table.recipients {
             guard let contact = mesh.contact(seat.id) else { continue }
             Task { [engine = mesh.engine] in _ = try? await engine.send(card, to: contact.card) }
         }

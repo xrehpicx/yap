@@ -142,6 +142,10 @@ final class YapMeetingsTogetherTests: XCTestCase {
         XCTAssertTrue(try body("    private func choose() {", in: tab).contains("guard !model.yapperLock.isLocked else { return }\n        isChoosing = true"))
         XCTAssertTrue(tab.contains("if isLocked { (isChoosing, way, removing) = (false, nil, nil) }"))
         XCTAssertTrue(try body("    func circle() -> YapTableCircle {", in: model).contains("isLocked: isLocked || lock.isLocked"))
+        let mac = try text("native/Sources/yap-helper/Meeting/MeetingWithContacts.swift")
+        for circle in [try body("    func circle() -> YapTableCircle {", in: model), try body("    func circle() -> YapTableCircle {", in: mac)] {
+            XCTAssertTrue(circle.contains("isGhost: !isOutOfGhostMode"), "as it is saved, and not as it was heard last")
+        }
         for name in ["    func meet(title: String, with chosen: [String]) -> Bool {", "    func join(_ invitation: YapTableInvitation) {"] {
             let body = try body(name, in: model)
             for word in ["isOutOfGhostMode", "app.activeMeeting == nil", "circle()"] { XCTAssertTrue(body.contains(word), "\(name) \(word)") }
@@ -159,15 +163,42 @@ final class YapMeetingsTogetherTests: XCTestCase {
         }
     }
 
+    // MARK: One microphone
+
+    func testOnlyAMeetingWithContactsThatGoesOnOrBeginsStopsARecording() {
+        XCTAssertNil(YapSpaceWords.recordingObstacle(.idle))
+        XCTAssertNil(YapSpaceWords.recordingObstacle(.unheard), "that one is given up instead")
+        XCTAssertNotNil(YapSpaceWords.recordingObstacle(.knocking))
+        XCTAssertNotNil(YapSpaceWords.recordingObstacle(.seated))
+    }
+
+    /// What a recording does to a knock that was not heard: nobody can let this person in after it, and they can knock again.
+    func testAKnockThatWasGivenUpSeatsNobody() throws {
+        let table = try YapTableBench("Ada", "Ben")
+        try table[0].start(title: "Planning", group: "", inviting: [table.seats[1].person.card])
+        try table[1].knock(XCTUnwrap(table[1].invitations.first))
+        table[1].heard([])
+        XCTAssertEqual(table[1].phase, .unheard)
+        table[1].leave()
+        table[0].letIn(try XCTUnwrap(table[0].guests.first))
+        XCTAssertFalse(table[1].isSeated)
+        XCTAssertEqual(table[1].phase, .idle)
+        XCTAssertNoThrow(try table[1].knock(XCTUnwrap(table[1].invitations.first)))
+    }
+
     /// Those who joined were told that only words are taken down.
     func testNobodysVoiceIsRecordedUnderAMeetingWithContacts() throws {
         let begin = try body("    private func beginMeetingRecording() -> Bool {", in: text("ios/Yap/Services/YapDictationBridge.swift"))
-        let asked = try XCTUnwrap(begin.range(of: "guard !spaces.table.session.isSeated else {")), begun = try XCTUnwrap(begin.range(of: "let meeting = YapMeetingSession("))
+        let asked = try XCTUnwrap(begin.range(of: "if let obstacle = spaces.recordingObstacle {")), begun = try XCTUnwrap(begin.range(of: "let meeting = YapMeetingSession("))
         XCTAssertLessThan(asked.lowerBound, begun.lowerBound)
-        XCTAssertTrue(try text("ios/Yap/Services/YapSpacesModel.swift").contains("if self.app.ambientStatusMessage == Self.togetherMessage { self.app.ambientStatusMessage = nil }"))
+        let left = try XCTUnwrap(begin.range(of: "if spaces.table.session.phase == .unheard { spaces.table.session.leave() }"))
+        XCTAssertTrue(asked.lowerBound < left.lowerBound && left.lowerBound < begun.lowerBound)
+        XCTAssertTrue(try text("ios/Yap/Services/YapSpacesModel.swift").contains("self.app.ambientStatusMessage == YapSpaceWords.recordingObstacle(was)"))
         let mac = try body("    private func startMeetingRecording(\n", in: text("native/Sources/yap-helper/App.swift"))
-        let refused = try XCTUnwrap(mac.range(of: "guard store?.spaces.table.session.isSeated != true else {")), started = try XCTUnwrap(mac.range(of: "try meetingController.start("))
-        XCTAssertLessThan(refused.lowerBound, started.lowerBound)
+        let refused = try XCTUnwrap(mac.range(of: "let obstacle = YapSpaceWords.recordingObstacle(session.phase) {")), started = try XCTUnwrap(mac.range(of: "try meetingController.start("))
+        let gone = try XCTUnwrap(mac.range(of: "session.phase == .unheard { session.leave() }"))
+        XCTAssertTrue(refused.lowerBound < gone.lowerBound && gone.lowerBound < started.lowerBound)
+        XCTAssertTrue(try text("native/Sources/yap-helper/App.swift").contains("store.spaces.isRecordingAlone = { [weak self] in self?.meetingController.isRecording ?? false }"))
     }
 
     /// It is made after the lock was read at launch. Without this it said that Privacy Lock was on until the lock was
@@ -183,10 +214,18 @@ final class YapMeetingsTogetherTests: XCTestCase {
         let picker = try body("struct YapMeetingContactsPicker: View {", in: view, end: "\n}\n")
         XCTAssertTrue(picker.contains("guard !spaces.gate.isLocked else { return dismiss() }"))
         XCTAssertTrue(picker.contains(".onChange(of: isLocked, initial: true) { _, isLocked in\n            guard isLocked else { return }\n            (title, search, chosen) = (\"\", \"\", [])\n            dismiss()"))
+        let lock = "private var isLocked: Bool { spaces.isLocked || spaces.gate.isLocked || model.settings.privacyLockEnabled }"
         for page in [picker, try body("struct YapMeetingsTogetherCard: View {", in: view, end: "\n}\n")] {
-            XCTAssertTrue(page.contains("private var isLocked: Bool { spaces.isLocked || model.settings.privacyLockEnabled }"))
+            XCTAssertTrue(page.contains(lock))
         }
         let table = try text("ios/Yap/Views/YapTableView.swift")
+        XCTAssertEqual(table.components(separatedBy: lock).count - 1, 2)
+        let tab = try text("ios/Yap/Views/MeetingsTabView.swift")
+        XCTAssertTrue(tab.contains("model.settings.privacyLockEnabled || model.yapperLock.isLocked || model.spaces.isLocked || model.spaces.gate.isLocked"))
+        XCTAssertTrue(tab.contains("let together: [YapTableRecord] = isLocked ? [] : self.together"), "no row, and not in the number either")
+        let mac = try text("native/Sources/yap-helper/Meeting/MeetingWithContacts.swift")
+        XCTAssertEqual(mac.components(separatedBy: "private var isLocked: Bool { desk.isLocked || desk.gate.isLocked }").count - 1, 2)
+        XCTAssertEqual(mac.components(separatedBy: "desk.isLocked").count - 1, 2, "asked nowhere without the saved one")
         XCTAssertEqual(table.components(separatedBy: "if isLocked { YapMeetingsLockedView() }").count - 1, 2, "the one that goes on, and one that is over")
         let locked = try body("struct YapMeetingsLockedView: View {", in: view, end: "\n}\n")
         XCTAssertFalse(locked.contains("\\("), "no name, and no number")
@@ -214,7 +253,29 @@ final class YapMeetingsTogetherTests: XCTestCase {
         XCTAssertFalse(lyla.contains("listRowSeparatorTint"))
         let row = try body("    private func row(_ chat: YapMeshConversation, isLast: Bool) -> some View {", in: list)
         XCTAssertTrue(row.contains(".listRowSeparator(.hidden, edges: isLast ? .all : .top)"))
-        XCTAssertTrue(row.contains(".alignmentGuide(.listRowSeparatorTrailing) { $0.width + YapEditorialPalette.margin }"))
+        XCTAssertTrue(row.contains(".alignmentGuide(.listRowSeparatorLeading) { _ in 64 }"))
+        XCTAssertFalse(row.contains("listRowSeparatorTrailing"), "it stops at the margin")
+    }
+
+    /// Joining from another page: the card that says how it goes is scrolled to.
+    func testJoiningShowsTheCard() throws {
+        let host = try body("struct YapMeetingInvitationHost: ViewModifier {", in: text("ios/Yap/Views/YapMeetingsTogetherView.swift"), end: "\n}\n")
+        XCTAssertTrue(host.contains("spaces.join(invitation)\n                // How it goes is said on the card, which may be scrolled away.\n                spaces.cardIsWanted.send()"))
+        XCTAssertTrue(try text("ios/Yap/Views/MeetingsTabView.swift").contains("scroller.scrollTo(Self.top, anchor: .top)"))
+    }
+
+    func testTheEndSaysWhoGetsItAndWhatLeavingMeans() throws {
+        for file in ["ios/Yap/Views/YapTableView.swift", "native/Sources/yap-helper/Meeting/MeetingWithContacts.swift"] {
+            let source = try text(file)
+            XCTAssertTrue(source.contains("let label = table.shareLabel {"), file)
+            XCTAssertTrue(source.contains("Text(YapSpaceWords.shareNote)"), file)
+            XCTAssertTrue(source.contains("\"Leave Without Keeping\""), file)
+            for word in ["Just Leave", "session.group"] { XCTAssertFalse(source.contains(word), "\(file): \(word)") }
+        }
+        // The card goes to those the switch names.
+        for file in ["ios/Yap/Services/YapSpacesModel.swift", "native/Sources/yap-helper/Spaces/SpacesDesk.swift"] {
+            XCTAssertTrue(try text(file).contains("for seat in table.recipients {"), file)
+        }
     }
 
     func testTheTableIsNeverNarrowerThanNothingAndKeepsStillWhenAsked() throws {

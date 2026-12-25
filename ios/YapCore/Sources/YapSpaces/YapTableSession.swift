@@ -68,7 +68,7 @@ public final class YapTableSession: ObservableObject, @unchecked Sendable {
     @Published public private(set) var phase = Phase.idle
     @Published public private(set) var invitations: [YapTableInvitation] = []
     @Published public private(set) var title = ""
-    /// Whom the card at the end goes to: the name of a team, or the names of those who were there.
+    /// The name of the team that was asked. Empty when it was no team.
     @Published public private(set) var group = ""
     @Published public private(set) var startedAt = Date.distantPast
     /// With this person, first.
@@ -167,6 +167,9 @@ public final class YapTableSession: ObservableObject, @unchecked Sendable {
     /// Somebody sits out or is out of reach. Said without a name.
     public var absent: Int { seats.filter { $0.state == .out || $0.state == .away }.count }
 
+    /// Those who took part and are to hear how it ended. Nobody who sits out or is out of reach.
+    public var others: [YapTableSeat] { seats.dropFirst().filter { $0.state == .here || $0.state == .left } }
+
     /// Everybody's device is there to say what is theirs.
     private var isEverybodyListening: Bool { !isSomebodyNearbyOut && !seats.contains { $0.state == .out || $0.state == .away } }
 
@@ -230,6 +233,13 @@ public final class YapTableSession: ObservableObject, @unchecked Sendable {
             return post(.unheard, to: [invitation.device])
         }
         post(.heard(proof: Self.proof(token, invitation.id, me.deviceID)), to: [invitation.device])
+    }
+
+    /// The chime was made out, and nobody answered. They can try again, or still be let in.
+    func stopWaiting() {
+        guard phase == .knocking, let device = knockedAt?.device else { return }
+        phase = .unheard
+        post(.unheard, to: [device])
     }
 
     static func proof(_ token: UInt32, _ table: UUID, _ device: Data) -> Data {

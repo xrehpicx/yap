@@ -1097,6 +1097,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             return voice?.obstacle() ?? (self == nil ? "Yap isn’t ready to record yet." : nil)
         }
         table.holdsMicrophone = { [weak self] _ in self?.syncAmbientDictationFlag() }
+        store.spaces.isRecordingAlone = { [weak self] in self?.meetingController.isRecording ?? false }
         store.spaces.follow { [weak voice] samples in await voice?.transcribe(samples)?.text }
         // Opens nothing by itself: only a Mac that hosts has something to do before somebody looks.
         store.spaces.settle()
@@ -6512,11 +6513,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         hookDepth: Int = 0
     ) -> Result<String, Error> {
         // Whoever is in a meeting with contacts was told that only words are taken down. This would take their voices.
-        guard store?.spaces.table.session.isSeated != true else {
-            hud.flash(symbol: "person.2.fill", "End the meeting with contacts first")
-            return .failure(NSError(
-                domain: "Yap", code: 12,
-                userInfo: [NSLocalizedDescriptionKey: "You’re in a meeting with contacts. End it before you record on your own."]))
+        // Nor while they are being let into one.
+        if let session = store?.spaces.table.session, let obstacle = YapSpaceWords.recordingObstacle(session.phase) {
+            hud.flash(symbol: "person.2.fill", session.isSeated ? "End the meeting with contacts first" : "Still joining a meeting with contacts")
+            return .failure(NSError(domain: "Yap", code: 12, userInfo: [NSLocalizedDescriptionKey: obstacle]))
         }
         store?.chats.voice.giveWay()
         store?.spaces.voice.giveWay()
@@ -6530,6 +6530,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 domain: "Yap", code: 11,
                 userInfo: [NSLocalizedDescriptionKey: "Microphone access is required before starting a meeting."]))
         }
+        // Nobody can let them in any more once this records. They can still join afterwards.
+        if let session = store?.spaces.table.session, session.phase == .unheard { session.leave() }
         let useAutoCapture = modeOverride == nil && config.meetingCaptureAuto
         let mode = modeOverride ?? (useAutoCapture ? .dualChannel : config.meetingCaptureMode)
         let lang = languageOverride ?? config.meetingLanguage
