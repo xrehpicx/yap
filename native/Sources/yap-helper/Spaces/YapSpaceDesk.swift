@@ -206,22 +206,37 @@ open class YapSpaceDesk: ObservableObject, @unchecked Sendable {
 
     /// A room that somebody just walked through, with a Dimension of their own in it from the start.
     ///
-    /// - Parameter map: what ARKit finds the room by again. Without one the room is as good to look at.
+    /// - Parameters:
+    ///   - map: what ARKit finds the room by again. Without one the room is as good to look at.
+    ///   - splat: optional binary `.ply` 3D Gaussian splat captured alongside the room scan.
     @discardableResult
-    public func add(_ scan: YapSpaceScan, name: String, map: Data?) -> YapSpace? {
-        attempt { try $0.addSpace(name: name, planes: scan.planes, objects: scan.objects, map: Self.keep(map, $0), personal: Self.firstName) }
+    public func add(_ scan: YapSpaceScan, name: String, map: Data?, splat: Data? = nil) -> YapSpace? {
+        attempt { engine in
+            let space = try engine.addSpace(name: name, planes: scan.planes, objects: scan.objects, map: Self.keep(map, engine), personal: Self.firstName)
+            if let keptSplat = Self.keepSplat(splat, engine),
+               let first = try? engine.contents().rooms.first(where: { $0.id == space.id })?.dimensions.first(where: { $0.owner == engine.me }) {
+                _ = try? engine.changeDimension(first.id, look: .some(YapSpaceLook(splat: keptSplat)))
+            }
+            return space
+        }
     }
 
     /// The same room, walked through once more. A camera measures from where it is switched on, so the map goes with
     /// the walls it belongs to, and this person's pins are put up again on the new ones.
     @discardableResult
-    public func replace(_ id: String, with scan: YapSpaceScan, map: Data?) -> Bool {
+    public func replace(_ id: String, with scan: YapSpaceScan, map: Data?, splat: Data? = nil) -> Bool {
         let hasDimension = room(id)?.dimensions.isEmpty == false
         let done: Void? = attempt { engine in
             try engine.changeSpace(id, planes: scan.planes, objects: scan.objects, map: .some(Self.keep(map, engine)), movesPins: true)
             // The room is written down by now. That there is no place for a Dimension does not undo it, and the page has
             // a button for one.
             if !hasDimension, engine.me != nil { _ = try? engine.addDimension(Self.firstName, access: .personal, in: id) }
+            if let keptSplat = Self.keepSplat(splat, engine),
+               let mine = try? engine.contents().rooms.first(where: { $0.id == id })?.dimensions.filter({ $0.owner == engine.me }) {
+                for dim in mine {
+                    _ = try? engine.changeDimension(dim.id, look: .some(YapSpaceLook(splat: keptSplat, photos: dim.look?.photos ?? [])))
+                }
+            }
         }
         return done != nil
     }
@@ -230,6 +245,12 @@ open class YapSpaceDesk: ObservableObject, @unchecked Sendable {
     private static func keep(_ map: Data?, _ engine: YapSpaceEngine) throws -> YapSpaceAsset? {
         guard let map else { return nil }
         do { return try engine.keep(map, .map) } catch YapSpaces.Failure.tooLarge { return nil }
+    }
+
+    /// A splat that is too large or malformed is no reason to lose the room scan.
+    private static func keepSplat(_ splat: Data?, _ engine: YapSpaceEngine) -> YapSpaceAsset? {
+        guard let splat else { return nil }
+        return try? engine.keep(splat, .splat)
     }
 }
 

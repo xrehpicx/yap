@@ -73,7 +73,7 @@ struct SpacesSheet: View {
     @State private var isMaking = false
     @State private var isAskingAboutPhotos = false
     @State private var isChoosingScan = false
-    @State private var showsScan = false
+    @State private var showsScan = true
     @State private var name = ""
     @State private var selected: UUID?
 
@@ -108,8 +108,15 @@ struct SpacesSheet: View {
             stage.leave()
         }
         .onChange(of: desk.pins) { _, pins in stage.scene.show(pins) }
-        .onChange(of: desk.opened) { _, _ in draw() }
+        .onChange(of: desk.opened) { _, _ in
+            if case .splat = walk { showsScan = true }
+            draw()
+        }
         .onChange(of: room?.space) { _, _ in draw() }
+        .onChange(of: dimension?.look) { _, _ in
+            if case .splat = walk { showsScan = true }
+            draw()
+        }
         .onChange(of: showsScan) { _, _ in draw() }
         .onChange(of: scheme) { _, _ in draw() }
         .onChange(of: desk.isLocked) { _, isLocked in

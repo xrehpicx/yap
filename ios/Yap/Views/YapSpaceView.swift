@@ -1,5 +1,6 @@
 import RealityKit
 import SwiftUI
+import UniformTypeIdentifiers
 import YapCore
 import YapMesh
 import YapSpaces
@@ -39,8 +40,9 @@ struct YapSpaceView: View {
     @State private var sheet: Sheet?
     @State private var cover: Cover?
     @State private var isAskingToRemove = false
-    /// Whether the room is shown as it was scanned.
-    @State private var showsScan = false
+    @State private var isImportingSplat = false
+    /// Whether the room is shown as its 3D splat scan instead of paper walls.
+    @State private var showsScan = true
     /// On the screen, and not only somewhere in the pages of Chats.
     @State private var isShown = false
     /// Opens directly into live camera view once when entering a Space.
@@ -67,8 +69,15 @@ struct YapSpaceView: View {
         .onAppear(perform: enter)
         .onDisappear(perform: leave)
         .onChange(of: spaces.pins) { _, pins in if cover == nil { stage.scene.show(pins) } }
-        .onChange(of: spaces.opened) { _, _ in drawRoom() }
+        .onChange(of: spaces.opened) { _, _ in
+            if case .splat = walk { showsScan = true }
+            drawRoom()
+        }
         .onChange(of: room?.space) { _, _ in drawRoom() }
+        .onChange(of: dimension?.look) { _, _ in
+            if case .splat = walk { showsScan = true }
+            drawRoom()
+        }
         // The first one may come later than the room, and the open one may go.
         .onChange(of: room?.dimensions.map(\.id)) { _, _ in openFirst() }
         .onChange(of: showsScan) { _, _ in drawRoom() }
@@ -86,10 +95,20 @@ struct YapSpaceView: View {
         }
         .onChange(of: isLocked) { _, isLocked in
             guard isLocked else { return isShown ? enter() : () }
-            (sheet, cover, isAskingToRemove, showsScan) = (nil, nil, false, false)
+            (sheet, cover, isAskingToRemove, isImportingSplat, showsScan) = (nil, nil, false, false, false)
             stage.scene.stop()
             stage.rest()
             YapSpaceFurniture.forget()
+        }
+        .fileImporter(
+            isPresented: $isImportingSplat,
+            allowedContentTypes: [UTType(filenameExtension: "ply") ?? .data],
+            allowsMultipleSelection: false
+        ) { result in
+            guard !isLocked, case .success(let urls) = result, let url = urls.first, let opened = spaces.opened else { return }
+            spaces.importSplat(url, to: opened) { ok in
+                if ok { showsScan = true }
+            }
         }
         .sheet(item: $sheet) { sheet in
             switch sheet {
@@ -346,7 +365,7 @@ struct YapSpaceView: View {
     }
 
     private var scanSwitch: some View {
-        Button(showsScan ? "Plan" : "Walk Through") { showsScan.toggle() }
+        Button(showsScan ? "Plan" : "3D Scan") { showsScan.toggle() }
             .buttonStyle(YapMatteButtonStyle(height: 44)).fixedSize()
             .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             .frame(maxWidth: .infinity, alignment: .trailing)
@@ -366,7 +385,7 @@ struct YapSpaceView: View {
     private func snapshot() {
         // A look at the photos is not a look at the pins.
         guard !isLocked, cover == nil else { return }
-        stage.view.yapSnapshot(of: stage.scene) { [weak spaces] image in
+        stage.snapshot { [weak spaces] image in
             guard let image else { return }
             spaces?.keepSnapshot(image)
         }
@@ -407,6 +426,10 @@ struct YapSpaceView: View {
                 Button("Snapshot", systemImage: "camera.viewfinder", action: snapshot).accessibilityIdentifier("space_snapshot")
                     .accessibilityHint("Keeps a picture in your Timeline. View-only pins are outlines in it.")
                 if room.isMine { Button("Re-scan Room…", systemImage: "viewfinder") { cover = .scan }.accessibilityIdentifier("space_rescan_menu") }
+                if let dimension, dimension.owner == spaces.engine.me {
+                    Button("Import 3D Scan (.ply)…", systemImage: "cube.transparent") { isImportingSplat = true }
+                        .accessibilityIdentifier("space_import_splat")
+                }
                 Button("All Spaces", systemImage: "square.grid.2x2") {
                     if let idx = model.chatsNavigation.path.lastIndex(of: .space(id)) {
                         model.chatsNavigation.path[idx] = .spaces

@@ -1,6 +1,8 @@
 import AVFoundation
 import Combine
 import CoreText
+import Metal
+import MetalKit
 import RealityKit
 import SwiftUI
 #if canImport(YapSpaces)
@@ -428,29 +430,14 @@ final class YapSpaceScene {
 
     // MARK: Splats
 
-    /// Built with an SDK that has them, and on a system that does. There are none on the Simulator.
-    static var supportsSplats: Bool {
-        #if compiler(>=6.3) && !targetEnvironment(simulator)
-        if #available(iOS 27.0, macOS 27.0, *) { return true }
-        #endif
-        return false
-    }
+    /// True whenever a Metal GPU is available: our pure Metal 3DGS renderer supports SH0–SH3 on every iPhone and Mac.
+    static var supportsSplats: Bool { MTLCreateSystemDefaultDevice() != nil }
 
-    /// The room as it was scanned, in the place of its paper walls. False where that cannot be drawn: then there
-    /// are the photos.
+    /// The room as it was scanned, in the place of its paper walls. Rendered via our pure Metal 3DGS stage (`YapSpaceStage`).
     func show(splat cloud: YapSplatCloud) -> Bool {
-        #if compiler(>=6.3) && !targetEnvironment(simulator)
-        guard #available(iOS 27.0, macOS 27.0, *), let resource = try? Self.resource(cloud) else { return false }
+        guard Self.supportsSplats, cloud.count > 0 else { return false }
         clearRoom()
-        let entity = Entity()
-        entity.components.set(GaussianSplatComponent(resource))
-        // Trainers have y pointing down.
-        entity.orientation = simd_quatf(angle: .pi, axis: [1, 0, 0])
-        room.addChild(entity)
         return true
-        #else
-        return false
-        #endif
     }
 
     #if compiler(>=6.3) && !targetEnvironment(simulator)
@@ -933,6 +920,618 @@ enum YapSpacePaper {
     }
 }
 
+// MARK: - Metal 3D Gaussian Splat Renderer
+
+private struct YapSplatUniforms {
+    var viewMat: simd_float4x4
+    var camPosNearZ: SIMD4<Float>
+    var intrinsics: SIMD4<Float>
+    var viewportBlur: SIMD4<Float>
+    var shMeta: SIMD4<UInt32>
+}
+
+private struct YapSplatGeom {
+    var posOpacity: SIMD4<Float>
+    var scalePad: SIMD4<Float>
+    var rot: SIMD4<Float>
+}
+
+private struct YapSplatIdentity: Equatable {
+    let count: Int
+    let shDegree: UInt8
+    let firstPos: SIMD3<Float>?
+    let lastPos: SIMD3<Float>?
+    let firstColor: SIMD3<Float>?
+
+    init(_ cloud: YapSplatCloud) {
+        count = cloud.count
+        shDegree = cloud.shDegree
+        firstPos = cloud.positions.first
+        lastPos = cloud.positions.last
+        firstColor = cloud.colors.first
+    }
+}
+
+private enum YapSplatShaders {
+    static let source = """
+    #include <metal_stdlib>
+    using namespace metal;
+
+    struct CameraUniforms {
+        float4x4 viewMat;
+        float4 camPosNearZ;   // xyz = camPos in PLY space, w = nearZ
+        float4 intrinsics;    // fx, fy, cx, cy
+        float4 viewportBlur;  // width, height, blur2d, maxSplatScale
+        uint4 shMeta;         // x = shDegree, y = shStride
+    };
+
+    struct SplatGeom {
+        float4 posOpacity;    // xyz = pos, w = sigmoid(opacity)
+        float4 scalePad;      // xyz = exp(scale)
+        float4 rot;           // normalized (w, x, y, z)
+    };
+
+    struct VSOut {
+        float4 position [[position]];
+        float2 localPos;
+        float3 color;
+        float opacity;
+    };
+
+    constant float SH_C0 = 0.28209479177387814f;
+    constant float SH_C1 = 0.4886025119029199f;
+    constant float SH_C2_0 = 1.0925484305920792f;
+    constant float SH_C2_1 = -1.0925484305920792f;
+    constant float SH_C2_2 = 0.31539156525252005f;
+    constant float SH_C2_3 = -1.0925484305920792f;
+    constant float SH_C2_4 = 0.5462742152960396f;
+    constant float SH_C3_0 = -0.5900435899266435f;
+    constant float SH_C3_1 = 2.890611442640554f;
+    constant float SH_C3_2 = -0.4570457994644658f;
+    constant float SH_C3_3 = 0.3731763325901154f;
+    constant float SH_C3_4 = -0.4570457994644658f;
+    constant float SH_C3_5 = 1.445305721320277f;
+    constant float SH_C3_6 = -0.5900435899266435f;
+
+    inline float3 readSH(const device half* shBuf, uint idx) {
+        uint b = idx * 3;
+        return float3(float(shBuf[b]), float(shBuf[b + 1]), float(shBuf[b + 2]));
+    }
+
+    inline float3 evalSH(const device half* shBuf, uint splatIdx, float3 dir, uint deg, uint stride) {
+        uint base = splatIdx * stride;
+        float3 res = SH_C0 * readSH(shBuf, base);
+        if (deg >= 1) {
+            float x = dir.x, y = dir.y, z = dir.z;
+            res += SH_C1 * (-y * readSH(shBuf, base + 1) + z * readSH(shBuf, base + 2) - x * readSH(shBuf, base + 3));
+            if (deg >= 2) {
+                float xx = x*x, yy = y*y, zz = z*z;
+                float xy = x*y, yz = y*z, xz = x*z;
+                res += SH_C2_0 * xy * readSH(shBuf, base + 4)
+                     + SH_C2_1 * yz * readSH(shBuf, base + 5)
+                     + SH_C2_2 * (2.0f * zz - xx - yy) * readSH(shBuf, base + 6)
+                     + SH_C2_3 * xz * readSH(shBuf, base + 7)
+                     + SH_C2_4 * (xx - yy) * readSH(shBuf, base + 8);
+                if (deg >= 3) {
+                    res += SH_C3_0 * y * (3.0f * xx - yy) * readSH(shBuf, base + 9)
+                         + SH_C3_1 * xy * z * readSH(shBuf, base + 10)
+                         + SH_C3_2 * y * (4.0f * zz - xx - yy) * readSH(shBuf, base + 11)
+                         + SH_C3_3 * z * (2.0f * zz - 3.0f * xx - 3.0f * yy) * readSH(shBuf, base + 12)
+                         + SH_C3_4 * x * (4.0f * zz - xx - yy) * readSH(shBuf, base + 13)
+                         + SH_C3_5 * z * (xx - yy) * readSH(shBuf, base + 14)
+                         + SH_C3_6 * x * (xx - 3.0f * yy) * readSH(shBuf, base + 15);
+                }
+            }
+        }
+        return clamp(res + 0.5f, float3(0.0f), float3(1.0f));
+    }
+
+    vertex VSOut splatVertex(
+        uint vid [[vertex_id]],
+        uint iid [[instance_id]],
+        const device uint* sortedIndices [[buffer(0)]],
+        const device SplatGeom* splats [[buffer(1)]],
+        const device half* shBuf [[buffer(2)]],
+        constant CameraUniforms& u [[buffer(3)]]
+    ) {
+        VSOut out;
+        out.position = float4(2.0f, 2.0f, 2.0f, 1.0f);
+        out.localPos = float2(0.0f);
+        out.color = float3(0.0f);
+        out.opacity = 0.0f;
+
+        uint idx = sortedIndices[iid];
+        SplatGeom g = splats[idx];
+        float opa = g.posOpacity.w;
+        if (opa < 1.0f / 255.0f) return out;
+
+        float3 pos = g.posOpacity.xyz;
+        float3 scl = g.scalePad.xyz;
+        float maxScale = u.viewportBlur.w;
+        if (maxScale > 0.0f && max(scl.x, max(scl.y, scl.z)) > maxScale) return out;
+
+        float4 pCam4 = u.viewMat * float4(pos, 1.0f);
+        float3 t = pCam4.xyz;
+        if (t.z <= u.camPosNearZ.w) return out;
+
+        float fx = u.intrinsics.x;
+        float fy = u.intrinsics.y;
+        float cx = u.intrinsics.z;
+        float cy = u.intrinsics.w;
+        float width = u.viewportBlur.x;
+        float height = u.viewportBlur.y;
+        float blur2d = u.viewportBlur.z;
+
+        float r = g.rot.x, x = g.rot.y, y = g.rot.z, z = g.rot.w;
+        float3x3 R = float3x3(
+            float3(1.0f - 2.0f*(y*y + z*z), 2.0f*(x*y + r*z),       2.0f*(x*z - r*y)),
+            float3(2.0f*(x*y - r*z),        1.0f - 2.0f*(x*x + z*z), 2.0f*(y*z + r*x)),
+            float3(2.0f*(x*z + r*y),        2.0f*(y*z - r*x),        1.0f - 2.0f*(x*x + y*y))
+        );
+        float3x3 M = float3x3(R[0] * scl.x, R[1] * scl.y, R[2] * scl.z);
+        float3x3 W = float3x3(u.viewMat[0].xyz, u.viewMat[1].xyz, u.viewMat[2].xyz);
+        float3x3 WM = W * M;
+        float3x3 Vrk = WM * transpose(WM);
+
+        float tanFovX = 0.5f * width / fx;
+        float tanFovY = 0.5f * height / fy;
+        float limX = 1.3f * tanFovX;
+        float limY = 1.3f * tanFovY;
+        float tx = clamp(t.x / t.z, -limX, limX) * t.z;
+        float ty = clamp(t.y / t.z, -limY, limY) * t.z;
+        float invZ = 1.0f / t.z;
+        float invZ2 = invZ * invZ;
+
+        float3 j0 = float3(fx * invZ, 0.0f, -fx * tx * invZ2);
+        float3 j1 = float3(0.0f, fy * invZ, -fy * ty * invZ2);
+
+        float3 vj0 = Vrk * j0;
+        float3 vj1 = Vrk * j1;
+        float c00 = dot(j0, vj0) + blur2d;
+        float c01 = dot(j0, vj1);
+        float c11 = dot(j1, vj1) + blur2d;
+
+        float det = c00 * c11 - c01 * c01;
+        if (det <= 0.0f) return out;
+
+        float mid = 0.5f * (c00 + c11);
+        float disc = sqrt(max(0.01f, mid * mid - det));
+        float lam1 = mid + disc;
+        float lam2 = max(0.01f, mid - disc);
+
+        float2 v1;
+        if (abs(c01) > 1e-6f) {
+            v1 = normalize(float2(lam1 - c11, c01));
+        } else if (c00 >= c11) {
+            v1 = float2(1.0f, 0.0f);
+        } else {
+            v1 = float2(0.0f, 1.0f);
+        }
+        float2 v2 = float2(-v1.y, v1.x);
+
+        float s1 = sqrt(lam1);
+        float s2 = sqrt(lam2);
+        if (s1 > max(width, height) * 2.0f) return out;
+
+        float2 centerPx = float2(fx * (t.x * invZ) + cx, fy * (t.y * invZ) + cy);
+        float maxRadius = 3.5f * s1;
+        if (centerPx.x + maxRadius < 0.0f || centerPx.x - maxRadius > width ||
+            centerPx.y + maxRadius < 0.0f || centerPx.y - maxRadius > height) {
+            return out;
+        }
+
+        const float2 corners[4] = {
+            float2(-1.0f, -1.0f),
+            float2( 1.0f, -1.0f),
+            float2(-1.0f,  1.0f),
+            float2( 1.0f,  1.0f)
+        };
+        float2 corner = corners[vid] * 3.5f;
+        float2 px = centerPx + v1 * (corner.x * s1) + v2 * (corner.y * s2);
+
+        float ndcX = (px.x / width) * 2.0f - 1.0f;
+        float ndcY = 1.0f - (px.y / height) * 2.0f;
+
+        out.position = float4(ndcX, ndcY, 0.0f, 1.0f);
+        out.localPos = corner;
+        float3 dir = normalize(pos - u.camPosNearZ.xyz);
+        out.color = evalSH(shBuf, idx, dir, u.shMeta.x, u.shMeta.y);
+        out.opacity = opa;
+        return out;
+    }
+
+    fragment float4 splatFragment(VSOut in [[stage_in]]) {
+        float r2 = dot(in.localPos, in.localPos);
+        if (r2 > 12.25f) discard_fragment();
+        float alpha = min(0.99f, in.opacity * exp(-0.5f * r2));
+        if (alpha < 1.0f / 255.0f) discard_fragment();
+        return float4(in.color * alpha, alpha);
+    }
+    """
+}
+
+/// Interactive pure-Metal 3D Gaussian Splatting view (SH0–SH3, exact EWA covariance, O(N) bucket depth sort).
+@MainActor
+final class YapSpaceSplatMetalView: MTKView, MTKViewDelegate {
+    private static let bucketCount = 65_536
+    private static let sharedPipeline: (device: MTLDevice, queue: MTLCommandQueue, pipeline: MTLRenderPipelineState)? = {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let queue = device.makeCommandQueue(),
+              let library = try? device.makeLibrary(source: YapSplatShaders.source, options: nil),
+              let vertexFn = library.makeFunction(name: "splatVertex"),
+              let fragmentFn = library.makeFunction(name: "splatFragment") else { return nil }
+        let desc = MTLRenderPipelineDescriptor()
+        desc.vertexFunction = vertexFn
+        desc.fragmentFunction = fragmentFn
+        desc.colorAttachments[0].pixelFormat = .bgra8Unorm
+        desc.colorAttachments[0].isBlendingEnabled = true
+        desc.colorAttachments[0].rgbBlendOperation = .add
+        desc.colorAttachments[0].alphaBlendOperation = .add
+        desc.colorAttachments[0].sourceRGBBlendFactor = .one
+        desc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        desc.colorAttachments[0].sourceAlphaBlendFactor = .one
+        desc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        guard let pipeline = try? device.makeRenderPipelineState(descriptor: desc) else { return nil }
+        return (device, queue, pipeline)
+    }()
+
+    private var commandQueue: MTLCommandQueue?
+    private var pipeline: MTLRenderPipelineState?
+    private var splatBuf: MTLBuffer?
+    private var shBuf: MTLBuffer?
+    private var idxBuf: MTLBuffer?
+    private var splatCount = 0
+    private var visibleCount = 0
+    private var shDegree: UInt32 = 0
+    private var shStride: UInt32 = 1
+
+    // CPU arrays for fast O(N) 16-bit inverse-depth bucket sort.
+    private var positions: [SIMD3<Float>] = []
+    private var invDepths: [Float] = []
+    private var visIndices: [UInt32] = []
+    private var buckets: [Int] = []
+    private var needsSort = true
+
+    private var eye: SIMD3<Float> = [0, 1.5, 3]
+    private var target: SIMD3<Float> = .zero
+    private var fovDegrees: Float = 48
+    private var lastSortedForward: SIMD3<Float> = .zero
+    private var lastSortedEye: SIMD3<Float> = .zero
+    private var isDark = false
+
+    static func make() -> YapSpaceSplatMetalView? {
+        guard let shared = Self.sharedPipeline else { return nil }
+        return YapSpaceSplatMetalView(device: shared.device, queue: shared.queue, pipeline: shared.pipeline)
+    }
+
+    private init(device: MTLDevice, queue: MTLCommandQueue, pipeline: MTLRenderPipelineState) {
+        super.init(frame: .zero, device: device)
+        self.commandQueue = queue
+        self.pipeline = pipeline
+        colorPixelFormat = .bgra8Unorm
+        depthStencilPixelFormat = .invalid
+        framebufferOnly = true
+        isPaused = true
+        enableSetNeedsDisplay = true
+        autoResizeDrawable = true
+        delegate = self
+        setDark(false)
+    }
+
+    required init(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func setDark(_ dark: Bool) {
+        isDark = dark
+        clearColor = dark
+            ? MTLClearColor(red: 0x13 / 255.0, green: 0x13 / 255.0, blue: 0x15 / 255.0, alpha: 1)
+            : MTLClearColor(red: 0xF7 / 255.0, green: 0xF3 / 255.0, blue: 0xEA / 255.0, alpha: 1)
+        triggerRedraw()
+    }
+
+    func setCamera(eye: SIMD3<Float>, target: SIMD3<Float>, fovDegrees: Float) {
+        self.eye = eye
+        self.target = target
+        self.fovDegrees = fovDegrees
+        let forward = simd_normalize(target - eye)
+        if simd_dot(forward, lastSortedForward) < 0.9999 || simd_distance_squared(eye, lastSortedEye) > 0.0001 {
+            needsSort = true
+        }
+        triggerRedraw()
+    }
+
+    @inline(__always)
+    private static func floatToHalfBits(_ value: Float) -> UInt16 {
+        #if arch(arm64)
+        return Float16(value).bitPattern
+        #else
+        let bits = value.bitPattern
+        let sign = UInt16((bits >> 16) & 0x8000)
+        var exp = Int((bits >> 23) & 0xFF) - 127 + 15
+        var mant = bits & 0x007FFFFF
+        if exp <= 0 {
+            if exp < -10 { return sign }
+            mant = (mant | 0x00800000) >> (1 - exp)
+            return sign | UInt16((mant + 0x00001000) >> 13)
+        } else if exp >= 31 {
+            return sign | 0x7C00
+        }
+        return sign | UInt16(exp << 10) | UInt16((mant + 0x00001000) >> 13)
+        #endif
+    }
+
+    func load(_ cloud: YapSplatCloud) -> Bool {
+        guard let device, cloud.count > 0 else { return false }
+        let n = cloud.count
+        let restPerChan = cloud.shRestPerChannel
+        let hasRest = restPerChan > 0 && cloud.shRest.count == n * restPerChan * 3
+        let strideSH = 1 + (hasRest ? restPerChan : 0)
+
+        guard let geomBuf = device.makeBuffer(length: n * MemoryLayout<YapSplatGeom>.stride, options: .storageModeShared),
+              let shBuffer = device.makeBuffer(length: n * strideSH * 3 * MemoryLayout<UInt16>.stride, options: .storageModeShared),
+              let indexBuf = device.makeBuffer(length: n * MemoryLayout<UInt32>.stride, options: .storageModeShared)
+        else { return false }
+
+        let geomPtr = geomBuf.contents().bindMemory(to: YapSplatGeom.self, capacity: n)
+        let shPtr = shBuffer.contents().bindMemory(to: UInt16.self, capacity: n * strideSH * 3)
+
+        for i in 0..<n {
+            let p = cloud.positions[i]
+            let s = cloud.scales[i]
+            let q = cloud.rotations[i]
+            let opa = 1.0 / (1.0 + exp(-cloud.opacities[i]))
+            // YapSplatCloud stores rotations as (x, y, z, w); Metal shader expects (w, x, y, z).
+            geomPtr[i] = YapSplatGeom(
+                posOpacity: SIMD4<Float>(p.x, p.y, p.z, opa),
+                scalePad: SIMD4<Float>(exp(min(max(s.x, -12), 4)), exp(min(max(s.y, -12), 4)), exp(min(max(s.z, -12), 4)), 0),
+                rot: SIMD4<Float>(q.w, q.x, q.y, q.z)
+            )
+            let dstBase = i * strideSH * 3
+            let dc = cloud.colors[i]
+            shPtr[dstBase + 0] = Self.floatToHalfBits(dc.x)
+            shPtr[dstBase + 1] = Self.floatToHalfBits(dc.y)
+            shPtr[dstBase + 2] = Self.floatToHalfBits(dc.z)
+            if hasRest {
+                let srcBase = i * restPerChan * 3
+                let countFloats = restPerChan * 3
+                for k in 0..<countFloats {
+                    shPtr[dstBase + 3 + k] = Self.floatToHalfBits(cloud.shRest[srcBase + k])
+                }
+            }
+        }
+
+        splatBuf = geomBuf
+        shBuf = shBuffer
+        idxBuf = indexBuf
+        splatCount = n
+        visibleCount = 0
+        shDegree = hasRest ? UInt32(cloud.shDegree) : 0
+        shStride = UInt32(strideSH)
+        positions = cloud.positions
+        invDepths = [Float](repeating: 0, count: n)
+        visIndices = [UInt32](repeating: 0, count: n)
+        if buckets.count != Self.bucketCount { buckets = [Int](repeating: 0, count: Self.bucketCount) }
+        needsSort = true
+        triggerRedraw()
+        return true
+    }
+
+    func clear() {
+        isPaused = true
+        splatBuf = nil
+        shBuf = nil
+        idxBuf = nil
+        splatCount = 0
+        visibleCount = 0
+        positions = []
+        invDepths = []
+        visIndices = []
+        buckets = []
+        needsSort = false
+    }
+
+    private func triggerRedraw() {
+        #if os(macOS)
+        needsDisplay = true
+        #else
+        setNeedsDisplay()
+        #endif
+    }
+
+    /// Builds the world_PLY -> COLMAP-camera matrix (`+X` right, `+Y` down, `+Z` forward) from a Y-up orbit camera.
+    private func makeUniforms(width: Float, height: Float) -> (uniforms: YapSplatUniforms, row2: SIMD4<Float>) {
+        let rawForward = target - eye
+        let fLen = simd_length(rawForward)
+        let forward = fLen > 1e-5 ? (rawForward / fLen) : SIMD3<Float>(0, 0, -1)
+        let worldUp = SIMD3<Float>(0, 1, 0)
+        var right = simd_cross(forward, worldUp)
+        if simd_length_squared(right) < 1e-6 { right = SIMD3<Float>(1, 0, 0) } else { right = simd_normalize(right) }
+        // In Y-up world space, cross(forward, right) points downward in the camera image (+Y in COLMAP).
+        let camDown = simd_normalize(simd_cross(forward, right))
+
+        // Map PLY point p_ply -> p_yup = (p_ply.x, -p_ply.y, -p_ply.z), then into COLMAP camera basis (right, camDown, forward).
+        let rx = right.x, ry = -right.y, rz = -right.z
+        let dx = camDown.x, dy = -camDown.y, dz = -camDown.z
+        let fxAxis = forward.x, fyAxis = -forward.y, fzAxis = -forward.z
+        let tx = -simd_dot(right, eye)
+        let ty = -simd_dot(camDown, eye)
+        let tz = -simd_dot(forward, eye)
+
+        let viewMat = simd_float4x4(columns: (
+            SIMD4<Float>(rx, dx, fxAxis, 0),
+            SIMD4<Float>(ry, dy, fyAxis, 0),
+            SIMD4<Float>(rz, dz, fzAxis, 0),
+            SIMD4<Float>(tx, ty, tz, 1)
+        ))
+        let camPosPly = SIMD3<Float>(eye.x, -eye.y, -eye.z)
+        let nearZ: Float = 0.08
+        let fy = 0.5 * height / tan(fovDegrees * .pi / 360.0)
+        let fx = fy
+        let uniforms = YapSplatUniforms(
+            viewMat: viewMat,
+            camPosNearZ: SIMD4<Float>(camPosPly.x, camPosPly.y, camPosPly.z, nearZ),
+            intrinsics: SIMD4<Float>(fx, fy, width * 0.5, height * 0.5),
+            viewportBlur: SIMD4<Float>(width, height, 0.3, 0),
+            shMeta: SIMD4<UInt32>(shDegree, shStride, 0, 0)
+        )
+        return (uniforms, SIMD4<Float>(fxAxis, fyAxis, fzAxis, tz))
+    }
+
+    private func sortSplats(row2: SIMD4<Float>, nearZ: Float) {
+        guard splatCount > 0, let idxBuf else {
+            visibleCount = 0
+            return
+        }
+        let r0 = row2.x, r1 = row2.y, r2 = row2.z, tz = row2.w
+        var countVis = 0
+        var minInvZ = Float.greatestFiniteMagnitude
+        var maxInvZ: Float = 0
+
+        positions.withUnsafeBufferPointer { posPtr in
+            invDepths.withUnsafeMutableBufferPointer { invPtr in
+                visIndices.withUnsafeMutableBufferPointer { visPtr in
+                    for i in 0..<splatCount {
+                        let p = posPtr[i]
+                        let z = r0 * p.x + r1 * p.y + r2 * p.z + tz
+                        if z <= nearZ { continue }
+                        let invZ = 1.0 / z
+                        if invZ < minInvZ { minInvZ = invZ }
+                        if invZ > maxInvZ { maxInvZ = invZ }
+                        invPtr[countVis] = invZ
+                        visPtr[countVis] = UInt32(i)
+                        countVis += 1
+                    }
+                }
+            }
+        }
+        visibleCount = countVis
+        guard countVis > 0 else { return }
+
+        let dst = idxBuf.contents().bindMemory(to: UInt32.self, capacity: splatCount)
+        let range = maxInvZ - minInvZ
+        if range < 1e-7 {
+            visIndices.withUnsafeBufferPointer { visPtr in
+                for i in 0..<countVis { dst[i] = visPtr[i] }
+            }
+            return
+        }
+
+        let bucketMax = Self.bucketCount - 1
+        let scale = Float(bucketMax) / range
+        buckets.withUnsafeMutableBufferPointer { bPtr in
+            bPtr.initialize(repeating: 0)
+            invDepths.withUnsafeBufferPointer { invPtr in
+                for i in 0..<countVis {
+                    let b = min(max(Int((invPtr[i] - minInvZ) * scale), 0), bucketMax)
+                    bPtr[b] &+= 1
+                }
+            }
+            var running = 0
+            for b in 0..<Self.bucketCount {
+                let c = bPtr[b]
+                bPtr[b] = running
+                running &+= c
+            }
+            invDepths.withUnsafeBufferPointer { invPtr in
+                visIndices.withUnsafeBufferPointer { visPtr in
+                    for i in 0..<countVis {
+                        let b = min(max(Int((invPtr[i] - minInvZ) * scale), 0), bucketMax)
+                        let outIdx = bPtr[b]
+                        bPtr[b] = outIdx &+ 1
+                        dst[outIdx] = visPtr[i]
+                    }
+                }
+            }
+        }
+    }
+
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+        triggerRedraw()
+    }
+
+    func draw(in view: MTKView) {
+        guard let commandQueue, let pipeline, let splatBuf, let shBuf, let idxBuf, splatCount > 0,
+              let rpd = currentRenderPassDescriptor, let drawable = currentDrawable else { return }
+        let width = Float(drawableSize.width), height = Float(drawableSize.height)
+        guard width > 1, height > 1 else { return }
+
+        let (uniforms, row2) = makeUniforms(width: width, height: height)
+        if needsSort {
+            sortSplats(row2: row2, nearZ: uniforms.camPosNearZ.w)
+            lastSortedForward = simd_normalize(target - eye)
+            lastSortedEye = eye
+            needsSort = false
+        }
+
+        guard let cmd = commandQueue.makeCommandBuffer(),
+              let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else { return }
+        if visibleCount > 0 {
+            enc.setRenderPipelineState(pipeline)
+            enc.setVertexBuffer(idxBuf, offset: 0, index: 0)
+            enc.setVertexBuffer(splatBuf, offset: 0, index: 1)
+            enc.setVertexBuffer(shBuf, offset: 0, index: 2)
+            var u = uniforms
+            enc.setVertexBytes(&u, length: MemoryLayout<YapSplatUniforms>.stride, index: 3)
+            enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: visibleCount)
+        }
+        enc.endEncoding()
+        cmd.present(drawable)
+        cmd.commit()
+    }
+
+    /// Renders the current splat view to an offscreen image for Timeline snapshots.
+    func snapshotImage() -> YapSpaceImage? {
+        guard let device, let commandQueue, let pipeline, let splatBuf, let shBuf, let idxBuf, splatCount > 0 else { return nil }
+        let w = max(1, Int(drawableSize.width)), h = max(1, Int(drawableSize.height))
+        let texDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
+        texDesc.usage = [.renderTarget, .shaderRead]
+        texDesc.storageMode = .shared
+        guard let tex = device.makeTexture(descriptor: texDesc) else { return nil }
+
+        let (uniforms, row2) = makeUniforms(width: Float(w), height: Float(h))
+        sortSplats(row2: row2, nearZ: uniforms.camPosNearZ.w)
+
+        let rpd = MTLRenderPassDescriptor()
+        rpd.colorAttachments[0].texture = tex
+        rpd.colorAttachments[0].loadAction = .clear
+        rpd.colorAttachments[0].storeAction = .store
+        rpd.colorAttachments[0].clearColor = clearColor
+
+        guard let cmd = commandQueue.makeCommandBuffer(),
+              let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else { return nil }
+        if visibleCount > 0 {
+            enc.setRenderPipelineState(pipeline)
+            enc.setVertexBuffer(idxBuf, offset: 0, index: 0)
+            enc.setVertexBuffer(splatBuf, offset: 0, index: 1)
+            enc.setVertexBuffer(shBuf, offset: 0, index: 2)
+            var u = uniforms
+            enc.setVertexBytes(&u, length: MemoryLayout<YapSplatUniforms>.stride, index: 3)
+            enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: visibleCount)
+        }
+        enc.endEncoding()
+        cmd.commit()
+        cmd.waitUntilCompleted()
+
+        let bytesPerRow = w * 4
+        var raw = Data(count: bytesPerRow * h)
+        raw.withUnsafeMutableBytes { ptr in
+            guard let base = ptr.baseAddress else { return }
+            tex.getBytes(base, bytesPerRow: bytesPerRow, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+        }
+        guard let provider = CGDataProvider(data: raw as CFData),
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let cg = CGImage(
+                  width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: bytesPerRow, space: space,
+                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
+                  provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
+              ) else { return nil }
+        #if os(macOS)
+        return NSImage(cgImage: cg, size: NSSize(width: bounds.width, height: bounds.height))
+        #else
+        return UIImage(cgImage: cg)
+        #endif
+    }
+}
+
 // MARK: - Looking at it
 
 /// Between one RealityKit view and the next. One that is made right after another was given back stays empty for good:
@@ -960,6 +1559,11 @@ final class YapSpaceStage: ObservableObject {
     var covered: (top: CGFloat, bottom: CGFloat) = (0, 0) { didSet { if covered != oldValue { fit() } } }
 
     private var made: ARView?
+    private var splatView: YapSpaceSplatMetalView?
+    private var splatIdentity: YapSplatIdentity?
+    private var splatDefaultMiddle: SIMD3<Float> = .zero
+    private var splatDefaultDistance: Float = 2.9
+    private weak var host: YapSpaceStageHost?
     /// Counts how often it was given back. A host from before then gets no view any more.
     private var rests = 0
     private let anchor = AnchorEntity(world: .zero)
@@ -975,6 +1579,7 @@ final class YapSpaceStage: ObservableObject {
     private var distance: Float = 2.9
     private var middle: SIMD3<Float> = [0, 1.2, -1.1]
     private static let field: Float = 40
+    private static let splatField: Float = 48
 
     init() {
         anchor.addChild(scene.root)
@@ -1006,9 +1611,46 @@ final class YapSpaceStage: ObservableObject {
         return view
     }
 
+    private func makeSplatView() -> YapSpaceSplatMetalView? {
+        if let splatView { return splatView }
+        guard let metalView = YapSpaceSplatMetalView.make() else { return nil }
+        #if os(macOS)
+        metalView.addGestureRecognizer(NSPanGestureRecognizer(target: self, action: #selector(turnSplat(_:))))
+        metalView.addGestureRecognizer(NSMagnificationGestureRecognizer(target: self, action: #selector(comeSplat(_:))))
+        let reset = NSClickGestureRecognizer(target: self, action: #selector(resetSplatView(_:)))
+        reset.numberOfClicksRequired = 2
+        metalView.addGestureRecognizer(reset)
+        #else
+        let orbit = UIPanGestureRecognizer(target: self, action: #selector(turnSplat(_:)))
+        orbit.minimumNumberOfTouches = 1
+        orbit.maximumNumberOfTouches = 1
+        metalView.addGestureRecognizer(orbit)
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(panSplat(_:)))
+        pan.minimumNumberOfTouches = 2
+        pan.maximumNumberOfTouches = 2
+        metalView.addGestureRecognizer(pan)
+        metalView.addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(comeSplat(_:))))
+        let reset = UITapGestureRecognizer(target: self, action: #selector(resetSplatView(_:)))
+        reset.numberOfTapsRequired = 2
+        metalView.addGestureRecognizer(reset)
+        #endif
+        metalView.setDark(isDark)
+        splatView = metalView
+        return metalView
+    }
+
+    private func releaseSplatView() {
+        splatIdentity = nil
+        guard let splatView else { return }
+        self.splatView = nil
+        splatView.clear()
+        splatView.removeFromSuperview()
+    }
+
     /// Gives the view back, with all that Metal holds for it: a camera is about to need it. What is in the room stays.
     func rest() {
         rests += 1
+        releaseSplatView()
         guard let made else { return }
         self.made = nil
         YapSpaceGap.begin()
@@ -1018,10 +1660,19 @@ final class YapSpaceStage: ObservableObject {
 
     /// Puts the view into its host, now or as soon as there may be another one.
     func settle(in host: YapSpaceStageHost) {
+        self.host = host
+        if let splatView {
+            host.take(splatView)
+            return
+        }
         let wait = YapSpaceGap.left, rests = rests
         guard wait > 0 else { return host.take(view) }
         DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self, weak host] in
             guard let self, let host, self.rests == rests else { return }
+            if let splatView = self.splatView {
+                host.take(splatView)
+                return
+            }
             // Another one may have gone in the meantime.
             self.settle(in: host)
         }
@@ -1039,12 +1690,24 @@ final class YapSpaceStage: ObservableObject {
     func setDark(_ isDark: Bool) {
         self.isDark = isDark
         made?.environment.background = .color(YapSpaceColor(rgb: isDark ? 0x131315 : 0xF7F3EA))
+        splatView?.setDark(isDark)
+    }
+
+    /// Captures a snapshot of whichever 3D renderer (Metal splat or RealityKit schematic) is currently active.
+    func snapshot(_ done: @escaping (YapSpaceImage?) -> Void) {
+        if let splatView {
+            done(splatView.snapshotImage())
+            return
+        }
+        view.yapSnapshot(of: scene, done)
     }
 
     // MARK: What is on it
 
     /// A room, all of it in sight, whichever way and however far from its middle it was measured.
     func show(planes: [YapSpacePlane], objects: [YapSpaceObject] = [], isDark: Bool) {
+        let wasShowingSplat = splatView != nil
+        releaseSplatView()
         setDark(isDark)
         scene.show(planes: planes, objects: objects, isDark: isDark)
         let next = planes.flatMap(\.corners) + objects.flatMap(\.corners)
@@ -1054,16 +1717,57 @@ final class YapSpaceStage: ObservableObject {
             let wall = planes.first { $0.kind == .wall && $0.part == nil }?.normal ?? [0, 0, 1]
             (yaw, pitch, zoom) = (atan2(wall.x, wall.z) + 0.5, 0.62, 1)
         }
+        if wasShowingSplat, let host { settle(in: host) }
         fit()
     }
 
-    /// The same room as somebody walked through it. False where that cannot be drawn.
+    /// The same room as somebody walked through it, drawn directly in Metal with full SH0–SH3 support.
     func show(splat cloud: YapSplatCloud) -> Bool {
         guard scene.show(splat: cloud) else { return false }
+        let identity = YapSplatIdentity(cloud)
+        if splatIdentity == identity, let splatView {
+            splatView.setDark(isDark)
+            host?.take(splatView)
+            aim()
+            return true
+        }
+        guard let metalView = makeSplatView(), metalView.load(cloud) else { return false }
+        splatIdentity = identity
         corners = []
-        (yaw, pitch, zoom, middle) = (0.32, 0.2, 1, [0, 1.2, -1.1])
-        fit()
+        let (center, radius) = Self.robustBounds(of: cloud)
+        splatDefaultMiddle = center
+        splatDefaultDistance = max(0.85, radius * 1.38)
+        middle = splatDefaultMiddle
+        distance = splatDefaultDistance
+        (yaw, pitch, zoom) = (0.35, 0.30, 1)
+        host?.take(metalView)
+        aim()
         return true
+    }
+
+    /// Computes robust 5th–95th percentile center and radius in Y-up coordinates so outlier splats never push the room off-screen.
+    private static func robustBounds(of cloud: YapSplatCloud) -> (center: SIMD3<Float>, radius: Float) {
+        let n = cloud.count
+        guard n > 0 else { return (.zero, 2.0) }
+        let step = max(1, n / 4_096)
+        var xs: [Float] = [], ys: [Float] = [], zs: [Float] = []
+        let cap = (n + step - 1) / step
+        xs.reserveCapacity(cap); ys.reserveCapacity(cap); zs.reserveCapacity(cap)
+        for i in stride(from: 0, to: n, by: step) {
+            let p = cloud.positions[i]
+            // PLY Y-down -> Y-up via 180-deg X rotation: (x, -y, -z).
+            xs.append(p.x)
+            ys.append(-p.y)
+            zs.append(-p.z)
+        }
+        xs.sort(); ys.sort(); zs.sort()
+        let lo = max(0, (xs.count - 1) * 5 / 100)
+        let hi = min(xs.count - 1, (xs.count - 1) * 95 / 100)
+        let minP = SIMD3<Float>(xs[lo], ys[lo], zs[lo])
+        let maxP = SIMD3<Float>(xs[hi], ys[hi], zs[hi])
+        let center = (minP + maxP) * 0.5
+        let radius = max(0.35, simd_length(maxP - minP) * 0.5)
+        return (center, radius)
     }
 
     private func way(_ yaw: Float) -> (out: SIMD3<Float>, right: SIMD3<Float>, up: SIMD3<Float>) {
@@ -1073,13 +1777,19 @@ final class YapSpaceStage: ObservableObject {
 
     /// How much of the height of the view is free, and how far its middle is above that of the view.
     private var free: (part: Float, shift: Float, ratio: Float) {
-        guard let bounds = made?.bounds, bounds.width > 1, bounds.height > 1 else { return (1, 0, 1) }
+        let activeBounds = splatView?.bounds ?? made?.bounds
+        guard let bounds = activeBounds, bounds.width > 1, bounds.height > 1 else { return (1, 0, 1) }
         let height = bounds.height, part = max(0.3, (height - covered.top - covered.bottom) / height)
         return (Float(part), Float((covered.bottom - covered.top) / 2 / height), Float(bounds.width / height))
     }
 
     /// Far enough away for every corner, from every side.
     func fit() {
+        if splatView != nil {
+            distance = splatDefaultDistance
+            aim()
+            return
+        }
         if let first = corners.first {
             let low = corners.reduce(first, simd_min), high = corners.reduce(first, simd_max), free = free
             middle = (low + high) / 2
@@ -1098,24 +1808,47 @@ final class YapSpaceStage: ObservableObject {
     }
 
     private func aim() {
+        let activeField = splatView != nil ? Self.splatField : Self.field
         let way = way(yaw), away = distance * zoom
         // The room goes up on the screen when whoever looks goes down.
-        let target = middle - way.up * (free.shift * 2 * tan(Self.field * .pi / 360) * away)
+        let target = middle - way.up * (free.shift * 2 * tan(activeField * .pi / 360) * away)
         eye = target + way.out * away
+        if let splatView {
+            splatView.setCamera(eye: eye, target: target, fovDegrees: Self.splatField)
+            return
+        }
         camera.look(at: target, from: eye, relativeTo: nil)
         sun.look(at: target, from: target + way.out * 4 + way.right * 2.2 + [0, 5, 0], relativeTo: nil)
         scene.look(from: eye)
     }
 
     func turn(by x: Float, _ y: Float) {
-        // All round a room of its own. A splat has no walls to take away.
+        if splatView != nil {
+            yaw += x
+            pitch = min(max(pitch + y, -0.85), 1.48)
+            aim()
+            return
+        }
+        // All round a room of its own.
         yaw = corners.isEmpty ? min(max(yaw + x, -1.2), 1.2) : yaw + x
         pitch = min(max(pitch + y, corners.isEmpty ? -0.05 : 0.08), corners.isEmpty ? 1.2 : 1.45)
         aim()
     }
 
+    private func pan(by dx: Float, _ dy: Float) {
+        let way = way(yaw)
+        let scale = distance * zoom * 0.0018
+        middle += (-way.right * dx + way.up * dy) * scale
+        aim()
+    }
+
     private func come(by factor: Float) {
         guard factor.isFinite, factor > 0 else { return }
+        if splatView != nil {
+            zoom = min(max(zoom / factor, 0.12), 3.2)
+            aim()
+            return
+        }
         zoom = min(max(zoom / factor, 0.3), 1.8)
         aim()
     }
@@ -1140,6 +1873,28 @@ final class YapSpaceStage: ObservableObject {
     }
 
     @objc private func tap(_ gesture: NSClickGestureRecognizer) { touched(gesture.location(in: made)) }
+
+    @objc private func turnSplat(_ gesture: NSPanGestureRecognizer) {
+        let move = gesture.translation(in: splatView)
+        gesture.setTranslation(.zero, in: splatView)
+        if NSEvent.modifierFlags.contains(.option) {
+            pan(by: Float(move.x), Float(-move.y))
+        } else {
+            turn(by: Float(-move.x) * 0.006, Float(-move.y) * 0.006)
+        }
+    }
+
+    @objc private func comeSplat(_ gesture: NSMagnificationGestureRecognizer) {
+        come(by: Float(1 + gesture.magnification))
+        gesture.magnification = 0
+    }
+
+    @objc private func resetSplatView(_ gesture: NSClickGestureRecognizer) {
+        middle = splatDefaultMiddle
+        distance = splatDefaultDistance
+        (yaw, pitch, zoom) = (0.35, 0.30, 1)
+        aim()
+    }
     #else
     @objc private func turn(_ gesture: UIPanGestureRecognizer) {
         let move = gesture.translation(in: made)
@@ -1153,6 +1908,30 @@ final class YapSpaceStage: ObservableObject {
     }
 
     @objc private func tap(_ gesture: UITapGestureRecognizer) { touched(gesture.location(in: made)) }
+
+    @objc private func turnSplat(_ gesture: UIPanGestureRecognizer) {
+        let move = gesture.translation(in: splatView)
+        gesture.setTranslation(.zero, in: splatView)
+        turn(by: Float(-move.x) * 0.006, Float(move.y) * 0.006)
+    }
+
+    @objc private func panSplat(_ gesture: UIPanGestureRecognizer) {
+        let move = gesture.translation(in: splatView)
+        gesture.setTranslation(.zero, in: splatView)
+        pan(by: Float(move.x), Float(move.y))
+    }
+
+    @objc private func comeSplat(_ gesture: UIPinchGestureRecognizer) {
+        come(by: Float(gesture.scale))
+        gesture.scale = 1
+    }
+
+    @objc private func resetSplatView(_ gesture: UITapGestureRecognizer) {
+        middle = splatDefaultMiddle
+        distance = splatDefaultDistance
+        (yaw, pitch, zoom) = (0.35, 0.30, 1)
+        aim()
+    }
     #endif
 }
 
@@ -1169,7 +1948,12 @@ final class YapSpaceStageHost: YapSpaceNativeView {
 
     required init?(coder: NSCoder) { nil }
 
-    func take(_ view: ARView) {
+    func take(_ view: YapSpaceNativeView) {
+        if subviews.count == 1, subviews.first === view {
+            settle()
+            return
+        }
+        subviews.forEach { $0.removeFromSuperview() }
         addSubview(view)
         size = .zero
         settle()

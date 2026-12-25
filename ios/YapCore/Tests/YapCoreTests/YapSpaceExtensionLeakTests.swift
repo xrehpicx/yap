@@ -98,7 +98,7 @@ final class YapSpaceExtensionLeakTests: XCTestCase {
             if line.trimmingCharacters(in: .whitespaces) == "#endif" || line.contains("#else") { isGuarded = false }
             if line.contains("GaussianSplatComponent(") || line.contains("GaussianSplatResource") { XCTAssertTrue(isGuarded, line) }
         }
-        XCTAssertTrue(scene.contains("#available(iOS 27.0, macOS 27.0, *)"))
+        XCTAssertTrue(scene.contains("@available(iOS 27.0, macOS 27.0, *)") || scene.contains("#available(iOS 27.0, macOS 27.0, *)"))
         for file in try appFiles() where !file.hasSuffix("YapSpaceScene.swift") { XCTAssertFalse(try text(file).contains("GaussianSplat"), file) }
     }
 

@@ -616,6 +616,81 @@ final class YapSpaceTests: XCTestCase {
         XCTAssertThrowsError(try YapSplatCloud(ply: YapSpaceBench.picture()))
     }
 
+    func testSplatSH3RoundTripAndLiDARBuilderFusion() throws {
+        // 1. SH3 round-trip encode -> decode preserves positions, rotations (w last), and all 45 f_rest coefficients.
+        let restPerChan = 15
+        let shRest = (0..<(2 * restPerChan * 3)).map { Float($0) * 0.01 - 0.3 }
+        let original = YapSplatCloud(
+            positions: [[1, -2, 3], [-0.5, 0.25, -1.5]],
+            scales: [[-3.5, -3.5, -5.0], [-4.0, -4.0, -5.5]],
+            rotations: [[0, 0, 0, 1], simd_normalize(SIMD4<Float>(0.1, -0.2, 0.3, 0.9))],
+            opacities: [2.5, 3.1],
+            colors: [[0.4, -0.2, 0.7], [-0.5, 0.1, 0.3]],
+            shDegree: 3,
+            shRest: shRest
+        )
+        let encoded = original.encodePLY()
+        let decoded = try YapSplatCloud(ply: encoded)
+        XCTAssertEqual(decoded.count, 2)
+        XCTAssertEqual(decoded.shDegree, 3)
+        XCTAssertEqual(decoded.shRest.count, 2 * 45)
+        XCTAssertEqual(decoded.positions[0], original.positions[0])
+        XCTAssertEqual(decoded.rotations[1].x, original.rotations[1].x, accuracy: 1e-5)
+        XCTAssertEqual(decoded.rotations[1].w, original.rotations[1].w, accuracy: 1e-5)
+        for i in 0..<shRest.count {
+            XCTAssertEqual(decoded.shRest[i], shRest[i], accuracy: 1e-5)
+        }
+
+        // 2. LiDAR + RGB builder fuses flat wall depth + YCbCr color into oriented PLY surfels and skips edge jumps.
+        let dw = 40, dh = 30
+        var depth = [Float32](repeating: 2.0, count: dw * dh)
+        let conf = [UInt8](repeating: 2, count: dw * dh)
+        // Put a sharp depth discontinuity (object edge) along column 20 to verify edge rejection.
+        for y in 0..<dh {
+            for x in 20..<dw { depth[y * dw + x] = 3.5 }
+        }
+        let iw = 80, ih = 60
+        let luma = [UInt8](repeating: 180, count: iw * ih)
+        let chroma = [UInt8](repeating: 128, count: (iw / 2) * (ih / 2) * 2)
+        let samples = depth.withUnsafeBufferPointer { dBuf in
+            conf.withUnsafeBufferPointer { cBuf in
+                luma.withUnsafeBufferPointer { yBuf in
+                    chroma.withUnsafeBufferPointer { cbcrBuf in
+                        YapSplatBuilder.extractSamples(
+                            depthWidth: dw, depthHeight: dh, depthRowStride: dw, depth: dBuf.baseAddress!,
+                            confidenceRowStride: dw, confidence: cBuf.baseAddress!,
+                            imageWidth: iw, imageHeight: ih,
+                            lumaRowStride: iw, luma: yBuf.baseAddress!,
+                            chromaRowStride: iw, chroma: cbcrBuf.baseAddress!,
+                            fx: 35, fy: 35, cx: 20, cy: 15,
+                            cameraToWorld: matrix_identity_float4x4, step: 1, minConfidence: 2
+                        )
+                    }
+                }
+            }
+        }
+        XCTAssertGreaterThan(samples.count, 200)
+        // Every extracted sample must sit near z = -2.0 or z = -3.5 in ARKit camera-world space (zero mid-air edge floaters!).
+        for s in samples {
+            let nearFront = abs(s.position.z - (-2.0)) < 0.05
+            let nearBack = abs(s.position.z - (-3.5)) < 0.05
+            XCTAssertTrue(nearFront || nearBack, "Unexpected edge floater at z=\(s.position.z)")
+        }
+        var builder = YapSplatBuilder(voxelSize: 0.02)
+        builder.ingest(samples)
+        let plyData = try XCTUnwrap(builder.encodePLY())
+        let builtCloud = try YapSplatCloud(ply: plyData)
+        XCTAssertGreaterThanOrEqual(builtCloud.count, YapSplatBuilder.minVoxels)
+
+        // 3. Attaching the built splat during YapSpaceDesk.add() populates the first Dimension's look.splat.
+        let ada = try YapSpaceBench(.init("Ada"))
+        let desk = YapSpaceDesk(engine: ada.engine, gate: ada.gate, usesPeerToPeer: false) { false }
+        desk.setLocked(false)
+        let room = try XCTUnwrap(desk.add(YapSpaceScan(planes: YapSpacePlane.room(), objects: []), name: "Studio", map: nil, splat: plyData))
+        let firstDim = try XCTUnwrap(desk.room(room.id)?.dimensions.first)
+        XCTAssertNotNil(firstDim.look?.splat)
+    }
+
     func testPhotosAreTheWayRoundWhereThereAreNoSplats() throws {
         let splat = try YapSpaceAsset(YapSpaceBench.ply(), .splat), photo = try YapSpaceAsset(YapSpaceBench.picture(), .jpeg)
         XCTAssertEqual(YapSpaceWalk.choose(.init(splat: splat, photos: [photo]), supportsSplats: true), .splat(splat))

@@ -291,6 +291,49 @@ final class YapSpacesModel: YapSpaceDesk, @unchecked Sendable {
             kept?(moment != nil)
         }
     }
+
+    /// Imports a binary `.ply` 3D splat file onto a Dimension owned by this person.
+    /// Fails closed under Privacy Lock both before and after reading the file off the main thread.
+    @discardableResult
+    func importSplat(_ url: URL, to dimension: UUID, done: ((Bool) -> Void)? = nil) -> Task<Void, Never>? {
+        guard !isLocked, !gate.isLocked else {
+            done?(false)
+            return nil
+        }
+        return Task { @MainActor [weak self, gate] in
+            let read = await Task.detached(priority: .userInitiated) { () -> Data? in
+                guard !gate.isLocked else { return nil }
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                guard !gate.isLocked else { return nil }
+                let file = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+                guard file >= 0 else { return nil }
+                let handle = FileHandle(fileDescriptor: file, closeOnDealloc: true)
+                var info = stat()
+                let limit = YapSpaceAsset.Format.splat.maxBytes
+                guard fstat(file, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size <= limit,
+                      let data = try? handle.read(upToCount: limit + 1), data.count <= limit,
+                      !gate.isLocked, (try? YapSplatCloud(ply: data)) != nil else { return nil }
+                return data
+            }.value
+            guard let self, !self.isLocked, !self.gate.isLocked else {
+                done?(false)
+                return
+            }
+            guard let data = read else {
+                self.problem = "That 3D scan couldn’t be read. Choose a binary .ply splat file."
+                done?(false)
+                return
+            }
+            let existingPhotos = self.dimension(dimension)?.look?.photos ?? []
+            let saved: Void? = self.attempt { engine in
+                let kept = try engine.keep(data, .splat)
+                try engine.changeDimension(dimension, look: .some(YapSpaceLook(splat: kept, photos: existingPhotos)))
+            }
+            if saved != nil { YapHaptics.success() }
+            done?(saved != nil)
+        }
+    }
 }
 
 /// The microphone for a table: one dictation after another, on the engine that is there. The words of each are read
