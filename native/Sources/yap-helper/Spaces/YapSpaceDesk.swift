@@ -168,6 +168,12 @@ open class YapSpaceDesk: ObservableObject, @unchecked Sendable {
         visitor.goRoundNow()
     }
 
+    /// The device-local raw RGB-D capture bundle for a Space, if recorded on this device.
+    public func scanBundle(for space: String) -> YapSpaceAsset? {
+        guard !isLocked, !gate.isLocked else { return nil }
+        return try? engine.scanBundle(for: space)
+    }
+
     /// The file, or nil while it is on its way.
     public func data(of asset: YapSpaceAsset) -> Data? {
         guard !isLocked else { return nil }
@@ -210,13 +216,14 @@ open class YapSpaceDesk: ObservableObject, @unchecked Sendable {
     ///   - map: what ARKit finds the room by again. Without one the room is as good to look at.
     ///   - splat: optional binary `.ply` 3D Gaussian splat captured alongside the room scan.
     @discardableResult
-    public func add(_ scan: YapSpaceScan, name: String, map: Data?, splat: Data? = nil) -> YapSpace? {
+    public func add(_ scan: YapSpaceScan, name: String, map: Data?, splat: Data? = nil, scanBundle: Data? = nil) -> YapSpace? {
         attempt { engine in
             let space = try engine.addSpace(name: name, planes: scan.planes, objects: scan.objects, map: Self.keep(map, engine), personal: Self.firstName)
             if let keptSplat = Self.keepSplat(splat, engine),
                let first = try? engine.contents().rooms.first(where: { $0.id == space.id })?.dimensions.first(where: { $0.owner == engine.me }) {
                 _ = try? engine.changeDimension(first.id, look: .some(YapSpaceLook(splat: keptSplat)))
             }
+            if let scanBundle { _ = try? engine.keepScanBundle(scanBundle, for: space.id) }
             return space
         }
     }
@@ -224,7 +231,7 @@ open class YapSpaceDesk: ObservableObject, @unchecked Sendable {
     /// The same room, walked through once more. A camera measures from where it is switched on, so the map goes with
     /// the walls it belongs to, and this person's pins are put up again on the new ones.
     @discardableResult
-    public func replace(_ id: String, with scan: YapSpaceScan, map: Data?, splat: Data? = nil) -> Bool {
+    public func replace(_ id: String, with scan: YapSpaceScan, map: Data?, splat: Data? = nil, scanBundle: Data? = nil) -> Bool {
         let hasDimension = room(id)?.dimensions.isEmpty == false
         let done: Void? = attempt { engine in
             try engine.changeSpace(id, planes: scan.planes, objects: scan.objects, map: .some(Self.keep(map, engine)), movesPins: true)
@@ -237,6 +244,7 @@ open class YapSpaceDesk: ObservableObject, @unchecked Sendable {
                     _ = try? engine.changeDimension(dim.id, look: .some(YapSpaceLook(splat: keptSplat, photos: dim.look?.photos ?? [])))
                 }
             }
+            if let scanBundle { _ = try? engine.keepScanBundle(scanBundle, for: id) }
         }
         return done != nil
     }
@@ -259,11 +267,21 @@ open class YapSpaceDesk: ObservableObject, @unchecked Sendable {
 public enum YapSpaceTemporary {
     private static let folder = FileManager.default.temporaryDirectory.appendingPathComponent("yap-space-open", isDirectory: true)
 
-    public static func url(_ asset: YapSpaceAsset, _ data: Data) throws -> URL {
+    public static func url(_ asset: YapSpaceAsset, _ data: Data, named: String? = nil) throws -> URL {
         try FileManager.default.createDirectory(
             at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700, .protectionKey: FileProtectionType.complete])
-        let url = folder.appendingPathComponent("\(asset.hash).\(asset.format.fileExtension)")
-        if !FileManager.default.fileExists(atPath: url.path) { try data.write(to: url, options: [.atomic, .completeFileProtection]) }
+        let stem: String
+        if let named {
+            let cleaned = named.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) || $0 == "-" || $0 == "_" ? Character($0) : "-" }
+            let collapsed = String(cleaned).trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+            stem = collapsed.isEmpty ? asset.hash : String(collapsed.prefix(48))
+        } else {
+            stem = asset.hash
+        }
+        let url = folder.appendingPathComponent("\(stem).\(asset.format.fileExtension)")
+        if named != nil || !FileManager.default.fileExists(atPath: url.path) {
+            try data.write(to: url, options: [.atomic, .completeFileProtection])
+        }
         return url
     }
 

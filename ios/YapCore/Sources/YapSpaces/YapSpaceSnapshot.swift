@@ -1,4 +1,6 @@
+import CoreGraphics
 import Foundation
+import ImageIO
 import simd
 #if canImport(YapCore)
 import YapCore
@@ -547,4 +549,345 @@ public struct YapSplatBuilder: Sendable {
     }
 
     public func encodePLY() -> Data? { buildCloud()?.encodePLY() }
+}
+
+// MARK: - Raw RGB-D Scan Capture Bundle (.yapscan)
+
+/// Self-contained binary bundle of real iPhone ARKit + LiDAR + RGB scan frames and RoomPlan geometry.
+/// Format: `"YSCN"` (4 B) | version `UInt32` LE (4 B) | manifestLen `UInt32` LE (4 B) | UTF-8 JSON manifest | raw payload blob.
+/// Stored encrypted on-device only (never synced over P2P) and exportable for offline 3DGS debugging and tuning.
+public enum YapScanCapture {
+    public static let magic = Data("YSCN".utf8)
+    public static let formatVersion: UInt32 = 1
+    public static let maxFrames = 240
+
+    public struct FrameMeta: Codable, Equatable, Sendable {
+        public let index: Int
+        public let timestamp: Double
+        /// Column-major 4x4 ARKit `camera.transform` (camera-to-world, Y-up).
+        public let cameraToWorld: [Float]
+        /// Column-major 3x3 ARKit `camera.intrinsics` for `sourceWidth x sourceHeight`.
+        public let intrinsics: [Float]
+        public let sourceWidth: Int
+        public let sourceHeight: Int
+        public let rgbWidth: Int
+        public let rgbHeight: Int
+        public let depthWidth: Int
+        public let depthHeight: Int
+        public let isSmoothedDepth: Bool
+        public let trackingState: String
+        public let exposureDuration: Double
+        public let exposureOffset: Float
+        public let rgbOffset: Int
+        public let rgbLength: Int
+        public let depthOffset: Int
+        public let depthLength: Int
+        public let depthFormat: String
+        public let confOffset: Int
+        public let confLength: Int
+        public let confFormat: String
+    }
+
+    public struct Manifest: Codable, Equatable, Sendable {
+        public let version: Int
+        public let frameCount: Int
+        public let voxelSize: Float
+        public let splatCount: Int
+        public let planes: [YapSpacePlane]
+        public let objects: [YapSpaceObject]
+        public let frames: [FrameMeta]
+    }
+
+    private struct StoredFrame: Sendable {
+        let timestamp: Double
+        let cameraToWorld: [Float]
+        let intrinsics: [Float]
+        let sourceWidth: Int
+        let sourceHeight: Int
+        let rgbWidth: Int
+        let rgbHeight: Int
+        let depthWidth: Int
+        let depthHeight: Int
+        let isSmoothedDepth: Bool
+        let trackingState: String
+        let exposureDuration: Double
+        let exposureOffset: Float
+        let rgbJPEG: Data
+        let depthPayload: Data
+        let depthFormat: String
+        let confPayload: Data
+        let confFormat: String
+    }
+
+    public struct Recorder: Sendable {
+        private var frames: [StoredFrame] = []
+        public var count: Int { frames.count }
+        public var isFull: Bool { frames.count >= YapScanCapture.maxFrames }
+
+        public init() {}
+
+        public mutating func reset() { frames.removeAll(keepingCapacity: false) }
+
+        public mutating func append(
+            timestamp: Double,
+            cameraToWorld: simd_float4x4,
+            intrinsics: simd_float3x3,
+            sourceWidth: Int,
+            sourceHeight: Int,
+            rgbWidth: Int,
+            rgbHeight: Int,
+            rgbJPEG: Data,
+            depthWidth: Int,
+            depthHeight: Int,
+            depthMillimeters: Data,
+            confidence: Data?,
+            isSmoothedDepth: Bool,
+            trackingState: String,
+            exposureDuration: Double,
+            exposureOffset: Float
+        ) {
+            guard frames.count < YapScanCapture.maxFrames, !rgbJPEG.isEmpty, !depthMillimeters.isEmpty else { return }
+            let c0 = cameraToWorld.columns.0, c1 = cameraToWorld.columns.1, c2 = cameraToWorld.columns.2, c3 = cameraToWorld.columns.3
+            let pose = [
+                c0.x, c0.y, c0.z, c0.w,
+                c1.x, c1.y, c1.z, c1.w,
+                c2.x, c2.y, c2.z, c2.w,
+                c3.x, c3.y, c3.z, c3.w
+            ]
+            let k0 = intrinsics.columns.0, k1 = intrinsics.columns.1, k2 = intrinsics.columns.2
+            let intr = [k0.x, k0.y, k0.z, k1.x, k1.y, k1.z, k2.x, k2.y, k2.z]
+
+            let depthPayload: Data
+            let depthFormat: String
+            if let compressed = try? (depthMillimeters as NSData).compressed(using: .zlib) as Data {
+                depthPayload = compressed
+                depthFormat = "u16_mm_zlib"
+            } else {
+                depthPayload = depthMillimeters
+                depthFormat = "u16_mm_raw"
+            }
+
+            let confPayload: Data
+            let confFormat: String
+            if let confidence, !confidence.isEmpty {
+                if let compressed = try? (confidence as NSData).compressed(using: .zlib) as Data {
+                    confPayload = compressed
+                    confFormat = "u8_zlib"
+                } else {
+                    confPayload = confidence
+                    confFormat = "u8_raw"
+                }
+            } else {
+                confPayload = Data()
+                confFormat = "none"
+            }
+
+            frames.append(StoredFrame(
+                timestamp: timestamp,
+                cameraToWorld: pose,
+                intrinsics: intr,
+                sourceWidth: sourceWidth,
+                sourceHeight: sourceHeight,
+                rgbWidth: rgbWidth,
+                rgbHeight: rgbHeight,
+                depthWidth: depthWidth,
+                depthHeight: depthHeight,
+                isSmoothedDepth: isSmoothedDepth,
+                trackingState: trackingState,
+                exposureDuration: exposureDuration,
+                exposureOffset: exposureOffset,
+                rgbJPEG: rgbJPEG,
+                depthPayload: depthPayload,
+                depthFormat: depthFormat,
+                confPayload: confPayload,
+                confFormat: confFormat
+            ))
+        }
+
+        public func encode(planes: [YapSpacePlane], objects: [YapSpaceObject], voxelSize: Float, splatCount: Int) -> Data? {
+            guard !frames.isEmpty else { return nil }
+            var metas: [FrameMeta] = []
+            metas.reserveCapacity(frames.count)
+            var offset = 0
+            for (i, f) in frames.enumerated() {
+                let rgbOff = offset; offset += f.rgbJPEG.count
+                let depthOff = offset; offset += f.depthPayload.count
+                let confOff = offset; offset += f.confPayload.count
+                metas.append(FrameMeta(
+                    index: i,
+                    timestamp: f.timestamp,
+                    cameraToWorld: f.cameraToWorld,
+                    intrinsics: f.intrinsics,
+                    sourceWidth: f.sourceWidth,
+                    sourceHeight: f.sourceHeight,
+                    rgbWidth: f.rgbWidth,
+                    rgbHeight: f.rgbHeight,
+                    depthWidth: f.depthWidth,
+                    depthHeight: f.depthHeight,
+                    isSmoothedDepth: f.isSmoothedDepth,
+                    trackingState: f.trackingState,
+                    exposureDuration: f.exposureDuration,
+                    exposureOffset: f.exposureOffset,
+                    rgbOffset: rgbOff,
+                    rgbLength: f.rgbJPEG.count,
+                    depthOffset: depthOff,
+                    depthLength: f.depthPayload.count,
+                    depthFormat: f.depthFormat,
+                    confOffset: confOff,
+                    confLength: f.confPayload.count,
+                    confFormat: f.confFormat
+                ))
+            }
+            let manifest = Manifest(
+                version: Int(YapScanCapture.formatVersion),
+                frameCount: frames.count,
+                voxelSize: voxelSize,
+                splatCount: splatCount,
+                planes: planes,
+                objects: objects,
+                frames: metas
+            )
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            guard let manifestData = try? encoder.encode(manifest) else { return nil }
+            var out = Data()
+            out.reserveCapacity(12 + manifestData.count + offset)
+            out.append(YapScanCapture.magic)
+            var ver = YapScanCapture.formatVersion.littleEndian
+            var mLen = UInt32(manifestData.count).littleEndian
+            withUnsafeBytes(of: &ver) { out.append(contentsOf: $0) }
+            withUnsafeBytes(of: &mLen) { out.append(contentsOf: $0) }
+            out.append(manifestData)
+            for f in frames {
+                out.append(f.rgbJPEG)
+                out.append(f.depthPayload)
+                out.append(f.confPayload)
+            }
+            guard out.count <= YapSpaceAsset.Format.yapscan.maxBytes else { return nil }
+            return out
+        }
+    }
+
+    /// Packs a row-strided `Float32` meter depth map into contiguous little-endian `UInt16` millimeters (0 = invalid).
+    public static func packDepthMillimeters(
+        width: Int,
+        height: Int,
+        rowStride: Int,
+        depth: UnsafePointer<Float32>
+    ) -> Data {
+        guard width > 0, height > 0, rowStride >= width else { return Data() }
+        var out = Data(count: width * height * MemoryLayout<UInt16>.stride)
+        out.withUnsafeMutableBytes { raw in
+            guard let dst = raw.baseAddress?.assumingMemoryBound(to: UInt16.self) else { return }
+            for y in 0..<height {
+                let sRow = y * rowStride
+                let dRow = y * width
+                for x in 0..<width {
+                    let z = depth[sRow + x]
+                    if z.isFinite, z > 0, z < 65.535 {
+                        dst[dRow + x] = UInt16((z * 1000.0).rounded()).littleEndian
+                    } else {
+                        dst[dRow + x] = 0
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    /// Packs a row-strided `UInt8` confidence map into contiguous bytes.
+    public static func packConfidence(
+        width: Int,
+        height: Int,
+        rowStride: Int,
+        confidence: UnsafePointer<UInt8>
+    ) -> Data {
+        guard width > 0, height > 0, rowStride >= width else { return Data() }
+        var out = Data(count: width * height)
+        out.withUnsafeMutableBytes { raw in
+            guard let dst = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            for y in 0..<height {
+                memcpy(dst.advanced(by: y * width), confidence.advanced(by: y * rowStride), width)
+            }
+        }
+        return out
+    }
+
+    /// Downsamples a YCbCr 420f (`420f`/`420v`) camera image by `strideStep` (default 2 -> e.g. 960x720) and encodes to JPEG.
+    public static func encodeYCbCrToJPEG(
+        imageWidth: Int,
+        imageHeight: Int,
+        lumaRowStride: Int,
+        luma: UnsafePointer<UInt8>,
+        chromaRowStride: Int,
+        chroma: UnsafePointer<UInt8>,
+        strideStep: Int = 2,
+        quality: Double = 0.84
+    ) -> (data: Data, width: Int, height: Int)? {
+        guard imageWidth >= 4, imageHeight >= 4, strideStep >= 1 else { return nil }
+        let outW = imageWidth / strideStep
+        let outH = imageHeight / strideStep
+        guard outW >= 2, outH >= 2 else { return nil }
+
+        let maxChromaX = (imageWidth / 2) - 1
+        let maxChromaY = (imageHeight / 2) - 1
+        var rgba = Data(count: outW * outH * 4)
+        rgba.withUnsafeMutableBytes { raw in
+            guard let dst = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            for oy in 0..<outH {
+                let sy = oy * strideStep
+                let yRow = sy * lumaRowStride
+                let cRow = min(sy >> 1, maxChromaY) * chromaRowStride
+                let dRow = oy * outW * 4
+                for ox in 0..<outW {
+                    let sx = ox * strideStep
+                    let yVal = Float(luma[yRow + sx])
+                    let cOff = cRow + min(sx >> 1, maxChromaX) * 2
+                    let cb = Float(chroma[cOff]) - 128.0
+                    let cr = Float(chroma[cOff + 1]) - 128.0
+                    let r = min(max(Int((yVal + 1.402 * cr).rounded()), 0), 255)
+                    let g = min(max(Int((yVal - 0.344136 * cb - 0.714136 * cr).rounded()), 0), 255)
+                    let b = min(max(Int((yVal + 1.772 * cb).rounded()), 0), 255)
+                    let d = dRow + ox * 4
+                    dst[d + 0] = UInt8(r)
+                    dst[d + 1] = UInt8(g)
+                    dst[d + 2] = UInt8(b)
+                    dst[d + 3] = 255
+                }
+            }
+        }
+
+        guard let provider = CGDataProvider(data: rgba as CFData),
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let cg = CGImage(
+                  width: outW,
+                  height: outH,
+                  bitsPerComponent: 8,
+                  bitsPerPixel: 32,
+                  bytesPerRow: outW * 4,
+                  space: space,
+                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                  provider: provider,
+                  decode: nil,
+                  shouldInterpolate: false,
+                  intent: .defaultIntent
+              ) else { return nil }
+
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out as CFMutableData, "public.jpeg" as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(dest, cg, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return (out as Data, outW, outH)
+    }
+
+    /// Decodes the JSON manifest and payload byte offset from a `.yapscan` binary bundle.
+    public static func decode(_ data: Data) throws -> (manifest: Manifest, payloadOffset: Int) {
+        guard data.count >= 12, data.prefix(4) == magic else { throw YapSpaces.Failure.malformed }
+        let version: UInt32 = data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self).littleEndian }
+        let manifestLen: UInt32 = data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 8, as: UInt32.self).littleEndian }
+        let payloadOffset = 12 + Int(manifestLen)
+        guard version == formatVersion, payloadOffset <= data.count else { throw YapSpaces.Failure.malformed }
+        let manifest = try JSONDecoder().decode(Manifest.self, from: data[12..<payloadOffset])
+        return (manifest, payloadOffset)
+    }
 }

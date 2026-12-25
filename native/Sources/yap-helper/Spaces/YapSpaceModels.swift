@@ -96,7 +96,7 @@ public enum YapSpaceSurface: String, Codable, CaseIterable, Sendable {
 /// A file, by what is in it.
 public struct YapSpaceAsset: Codable, Equatable, Hashable, Sendable {
     public enum Format: String, Codable, Sendable, CaseIterable {
-        case jpeg, png, mp4, mov, usdz, reality, splat, map, aac
+        case jpeg, png, mp4, mov, usdz, reality, splat, map, aac, yapscan
 
         public init?(fileExtension: String) {
             switch fileExtension.lowercased() {
@@ -120,6 +120,7 @@ public struct YapSpaceAsset: Codable, Equatable, Hashable, Sendable {
             case .mp4, .mov: return begins(Array("ftyp".utf8), at: 4) || begins(Array("moov".utf8), at: 4) || begins(Array("wide".utf8), at: 4)
             case .usdz: return begins([0x50, 0x4B, 0x03, 0x04])
             case .splat: return begins(Array("ply".utf8))
+            case .yapscan: return begins(Array("YSCN".utf8))
             case .aac: return begins([0xFF, 0xF1])
             case .reality, .map: return !data.isEmpty
             }
@@ -130,7 +131,7 @@ public struct YapSpaceAsset: Codable, Equatable, Hashable, Sendable {
             case .jpeg, .png, .aac: return 12 * 1_024 * 1_024
             case .map: return 40 * 1_024 * 1_024
             case .mp4, .mov, .usdz, .reality: return 80 * 1_024 * 1_024
-            case .splat: return 250 * 1_024 * 1_024
+            case .splat, .yapscan: return 250 * 1_024 * 1_024
             }
         }
     }

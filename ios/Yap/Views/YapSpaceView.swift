@@ -15,12 +15,13 @@ struct YapSpaceView: View {
     @StateObject private var stage = YapSpaceStage()
 
     private enum Sheet: Identifiable, Equatable {
-        case dimension, add(YapSpaceSpot?), pin(UUID)
+        case dimension, add(YapSpaceSpot?), pin(UUID), exportSplat(URL)
         var id: String {
             switch self {
             case .dimension: return "dimension"
             case .add: return "add"
             case .pin(let id): return id.uuidString
+            case .exportSplat(let url): return "export-\(url.lastPathComponent)"
             }
         }
     }
@@ -131,12 +132,22 @@ struct YapSpaceView: View {
         }
     }
 
+    private func exportAsset(_ asset: YapSpaceAsset, name: String) {
+        guard !isLocked, !spaces.gate.isLocked,
+              let data = spaces.data(of: asset),
+              let url = try? YapSpaceTemporary.url(asset, data, named: name) else { return }
+        sheet = .exportSplat(url)
+    }
+
     @ViewBuilder
     private func sheetContent(_ sheet: Sheet) -> some View {
         switch sheet {
         case .dimension: YapDimensionSheet(spaces: spaces, space: id, book: model.yapper.snapshot.book)
         case .add(let spot): YapSpaceAddPinSheet(spaces: spaces, planes: room?.space.surfaces ?? [], objects: room?.space.objects ?? [], spot: spot)
         case .pin(let pin): YapSpacePinSheet(spaces: spaces, pin: pin) { stage.scene.toggleVideo(pin) }
+        case .exportSplat(let url):
+            YapActivitySheet(items: [url])
+                .onDisappear { YapSpaceTemporary.empty() }
         }
     }
 
@@ -450,6 +461,18 @@ struct YapSpaceView: View {
                     .accessibilityHint("Keeps a picture in your Timeline. View-only pins are outlines in it.")
                 if room.isMine { Button("Re-scan Room…", systemImage: "viewfinder") { cover = .scan }.accessibilityIdentifier("space_rescan_menu") }
                 if let dimension, dimension.owner == spaces.engine.me {
+                    if let asset = dimension.look?.splat {
+                        Button("Export 3D Scan (.ply)…", systemImage: "square.and.arrow.up") {
+                            exportAsset(asset, name: room.space.name)
+                        }
+                        .accessibilityIdentifier("space_export_splat")
+                    }
+                    if let bundle = spaces.scanBundle(for: room.id) {
+                        Button("Export Scan Data (.yapscan)…", systemImage: "shippingbox") {
+                            exportAsset(bundle, name: "\(room.space.name)-raw")
+                        }
+                        .accessibilityIdentifier("space_export_scan_data")
+                    }
                     Button("Import 3D Scan (.ply)…", systemImage: "cube.transparent") { isImportingSplat = true }
                         .accessibilityIdentifier("space_import_splat")
                 }

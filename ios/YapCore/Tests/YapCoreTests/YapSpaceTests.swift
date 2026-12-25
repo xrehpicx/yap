@@ -727,7 +727,53 @@ final class YapSpaceTests: XCTestCase {
         desk.setLocked(false)
         let room = try XCTUnwrap(desk.add(YapSpaceScan(planes: YapSpacePlane.room(), objects: []), name: "Studio", map: nil, splat: plyData))
         let firstDim = try XCTUnwrap(desk.room(room.id)?.dimensions.first)
-        XCTAssertNotNil(firstDim.look?.splat)
+        let splatAsset = try XCTUnwrap(firstDim.look?.splat)
+        let exportedURL = try YapSpaceTemporary.url(splatAsset, plyData, named: "Living Room / Main")
+        XCTAssertEqual(exportedURL.pathExtension, "ply")
+        XCTAssertEqual(exportedURL.lastPathComponent, "Living-Room---Main.ply")
+        XCTAssertEqual(try Data(contentsOf: exportedURL), plyData)
+        YapSpaceTemporary.empty()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: exportedURL.path))
+
+        // 4. Raw RGB-D scan bundle (.yapscan) round-trips, stays encrypted on disk, and is local-only (not shared over P2P).
+        var recorder = YapScanCapture.Recorder()
+        let encodedJPEG = try XCTUnwrap(
+            luma.withUnsafeBufferPointer { yBuf in
+                chroma.withUnsafeBufferPointer { cBuf in
+                    YapScanCapture.encodeYCbCrToJPEG(
+                        imageWidth: iw, imageHeight: ih,
+                        lumaRowStride: iw, luma: yBuf.baseAddress!,
+                        chromaRowStride: iw, chroma: cBuf.baseAddress!,
+                        strideStep: 2
+                    )
+                }
+            }
+        )
+        let packedDepth = depth.withUnsafeBufferPointer {
+            YapScanCapture.packDepthMillimeters(width: dw, height: dh, rowStride: dw, depth: $0.baseAddress!)
+        }
+        let packedConf = conf.withUnsafeBufferPointer {
+            YapScanCapture.packConfidence(width: dw, height: dh, rowStride: dw, confidence: $0.baseAddress!)
+        }
+        recorder.append(
+            timestamp: 12.5,
+            cameraToWorld: matrix_identity_float4x4,
+            intrinsics: simd_float3x3(columns: ([140, 0, 0], [0, 140, 0], [80, 60, 1])),
+            sourceWidth: iw, sourceHeight: ih,
+            rgbWidth: encodedJPEG.width, rgbHeight: encodedJPEG.height, rgbJPEG: encodedJPEG.data,
+            depthWidth: dw, depthHeight: dh, depthMillimeters: packedDepth, confidence: packedConf,
+            isSmoothedDepth: true, trackingState: "normal", exposureDuration: 0.016, exposureOffset: 0.0
+        )
+        let bundleData = try XCTUnwrap(recorder.encode(planes: YapSpacePlane.room(), objects: [], voxelSize: 0.018, splatCount: builtCloud.count))
+        let decodedBundle = try YapScanCapture.decode(bundleData)
+        XCTAssertEqual(decodedBundle.manifest.frameCount, 1)
+        XCTAssertEqual(decodedBundle.manifest.frames[0].depthWidth, dw)
+        XCTAssertEqual(decodedBundle.manifest.frames[0].rgbWidth, iw / 2)
+        let roomWithBundle = try XCTUnwrap(desk.add(YapSpaceScan(planes: YapSpacePlane.room(), objects: []), name: "Office", map: nil, splat: plyData, scanBundle: bundleData))
+        let storedBundle = try XCTUnwrap(desk.scanBundle(for: roomWithBundle.id))
+        XCTAssertEqual(storedBundle.format, .yapscan)
+        XCTAssertEqual(desk.data(of: storedBundle), bundleData)
+        XCTAssertNil(ada.files.bytes.range(of: Data("YSCN".utf8)), "Raw scan bundle must be encrypted at rest")
     }
 
     func testPhotosAreTheWayRoundWhereThereAreNoSplats() throws {

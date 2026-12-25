@@ -1769,6 +1769,7 @@ struct YapSpaceFound: Equatable {
     var scan: YapSpaceScan
     var map: Data?
     var splat: Data? = nil
+    var scanBundle: Data? = nil
 }
 
 /// Walks through a room with the camera: RoomPlan where there is a LiDAR scanner, which measures the furniture too, and
@@ -1796,9 +1797,11 @@ final class YapSpaceRoomScanner: YapSpaceEye, @preconcurrency ARSessionDelegate 
     private var countedAt = Date.distantPast
     private var depthAccumulator = YapSpaceTableFusion.Accumulator()
     private var splatBuilder = YapSplatBuilder()
+    private var scanRecorder = YapScanCapture.Recorder()
     private var depthTimer: Timer?
     private var lastDepthSampleAt = Date.distantPast
     private var lastSplatSampleAt = Date.distantPast
+    private var lastBundleSampleAt = Date.distantPast
     private var bestWorldMap: ARWorldMap?
     private var bestWorldMapPoints = 0
     private var lastMapSnapshotAt = Date.distantPast
@@ -1844,8 +1847,10 @@ final class YapSpaceRoomScanner: YapSpaceEye, @preconcurrency ARSessionDelegate 
         (scan, hint, isBuilding, found) = (YapSpaceScan(), Self.coaching, false, nil)
         depthAccumulator = YapSpaceTableFusion.Accumulator()
         splatBuilder = YapSplatBuilder()
+        scanRecorder = YapScanCapture.Recorder()
         lastDepthSampleAt = .distantPast
         lastSplatSampleAt = .distantPast
+        lastBundleSampleAt = .distantPast
         (bestWorldMap, bestWorldMapPoints, lastMapSnapshotAt, isCapturingMap) = (nil, 0, .distantPast, false)
         if let capture {
             let listener = YapSpaceRoomListener(self, turn: turn)
@@ -1889,7 +1894,9 @@ final class YapSpaceRoomScanner: YapSpaceEye, @preconcurrency ARSessionDelegate 
         (flats, marks) = ([:], [:])
         depthAccumulator = YapSpaceTableFusion.Accumulator()
         splatBuilder = YapSplatBuilder()
+        scanRecorder = YapScanCapture.Recorder()
         lastSplatSampleAt = .distantPast
+        lastBundleSampleAt = .distantPast
         (bestWorldMap, bestWorldMapPoints, lastMapSnapshotAt, isCapturingMap) = (nil, 0, .distantPast, false)
         #if DEBUG && targetEnvironment(simulator)
         sample = nil
@@ -1998,6 +2005,10 @@ final class YapSpaceRoomScanner: YapSpaceEye, @preconcurrency ARSessionDelegate 
                     defer { CVPixelBufferUnlockBaseAddress(imageBuffer, .readOnly) }
                     if let lumaBase = CVPixelBufferGetBaseAddressOfPlane(imageBuffer, 0)?.assumingMemoryBound(to: UInt8.self),
                        let chromaBase = CVPixelBufferGetBaseAddressOfPlane(imageBuffer, 1)?.assumingMemoryBound(to: UInt8.self) {
+                        let imgW = CVPixelBufferGetWidthOfPlane(imageBuffer, 0)
+                        let imgH = CVPixelBufferGetHeightOfPlane(imageBuffer, 0)
+                        let yStride = CVPixelBufferGetBytesPerRowOfPlane(imageBuffer, 0)
+                        let cStride = CVPixelBufferGetBytesPerRowOfPlane(imageBuffer, 1)
                         let samples = YapSplatBuilder.extractSamples(
                             depthWidth: width,
                             depthHeight: height,
@@ -2005,11 +2016,11 @@ final class YapSpaceRoomScanner: YapSpaceEye, @preconcurrency ARSessionDelegate 
                             depth: depthPtr,
                             confidenceRowStride: confRowStride,
                             confidence: confBase,
-                            imageWidth: CVPixelBufferGetWidthOfPlane(imageBuffer, 0),
-                            imageHeight: CVPixelBufferGetHeightOfPlane(imageBuffer, 0),
-                            lumaRowStride: CVPixelBufferGetBytesPerRowOfPlane(imageBuffer, 0),
+                            imageWidth: imgW,
+                            imageHeight: imgH,
+                            lumaRowStride: yStride,
                             luma: lumaBase,
-                            chromaRowStride: CVPixelBufferGetBytesPerRowOfPlane(imageBuffer, 1),
+                            chromaRowStride: cStride,
                             chroma: chromaBase,
                             fx: fx,
                             fy: fy,
@@ -2018,6 +2029,46 @@ final class YapSpaceRoomScanner: YapSpaceEye, @preconcurrency ARSessionDelegate 
                             cameraToWorld: frame.camera.transform
                         )
                         splatBuilder.ingest(samples)
+
+                        // Also record raw RGB-D + ARKit pose keyframes (~2 Hz) for optional local .yapscan export.
+                        if !scanRecorder.isFull, now.timeIntervalSince(lastBundleSampleAt) >= 0.48 {
+                            lastBundleSampleAt = now
+                            if let jpeg = YapScanCapture.encodeYCbCrToJPEG(
+                                imageWidth: imgW,
+                                imageHeight: imgH,
+                                lumaRowStride: yStride,
+                                luma: lumaBase,
+                                chromaRowStride: cStride,
+                                chroma: chromaBase,
+                                strideStep: 2,
+                                quality: 0.82
+                            ) {
+                                let depthMM = YapScanCapture.packDepthMillimeters(
+                                    width: width, height: height, rowStride: depthRowStride, depth: depthPtr
+                                )
+                                let confBytes = confBase.map {
+                                    YapScanCapture.packConfidence(width: width, height: height, rowStride: confRowStride, confidence: $0)
+                                }
+                                scanRecorder.append(
+                                    timestamp: frame.timestamp,
+                                    cameraToWorld: frame.camera.transform,
+                                    intrinsics: frame.camera.intrinsics,
+                                    sourceWidth: Int(imgRes.width),
+                                    sourceHeight: Int(imgRes.height),
+                                    rgbWidth: jpeg.width,
+                                    rgbHeight: jpeg.height,
+                                    rgbJPEG: jpeg.data,
+                                    depthWidth: width,
+                                    depthHeight: height,
+                                    depthMillimeters: depthMM,
+                                    confidence: confBytes,
+                                    isSmoothedDepth: frame.smoothedSceneDepth != nil,
+                                    trackingState: "normal",
+                                    exposureDuration: frame.camera.exposureDuration,
+                                    exposureOffset: frame.camera.exposureOffset
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -2070,7 +2121,13 @@ final class YapSpaceRoomScanner: YapSpaceEye, @preconcurrency ARSessionDelegate 
                     MainActor.assumeIsolated {
                         guard let self, self.turn == turn, self.isBuilding else { return }
                         let splat = self.splatBuilder.encodePLY()
-                        self.keep(.init(scan: self.scan, map: map, splat: splat))
+                        let bundle = self.scanRecorder.encode(
+                            planes: self.scan.planes,
+                            objects: self.scan.objects,
+                            voxelSize: self.splatBuilder.voxelSize,
+                            splatCount: self.splatBuilder.count
+                        )
+                        self.keep(.init(scan: self.scan, map: map, splat: splat, scanBundle: bundle))
                     }
                 }
             } else { self.keep(.init(scan: self.scan, map: map)) }
@@ -2145,6 +2202,7 @@ final class YapSpaceRoomScanner: YapSpaceEye, @preconcurrency ARSessionDelegate 
         depthTimer = nil
         let accumulator = depthAccumulator
         let capturedSplat = splatBuilder
+        let capturedRecorder = scanRecorder
         let capturedFlats = Array(flats.values)
         let liveSnapshot = latest.map(Self.scan)
         Task { [weak self] in
@@ -2173,7 +2231,16 @@ final class YapSpaceRoomScanner: YapSpaceEye, @preconcurrency ARSessionDelegate 
                 flatTables: flatTables
             )
             let finalScan = fused.isEmpty ? (liveSnapshot ?? YapSpaceScan()) : fused
-            self.keep(.init(scan: finalScan, map: map, splat: splatData))
+            let bundleData: Data? = await Task.detached(priority: .userInitiated) {
+                capturedRecorder.encode(
+                    planes: finalScan.planes,
+                    objects: finalScan.objects,
+                    voxelSize: capturedSplat.voxelSize,
+                    splatCount: capturedSplat.count
+                )
+            }.value
+            guard self.turn == turn, self.mayGoOn() else { return }
+            self.keep(.init(scan: finalScan, map: map, splat: splatData, scanBundle: bundleData))
         }
     }
 
@@ -2399,10 +2466,10 @@ struct YapSpaceRoomScannerView: View {
         guard !isSaved() else { return spaces.setLocked(true) }
         let id: String
         if let room {
-            guard spaces.replace(room.id, with: found.scan, map: found.map, splat: found.splat) else { return }
+            guard spaces.replace(room.id, with: found.scan, map: found.map, splat: found.splat, scanBundle: found.scanBundle) else { return }
             id = room.id
         } else {
-            guard let made = spaces.add(found.scan, name: name, map: found.map, splat: found.splat) else { return }
+            guard let made = spaces.add(found.scan, name: name, map: found.map, splat: found.splat, scanBundle: found.scanBundle) else { return }
             id = made.id
         }
         leave()

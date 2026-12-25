@@ -125,6 +125,8 @@ public final class YapSpaceEngine: @unchecked Sendable {
         var splatPhotos: YapSplatPhotoChoice?
         /// Photos a splat was made from, by dimension. They stay on this device.
         var sources: [UUID: [YapSpaceAsset]] = [:]
+        /// Raw LiDAR + RGB scan capture bundles (`.yapscan`), by Space ID. They stay encrypted on this device.
+        var scanBundles: [String: YapSpaceAsset]?
         var tables: [YapTableRecord] = []
         /// Dimensions that were deleted here, so that a host does not bring them back.
         var removed: Set<UUID> = []
@@ -426,6 +428,7 @@ public final class YapSpaceEngine: @unchecked Sendable {
             for one in gone { session.dimensions[one] = nil }
             session.index.spaces.removeAll { (try? $0.record.read())?.id == id }
             session.spaces[id] = nil
+            session.index.scanBundles?[id] = nil
             for one in session.index.removed { session.index.sources[one] = nil }
         }
         try? tidyAssets()
@@ -549,6 +552,7 @@ public final class YapSpaceEngine: @unchecked Sendable {
             var needed = Set(session.dimensions.values.flatMap { $0.assets() }.map(\.hash))
             needed.formUnion(session.spaces.values.compactMap(\.map?.hash))
             needed.formUnion(session.index.sources.values.flatMap { $0 }.map(\.hash))
+            if let bundles = session.index.scanBundles { needed.formUnion(bundles.values.map(\.hash)) }
             needed.formUnion(session.index.tables.flatMap(\.assets).map(\.hash))
             for name in try files.names() where name.hasPrefix(Self.assetPrefix) && !needed.contains(String(name.dropFirst(Self.assetPrefix.count))) {
                 try files.remove(name)
@@ -568,6 +572,23 @@ public final class YapSpaceEngine: @unchecked Sendable {
     }
 
     public func sources(of dimension: UUID) throws -> [YapSpaceAsset] { try perform { $0.index.sources[dimension] ?? [] } }
+
+    /// Stores a device-local encrypted raw RGB-D capture bundle (`.yapscan`) for offline 3DGS inspection.
+    @discardableResult
+    public func keepScanBundle(_ data: Data, for space: String) throws -> YapSpaceAsset {
+        let asset = try keep(data, .yapscan)
+        try perform(saves: true) { session in
+            var bundles = session.index.scanBundles ?? [:]
+            bundles[space] = asset
+            session.index.scanBundles = bundles
+        }
+        try? tidyAssets()
+        return asset
+    }
+
+    public func scanBundle(for space: String) throws -> YapSpaceAsset? {
+        try perform { $0.index.scanBundles?[space] }
+    }
 
     // MARK: - Tables
 
