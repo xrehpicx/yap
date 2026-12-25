@@ -166,18 +166,51 @@ struct ChatLylaClearing: ViewModifier {
     }
 }
 
-/// Under her name: where her answers are written, and how far the one she is on is. The first is said as long as
-/// the chat is open, also while she answers.
+/// Under her name: how far she is while she answers, and otherwise where the last answer was really written, or before
+/// there is one where the next will be. In one line, so that nothing under it moves.
 struct ChatLylaStanding: View {
     @ObservedObject var lyla: YapLylaChat
+    @AppStorage(YapLylaPriority.key) private var priority = YapLylaPriority.standard
+    @State private var next: YapLylaPlace?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text("On this Mac")
-            if let stage = lyla.stage { Text(stage.words).transition(.opacity) }
+        Text(lyla.stage?.words ?? (lyla.place ?? next)?.words ?? "On this Mac")
+            .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+        .onChange(of: priority, initial: true) { _, priority in next = LylaChatWriters.next(priority) }
+    }
+}
+
+/// What can be done about her chat: who answers, and Clear Chat.
+struct ChatLylaMenu: View {
+    @ObservedObject var lyla: YapLylaChat
+    @Binding var isClearing: Bool
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        Menu {
+            LylaPriorityPicker(lyla: lyla).pickerStyle(.inline)
+            Divider()
+            Button("Clear Chat…") { isClearing = true }.disabled(lyla.turns.isEmpty)
+        } label: { Image(systemName: "ellipsis") }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).tint(Palette.ink(scheme)).frame(width: 28, height: 26)
+            .help("More").accessibilityLabel("More")
+            .modifier(ChatLylaClearing(lyla: lyla, isAsking: $isClearing))
+    }
+}
+
+/// Who writes her answers, and who when that one cannot. The same choice in her chat and in Settings.
+struct LylaPriorityPicker: View {
+    /// Nil in Settings, which reads no chat.
+    var lyla: YapLylaChat?
+    @AppStorage(YapLylaPriority.key) private var priority = YapLylaPriority.standard
+
+    var body: some View {
+        Picker("Who Answers", selection: Binding(get: { priority.offered(mayUseCloud: YapLylaAppleEngine.mayUseCloud) }, set: { choice in
+            priority = choice
+            lyla?.priorityChanged()
+        })) {
+            ForEach(YapLylaPriority.offered(mayUseCloud: YapLylaAppleEngine.mayUseCloud)) { Text($0.title).accessibilityLabel($0.spoken).tag($0) }
         }
-        .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
-        .animation(.easeOut(duration: 0.15), value: lyla.stage)
     }
 }
 
@@ -194,11 +227,11 @@ struct ChatLylaStart: View {
         VStack(spacing: 8) {
             ChatAvatar(card: YapLyla.card, size: 52)
             Text("Lyla").font(.system(size: 15, weight: .semibold))
-            YapperHint("Ask about anything Yap heard, or that you saved or photographed. Every answer shows where it’s from.")
+            YapperHint("Ask about anything Yap heard, or that you saved or photographed, and go on from there. Every answer shows where it’s from.")
                 .multilineTextAlignment(.center).frame(maxWidth: 320)
             if let note = suggestions?.note { YapperHint(note).multilineTextAlignment(.center).frame(maxWidth: 320) }
             if !hasWriter {
-                YapperHint("Written answers need Apple Intelligence or Yap’s language model. Until then Lyla shows the lines that fit.")
+                YapperHint("To talk, Lyla needs Apple Intelligence or Yap’s language model. Until then she shows the lines that fit.")
                     .multilineTextAlignment(.center).frame(maxWidth: 320)
             }
             ForEach(suggestions?.asks ?? [], id: \.self) { text in
@@ -261,11 +294,17 @@ struct ChatLylaSources: View, Equatable {
                     Button("Don’t") { lyla.confirm(false) }.buttonStyle(QuietButtonStyle())
                 }
             }
-            if let by = turn.by { Text("Written on \(by)").font(.system(size: 10.5)).foregroundStyle(.secondary).padding(.leading, 9) }
+            if let line = Self.line(turn) { Text(line).font(.system(size: 10.5)).foregroundStyle(.secondary).padding(.leading, 9) }
         }
         .frame(maxWidth: maxWidth, alignment: .leading)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.top, turn.sources.isEmpty && !turn.asks && turn.by == nil ? 0 : 5)
+        .padding(.top, turn.sources.isEmpty && !turn.asks && Self.line(turn) == nil ? 0 : 5)
+    }
+
+    /// Where it was written, and that it is not all of it.
+    static func line(_ turn: YapLylaTurn) -> String? {
+        let words = [turn.isStopped == true ? "Stopped" : nil, turn.place].compactMap { $0 }
+        return words.isEmpty ? nil : words.joined(separator: " · ")
     }
 
     private func symbol(_ kind: YapLylaSource.Kind) -> String {

@@ -14,18 +14,32 @@ public enum YapLyla {
 
 /// What the app gives her. Nothing of it is asked while something is locked, and all of it but a writer on the main actor.
 public struct YapLylaMeans {
+    /// What somebody wrote, and where when that has a name.
+    public struct Written: Equatable, Sendable, YapperSecret {
+        public let text: String
+        public let by: String?
+        public init(_ text: String, by: String? = nil) { (self.text, self.by) = (text, by) }
+    }
+
     /// Somebody who can write an answer from the lines.
     public struct Writer {
+        /// Takes what is written so far, all of it each time. False when nobody wants the rest.
+        public typealias Show = @MainActor (String) -> Bool
+
+        public let backend: YapLylaBackend
         public let room: YapLylaPrompt.Room
-        /// Where it would be written now, when that is not on this device. Said while it is being written.
+        /// It can be asked now, as far as that is known without asking.
+        public let isReady: @MainActor () -> Bool
+        /// The Mac or the server it would be written on now, by name.
         public let by: @MainActor () -> String?
-        /// Nil when nobody could. `by` is where it was written, when that was not on this device.
-        public let write: (YapLylaPrompt) async -> (draft: YapLylaDraft, by: String?)?
+        /// Nil when it could not, for whatever reason: out of reach, busy, over a limit. The next one is asked then.
+        public let write: @MainActor (YapLylaToolbox, @escaping Show) async -> Written?
+
         public init(
-            room: YapLylaPrompt.Room, by: @escaping @MainActor () -> String? = { nil },
-            write: @escaping (YapLylaPrompt) async -> (draft: YapLylaDraft, by: String?)?
+            _ backend: YapLylaBackend, room: YapLylaPrompt.Room, isReady: @escaping @MainActor () -> Bool = { true },
+            by: @escaping @MainActor () -> String? = { nil }, write: @escaping @MainActor (YapLylaToolbox, @escaping Show) async -> Written?
         ) {
-            (self.room, self.by, self.write) = (room, by, write)
+            (self.backend, self.room, self.isReady, self.by, self.write) = (backend, room, isReady, by, write)
         }
     }
 
@@ -43,8 +57,13 @@ public struct YapLylaMeans {
     /// Everything that may be looked through for a question, and how close some of it is in other words. Nil when
     /// something is locked.
     public var gather: @MainActor (YapLylaQuestion) async -> (sources: [YapLylaSource], meaning: [String: Double])?
-    /// The best first. The next one is asked when one could not.
+    /// What a paired Mac has for it, when one is in reach and not locked. Never asked for what is to stay on this device.
+    public var archive: @MainActor (YapLylaQuestion) async -> [YapLylaSource] = { _ in [] }
     public var writers: [Writer]
+    /// Who of them is asked, and in what order.
+    public var priority: @MainActor () -> YapLylaPriority = { .standard }
+    /// The Mac a Shortcut would run on, by name. Nil without one.
+    public var mac: @MainActor () -> String? = { nil }
     /// A phrase somebody has given something to do, whatever it sounds like.
     public var isCommand: @MainActor (String) -> Bool = { _ in false }
     /// Has a Mac do something. Nil when it is no command after all.
@@ -85,6 +104,19 @@ public enum YapLylaCommand {
         return command
     }
 
+    /// The name in "run shortcut Packing List". A Shortcut can do anything, so it is asked about first, always.
+    static func shortcut(in command: String) -> String? {
+        let lead = YapLylaText.matches(#"^(?:run\s+)?(?:the\s+)?(?:apple\s+)?shortcut\s+"#, in: command).first
+        return lead.flatMap { shortcutName(String(command.dropFirst($0.count))) }
+    }
+
+    /// A name and nothing else: no second command comes along in it.
+    static func shortcutName(_ raw: String) -> String? {
+        let kept = raw.map { $0.isLetter || $0.isNumber || $0.isEmoji || " -_'’&+()".contains($0) ? $0 : " " }
+        let name = YapLylaText.oneLine(String(kept)).trimmingCharacters(in: .whitespaces)
+        return name.isEmpty || name.count > 60 || !name.contains(where: { $0.isLetter || $0.isNumber || $0.isEmoji }) ? nil : name
+    }
+
     static func answer(_ raw: String) -> Bool? {
         switch YapLylaText.words(raw).joined(separator: " ") {
         case "yes", "yes please", "confirm", "do it", "go ahead", "ok", "okay", "sure": return true
@@ -92,6 +124,10 @@ public enum YapLylaCommand {
         default: return nil
         }
     }
+}
+
+private extension Character {
+    var isEmoji: Bool { unicodeScalars.first.map { $0.properties.isEmoji && $0.value > 0x238C } ?? false }
 }
 
 // MARK: - The chat
@@ -119,7 +155,14 @@ public final class YapLylaChat: ObservableObject {
     }
 
     @Published public private(set) var turns: [YapLylaTurn] = [] { didSet { if turns != oldValue { revision &+= 1 } } }
-    @Published public private(set) var isAnswering = false
+    @Published public private(set) var isAnswering = false { didSet { if !isAnswering { forgotten = [] } } }
+    /// The same for whoever only wants to hear of that: one and the same for as long as there is the chat.
+    public private(set) lazy var answering: AnyPublisher<Bool, Never> = $isAnswering.eraseToAnyPublisher()
+    /// What she has written of the answer she is on. It is in no file: once it is done it is one of `turns`, under the
+    /// same name.
+    @Published public private(set) var partial: YapLylaTurn? { didSet { if partial != oldValue { revision &+= 1 } } }
+    /// Where the answer she is on is written, or the last one was. Nil before the first one.
+    @Published public private(set) var place: YapLylaPlace?
     /// Nil when no answer is being made: when it is done, could not be made, was cleared, or the lock came on.
     @Published public private(set) var stage: Stage? { didSet { if stage != oldValue { revision &+= 1 } } }
     /// Another one whenever something that is said, or how far an answer is, is another.
@@ -141,17 +184,35 @@ public final class YapLylaChat: ObservableObject {
     private var work: Task<Void, Never>?
     /// Whatever works on something or waits for its turn. All of it is called off by the lock.
     private var live: [UUID: Task<Void, Never>] = [:]
+    /// Those of them that work on an answer: what Stop calls off.
+    private var answers: Set<UUID> = []
+    /// The writing that is let on the page. Whatever comes from another one is too late.
+    private var writing: UUID?
+    private var shownAt = Date.distantPast
+    /// All that was written so far, also what the page does not have yet. For Stop.
+    private var draftSoFar: (raw: String, toolbox: YapLylaToolbox)?
+    /// The lines the answer is written from that she is on.
+    private weak var toolbox: YapLylaToolbox?
+    /// A command is on its way to a Mac: it cannot be called back.
+    private var isActing = false
+    /// The Shortcut she asked about, until there is a yes or a no.
+    private var proposed: String?
     private var pending = 0
     private var isSeen = false
     private var isWanted = false
     /// What was deleted while the lock was on, by whatever deletes by itself.
     private var owed: [(YapLylaSource) -> Bool] = []
-    private var isLoading = false
+    /// What was deleted while she was on an answer. What was found before that may still have it.
+    private var forgotten: [(YapLylaSource) -> Bool] = []
+    /// What was said earlier, on its way from the disk.
+    private var loading: Task<Void, Never>?
     private var isUnreadable = false
     private var last: YapLylaQuestion?
     /// Voice notes whose words are still being made out.
     private var speechless: Set<Data> = []
     private static let patienceForWords: Duration = .seconds(20)
+    /// No more often than this is the page drawn again for what is being written.
+    private static let beat: TimeInterval = 0.06
 
     /// - Parameter gate: Privacy Lock as it is saved, read afresh. The same one the store has.
     public init(store: YapLylaStore, gate: YapMeshGate, now: @escaping () -> Date = Date.init) {
@@ -185,9 +246,13 @@ public final class YapLylaChat: ObservableObject {
         turn += 1
         live.values.forEach { $0.cancel() }
         live = [:]
-        (work, pending, last, speechless) = (nil, 0, nil, [])
+        (work, pending, last, speechless, answers, writing, proposed, isActing) = (nil, 0, nil, [], [], nil, nil, false)
+        loading = nil
+        draftSoFar = nil
+        if partial != nil { partial = nil }
+        if place != nil { place = nil }
         if !turns.isEmpty { turns = [] }
-        (draft, isAnswering, hasLoaded, isLoading, problem, unread, isUnreadable) = ("", false, false, false, nil, 0, false)
+        (draft, isAnswering, hasLoaded, problem, unread, isUnreadable) = ("", false, false, nil, 0, false)
         at(nil)
     }
 
@@ -195,13 +260,15 @@ public final class YapLylaChat: ObservableObject {
 
     /// Nothing that only keeps what was said goes through here: a question is saved although the lock came on.
     @discardableResult
-    private func start(_ body: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
+    private func start(isAnswer: Bool = false, _ body: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
         let id = UUID()
         let task = Task { @MainActor [weak self] in
             await body()
             self?.live[id] = nil
+            self?.answers.remove(id)
         }
         live[id] = task
+        if isAnswer { answers.insert(id) }
         return task
     }
 
@@ -216,14 +283,13 @@ public final class YapLylaChat: ObservableObject {
     }
 
     private func load() {
-        guard !isLoading else { return }
-        isLoading = true
+        guard loading == nil else { return }
         let turn = turn
-        start { [weak self, store] in
+        loading = start { [weak self, store] in
             let read: Result<(turns: [YapLylaTurn], draft: String), Error>
             do { read = .success(try await store.read()) } catch { read = .failure(error) }
             guard let self, self.isCurrent(turn) else { return }
-            self.isLoading = false
+            self.loading = nil
             guard !self.hasLoaded else { return }
             switch read {
             case .success(let kept):
@@ -277,22 +343,64 @@ public final class YapLylaChat: ObservableObject {
         start { [weak self] in
             try? await Task.sleep(for: Self.patienceForWords)
             guard let self, self.isCurrent(turn), self.speechless.remove(id) != nil else { return }
-            self.say("I couldn’t make out any words in that.")
+            self.say(Reply(text: "I couldn’t make out any words in that."))
         }
     }
 
     /// Yes or no, from the buttons under what a Mac asks.
     public func confirm(_ isYes: Bool) {
         guard isCurrent(turn), turns.last(where: { !$0.isMine })?.asks == true else { return }
+        let name = proposed
         settleAsking()
         run { [weak self] in
             guard let means = self?.means else { return nil }
-            let deed = await means.confirm(isYes)
-            return (deed.text, [], deed.by, deed.asks)
+            guard let name else { return await self?.acting { await means.confirm(isYes) }.map { Reply(deed: $0) } }
+            guard isYes else { return Reply(text: "Okay, I left it.") }
+            return await self?.acting { await means.act("run shortcut \(name)") }.map { Reply(deed: $0) } ?? Reply(text: "Nothing was done.")
         }
     }
 
+    private func acting(_ body: () async -> YapLylaMeans.Deed?) async -> YapLylaMeans.Deed? {
+        isActing = true
+        let deed = await body()
+        // Somebody else may be at it since this one was called off.
+        if !Task.isCancelled { isActing = false }
+        return deed
+    }
+
+    /// A Shortcut is never just run, whoever thought of it.
+    private func propose(_ name: String, on mac: String) -> Reply {
+        proposed = name
+        return Reply(text: "Run the Shortcut “\(name)” on \(mac)?", asks: true)
+    }
+
+    // MARK: Stopping
+
+    /// Nobody works on an answer any more, when this returns. What there is of it stays, as far as it leads somewhere.
+    public func stop() {
+        guard isAnswering, isCurrent(turn) else { return }
+        for id in answers {
+            live[id]?.cancel()
+            live[id] = nil
+        }
+        let said = partial, soFar = draftSoFar, wasActing = isActing
+        (answers, work, pending, writing, isActing, draftSoFar) = ([], nil, 0, nil, false, nil)
+        partial = nil
+        isAnswering = false
+        at(nil)
+        if var said, !said.text.isEmpty {
+            // With its cards, like any other. The half of a sentence at the end stays as it stands.
+            if let soFar, let answer = YapLylaAnswer(soFar.raw, soFar.toolbox.prompt, lines: soFar.toolbox.lines) { said.sources = answer.sources }
+            (said.isStopped, said.backend, said.by) = (true, place?.backend, place?.name)
+            add(YapLylaTurn(said, at: next()))
+        } else if wasActing { say(Reply(text: "I stopped waiting. It may be done on your Mac already.")) }
+    }
+
+    /// Somebody else is to be asked from now on.
+    public func priorityChanged() { if !isAnswering, place != nil { place = nil } }
+
     private func settleAsking() {
+        proposed = nil
         for place in turns.indices where turns[place].asks {
             turns[place].asks = false
             keep([turns[place]])
@@ -303,69 +411,196 @@ public final class YapLylaChat: ObservableObject {
         let isAsked = turns.last { !$0.isMine }?.asks == true
         if isAsked, let isYes = YapLylaCommand.answer(mine.text) { return confirm(isYes) }
         settleAsking()
-        run(for: mine.id) { [weak self] in await self?.answer(mine.text) }
+        run(for: mine.id) { [weak self] in await self?.answer(mine) }
     }
 
-    private typealias Reply = (text: String, sources: [YapLylaSource], by: String?, asks: Bool)
+    private struct Reply {
+        var text: String
+        var sources: [YapLylaSource] = []
+        var place: YapLylaPlace?
+        /// A Mac that did something, and wrote nothing.
+        var by: String?
+        var asks = false
+
+        init(text: String, sources: [YapLylaSource] = [], place: YapLylaPlace? = nil, asks: Bool = false) {
+            (self.text, self.sources, self.place, self.asks) = (text, sources, place, asks)
+        }
+        init(_ answer: YapLylaAnswer, place: YapLylaPlace? = nil) { self.init(text: answer.text, sources: answer.sources, place: place) }
+        init(deed: YapLylaMeans.Deed) { (text, by, asks) = (deed.text, deed.by, deed.asks) }
+    }
 
     /// One after the other, in the order they were asked.
     private func run(for question: Data? = nil, _ body: @escaping @MainActor () async -> Reply?) {
         let turn = turn, before = work
         pending += 1
         isAnswering = true
-        work = start { [weak self] in
+        work = start(isAnswer: true) { [weak self] in
             await before?.value
+            // She goes on from what was said before, also when that is still being read.
+            await self?.loading?.value
             guard self?.isCurrent(turn) == true else { return }
             let reply = await body()
             guard let self, self.isCurrent(turn) else { return }
             self.at(nil)
             self.pending -= 1
             self.isAnswering = self.pending > 0
+            // It goes on under the name it was written under, so that nothing jumps.
+            let written = self.partial
+            (self.writing, self.draftSoFar) = (nil, nil)
+            if self.partial != nil { self.partial = nil }
             guard let reply else { return }
-            // Something else was said since: it tells which question it is about.
-            let isApart = question != nil && self.turns.last?.id != question && self.turns.contains { $0.id == question }
-            self.say(reply.text, reply.sources, by: reply.by, asks: reply.asks, answers: isApart ? question : nil)
+            self.say(reply, as: written?.id, answers: self.isApart(question))
         }
     }
 
-    private func answer(_ text: String) async -> Reply? {
-        guard let means else { return nil }
+    /// Something else was said since it was asked: the answer tells which question it is about.
+    private func isApart(_ question: Data?) -> Data? {
+        question != nil && turns.last?.id != question && turns.contains { $0.id == question } ? question : nil
+    }
+
+    /// What is written so far, on the page. The lock is asked for every piece of it.
+    private func show(_ raw: String, of one: UUID, _ toolbox: YapLylaToolbox, for question: Data) -> Bool {
+        guard writing == one, !gate.isLocked else {
+            // Nobody may have told this of the lock yet. With it everything here goes, and the writer is let go.
+            if writing == one { setLocked(true) }
+            return false
+        }
+        draftSoFar = (raw, toolbox)
+        let now = Date()
+        guard partial == nil || now.timeIntervalSince(shownAt) >= Self.beat || now < shownAt else { return true }
+        let text = YapLylaAnswer.live(raw, toolbox.prompt, lines: toolbox.lines)
+        guard !text.isEmpty else { return true }
+        shownAt = now
+        var hers = partial ?? YapLylaTurn(isMine: false, at: next(), text: text)
+        (hers.text, hers.answers) = (text, isApart(question))
+        if stage == .finding, let place { at(.writing(by: place.elsewhere)) }
+        partial = hers
+        return true
+    }
+
+    /// What there is for a question, the best first. When nothing fits all of it, what is close. Nil under the lock.
+    private func look(_ question: YapLylaQuestion, _ means: YapLylaMeans, widens: Bool = true) async -> (found: [YapLylaSource], fit: YapLylaPrompt.Fit)? {
         let turn = turn
-        if let command = means.isCommand(text) ? text : YapLylaCommand.read(text), let deed = await means.act(command) { return (deed.text, [], deed.by, deed.asks) }
+        for (index, one) in ([question] + (widens ? question.wider : [])).enumerated() {
+            // The Mac is asked while this device looks. What is here goes before the same thing there.
+            let asked = means.priority().usesMac ? Task { @MainActor in await means.archive(one) } : nil
+            // Stop and the lock call the Mac off at once, also while this device still looks.
+            let (here, onMac) = await withTaskCancellationHandler {
+                let here = await means.gather(one)
+                if here == nil { asked?.cancel() }
+                return (here, await asked?.value ?? [])
+            } onCancel: { asked?.cancel() }
+            guard let here, isCurrent(turn) else { return nil }
+            // Through everything there is, so never here.
+            let found = left(await Task.detached(priority: .userInitiated) {
+                YapLylaSearch.ranked(one, in: here.sources + onMac, meaning: here.meaning)
+            }.value)
+            guard isCurrent(turn) else { return nil }
+            if !found.isEmpty { return (found, index == 0 ? .exact : .near) }
+        }
+        return ([], .nothing)
+    }
+
+    /// Without what was deleted since she began.
+    private func left(_ sources: [YapLylaSource]) -> [YapLylaSource] {
+        forgotten.isEmpty ? sources : sources.filter { one in !forgotten.contains { $0(one) } }
+    }
+
+    private func answer(_ mine: YapLylaTurn) async -> Reply? {
+        guard let means else { return nil }
+        let turn = turn, text = mine.text
+        let isApproved = means.isCommand(text)
+        if let command = isApproved ? text : YapLylaCommand.read(text) {
+            if !isApproved, let mac = means.mac(), let name = YapLylaCommand.shortcut(in: command) { return propose(name, on: mac) }
+            if let deed = await acting({ await means.act(command) }) { return Reply(deed: deed) }
+        }
         guard isCurrent(turn) else { return nil }
-        let question = YapLylaQuestion(text, known: means.known(), now: now()).following(last)
+
+        // Said back at once, and to nobody else.
+        if let small = YapLylaSmallTalk.reply(to: text) { return Reply(text: small) }
+        // What it is about, by itself or with what was said before.
+        let asked = YapLylaQuestion(text, known: means.known(), now: now()), question = asked.following(last)
+        // "The third one" is of the last answer that had three.
+        let least = max(0, question.place ?? 0)
+        let listed = turns.last { !$0.isMine && $0.sources.count > least } ?? turns.last { !$0.isMine && !$0.sources.isEmpty }
+        var before = asked.leansBack || !asked.isAnswerable ? Array((listed?.sources ?? []).prefix(6)) : []
         last = question
-        if question.isAnswerable { at(.finding) }
-        guard question.isAnswerable, let there = await means.gather(question), isCurrent(turn) else {
-            return (YapLylaAnswer.nothing(question), [], nil, false)
-        }
-        // Through everything there is, so never here.
-        func best(_ limit: Int) async -> [YapLylaSource] {
-            await Task.detached(priority: .userInitiated) {
-                YapLylaSearch.find(question, in: there.sources, meaning: there.meaning, limit: limit)
-            }.value
-        }
-        let found = await best(means.writers.map(\.room.lines).max() ?? YapLylaPrompt.Room.device.lines)
-        guard isCurrent(turn) else { return nil }
-        guard !found.isEmpty else { return (YapLylaAnswer.nothing(question), [], nil, false) }
-        for writer in means.writers {
-            // The best of them for a small one, and not the oldest.
-            let some = found.count <= writer.room.lines ? found : await best(writer.room.lines)
-            guard isCurrent(turn) else { return nil }
-            let prompt = YapLylaPrompt(question, some, room: writer.room, now: now())
-            at(.writing(by: writer.by()))
-            let written = await writer.write(prompt)
-            guard isCurrent(turn) else { return nil }
-            guard let written else { continue }
-            if let answer = YapLylaAnswer(written.draft, prompt) { return (answer.text, answer.sources, written.by, false) }
-            // It read them and says that the answer is not there. That is one too.
-            if written.draft.sentences.isEmpty {
-                let near = YapLylaAnswer.excerpts(question, some)
-                return ("I couldn’t find a clear answer. This is the closest there is.", Array(near.sources.prefix(4)), written.by, false)
+        var found: [YapLylaSource] = [], fit = YapLylaPrompt.Fit.exact, focus: YapLylaSource?
+        if let place = question.place, !before.isEmpty, place < before.count { focus = before[place < 0 ? before.count - 1 : place] }
+        // One of the things that were just said: what was said around it.
+        let next = focus.map { YapLylaQuestion.around($0.at) } ?? question
+        if next.isAnswerable {
+            at(.finding)
+            guard let there = await look(next, means, widens: before.isEmpty) else { return nil }
+            (found, fit) = there
+            if !before.isEmpty { fit = .exact }
+            func drop() { found.removeAll { one in before.contains { $0.id == one.id } } }
+            drop()
+            // All of that was said already. What else there is, is from another time.
+            if found.isEmpty, question.wantsOthers {
+                for one in question.wider where found.isEmpty {
+                    guard let there = await look(one, means, widens: false) else { return nil }
+                    (found, fit) = (there.found, .near)
+                    drop()
+                }
+                if found.isEmpty { fit = .exact }
             }
         }
-        let excerpts = YapLylaAnswer.excerpts(question, found)
-        return (excerpts.text, excerpts.sources, nil, false)
+
+        /// Something may be deleted at every wait. False when that leaves nothing to answer from, or when "the second
+        /// one" would be another one by now.
+        func isStillThere() -> Bool {
+            let (had, had2) = (before.count, found.count)
+            (before, found) = (left(before), left(found))
+            if question.place != nil, before.count < had { return false }
+            return !(before.isEmpty && found.isEmpty) || had + had2 == 0
+        }
+
+        for backend in means.priority().order {
+            for writer in means.writers where writer.backend == backend && writer.isReady() {
+                guard isStillThere() else { return Reply(text: YapLylaTurn.gone) }
+                // The best of them for a small one, and not the oldest.
+                let some = before + YapLylaSearch.best(found, max(0, writer.room.lines - before.count))
+                let prompt = YapLylaPrompt(
+                    question, some, fit: fit, memory: YapLylaMemory(turns, for: mine.id, room: writer.room, now: now()), room: writer.room, now: now())
+                let id = UUID(), where_ = YapLylaPlace(backend, name: writer.by())
+                let toolbox = YapLylaToolbox(
+                    prompt, canRunOnMac: means.mac() != nil, known: means.known,
+                    mayGoOn: { [weak self] in self?.writing == id && self?.gate.isLocked == false },
+                    look: { [weak self] one in
+                        self?.at(.finding)
+                        let found = await self?.look(one, means)
+                        if self?.writing == id { self?.at(.writing(by: where_.elsewhere)) }
+                        return found
+                    })
+                (writing, partial, draftSoFar, place) = (id, nil, nil, where_)
+                self.toolbox = toolbox
+                at(.writing(by: where_.elsewhere))
+                let written = await writer.write(toolbox) { [weak self] raw in self?.show(raw, of: id, toolbox, for: mine.id) ?? false }
+                guard isCurrent(turn) else { return nil }
+                if let name = toolbox.shortcut, let mac = means.mac() {
+                    (partial, draftSoFar) = (nil, nil)
+                    return propose(name, on: mac)
+                }
+                if let written, let answer = YapLylaAnswer(written.text, prompt, lines: toolbox.lines) {
+                    let there = YapLylaPlace(backend, name: written.by ?? where_.name)
+                    place = there
+                    // It says that there is nothing. In words that help, and with what to try.
+                    let isNothing = question.isAnswerable && answer.sources.isEmpty && !answer.text.hasSuffix("?")
+                    return isNothing && toolbox.lines.isEmpty ? Reply(text: YapLylaAnswer.nothing(question), place: there) : Reply(answer, place: there)
+                }
+                // It could not, or nothing of it could be traced back. The next one begins on an empty page.
+                (writing, partial, draftSoFar) = (nil, nil, nil)
+            }
+        }
+
+        // Nobody wrote anything: the lines are the answer.
+        place = nil
+        guard isStillThere() else { return Reply(text: YapLylaTurn.gone) }
+        if let focus { return Reply(YapLylaAnswer.excerpts(.around(focus.at), [focus] + YapLylaSearch.best(found, YapLylaAnswer.mostCards - 1), again: true)) }
+        if !found.isEmpty { return Reply(YapLylaAnswer.excerpts(question, YapLylaSearch.best(found, YapLylaPrompt.Room.computer.lines), fit: fit)) }
+        if !before.isEmpty { return Reply(YapLylaAnswer.excerpts(question, before, again: true)) }
+        return Reply(text: YapLylaAnswer.nothing(question))
     }
 
     // MARK: What is in it
@@ -373,16 +608,17 @@ public final class YapLylaChat: ObservableObject {
     /// Later than the one before, whatever the clock says.
     private func next() -> Date { max(now(), turns.last.map { $0.at.addingTimeInterval(0.001) } ?? .distantPast) }
 
-    private func say(_ text: String, _ sources: [YapLylaSource] = [], by: String? = nil, asks: Bool = false, answers: Data? = nil) {
-        var hers = YapLylaTurn(isMine: false, at: next(), text: text)
-        (hers.sources, hers.by, hers.asks, hers.answers) = (sources, by, asks, answers)
+    private func say(_ reply: Reply, as id: Data? = nil, answers: Data? = nil) {
+        var hers = YapLylaTurn(id: id ?? YapMesh.randomBytes(16), isMine: false, at: next(), text: reply.text)
+        (hers.sources, hers.asks, hers.answers) = (reply.sources, reply.asks, answers)
+        (hers.backend, hers.by) = (reply.place?.backend, reply.place?.name ?? reply.by)
         add(hers)
-        if !isSeen { unread += 1 }
     }
 
     private func add(_ one: YapLylaTurn, voice: Data? = nil) {
         turns = Array((turns + [one]).suffix(YapLylaStore.mostTurns))
         keep([one], voice: voice)
+        if !one.isMine, !isSeen { unread += 1 }
     }
 
     private func keep(_ changed: [YapLylaTurn], voice: Data? = nil) {
@@ -433,17 +669,36 @@ public final class YapLylaChat: ObservableObject {
     /// keep it.
     public func forget(where isGone: @escaping (YapLylaSource) -> Bool) {
         guard !gate.isLocked else { return owed.append(isGone) }
+        // What she looks through now was read before this, and is asked for it again before anybody is given it.
+        if isAnswering { forgotten.append(isGone) }
+        func without(_ all: [YapLylaTurn]) -> [YapLylaTurn] {
+            all.filter { $0.sources.contains(where: isGone) }.map { one in
+                var one = one
+                (one.text, one.sources) = (YapLylaTurn.gone, [])
+                return one
+            }
+        }
+        func put(_ changed: [YapLylaTurn], in chat: YapLylaChat) {
+            for one in changed { if let place = chat.turns.firstIndex(where: { $0.id == one.id }) { chat.turns[place] = one } }
+        }
+        // Off the page in the same turn: the next question goes on from what is there.
+        let shown = without(turns), hasAll = hasLoaded
+        // An answer is being written from it, or from what she said of it before: not a word of that stays.
+        if isAnswering, let toolbox, toolbox.lines.contains(where: isGone) || !shown.isEmpty && !toolbox.prompt.memory.exchanges.isEmpty {
+            (partial, draftSoFar) = (nil, nil)
+            stop()
+            say(Reply(text: YapLylaTurn.gone))
+        }
+        put(shown, in: self)
         guard store.isThere else { return }
         let turn = turn
         Task { @MainActor [weak self, store] in
-            var changed: [YapLylaTurn] = []
+            var changed = shown
             do {
                 // It may never have been opened since Yap was.
-                var all = self?.hasLoaded == true ? self?.turns ?? [] : try await store.read().turns
-                for place in all.indices where all[place].sources.contains(where: isGone) {
-                    all[place].text = "What this was about can’t be shown any more."
-                    all[place].sources = []
-                    changed.append(all[place])
+                if !hasAll {
+                    changed = without(try await store.read().turns)
+                    changed += shown.filter { one in !changed.contains { $0.id == one.id } }
                 }
                 guard !changed.isEmpty else { return }
                 try await store.save(changed)
@@ -453,7 +708,7 @@ public final class YapLylaChat: ObservableObject {
                 return
             }
             guard let self, self.isCurrent(turn) else { return }
-            for one in changed { if let place = self.turns.firstIndex(where: { $0.id == one.id }) { self.turns[place] = one } }
+            put(changed, in: self)
         }
     }
 }
@@ -461,6 +716,12 @@ public final class YapLylaChat: ObservableObject {
 // MARK: - As any other chat
 
 extension YapLylaTurn {
+    /// The same, said at another time: something else was said while it was being written.
+    init(_ one: YapLylaTurn, at: Date) {
+        self.init(id: one.id, isMine: one.isMine, at: at, text: one.text)
+        (sources, by, backend, isStopped, asks, answers) = (one.sources, one.by, one.backend, one.isStopped, one.asks, one.answers)
+    }
+
     func message(among turns: [YapLylaTurn]) -> YapMeshMessage {
         let quoted = answers.map { id -> YapMeshQuote in
             let one = turns.first { $0.id == id }
@@ -483,7 +744,8 @@ extension YapLylaTurn {
 }
 
 public extension YapLylaChat {
-    var messages: [YapMeshMessage] { turns.map { $0.message(among: turns) } }
+    /// With what she is writing, as it is so far.
+    var messages: [YapMeshMessage] { (turns + (partial.map { [$0] } ?? [])).map { $0.message(among: turns) } }
 
     /// Her row in the list, first of all.
     var conversation: YapMeshConversation {

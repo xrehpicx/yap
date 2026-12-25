@@ -149,6 +149,9 @@ enum Log {
         }
     }
 
+    /// Waits for what was logged so far to be written. Tests only.
+    static func drain() { queue.sync {} }
+
     private static func appendToLogFile(_ data: Data) {
         let fm = FileManager.default
         let url = Paths.log

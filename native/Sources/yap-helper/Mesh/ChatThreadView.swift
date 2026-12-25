@@ -23,6 +23,12 @@ struct ChatThreadView: View {
     @State private var isPicking = false
     @State private var isClearing = false
     @State private var isOnScreen = false
+    @State private var isAtEnd = true
+    /// The page goes along with what Lyla writes, until somebody moves it.
+    @State private var isFollowing = false
+    /// Before macOS 15 nothing says that somebody moves the page. There the end going out of sight has to stand for it,
+    /// or nobody could read further up while she writes.
+    private static var tellsWhoMoves: Bool { if #available(macOS 15.0, *) { true } else { false } }
     @State private var page = UUID()
     @FocusState private var isFindFocused: Bool
 
@@ -111,7 +117,6 @@ struct ChatThreadView: View {
                     Text(name).font(.system(size: 13, weight: .semibold)).lineLimit(1)
                     if contact?.trust == .verifiedInPerson { Image(systemName: "checkmark.seal").font(.system(size: 10)).foregroundStyle(.secondary) }
                 }
-                // Where her answers are written stays there while she answers: how far she is stands under it.
                 if let lyla = thread.lyla { ChatLylaStanding(lyla: lyla) } else {
                     HStack(spacing: 4) {
                         if group == nil ? standing.isNear : near > 0 { Circle().fill(Palette.accent).frame(width: 6, height: 6) }
@@ -123,9 +128,7 @@ struct ChatThreadView: View {
             Button { isFinding.toggle(); isFindFocused = isFinding } label: { Image(systemName: "magnifyingglass").frame(width: 28, height: 26) }
                 .buttonStyle(.plain).keyboardShortcut("f", modifiers: .command).help("Search in This Chat").accessibilityLabel("Search in This Chat")
             if let lyla = thread.lyla {
-                Button { isClearing = true } label: { Image(systemName: "trash").frame(width: 28, height: 26) }
-                    .buttonStyle(.plain).disabled(lyla.turns.isEmpty).help("Clear Chat…").accessibilityLabel("Clear Chat")
-                    .modifier(ChatLylaClearing(lyla: lyla, isAsking: $isClearing))
+                ChatLylaMenu(lyla: lyla, isClearing: $isClearing)
             } else { Button { model.showsInfo.toggle() } label: { Image(systemName: "info.circle").frame(width: 28, height: 26) }
                 .buttonStyle(.plain).keyboardShortcut("i", modifiers: .command).help("Chat Info").accessibilityLabel("Chat Info") }
         }
@@ -173,7 +176,7 @@ struct ChatThreadView: View {
     private func seen(_ width: CGFloat) -> ChatSeen {
         ChatSeen(
             rows: thread.rowsRevision, finding: finding.trimmingCharacters(in: .whitespaces), width: min(width * 0.72, 520),
-            typing: (group == nil ? desk.status.live[id] : nil) ?? (thread.lyla?.isAnswering == true ? .typing : nil), name: name,
+            typing: (group == nil ? desk.status.live[id] : nil) ?? (thread.lyla.map { $0.isAnswering && $0.partial == nil } == true ? .typing : nil), name: name,
             names: group?.members.map { desk.contact($0.id)?.name ?? $0.name } ?? [], near: desk.status.linked, hasMore: thread.hasMore,
             isReady: thread.hasLoaded, hasRecord: !store.meetingSessions.isEmpty)
     }
@@ -186,14 +189,27 @@ struct ChatThreadView: View {
                         seen: seen(place.size.width), thread: thread, model: model, desk: desk,
                         does: .init(
                             open: { viewing = $0 }, info: { details = $0 }, remove: { asking = $0 },
-                            source: { if !store.open($0) { thread.show("That isn’t there any more.") } }))
+                            source: { if !store.open($0) { thread.show("That isn’t there any more.") } }, atEnd: { isEnd in
+                                if isEnd { return (isAtEnd, isFollowing) = (true, thread.lyla != nil) }
+                                if !Self.tellsWhoMoves { isFollowing = false }
+                                if !isFollowing { isAtEnd = false }
+                            }))
                         .equatable()
                 }
-                .defaultScrollAnchor(.bottom)
+                .modifier(ChatHeldAtEnd(isAtEnd: isAtEnd) { isFollowing = false })
+                .onChange(of: thread.rowsRevision) { _, _ in
+                    guard isFollowing else { return }
+                    DispatchQueue.main.async { if isFollowing { scroller.scrollTo("end", anchor: .bottom) } }
+                }
                 .onChange(of: thread.hasLoaded, initial: true) { _, hasLoaded in
                     if hasLoaded, thread.firstNew != nil { DispatchQueue.main.async { scroller.scrollTo("new", anchor: .top) } }
                 }
                 .onChange(of: thread.messages.last?.id) { _, _ in
+                    // Her answer does not take somebody away from what they read further up. A question does.
+                    if thread.lyla != nil {
+                        guard isAtEnd || thread.messages.last?.isMine == true else { return }
+                        (isFollowing, isAtEnd) = (true, true)
+                    }
                     withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) { scroller.scrollTo("end", anchor: .bottom) }
                 }
             }
@@ -340,6 +356,8 @@ private struct ChatMessageList: View, Equatable {
         let remove: (YapMeshMessage) -> Void
         /// To where a card of Lyla's is from.
         let source: (YapLylaSource) -> Void
+        /// The end came into sight, or went out of it.
+        let atEnd: (Bool) -> Void
     }
 
     let seen: ChatSeen
@@ -377,7 +395,7 @@ private struct ChatMessageList: View, Equatable {
                 Text(live == .recording ? "recording…" : "typing…").font(.system(size: 12)).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 8)
             }
-            Color.clear.frame(height: 1).id("end")
+            Color.clear.frame(height: 1).id("end").onAppear { does.atEnd(true) }.onDisappear { does.atEnd(false) }
         }
         .padding(.horizontal, 16).padding(.bottom, 14)
     }
@@ -444,5 +462,19 @@ private struct ChatMessageList: View, Equatable {
             Divider()
         }
         if thread.lyla == nil, message.isMine, case .media = message.body { Button("Take Back…") { does.remove(message) } } else { Button("Delete…") { does.remove(message) } }
+    }
+}
+
+/// What is said grows under whoever is at the end, and moves nothing for somebody who reads further up. Before macOS 15
+/// one anchor is for all of it.
+private struct ChatHeldAtEnd: ViewModifier {
+    let isAtEnd: Bool
+    let moved: () -> Void
+
+    func body(content: Content) -> some View {
+        if #available(macOS 15.0, *) {
+            content.defaultScrollAnchor(.bottom, for: .initialOffset).defaultScrollAnchor(isAtEnd ? .bottom : nil, for: .sizeChanges)
+                .onScrollPhaseChange { _, phase in if phase == .interacting { moved() } }
+        } else { content.defaultScrollAnchor(.bottom) }
     }
 }

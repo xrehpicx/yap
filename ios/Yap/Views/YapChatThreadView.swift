@@ -25,6 +25,12 @@ struct YapChatThreadView: View {
 
     @State private var isOnScreen = false
     @State private var isAtEnd = true
+    /// The page goes along with what Lyla writes, until somebody moves it. A long piece at once takes the end out of
+    /// sight, which is not somebody reading further up.
+    @State private var isFollowing = false
+    /// Before iOS 18 nothing says that a finger moves the page. There the end going out of sight has to stand for it, or
+    /// nobody could read further up while she writes.
+    private static var tellsWhoMoves: Bool { if #available(iOS 18.0, *) { true } else { false } }
     /// Before the keyboard came up.
     @State private var wasAtEnd = false
     @State private var footHeight: CGFloat = 0
@@ -79,7 +85,7 @@ struct YapChatThreadView: View {
 
     /// What the lines are drawn from. A key in the field, a toast and a tick of what plays change nothing of it.
     private func seen(_ page: CGSize) -> YapChatSeen {
-        let live = (group == nil ? chats.status.live[id] : nil) ?? (thread.lyla?.isAnswering == true ? .typing : nil)
+        let live = (group == nil ? chats.status.live[id] : nil) ?? (thread.lyla.map { $0.isAnswering && $0.partial == nil } == true ? .typing : nil)
         return YapChatSeen(
             rows: thread.rowsRevision, width: page.width, isLarge: typeSize.isAccessibilitySize, flashing: flashing, typing: live, name: name,
             names: group?.members.map { chats.name($0) } ?? [], near: group == nil ? [] : chats.status.linked, hasMore: thread.hasMore,
@@ -90,7 +96,12 @@ struct YapChatThreadView: View {
     private func does(_ scroller: ScrollViewProxy) -> YapChatMessageList.Does {
         .init(
             open: { viewing = $0 }, quote: { show($0, scroller) }, info: { details = $0 }, delete: { asking = .delete($0) },
-            takeBack: { asking = .takeBack($0) }, atEnd: { $0 ? arrivedAtEnd() : (isAtEnd = false) })
+            takeBack: { asking = .takeBack($0) }, atEnd: { $0 ? arrivedAtEnd() : leftEnd() })
+    }
+
+    private func leftEnd() {
+        if !Self.tellsWhoMoves { isFollowing = false }
+        if !isFollowing { isAtEnd = false }
     }
 
     private var page: some View {
@@ -100,11 +111,20 @@ struct YapChatThreadView: View {
                     YapChatMessageList(seen: seen(place.size), thread: thread, chats: chats, player: player, does: does(scroller)).equatable()
                 }
                 .scrollDismissesKeyboard(.interactively)
-                .modifier(YapChatHeldAtEnd(isAtEnd: isAtEnd))
+                .modifier(YapChatHeldAtEnd(isAtEnd: isAtEnd) { isFollowing = false })
+                .onChange(of: thread.rowsRevision) { _, _ in
+                    guard isFollowing else { return }
+                    // Once it has been laid out.
+                    DispatchQueue.main.async { if isFollowing { scroller.scrollTo(Self.end, anchor: .bottom) } }
+                }
                 .safeAreaInset(edge: .top, spacing: 0) { head }
                 .safeAreaInset(edge: .bottom, spacing: 0) { foot(scroller) }
                 .onChange(of: thread.hasLoaded, initial: true) { _, hasLoaded in if hasLoaded { land(scroller) } }
                 .onChange(of: thread.messages.last?.id) { old, _ in newest(after: old, scroller) }
+                .onChange(of: thread.lyla?.isAnswering) { was, _ in
+                    guard was == true, hasLanded, let last = thread.lyla?.messages.last, !last.isMine else { return }
+                    AccessibilityNotification.Announcement(YapMeshWords.spoken(last, name: name)).post()
+                }
                 // What is under it grew, and the last message is not to be behind it.
                 .onChange(of: footHeight) { old, new in if new > old, isAtEnd || wasAtEnd { toEnd(scroller) } }
                 // The keyboard takes its room: the end stays in sight as it comes, and not a moment after it.
@@ -195,12 +215,7 @@ struct YapChatThreadView: View {
         if let lyla = thread.lyla {
             ToolbarItem(placement: .principal) { YapChatAvatar(card: YapLyla.card, size: YapChatTitle<EmptyView>.face) }
             ToolbarItem(placement: .topBarTrailing) {
-                Menu {
-                    Button("Clear Chat…", systemImage: "trash", role: .destructive) { isClearing = true }.disabled(thread.messages.isEmpty)
-                } label: { Image(systemName: "ellipsis") }
-                    .accessibilityLabel("More")
-                    .accessibilityIdentifier("chat_lyla_more")
-                    .modifier(YapChatLylaClearing(lyla: lyla, isAsking: $isClearing))
+                YapChatLylaMenu(lyla: lyla, isClearing: $isClearing)
             }
         } else {
             ToolbarItem(placement: .principal) {
@@ -225,9 +240,9 @@ struct YapChatThreadView: View {
     /// The name under the picture, and under that what the chat has to say before anything else.
     private var head: some View {
         VStack(spacing: 0) {
-            if let lyla = thread.lyla { YapChatLylaTitle(lyla: lyla, name: name, computer: chats.lyla.computer) } else {
+            if let lyla = thread.lyla { YapChatLylaTitle(lyla: lyla, name: name, service: chats.lyla) } else {
                 Button { model.chatsNavigation.path.append(.info(id)) } label: {
-                    YapChatTitle(name: name, line: standing.text, leads: true) {
+                    YapChatTitle(name: name, line: standing.text, sign: "chevron.right") {
                         if contact?.trust == .verifiedInPerson {
                             Image(systemName: "checkmark.seal").font(.system(size: 11)).foregroundStyle(.secondary)
                         } else if contact?.trust == .addedViaLink, isNoteSmall {
@@ -356,20 +371,31 @@ struct YapChatThreadView: View {
     private func land(_ scroller: ScrollViewProxy) {
         guard !hasLanded else { return }
         hasLanded = true
-        if thread.firstNew != nil { DispatchQueue.main.async { scroller.scrollTo("new", anchor: .top) } }
+        if thread.firstNew != nil { DispatchQueue.main.async { scroller.scrollTo("new", anchor: .top) } } else if thread.lyla != nil {
+            // Her cards are only as high as they are once they are drawn, and the end is further down each time.
+            Task {
+                for pause in [0, 60, 160] {
+                    try? await Task.sleep(for: .milliseconds(pause))
+                    scroller.scrollTo(Self.end, anchor: .bottom)
+                }
+            }
+        }
     }
 
     private func arrivedAtEnd() {
         isAtEnd = true
         cameMeanwhile = 0
+        if thread.lyla != nil { isFollowing = true }
     }
 
     private func newest(after old: Data?, _ scroller: ScrollViewProxy) {
         guard hasLanded, let last = thread.messages.last, let old, let place = thread.messages.lastIndex(where: { $0.id == old }) else { return }
         if last.isMine || isAtEnd {
+            if thread.lyla != nil { (isFollowing, isAtEnd) = (true, true) }
             withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) { scroller.scrollTo(Self.end, anchor: .bottom) }
         } else { cameMeanwhile += thread.messages[(place + 1)...].filter { !$0.isMine }.count }
-        if !last.isMine { AccessibilityNotification.Announcement(YapMeshWords.spoken(last, name: author(last))).post() }
+        // One that is still being written is read out when it is done.
+        if !last.isMine, thread.lyla == nil { AccessibilityNotification.Announcement(YapMeshWords.spoken(last, name: author(last))).post() }
     }
 
     private func toEnd(_ scroller: ScrollViewProxy) {
@@ -392,10 +418,8 @@ struct YapChatThreadView: View {
 struct YapChatTitle<Mark: View>: View {
     let name: String
     let line: String
-    /// It leads to the page about the chat. Without that it is quiet glass, and nothing says it can be pressed.
-    var leads = false
-    /// Another line, while there is one: how far Lyla is.
-    var more: String?
+    /// What a press does: to the page about the chat, or a menu under it.
+    let sign: String
     @ViewBuilder let mark: Mark
 
     /// The picture in the bar over it.
@@ -406,18 +430,13 @@ struct YapChatTitle<Mark: View>: View {
             HStack(spacing: 4) {
                 Text(name).font(.yap(15, .semibold, relativeTo: .subheadline, limit: 1.3)).foregroundStyle(YapEditorialPalette.ink)
                 mark
-                if leads { Image(systemName: "chevron.right").font(.system(size: 9, weight: .bold)).foregroundStyle(.tertiary) }
+                Image(systemName: sign).font(.system(size: 9, weight: .bold)).foregroundStyle(.tertiary)
             }
             Text(line).font(.yap(11, relativeTo: .caption2, limit: 1.3)).foregroundStyle(.secondary)
-            if let more {
-                Text(more).font(.yap(11, relativeTo: .caption2, limit: 1.3)).foregroundStyle(.secondary).transition(.opacity)
-                    .accessibilityIdentifier("chat_title_more")
-            }
         }
         .lineLimit(1)
         .padding(.horizontal, 14).padding(.vertical, 5)
-        .yapChatGlass(in: RoundedRectangle(cornerRadius: 17, style: .continuous), isInteractive: leads)
-        .animation(.easeOut(duration: 0.15), value: more)
+        .yapChatGlass(in: RoundedRectangle(cornerRadius: 17, style: .continuous))
         .padding(.top, 2).padding(.bottom, 6)
     }
 }
@@ -427,10 +446,13 @@ struct YapChatTitle<Mark: View>: View {
 /// button that leads back down comes in under them. Before iOS 18 one anchor is for all of it.
 private struct YapChatHeldAtEnd: ViewModifier {
     let isAtEnd: Bool
+    /// A finger moves the page.
+    let moved: () -> Void
 
     func body(content: Content) -> some View {
         if #available(iOS 18.0, *) {
             content.defaultScrollAnchor(.bottom, for: .initialOffset).defaultScrollAnchor(isAtEnd ? .bottom : nil, for: .sizeChanges)
+                .onScrollPhaseChange { _, phase in if phase == .interacting { moved() } }
         } else { content.defaultScrollAnchor(.bottom) }
     }
 }
@@ -536,7 +558,9 @@ private struct YapChatMessageList: View, Equatable {
         case .message(let message, let isFirst, let isLast):
             bubble(message, isFirst, isLast).padding(.top, isFirst ? YapChatMetrics.apart : YapChatMetrics.together)
             if let lyla = thread.lyla, !message.isMine, let turn = lyla.turn(message.id) {
-                YapChatLylaSources(turn: turn, lyla: lyla, maxWidth: seen.isLarge ? seen.width - 40 : maxWidth + 24, onGone: { thread.show("That isn’t there any more.") })
+                YapChatLylaSources(turn: turn, lyla: lyla, maxWidth: maxWidth, onGone: { gone in
+                    thread.show(gone.mac.map { "That one is on \($0)." } ?? "That isn’t there any more.")
+                })
                     .equatable()
             }
             if message.id == thread.messages.last?.id, seen.showsWaitingNote {

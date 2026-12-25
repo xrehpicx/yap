@@ -1,5 +1,6 @@
 import SwiftUI
 import YapCore
+import YapMesh
 
 /// Settings → Compute & Streaming: where what you dictate is turned into text, and whether
 /// Ambient Listening and meetings are streamed to a paired Mac. A Mac can do the work with
@@ -12,6 +13,7 @@ struct ComputeSettingsView: View {
     @State private var isAddingServer = false
     @State private var showsTestResults = false
     @State private var editMode: EditMode = .inactive
+    @AppStorage(YapLylaPriority.key) private var lylaPriority = YapLylaPriority.standard
 
     private var macs: [YapPairedMac] {
         sync.pairedMacs
@@ -33,6 +35,7 @@ struct ComputeSettingsView: View {
         Form {
             modeSection
             streamingSection
+            lylaSection
             macsSection
             serversSection
             fallbackSection
@@ -207,6 +210,39 @@ struct ComputeSettingsView: View {
             return "With a paired Mac, Ambient Listening and meetings can be streamed to it instead of loading speech models on this iPhone, saving memory and battery."
         }
         return "Streams Ambient Listening and meetings to your reachable paired Mac instead of loading speech models on this iPhone, saving memory and battery. If your Mac goes out of reach, Yap loads its own models and carries on."
+    }
+
+    // MARK: - Lyla
+
+    /// Who writes Lyla's answers, and who when that one cannot. The same choice as in her chat.
+    private var lylaSection: some View {
+        let lyla = model.chats.lyla, chosen = lylaPriority.offered(mayUseCloud: YapLylaAppleEngine.mayUseCloud)
+        return Section {
+            YapLylaPriorityPicker(lyla: lyla.chat).pickerStyle(.menu).yapSettingRow("compute_lyla")
+            ForEach(chosen.order, id: \.self) { one in
+                LabeledContent(lylaName(one)) { Text(lyla.obstacle(one) ?? "Ready").multilineTextAlignment(.trailing) }
+                    .accessibilityIdentifier("compute_lyla_\(one.rawValue)")
+            }
+        } header: {
+            Text("Lyla in Chats")
+        } footer: {
+            Text(lylaFooter(chosen))
+        }
+    }
+
+    private func lylaName(_ one: YapLylaBackend) -> String {
+        switch one {
+        case .mac: return model.chats.lyla.computer ?? "Mac"
+        case .cloud: return YapLylaPlace.cloudName
+        case .device: return "On-Device"
+        }
+    }
+
+    private func lylaFooter(_ chosen: YapLylaPriority) -> String {
+        if chosen == .deviceOnly { return "Answers are written on this iPhone, and your Mac isn’t searched for them." }
+        return chosen.usesCloud
+            ? "Lyla asks the first one, and the next when it can’t answer. Private Cloud Compute is Apple’s own servers: they get your question, what was said just before, and the lines that fit."
+            : "Lyla asks the first one, and the next when it can’t answer. Each answer says who wrote it."
     }
 
     // MARK: - Paired Macs
@@ -475,4 +511,9 @@ private struct ComputeMacRow: View {
         }
         return "Checking…"
     }
+}
+
+private extension String {
+    /// "on Raj’s Mac", in the middle of a sentence.
+    var lowercasedFirst: String { prefix(1).lowercased() + dropFirst() }
 }

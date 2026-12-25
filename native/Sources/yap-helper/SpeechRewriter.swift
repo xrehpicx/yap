@@ -410,6 +410,45 @@ actor SpeechRewriter {
         }
     }
 
+    /// `complete`, told what is written so far while it is being written. Hangs up on the engine, which then stops,
+    /// when the caller is cancelled. Nil when the engine is not ready or breaks off.
+    func completeStreaming(
+        messages: [[String: String]], maxTokens: Int, temperature: Double = 0.0, timeoutSeconds: Double = 30, priority: String? = nil,
+        onText: @escaping @Sendable (String) -> Void
+    ) async -> String? {
+        guard serverReady, serverPort != 0, let url = URL(string: "http://127.0.0.1:\(serverPort)/v1/chat/completions") else { return nil }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = timeoutSeconds
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONSerialization.data(withJSONObject: Self.requestBody(
+            messages: messages, maxTokens: maxTokens, temperature: temperature, stream: true, backend: runningBackend, priority: priority))
+        let activityToken = ResourceUsageMonitor.shared.beginActivity(.mlxLLM)
+        defer { ResourceUsageMonitor.shared.endActivity(activityToken) }
+        do {
+            let (bytes, response) = try await Self.loopbackSession.bytes(for: request)
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return nil }
+            var written = ""
+            for try await line in bytes.lines {
+                try Task.checkCancellation()
+                guard line.hasPrefix("data: ") else { continue }
+                let payload = line.dropFirst(6)
+                if payload == "[DONE]" { break }
+                guard let piece = Self.streamedPiece(String(payload)), !piece.isEmpty else { continue }
+                written += piece
+                onText(written)
+            }
+            return written.isEmpty ? nil : written
+        } catch { return nil }
+    }
+
+    /// The words in one event of a streamed completion.
+    static func streamedPiece(_ payload: String) -> String? {
+        guard let json = try? JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any],
+              let choices = json["choices"] as? [[String: Any]], let delta = choices.first?["delta"] as? [String: Any] else { return nil }
+        return delta["content"] as? String
+    }
+
     /// The request in flight for one `cancellableData` call, so cancelling the caller can reach
     /// it. Whatever happens, its caller is answered exactly once.
     private final class InFlightRequest: @unchecked Sendable {

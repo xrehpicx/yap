@@ -2213,6 +2213,7 @@ final class PhoneSyncEngine: @unchecked Sendable {
     /// Which paired iPhones cannot sync until one of the two is updated. See `PhoneSyncUpdates.swift`.
     let versions = PhoneSyncVersionBook()
     let approvals = PhoneSyncPairingApprovals()
+    let chatProgress = PhoneSyncChatProgress()
     let identity: PhoneSyncIdentity
     private let persistQueue = DispatchQueue(label: "yap.phone-sync.state", qos: .utility)
 
@@ -2378,6 +2379,21 @@ final class PhoneSyncEngine: @unchecked Sendable {
             // What Ambient heard is in it. An old pairing is no excuse: a Yap that can ask this can seal it.
             guard request.openedFor != nil else { return Self.needsEncryption }
             return await computeChat(request)
+        case PhoneSyncComputeRoute.chatProgress:
+            guard request.method == "POST" else { return .error(405, "Method not allowed", headers: ["Allow": "POST"]) }
+            guard authenticate(request) != nil else {
+                return .error(401, "Unauthorized", headers: ["WWW-Authenticate": "Bearer"])
+            }
+            guard let device = request.openedFor else { return Self.needsEncryption }
+            return await computeChatProgress(request, device: device)
+        case PhoneSyncLylaSearch.path:
+            guard request.method == "POST" else { return .error(405, "Method not allowed", headers: ["Allow": "POST"]) }
+            guard authenticate(request) != nil else {
+                return .error(401, "Unauthorized", headers: ["WWW-Authenticate": "Bearer"])
+            }
+            // What this Mac heard is in the answer.
+            guard request.openedFor != nil else { return Self.needsEncryption }
+            return await PhoneSyncLylaSearch.respond(to: request, host: host.lyla)
         case PhoneSyncParityRoute.lyla:
             guard request.method == "POST" else { return .error(405, "Method not allowed", headers: ["Allow": "POST"]) }
             guard authenticate(request) != nil else {
@@ -2791,6 +2807,8 @@ final class PhoneSyncEngine: @unchecked Sendable {
             return min(PhoneSyncProtocol.maxStreamChunkBodyBytes, PhoneSyncProtocol.maxBodyBytes)
         case PhoneSyncComputeRoute.meetingTitle: return PhoneSyncProtocol.maxMeetingTitleBodyBytes
         case PhoneSyncComputeRoute.chat: return PhoneSyncChatRequest.maxBodyBytes
+        case PhoneSyncComputeRoute.chatProgress: return PhoneSyncChatProgressRequest.maxBodyBytes
+        case PhoneSyncLylaSearch.path: return PhoneSyncLylaSearch.maxBodyBytes
         case PhoneSyncParityRoute.lyla: return PhoneSyncParityRoute.maxBodyBytes(head.path)
         // Neither has anything to say in its body.
         case YapMacUpdateReport.statusPath, YapMacUpdateReport.triggerPath: return PhoneSyncUpdateHost.maxBodyBytes
@@ -2836,7 +2854,7 @@ final class PhoneSyncEngine: @unchecked Sendable {
              AmbientTraceSyncRequest.path, YapperHandoff.path,
              PhoneSyncMeetingAudio.playbackPath, PhoneSyncMeetingAudio.audioPath,
              PhoneSyncComputeRoute.capabilities, PhoneSyncComputeRoute.transcribe, PhoneSyncComputeRoute.polish,
-             PhoneSyncComputeRoute.meetingTitle, PhoneSyncComputeRoute.chat, PhoneSyncParityRoute.lyla, PhoneSyncComputeRoute.streamChunk, PhoneSyncComputeRoute.streamFinish, PhoneSyncComputeRoute.streamCancel,
+             PhoneSyncComputeRoute.meetingTitle, PhoneSyncComputeRoute.chat, PhoneSyncComputeRoute.chatProgress, PhoneSyncLylaSearch.path, PhoneSyncParityRoute.lyla, PhoneSyncComputeRoute.streamChunk, PhoneSyncComputeRoute.streamFinish, PhoneSyncComputeRoute.streamCancel,
              PhoneSyncRemoteRoute.status, PhoneSyncRemoteRoute.action, PhoneSyncRemoteRoute.selection,
              YapMacUpdateReport.statusPath, YapMacUpdateReport.triggerPath:
             return true
@@ -3220,22 +3238,29 @@ final class PhoneSyncEngine: @unchecked Sendable {
 
     /// Writes an answer of Lyla's for an iPhone, from the lines the iPhone sent and nothing else: no archive of this
     /// Mac's is opened for it. Nothing of it is kept, and the log hears how long it took.
+    ///
+    /// Held to E2EE and `phoneSyncComputeEnabled` alone, like transcribe and polish: only `/v1/remote/lyla/search` reads this Mac's archive, and so only that one asks `PhoneSyncParityPolicy`.
     private func computeChat(_ request: PhoneSyncHTTPRequest) async -> PhoneSyncHTTPResponse {
         let started = Date()
         guard await MainActor.run(body: { host.readConfig().phoneSyncComputeEnabled }) else { return Self.computeDisabled }
         guard request.body.count <= PhoneSyncChatRequest.maxBodyBytes else {
             return .computeError(413, "Request body is larger than 128 KB", code: "too_large")
         }
-        guard let job = (try? JSONDecoder().decode(PhoneSyncChatRequest.self, from: request.body))?.job else {
+        guard let asked = try? JSONDecoder().decode(PhoneSyncChatRequest.self, from: request.body), let job = asked.job else {
             return .computeError(400, "Invalid request", code: "invalid_request")
         }
+        let (progress, device, stream) = (chatProgress, request.openedFor, asked.streamId)
+        if let device, let stream { progress.begin(stream, for: device) }
+        defer { if let device, let stream { progress.end(stream, for: device) } }
         guard let id = await admitCompute(.chat) else {
             Log.info("phone sync: compute chat declined (busy)")
             return Self.computeBusy
         }
         let compute = host.compute
         switch await runCompute(id, { _ in
-            let (text, model) = try await compute.chat(job)
+            let (text, model) = try await compute.chat(job) { text in
+                if let device, let stream { progress.write(text, stream, for: device) }
+            }
             return PhoneSyncChatResponse(content: text, llmModel: model, ms: PhoneSyncComputePipeline.milliseconds(since: started))
         }) {
         case .finished(let answer):
@@ -3250,6 +3275,15 @@ final class PhoneSyncEngine: @unchecked Sendable {
             Log.info("phone sync: compute chat failed (\(type(of: error)))")
             return .computeError(500, "That did not work on this Mac", code: "failed")
         }
+    }
+
+    /// How far the answer is that this iPhone waits for. Shut as soon as the iPhone may not use this Mac.
+    private func computeChatProgress(_ request: PhoneSyncHTTPRequest, device: PhoneSyncDevice) async -> PhoneSyncHTTPResponse {
+        guard await MainActor.run(body: { host.readConfig().phoneSyncComputeEnabled }) else { return Self.computeDisabled }
+        guard request.body.count <= PhoneSyncChatProgressRequest.maxBodyBytes,
+              let asked = try? JSONDecoder().decode(PhoneSyncChatProgressRequest.self, from: request.body), asked.have >= 0
+        else { return .computeError(400, "Invalid request", code: "invalid_request") }
+        return .json(200, await chatProgress.next(asked.streamId, for: device, past: asked.have))
     }
 
     /// Waits for pending state writes. Tests only.

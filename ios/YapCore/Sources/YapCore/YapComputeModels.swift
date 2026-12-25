@@ -1340,12 +1340,28 @@ public struct YapComputeChatRequest: Codable, Equatable, Sendable {
     public var messages: [[String: String]]
     public var maxTokens: Int
     public var temperature: Double
+    /// What `POST /v1/compute/chat/progress` asks after while this is being answered. Left out when nobody watches.
+    public var streamId: String?
 
-    public init(messages: [[String: String]], maxTokens: Int, temperature: Double = 0) {
+    public init(messages: [[String: String]], maxTokens: Int, temperature: Double = 0, streamId: String? = nil) {
         self.messages = messages
         self.maxTokens = maxTokens
         self.temperature = temperature
+        self.streamId = streamId
     }
+}
+
+/// Body of `POST /v1/compute/chat/progress`: how much of an answer that is being written is here already.
+public struct YapComputeChatProgressRequest: Codable, Equatable, Sendable {
+    public var streamId: String
+    /// The bytes of it that are here.
+    public var have: Int
+}
+
+/// `200 OK` body of it: all that is written so far. It comes when there is more, or after a second without any.
+public struct YapComputeChatProgress: Codable, Equatable, Sendable {
+    public var content: String
+    public var isDone: Bool
 }
 
 /// `200 OK` body of `POST /v1/compute/chat`.

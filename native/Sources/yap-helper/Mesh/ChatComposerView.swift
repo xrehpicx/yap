@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -21,9 +22,13 @@ struct ChatComposerView: View {
     @State private var told: String?
     @State private var settling: Task<Void, Never>?
     @State private var isDown = false
+    /// Lyla is on an answer, which can be stopped.
+    @State private var isAnswering = false
     /// Falls back by itself, also when the system takes the press away and the gesture never ends.
     @GestureState private var isTouched = false
     private static let preview = Data("preview".utf8)
+    /// For every chat but Lyla's. One for all of them: another publisher with every drawing would be listened to anew.
+    private static let neverAnswering = Empty<Bool, Never>(completeImmediately: false).eraseToAnyPublisher()
     /// How long the fingers rest before the chat is told what is in the field.
     private static let rest: Duration = .milliseconds(150)
 
@@ -37,19 +42,25 @@ struct ChatComposerView: View {
             if let message = thread.editing ?? thread.answering, recorder.phase == .idle { answered(message) }
             HStack(alignment: .bottom, spacing: 8) {
                 if recorder.phase == .idle { field } else { recording }
+                // There for as long as she answers, also beside Send: the next question may be typed meanwhile.
+                if isAnswering, recorder.phase == .idle { stop.transition(turn) }
                 Group {
-                    if canSend, recorder.phase == .idle { send.transition(turn) } else if recorder.phase == .idle || recorder.phase == .held { mic.transition(turn) }
+                    if canSend, recorder.phase == .idle { send.transition(turn) } else if isAnswering, recorder.phase == .idle { EmptyView() } else if recorder.phase == .idle || recorder.phase == .held { mic.transition(turn) }
                 }
-                .animation(.spring(duration: 0.22, bounce: 0.2), value: canSend)
             }
+            .animation(.spring(duration: 0.22, bounce: 0.2), value: canSend)
+            .animation(.spring(duration: 0.22, bounce: 0.2), value: isAnswering)
         }
         .padding(.horizontal, 12).padding(.vertical, 10)
         .background {
             Button("Record a Voice Note") { recorder.isRecording ? recorder.stopForPreview() : start(isHeld: false) }
                 .keyboardShortcut("r", modifiers: [.command, .shift]).opacity(0).accessibilityHidden(true)
+            // Also while a note is recorded, when the button is not there.
+            if isAnswering { Button("Stop") { thread.lyla?.stop() }.keyboardShortcut(".", modifiers: .command).opacity(0).accessibilityHidden(true) }
         }
         .sheet(isPresented: $isPicking) { ChatConversationPicker(store: store, thread: thread) { isPicking = false } }
         .onAppear { isWriting = true }
+        .onReceive(thread.lyla?.answering ?? Self.neverAnswering) { isAnswering = $0 }
         .onChange(of: thread.answering?.id) { _, _ in isWriting = true }
         .onChange(of: thread.editing?.id) { _, _ in isWriting = true }
         // What the chat puts into the field: what was kept, the words of one that is edited, nothing after Send or the lock.
@@ -135,6 +146,15 @@ struct ChatComposerView: View {
                 .foregroundStyle(Palette.paper(scheme)).frame(width: 30, height: 30).background(Circle().fill(Palette.ink(scheme)))
         }
         .buttonStyle(.plain).accessibilityLabel(thread.editing == nil ? "Send" : "Save Changes")
+    }
+
+    /// Beside Send it is the quieter of the two.
+    private var stop: some View {
+        Button { thread.lyla?.stop() } label: {
+            RoundedRectangle(cornerRadius: 2.5, style: .continuous).fill(canSend ? Palette.ink(scheme) : Palette.paper(scheme)).frame(width: 10, height: 10)
+                .frame(width: 30, height: 30).background(Circle().fill(Palette.ink(scheme).opacity(canSend ? 0.12 : 1))).contentShape(Circle())
+        }
+        .buttonStyle(.plain).help("Stop (⌘.)").accessibilityLabel("Stop")
     }
 
     /// Held down, or once for whoever does not hold: then there are buttons for the rest.
