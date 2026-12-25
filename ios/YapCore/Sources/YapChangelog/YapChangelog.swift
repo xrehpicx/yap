@@ -210,6 +210,18 @@ public enum YapChangelog {
     public static let entries: [YapChangelogEntry] = [
         YapChangelogEntry(
             version: "0.1.88",
+            build: 29,
+            date: "2026-12-25",
+            headline: "Faster Spaces room detection with a compact finder viewfinder, a full Pin Studio with post-placement editing for every pin type, iOS Messages-style blurred chat chrome, and iOS 26 swipe and alert fixes.",
+            highlights: [
+                YapChangelogHighlight("Reliable Room Detection & Compact Finder", "Fixed Spaces AR relocalization stalls, upgraded room map capture during scanning, and replaced the full-screen searching camera with a compact finder card offering Open 3D Plan and Use Here.", category: .capture),
+                YapChangelogHighlight("Full Pin Studio & Post-Placement Editing", "Customize Notes (paper, font, layout, shape, size, accent), 3D Stickers (shape, color, finish), Photos & Videos (frames & Polaroid captions), and Cut-Out outlines before placing — and edit everything anytime later.", category: .capture),
+                YapChangelogHighlight("Blurred Chat Header & Input", "Messages now scroll visibly blurred behind both the chat header and bottom input bar.", category: .design),
+                YapChangelogHighlight("iOS 26 Swipe & Delete Polish", "Fixed white swipe-to-delete circles in dark mode and replaced misplaced Space removal popovers with centered alerts.", category: .design)
+            ]
+        ),
+        YapChangelogEntry(
+            version: "0.1.88",
             build: 28,
             date: "2026-12-25",
             headline: "Camera-first Spaces with direct AR pin placement and dragging, a Space & Dimension picker right inside Yap Camera, RoomPlan + LiDAR cluttered table fusion, and sharper Lyla Chat grounding.",
