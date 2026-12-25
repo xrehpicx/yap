@@ -166,20 +166,16 @@ struct ChatLylaClearing: ViewModifier {
     }
 }
 
-/// Under her name: where her answers are written, and how far the one she is on is. The first is where the last one
-/// was really written, and before there is one where the next will be. It is said also while she answers.
+/// Under her name: how far she is while she answers, and otherwise where the last answer was really written, or before
+/// there is one where the next will be. In one line, so that nothing under it moves.
 struct ChatLylaStanding: View {
     @ObservedObject var lyla: YapLylaChat
     @AppStorage(YapLylaPriority.key) private var priority = YapLylaPriority.standard
     @State private var next: YapLylaPlace?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text((lyla.place ?? next)?.words ?? "On this Mac")
-            if let stage = lyla.stage { Text(stage.words).transition(.opacity) }
-        }
-        .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
-        .animation(.easeOut(duration: 0.15), value: lyla.stage)
+        Text(lyla.stage?.words ?? (lyla.place ?? next)?.words ?? "On this Mac")
+            .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
         .onChange(of: priority, initial: true) { _, priority in next = LylaChatWriters.next(priority) }
     }
 }
@@ -209,10 +205,12 @@ struct LylaPriorityPicker: View {
     @AppStorage(YapLylaPriority.key) private var priority = YapLylaPriority.standard
 
     var body: some View {
-        Picker("Who Answers", selection: $priority) {
-            ForEach(YapLylaPriority.allCases) { Text($0.title).accessibilityLabel($0.spoken).tag($0) }
+        Picker("Who Answers", selection: Binding(get: { priority.offered(mayUseCloud: YapLylaAppleEngine.mayUseCloud) }, set: { choice in
+            priority = choice
+            lyla?.priorityChanged()
+        })) {
+            ForEach(YapLylaPriority.offered(mayUseCloud: YapLylaAppleEngine.mayUseCloud)) { Text($0.title).accessibilityLabel($0.spoken).tag($0) }
         }
-        .onChange(of: priority) { _, _ in lyla?.priorityChanged() }
     }
 }
 

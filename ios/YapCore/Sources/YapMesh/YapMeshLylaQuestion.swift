@@ -658,17 +658,32 @@ public enum YapLylaPriority: String, CaseIterable, Identifiable, Sendable {
     public var usesCloud: Bool { order.contains(.cloud) }
     public var usesMac: Bool { order.contains(.mac) }
 
-    public var title: String { order == [.device] ? "On-Device Only" : names.joined(separator: " → ") }
+    /// Those there is a choice of. Without Apple's leave for Private Cloud Compute (`YapLylaAppleEngine.mayUseCloud`)
+    /// none that asks for it: it would only ever be passed over.
+    public static func offered(mayUseCloud: Bool) -> [YapLylaPriority] { allCases.filter { mayUseCloud || !$0.usesCloud } }
+    /// What this one comes to there. What was chosen stays as it is, and counts as soon as it can.
+    public func offered(mayUseCloud: Bool) -> YapLylaPriority { mayUseCloud || !usesCloud ? self : .standard }
+
+    #if os(macOS)
+    private static let isOnMac = true
+    #else
+    private static let isOnMac = false
+    #endif
+    public var title: String { title(onMac: Self.isOnMac) }
     /// For whoever hears it.
-    public var spoken: String { order == [.device] ? "On-Device Only" : names.joined(separator: ", then ") }
-    private var names: [String] {
-        order.map { one in
+    public var spoken: String { title(onMac: Self.isOnMac, between: ", then ") }
+
+    /// On a Mac both of them are on the device, so there they go by what they are.
+    func title(onMac: Bool, between: String = " → ") -> String {
+        let device = onMac ? "Apple Intelligence" : "On-Device"
+        guard order != [.device] else { return device + " Only" }
+        return order.map { one in
             switch one {
-            case .mac: return "Mac"
-            case .cloud: return "Apple Private Cloud"
-            case .device: return "On-Device"
+            case .mac: return onMac ? "Yap’s Model" : "Mac"
+            case .cloud: return YapLylaPlace.cloudName
+            case .device: return device
             }
-        }
+        }.joined(separator: between)
     }
 
     /// What was chosen here. Something that is not known, from a later Yap, counts as nothing chosen.
@@ -686,9 +701,9 @@ public struct YapLylaPlace: Equatable, Sendable {
 
     public init(_ backend: YapLylaBackend, name: String? = nil) { (self.backend, self.name) = (backend, name) }
 
-    public static let cloudName = "Apple Private Cloud"
+    public static let cloudName = "Private Cloud Compute"
 
-    /// "On Raj’s Mac", "Apple Private Cloud", "On this iPhone".
+    /// "On Raj’s Mac", "Private Cloud Compute", "On this iPhone".
     public var words: String {
         switch backend {
         case .cloud: return Self.cloudName

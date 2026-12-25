@@ -27,6 +27,8 @@ struct YapChatComposerView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    /// For every chat but Lyla's. One for all of them: another publisher with every drawing would be listened to anew.
+    private static let neverAnswering = Empty<Bool, Never>(completeImmediately: false).eraseToAnyPublisher()
     /// How long the fingers rest before the chat is told what is in the field.
     private static let rest: Duration = .milliseconds(150)
 
@@ -48,19 +50,21 @@ struct YapChatComposerView: View {
                             .accessibilityHidden(recorder.phase != .idle)
                         if recorder.phase != .idle { YapChatVoiceRecorderView(recorder: recorder, player: player) }
                     }
+                    // There for as long as she answers, also beside Send: the next question may be typed meanwhile.
+                    if isAnswering, recorder.phase == .idle { stopButton.transition(turn) }
                     // The finger that began a note stays on this one: it does not go while there is one.
                     Group {
                         if canSend, recorder.phase == .idle {
                             sendButton.transition(turn)
                         } else if isAnswering, recorder.phase == .idle {
-                            stopButton.transition(turn)
+                            EmptyView()
                         } else if recorder.phase == .idle || recorder.phase == .held {
                             YapChatMicButton(recorder: recorder, voice: voice) { thread.show($0) }.transition(turn)
                         }
                     }
-                    .animation(.spring(duration: 0.22, bounce: 0.2), value: canSend)
-                    .animation(.spring(duration: 0.22, bounce: 0.2), value: isAnswering)
                 }
+                .animation(.spring(duration: 0.22, bounce: 0.2), value: canSend)
+                .animation(.spring(duration: 0.22, bounce: 0.2), value: isAnswering)
             }
         }
         .padding(.horizontal, 18)
@@ -79,7 +83,7 @@ struct YapChatComposerView: View {
         .onChange(of: isWriting) { _, isWriting in if !isWriting { settle() } }
         .onChange(of: scenePhase) { _, phase in if phase != .active { settle() } }
         .onDisappear(perform: settle)
-        .onReceive(thread.lyla?.$isAnswering.eraseToAnyPublisher() ?? Just(false).eraseToAnyPublisher()) { isAnswering = $0 }
+        .onReceive(thread.lyla?.answering ?? Self.neverAnswering) { isAnswering = $0 }
     }
 
     /// One symbol in the place of the other. Without motion, it fades.
@@ -164,14 +168,17 @@ struct YapChatComposerView: View {
         .accessibilityIdentifier("chat_send")
     }
 
+    /// Beside Send it is the quieter of the two.
     private var stopButton: some View {
         Button {
             YapHaptics.light()
             thread.lyla?.stop()
         } label: {
-            RoundedRectangle(cornerRadius: 3, style: .continuous).fill(YapEditorialPalette.canvas).frame(width: 14, height: 14)
+            RoundedRectangle(cornerRadius: 3, style: .continuous).fill(canSend ? YapEditorialPalette.ink : YapEditorialPalette.canvas)
+                .frame(width: 14, height: 14)
                 .frame(width: 44, height: 44)
-                .background(YapEditorialPalette.ink, in: Circle())
+                .background(YapEditorialPalette.ink.opacity(canSend ? 0.12 : 1), in: Circle())
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Stop")

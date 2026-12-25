@@ -28,6 +28,9 @@ struct YapChatThreadView: View {
     /// The page goes along with what Lyla writes, until somebody moves it. A long piece at once takes the end out of
     /// sight, which is not somebody reading further up.
     @State private var isFollowing = false
+    /// Before iOS 18 nothing says that a finger moves the page. There the end going out of sight has to stand for it, or
+    /// nobody could read further up while she writes.
+    private static var tellsWhoMoves: Bool { if #available(iOS 18.0, *) { true } else { false } }
     /// Before the keyboard came up.
     @State private var wasAtEnd = false
     @State private var footHeight: CGFloat = 0
@@ -93,7 +96,12 @@ struct YapChatThreadView: View {
     private func does(_ scroller: ScrollViewProxy) -> YapChatMessageList.Does {
         .init(
             open: { viewing = $0 }, quote: { show($0, scroller) }, info: { details = $0 }, delete: { asking = .delete($0) },
-            takeBack: { asking = .takeBack($0) }, atEnd: { $0 ? arrivedAtEnd() : isFollowing ? () : (isAtEnd = false) })
+            takeBack: { asking = .takeBack($0) }, atEnd: { $0 ? arrivedAtEnd() : leftEnd() })
+    }
+
+    private func leftEnd() {
+        if !Self.tellsWhoMoves { isFollowing = false }
+        if !isFollowing { isAtEnd = false }
     }
 
     private var page: some View {
@@ -234,7 +242,7 @@ struct YapChatThreadView: View {
         VStack(spacing: 0) {
             if let lyla = thread.lyla { YapChatLylaTitle(lyla: lyla, name: name, service: chats.lyla) } else {
                 Button { model.chatsNavigation.path.append(.info(id)) } label: {
-                    YapChatTitle(name: name, line: standing.text, leads: true) {
+                    YapChatTitle(name: name, line: standing.text, sign: "chevron.right") {
                         if contact?.trust == .verifiedInPerson {
                             Image(systemName: "checkmark.seal").font(.system(size: 11)).foregroundStyle(.secondary)
                         } else if contact?.trust == .addedViaLink, isNoteSmall {
@@ -410,10 +418,8 @@ struct YapChatThreadView: View {
 struct YapChatTitle<Mark: View>: View {
     let name: String
     let line: String
-    /// It leads to the page about the chat. Without that it is quiet glass, and nothing says it can be pressed.
-    var leads = false
-    /// Another line, while there is one: how far Lyla is.
-    var more: String?
+    /// What a press does: to the page about the chat, or a menu under it.
+    let sign: String
     @ViewBuilder let mark: Mark
 
     /// The picture in the bar over it.
@@ -424,18 +430,13 @@ struct YapChatTitle<Mark: View>: View {
             HStack(spacing: 4) {
                 Text(name).font(.yap(15, .semibold, relativeTo: .subheadline, limit: 1.3)).foregroundStyle(YapEditorialPalette.ink)
                 mark
-                if leads { Image(systemName: "chevron.right").font(.system(size: 9, weight: .bold)).foregroundStyle(.tertiary) }
+                Image(systemName: sign).font(.system(size: 9, weight: .bold)).foregroundStyle(.tertiary)
             }
             Text(line).font(.yap(11, relativeTo: .caption2, limit: 1.3)).foregroundStyle(.secondary)
-            if let more {
-                Text(more).font(.yap(11, relativeTo: .caption2, limit: 1.3)).foregroundStyle(.secondary).transition(.opacity)
-                    .accessibilityIdentifier("chat_title_more")
-            }
         }
         .lineLimit(1)
         .padding(.horizontal, 14).padding(.vertical, 5)
-        .yapChatGlass(in: RoundedRectangle(cornerRadius: 17, style: .continuous), isInteractive: leads)
-        .animation(.easeOut(duration: 0.15), value: more)
+        .yapChatGlass(in: RoundedRectangle(cornerRadius: 17, style: .continuous))
         .padding(.top, 2).padding(.bottom, 6)
     }
 }
@@ -557,7 +558,7 @@ private struct YapChatMessageList: View, Equatable {
         case .message(let message, let isFirst, let isLast):
             bubble(message, isFirst, isLast).padding(.top, isFirst ? YapChatMetrics.apart : YapChatMetrics.together)
             if let lyla = thread.lyla, !message.isMine, let turn = lyla.turn(message.id) {
-                YapChatLylaSources(turn: turn, lyla: lyla, maxWidth: seen.isLarge ? seen.width - 40 : maxWidth + 24, onGone: { gone in
+                YapChatLylaSources(turn: turn, lyla: lyla, maxWidth: maxWidth, onGone: { gone in
                     thread.show(gone.mac.map { "That one is on \($0)." } ?? "That isn’t there any more.")
                 })
                     .equatable()

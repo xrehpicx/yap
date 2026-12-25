@@ -26,6 +26,9 @@ struct ChatThreadView: View {
     @State private var isAtEnd = true
     /// The page goes along with what Lyla writes, until somebody moves it.
     @State private var isFollowing = false
+    /// Before macOS 15 nothing says that somebody moves the page. There the end going out of sight has to stand for it,
+    /// or nobody could read further up while she writes.
+    private static var tellsWhoMoves: Bool { if #available(macOS 15.0, *) { true } else { false } }
     @State private var page = UUID()
     @FocusState private var isFindFocused: Bool
 
@@ -114,7 +117,6 @@ struct ChatThreadView: View {
                     Text(name).font(.system(size: 13, weight: .semibold)).lineLimit(1)
                     if contact?.trust == .verifiedInPerson { Image(systemName: "checkmark.seal").font(.system(size: 10)).foregroundStyle(.secondary) }
                 }
-                // Where her answers are written stays there while she answers: how far she is stands under it.
                 if let lyla = thread.lyla { ChatLylaStanding(lyla: lyla) } else {
                     HStack(spacing: 4) {
                         if group == nil ? standing.isNear : near > 0 { Circle().fill(Palette.accent).frame(width: 6, height: 6) }
@@ -188,7 +190,9 @@ struct ChatThreadView: View {
                         does: .init(
                             open: { viewing = $0 }, info: { details = $0 }, remove: { asking = $0 },
                             source: { if !store.open($0) { thread.show("That isn’t there any more.") } }, atEnd: { isEnd in
-                                if isEnd { (isAtEnd, isFollowing) = (true, thread.lyla != nil) } else if !isFollowing { isAtEnd = false }
+                                if isEnd { return (isAtEnd, isFollowing) = (true, thread.lyla != nil) }
+                                if !Self.tellsWhoMoves { isFollowing = false }
+                                if !isFollowing { isAtEnd = false }
                             }))
                         .equatable()
                 }

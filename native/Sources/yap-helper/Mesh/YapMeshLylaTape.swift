@@ -565,7 +565,7 @@ public struct YapLylaAnswer: Equatable, Sendable, YapperSecret {
 
     /// The same while it is being written: the sentence that is not done yet stands there as it is.
     static func live(_ raw: String, _ prompt: YapLylaPrompt, lines: [YapLylaSource]) -> String {
-        var all = sentences(raw), tail = ""
+        var all = sentences(raw, isDone: false), tail = ""
         if let last = all.last, last.gap.isEmpty {
             tail = withoutRefs(all.removeLast().text, isDone: false)
             // With no line to go by it may be made up, and that is only told when it is done.
@@ -634,7 +634,9 @@ public struct YapLylaAnswer: Equatable, Sendable, YapperSecret {
     /// "You said the copy is in review", when it was Alex who said so, is not true, however well the rest of it fits.
     private static func isTheirs(_ text: String, _ from: [YapLylaSource]) -> Bool {
         let verbs = "said|says|mentioned|asked|promised|offered|agreed|suggested|wants|wanted|told|noted|added|replied|confirmed"
-        let words = YapLylaText.words(text)
+        // Each word with how it is written: "co-founder" is two of them.
+        let written = text.split(whereSeparator: \.isWhitespace).flatMap { one in YapLylaText.words(String(one)).map { (word: $0, as: one) } }
+        let words = written.map(\.word)
         guard let verb = words.prefix(6).firstIndex(where: { verbs.split(separator: "|").map(String.init).contains($0) }), verb > 0 else { return true }
         // Who does it stands right before it, by one name or by two.
         let before = words[..<verb].suffix(2), speakers = from.map { YapLylaText.words($0.speaker) }
@@ -642,13 +644,15 @@ public struct YapLylaAnswer: Equatable, Sendable, YapperSecret {
         let names = Set(speakers.flatMap { $0 })
         guard names.isDisjoint(with: before) else { return true }
         // Somebody else by name: only when a line tells it of them.
-        let isName = text.split(whereSeparator: \.isWhitespace).prefix(verb).last?.first?.isUppercase == true && before.last.map { !YapLylaText.isSmall($0) } == true
+        let isName = written[verb - 1].as.first(where: \.isLetter)?.isUppercase == true && !YapLylaText.isSmall(words[verb - 1])
         return !isName || from.contains { !Set(YapLylaText.words($0.text)).isDisjoint(with: before) }
     }
 
     /// One after the other, each with the names of its lines, and with what stands between it and the next: nothing
-    /// after the last one, as long as it does not end in white space.
-    static func sentences(_ raw: String) -> [(text: String, gap: String)] {
+    /// after the last one, as long as it does not end in white space. What is quoted stays in one piece.
+    ///
+    /// - Parameter isDone: false while it is being written: the end of a quote may still come.
+    static func sentences(_ raw: String, isDone: Bool = true) -> [(text: String, gap: String)] {
         let all = Array(raw.replacingOccurrences(of: "**", with: ""))
         var done: [(text: String, gap: String)] = [], one = "", place = 0
         func gap() -> String {
@@ -677,6 +681,10 @@ public struct YapLylaAnswer: Equatable, Sendable, YapperSecret {
                 one.append(all[place])
                 place += 1
             }
+            if isQuoting(one) {
+                let rest = all[place...].prefix { !$0.isNewline }
+                if !isDone && rest.count == all.count - place || rest.contains(where: { "”\"".contains($0) }) { continue }
+            }
             let next = all[place...].first { !$0.isWhitespace }
             if letter == "." {
                 guard place == all.count || all[place].isWhitespace || all[place] == "[" else { continue }
@@ -696,6 +704,11 @@ public struct YapLylaAnswer: Equatable, Sendable, YapperSecret {
         }
         if !one.trimmingCharacters(in: .whitespaces).isEmpty { done.append((one.trimmingCharacters(in: .whitespaces), "")) }
         return done
+    }
+
+    private static func isQuoting(_ text: String) -> Bool {
+        func count(_ mark: Character) -> Int { text.reduce(0) { $1 == mark ? $0 + 1 : $0 } }
+        return count("“") > count("”") || count("\"") % 2 == 1
     }
 
     /// Words that begin with a capital wherever they stand.
@@ -756,7 +769,7 @@ public struct YapLylaAnswer: Equatable, Sendable, YapperSecret {
     private static func attributed(_ text: String, to source: YapLylaSource) -> String {
         func bare(_ text: String) -> String { YapLylaText.words(text).joined(separator: " ") }
         guard !source.speaker.isEmpty, !bare(text).isEmpty, bare(source.text).contains(bare(text)) else { return text }
-        return "\(source.speaker): “\(text)”"
+        return "\(source.speaker): “\(text.trimmingCharacters(in: CharacterSet(charactersIn: "\"“”")))”"
     }
 
     /// - Parameter isDone: false for what is still being written, which may end in the middle of a name of a line.

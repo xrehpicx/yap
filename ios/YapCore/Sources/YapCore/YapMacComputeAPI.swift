@@ -530,18 +530,29 @@ public struct YapMacComputeAPI: Sendable {
     /// The same, told what is written so far while it is being written. A Mac from before it could say, and a server,
     /// say nothing in between: then it comes in one piece.
     ///
-    /// - Parameter maySend: Privacy Lock, asked before every look and before what came of it is handed on.
+    /// The Mac is hung up on as soon as nobody may have the rest, or wants it: it stops writing then.
+    ///
+    /// - Parameter maySend: Privacy Lock, asked before anything is sent, all the while it is being written, and before
+    ///   what came of it is handed on.
     public func chat(
         _ endpoint: YapSyncEndpoint, token: String, request: YapComputeChatRequest, timeout: TimeInterval, connectTimeout: TimeInterval,
         maySend: @escaping @Sendable () -> Bool, onText: @escaping @Sendable (String) async -> Bool
     ) async -> Result<YapComputeChatResponse, YapComputeFailure> {
+        guard maySend() else { return .failure(.privacyLocked) }
         var request = request
         let id = UUID().uuidString
         request.streamId = id
         return await withTaskGroup(of: Result<YapComputeChatResponse, YapComputeFailure>?.self) { [request] group in
             group.addTask { await chat(endpoint, token: token, request: request, timeout: timeout, connectTimeout: connectTimeout) }
             group.addTask {
-                await follow(id, endpoint, token: token, connectTimeout: connectTimeout, maySend: maySend, onText: onText)
+                await follow(id, endpoint, token: token, connectTimeout: connectTimeout, maySend: maySend, onText: onText).map { .failure($0) }
+            }
+            // A look may wait a second for the next word, and an old Mac cannot be looked at.
+            group.addTask {
+                while !Task.isCancelled {
+                    guard maySend() else { return .failure(.privacyLocked) }
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                }
                 return nil
             }
             defer { group.cancelAll() }
@@ -550,30 +561,34 @@ public struct YapMacComputeAPI: Sendable {
         }
     }
 
+    /// Why the answer is given up. Nil when there is only nothing more to be told of it.
     private func follow(
         _ id: String, _ endpoint: YapSyncEndpoint, token: String, connectTimeout: TimeInterval, maySend: @Sendable () -> Bool,
         onText: @Sendable (String) async -> Bool
-    ) async {
+    ) async -> YapComputeFailure? {
         var have = 0, misses = 0
-        while !Task.isCancelled, maySend() {
-            guard let http = try? Self.chatProgressRequest(token: token, body: .init(streamId: id, have: have)) else { return }
+        while !Task.isCancelled {
+            guard maySend() else { return .privacyLocked }
+            guard let http = try? Self.chatProgressRequest(token: token, body: .init(streamId: id, have: have)) else { return nil }
             switch await send(http, over: sealed, to: endpoint, timeout: 5, connectTimeout: connectTimeout, as: YapComputeChatProgress.self) {
             case .success(let now):
                 misses = 0
-                guard maySend(), !Task.isCancelled else { return }
+                guard !Task.isCancelled else { return nil }
+                guard maySend() else { return .privacyLocked }
                 if now.content.utf8.count > have {
                     have = now.content.utf8.count
-                    guard await onText(now.content) else { return }
+                    guard await onText(now.content) else { return .privacyLocked }
                 }
-                if now.isDone { return }
+                if now.isDone { return nil }
             // It cannot say, or has not begun yet. Nobody waits for this one.
-            case .failure(.unsupported): return
+            case .failure(.unsupported): return nil
             case .failure:
                 misses += 1
-                guard misses < 5 else { return }
+                guard misses < 5 else { return nil }
                 try? await Task.sleep(nanoseconds: 300_000_000)
             }
         }
+        return nil
     }
 
     /// Asks every address at once whether the Mac is there (`GET /v1/ping`) and returns the

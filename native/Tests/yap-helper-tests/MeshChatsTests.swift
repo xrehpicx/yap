@@ -1069,6 +1069,7 @@ final class MeshChatsTests: XCTestCase {
             for width in [900, 620] {
                 try await save(MainWindowView(store: store), CGSize(width: width, height: 900), appearance, directory.appendingPathComponent("mac-lyla-thread-\(width)-\(name).png"))
             }
+            try await saveMenu(ChatLylaMenu(lyla: lyla, isClearing: .constant(false)), appearance, directory.appendingPathComponent("mac-lyla-menu-open-\(name).png"))
         }
         // In the middle of an answer, and stopped there.
         lyla.means?.writers = [.init(.mac, room: .computer) { _, show in
@@ -1082,9 +1083,47 @@ final class MeshChatsTests: XCTestCase {
         for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
             try await save(MainWindowView(store: store), CGSize(width: 900, height: 640), appearance, directory.appendingPathComponent("mac-lyla-writing-\(name).png"))
         }
+        // The next question is typed meanwhile: Stop stays, beside Send.
+        mac.chats.thread?.draft = "And the van?"
+        try await save(MainWindowView(store: store), CGSize(width: 900, height: 640), .darkAqua, directory.appendingPathComponent("mac-lyla-writing-draft-dark.png"))
+        mac.chats.thread?.draft = ""
         lyla.stop()
         XCTAssertEqual(lyla.turns.last?.isStopped, true)
         try await save(MainWindowView(store: store), CGSize(width: 900, height: 640), .aqua, directory.appendingPathComponent("mac-lyla-stopped-light.png"))
+    }
+
+    /// A menu as it is when it is open: in a window of its own, which is there only as long as somebody is in it.
+    private func saveMenu<V: View>(_ view: V, _ appearance: NSAppearance.Name, _ url: URL) async throws {
+        let window = NSWindow(contentRect: NSRect(x: 200, y: 400, width: 330, height: 190), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.appearance = NSAppearance(named: appearance)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: view.padding(12).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading))
+        window.orderFrontRegardless()
+        defer { window.close() }
+        try await Task.sleep(nanoseconds: 300_000_000)
+        func button(_ view: NSView) -> NSPopUpButton? { view as? NSPopUpButton ?? view.subviews.lazy.compactMap(button).first }
+        let opener = try XCTUnwrap(window.contentView.flatMap(button))
+        let menu = try XCTUnwrap(opener.menu)
+        menu.appearance = window.appearance
+        // Its glass is drawn by the window server, so it is asked for the picture: of the windows of this test alone.
+        typealias Draw = @convention(c) (CGRect, CFArray, UInt32) -> Unmanaged<CGImage>?
+        let draw = unsafeBitCast(try XCTUnwrap(dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImageFromArray")), to: Draw.self)
+        var picture: Data?
+        let timer = Timer(timeInterval: 0.8, repeats: false) { _ in
+            // From the front to the back.
+            func rank(_ one: NSWindow) -> Int? {
+                let kind = String(describing: type(of: one))
+                return one === window ? 2 : !one.isVisible ? nil : kind.contains("Menu") ? 0 : kind.contains("Glass") ? 1 : nil
+            }
+            var numbers = NSApp.windows.filter { rank($0) != nil }.sorted { rank($0)! < rank($1)! }.map { UnsafeRawPointer(bitPattern: $0.windowNumber) }
+            if let list = CFArrayCreate(nil, &numbers, numbers.count, nil), let image = draw(.null, list, 0)?.takeRetainedValue() {
+                picture = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
+            }
+            menu.cancelTracking()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        opener.performClick(nil)
+        try XCTUnwrap(picture).write(to: url)
     }
 
     private func save<V: View>(_ view: V, _ size: CGSize, _ appearance: NSAppearance.Name, _ url: URL) async throws {

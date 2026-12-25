@@ -39,8 +39,7 @@ struct YapChatLylaClearing: ViewModifier {
     }
 }
 
-/// Above her chat, under her picture: her name, where her answers are written, and how far the one she is on is. It
-/// leads nowhere, and is quiet glass so that it does not look as if it did.
+/// Above her chat, under her picture: her name, and where her answers are written. Pressed, it says who else could.
 struct YapChatLylaTitle: View {
     @ObservedObject var lyla: YapLylaChat
     let name: String
@@ -48,11 +47,36 @@ struct YapChatLylaTitle: View {
     @AppStorage(YapLylaPriority.key) private var priority = YapLylaPriority.standard
 
     var body: some View {
-        // Where the last answer was really written, and before there is one where the next will be. It is said as long
-        // as the chat is open, also while she answers: how far she is stands under it, and not in its place.
-        YapChatTitle(name: name, line: (lyla.place ?? service.next(priority))?.words ?? "On this iPhone", more: lyla.stage?.words) { EmptyView() }
-            .accessibilityElement(children: .combine)
+        Menu {
+            // A line of its own: a section around an inline picker does not show its name.
+            Text("Who Answers")
+            YapLylaPriorityPicker(lyla: lyla).pickerStyle(.inline)
+        } label: { YapChatTitle(name: name, line: line, sign: "chevron.down") { EmptyView() } }
+            .buttonStyle(.plain)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(name), \(line)")
+            .accessibilityHint("Shows who answers")
+            .accessibilityAddTraits(.isButton)
             .accessibilityIdentifier("chat_title")
+    }
+
+    /// While she answers, how far she is. Otherwise where the last answer was really written, and before there is one
+    /// where the next will be. In one line, so that nothing under it moves.
+    private var line: String { lyla.stage?.words ?? (lyla.place ?? service.next(priority))?.words ?? "On this iPhone" }
+}
+
+/// Who writes her answers, and who when that one cannot. The same choice above her chat, in its menu and in Settings.
+struct YapLylaPriorityPicker: View {
+    let lyla: YapLylaChat
+    @AppStorage(YapLylaPriority.key) private var priority = YapLylaPriority.standard
+
+    var body: some View {
+        Picker("Who Answers", selection: Binding(get: { priority.offered(mayUseCloud: YapLylaAppleEngine.mayUseCloud) }, set: { choice in
+            priority = choice
+            lyla.priorityChanged()
+        })) {
+            ForEach(YapLylaPriority.offered(mayUseCloud: YapLylaAppleEngine.mayUseCloud)) { Text($0.title).accessibilityLabel($0.spoken).tag($0) }
+        }
     }
 }
 
@@ -65,20 +89,14 @@ struct YapChatLylaMenu: View {
     var body: some View {
         Menu {
             // One row that says what is chosen, and opens the others.
-            Menu {
-                Picker("Who Answers", selection: $priority) {
-                    ForEach(YapLylaPriority.allCases) { Text($0.title).accessibilityLabel($0.spoken).tag($0) }
-                }
-                .pickerStyle(.inline)
-            } label: {
+            Menu { YapLylaPriorityPicker(lyla: lyla).pickerStyle(.inline) } label: {
                 Label("Who Answers", systemImage: "sparkles")
-                Text(priority.title)
+                Text(priority.offered(mayUseCloud: YapLylaAppleEngine.mayUseCloud).title)
             }
             Button("Clear Chat…", systemImage: "trash", role: .destructive) { isClearing = true }.disabled(lyla.turns.isEmpty)
         } label: { Image(systemName: "ellipsis") }
             .accessibilityLabel("More")
             .accessibilityIdentifier("chat_lyla_more")
-            .onChange(of: priority) { _, _ in lyla.priorityChanged() }
             .modifier(YapChatLylaClearing(lyla: lyla, isAsking: $isClearing))
     }
 }

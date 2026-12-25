@@ -3238,6 +3238,8 @@ final class PhoneSyncEngine: @unchecked Sendable {
 
     /// Writes an answer of Lyla's for an iPhone, from the lines the iPhone sent and nothing else: no archive of this
     /// Mac's is opened for it. Nothing of it is kept, and the log hears how long it took.
+    ///
+    /// Held to E2EE and `phoneSyncComputeEnabled` alone, like transcribe and polish: only `/v1/remote/lyla/search` reads this Mac's archive, and so only that one asks `PhoneSyncParityPolicy`.
     private func computeChat(_ request: PhoneSyncHTTPRequest) async -> PhoneSyncHTTPResponse {
         let started = Date()
         guard await MainActor.run(body: { host.readConfig().phoneSyncComputeEnabled }) else { return Self.computeDisabled }

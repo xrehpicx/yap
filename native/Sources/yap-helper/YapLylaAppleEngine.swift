@@ -35,21 +35,23 @@ enum YapLylaAppleEngine {
             guard #available(iOS 27.0, macOS 27.0, *) else { return needs(27) }
             // Asked first: the model says that it is available to an app that may not use it, and ends that app when
             // it is asked for something.
-            guard mayUseCloud else { return "Apple Private Cloud isn’t available in this version of Yap yet." }
+            guard mayUseCloud else { return notYet }
             let cloud = PrivateCloudComputeLanguageModel()
             switch cloud.availability {
-            case .available: return cloud.quotaUsage.isLimitReached ? "Today’s limit for Apple Private Cloud is used up." : nil
-            case .unavailable(.deviceNotEligible): return "Apple Private Cloud isn’t supported here."
-            default: return "Apple Private Cloud isn’t available right now."
+            case .available: return cloud.quotaUsage.isLimitReached ? "Today’s limit for Private Cloud Compute is used up." : nil
+            case .unavailable(.deviceNotEligible): return "Private Cloud Compute isn’t supported here."
+            default: return "Private Cloud Compute isn’t available right now."
             }
             #else
-            return needs(27)
+            return notYet
             #endif
         }
         #else
         return needs(model == .cloud ? 27 : 26)
         #endif
     }
+
+    private static let notYet = "Private Cloud Compute isn’t available in this version of Yap yet."
 
     private static func needs(_ version: Int) -> String {
         #if os(macOS)

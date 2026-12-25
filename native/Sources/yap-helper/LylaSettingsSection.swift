@@ -15,7 +15,8 @@ struct LylaSettingsSection: View {
         return "Focus an empty text field and say “Hey Lyla, dictate I’ll arrive in ten minutes.”"
     }
 
-    @AppStorage(YapLylaPriority.key) private var priority = YapLylaPriority.standard
+    @AppStorage(YapLylaPriority.key) private var saved = YapLylaPriority.standard
+    private var priority: YapLylaPriority { saved.offered(mayUseCloud: YapLylaAppleEngine.mayUseCloud) }
 
     var body: some View {
         chats
@@ -107,16 +108,16 @@ struct LylaSettingsSection: View {
 
     private static func standing(_ one: YapLylaBackend) -> (String, String?) {
         switch one {
-        case .mac: return ("Mac: Yap’s own language model", LylaChatWriters.hasOwnModel ? nil : "Not downloaded. Get it in Models.")
-        case .cloud: return ("Apple Private Cloud", YapLylaAppleEngine.obstacle(.cloud))
-        case .device: return ("On-Device: Apple Intelligence", YapLylaAppleEngine.obstacle(.device))
+        case .mac: return ("Yap’s Model", LylaChatWriters.hasOwnModel ? nil : "Not downloaded. Get it in Models.")
+        case .cloud: return (YapLylaPlace.cloudName, YapLylaAppleEngine.obstacle(.cloud))
+        case .device: return ("Apple Intelligence", YapLylaAppleEngine.obstacle(.device))
         }
     }
 
     private var note: String {
         "Lyla asks the first one, and the next when it can’t answer. Under each answer it says who wrote it."
             + (priority.usesCloud
-                ? " Apple Private Cloud is Apple’s own servers: they get your question, what was said just before, and the lines that fit. Apple says it keeps none of it."
+                ? " Private Cloud Compute is Apple’s own servers: they get your question, what was said just before, and the lines that fit. Apple says it keeps none of it."
                 : " Nothing you ask leaves this Mac.")
     }
 }

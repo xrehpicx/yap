@@ -90,6 +90,8 @@ public struct YapComputeTextWalk: Sendable {
             case .failure(let failure):
                 if failure != .unreachable { report.reachedEndpoints[mac.id] = endpoint }
                 failed(failure, over: transport)
+                // It was given up here, also when the lock is off again by now. The next one is not asked for it.
+                if failure == .privacyLocked { return report }
             }
         }
         return report

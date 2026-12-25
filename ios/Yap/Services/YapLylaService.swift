@@ -144,7 +144,9 @@ final class YapLylaService {
             guard !Task.isCancelled, !lock.isLocked, let answer = try? JSONDecoder().decode(YapLylaArchiveAnswer.self, from: found) else { return [] }
             return answer.lines(from: mac.macName)
         } catch {
-            if !Task.isCancelled { restsUntil[mac.id] = Date().addingTimeInterval(error as? YapComputeFailure == .unsupported ? 900 : 45) }
+            // Privacy Lock says nothing about the Mac.
+            let failure = error as? YapComputeFailure
+            if !Task.isCancelled, failure != .privacyLocked { restsUntil[mac.id] = Date().addingTimeInterval(failure == .unsupported ? 900 : 45) }
             return []
         }
     }

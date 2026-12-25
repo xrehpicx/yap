@@ -424,6 +424,11 @@ final class YapLylaTests: XCTestCase {
         XCTAssertNil(read("Pooja mentioned the site copy is in review. [T1]"))
         XCTAssertNotNil(read("Alex said the site copy is in review. [T1]"))
         XCTAssertNotNil(read("You said you’ll take the App Store screenshots. [T3]"))
+        // Two words in one, before whoever is said to have said it.
+        let hers = YapLylaPrompt(ask("What did Pooja say about the site copy?"), lines, room: .device, now: now, calendar: calendar)
+        XCTAssertNil(YapLylaAnswer("In a follow-up, Pooja said the site copy is in review. [T1]", hers, lines: lines))
+        XCTAssertNil(YapLylaAnswer("Co-founder Pooja said the site copy is in review. [T1]", hers, lines: lines))
+        XCTAssertNotNil(YapLylaAnswer("In a follow-up, Alex said the site copy is in review. [T1]", hers, lines: lines))
         XCTAssertNotNil(read("They agreed to lock the launch date for the fourteenth. [T2]"))
         // One sentence from two lines, with neither of them named.
         XCTAssertEqual(read("The launch date is locked for the fourteenth, and the site copy is in review.")?.sources.map(\.speaker).sorted(), ["Alex", "Pooja Rao"])
@@ -439,6 +444,24 @@ final class YapLylaTests: XCTestCase {
     }
 
     /// The names of the lines are for the cards. Nobody sees them, also not the half of one that is there so far.
+    /// As Apple's model wrote it on 24 December 2026: it was cut in two, and the second half was said to be hers again.
+    func testWhatIsQuotedStaysInOnePiece() {
+        let lines = [line("Maya", "Works for me. I'll send you the Q4 deck by Friday so you have the numbers.", day(0, 9))]
+        let asked = YapLylaPrompt(ask("What did Maya say today?"), lines, room: .device, now: now, calendar: calendar)
+        let whole = "Maya said, \"Works for me. I'll send you the Q4 deck by Friday so you have the numbers.\""
+        XCTAssertEqual(YapLylaAnswer(whole + " [T1]", asked, lines: lines)?.text, whole)
+        XCTAssertEqual(YapLylaAnswer("\"Works for me.\" [T1]", asked, lines: lines)?.text, "Maya: “Works for me.”")
+        // Also as it comes in, a letter at a time.
+        for count in 14...whole.count {
+            let sofar = YapLylaAnswer.live(String(whole.prefix(count)), asked, lines: lines)
+            XCTAssertTrue(whole.hasPrefix(sofar), sofar)
+        }
+        func cut(_ raw: String) -> [String] { YapLylaAnswer.sentences(raw).map(\.text) }
+        XCTAssertEqual(cut("She said “Yes. Go.” Then she left. He stayed."), ["She said “Yes. Go.”", "Then she left.", "He stayed."])
+        // One that is never closed holds nothing back.
+        XCTAssertEqual(cut("She said \"Yes. He stayed. All good."), ["She said \"Yes.", "He stayed.", "All good."])
+    }
+
     func testNoNameOfALineIsSeenWhileItIsWritten() {
         let prompt = prompt("What did Pooja say yesterday?"), whole = "Pooja said the lens hood fits the old mount [T1]. She wants the budget signed [T2]."
         var last = ""
@@ -828,6 +851,177 @@ final class YapLylaTests: XCTestCase {
         XCTAssertEqual(rig.chat.turns.flatMap(\.sources), [])
     }
 
+    /// Deleted while it is being looked through: what was read before that still has it.
+    @MainActor
+    func testWhatIsDeletedWhileSheLooksReachesNobody() async {
+        let rig = Rig(self, now: now), all = record()
+        rig.open(all)
+        await rig.settle()
+        var isHeld = true, gathering = false
+        rig.chat.means?.gather = { _ in
+            gathering = true
+            while isHeld { try? await Task.sleep(nanoseconds: 5_000_000) }
+            return (all, [:])
+        }
+        rig.chat.means?.archive = { _ in all }
+        rig.chat.ask("What did Pooja say about the lens hood?")
+        await rig.until { gathering }
+        XCTAssertEqual(rig.chat.stage, .finding)
+        rig.chat.forget { $0.text.contains("lens hood") }
+        XCTAssertTrue(rig.chat.isAnswering, "there may be something else")
+        isHeld = false
+        await rig.settle()
+        XCTAssertFalse(rig.written.flatMap(\.sources).contains { $0.text.contains("lens hood") }, "nobody was given it")
+        XCTAssertFalse(rig.written.contains { $0.text.contains("fits the old mount") })
+        XCTAssertFalse(rig.chat.turns.flatMap(\.sources).contains { $0.text.contains("lens hood") })
+        // That was for this answer. What is there for the next one is read anew.
+        rig.written = []
+        rig.chat.ask("What did Pooja say about the lens hood?")
+        await rig.settle()
+        XCTAssertTrue(rig.written.flatMap(\.sources).contains { $0.text.contains("lens hood") })
+    }
+
+    /// The same for what a model looks up in the middle of its answer.
+    @MainActor
+    func testWhatIsDeletedWhileAModelLooksItUpIsNotHandedToIt() async {
+        let rig = Rig(self, now: now), all = record()
+        rig.open(all)
+        await rig.settle()
+        var isHeld = false, looks = 0, box: YapLylaToolbox?, said = ""
+        rig.chat.means?.gather = { question in
+            looks += 1
+            while isHeld { try? await Task.sleep(nanoseconds: 5_000_000) }
+            return (looks == 1 ? all.filter { !$0.text.contains("van") } : all, [:])
+        }
+        rig.chat.means?.writers = [.init(.mac, room: .computer) { toolbox, _ in
+            box = toolbox
+            isHeld = true
+            said = (try? await toolbox.run(.search(query: "van", person: "Pooja", range: ""))) ?? "refused"
+            return .init("The lens hood fits the old mount [T1].")
+        }]
+        rig.chat.ask("What did Pooja say about the lens hood?")
+        await rig.until { looks == 2 }
+        rig.chat.forget { $0.text.contains("van") }
+        isHeld = false
+        await rig.settle()
+        XCTAssertFalse(said.contains("rent the van"), said)
+        XCTAssertEqual(box?.lines.contains { $0.text.contains("van") }, false)
+        XCTAssertEqual(rig.chat.turns.last?.text, "The lens hood fits the old mount.", "the rest of it is as it was")
+    }
+
+    /// The first one had no room for it, and could not write. The next one has, and it is gone by then.
+    @MainActor
+    func testWhatIsDeletedBeforeTheNextOneIsAskedIsNotInItsLines() async {
+        let rig = Rig(self, now: now)
+        rig.open(record())
+        await rig.settle()
+        var isHeld = true, first: [YapLylaSource] = [], second: [YapLylaSource]?
+        rig.chat.means?.writers = [
+            .init(.mac, room: .init(lines: 1, tokens: 400, lineTokens: 80, more: 0, memory: 0, exchanges: 0)) { toolbox, _ in
+                first = toolbox.lines
+                while isHeld { try? await Task.sleep(nanoseconds: 5_000_000) }
+                return nil
+            },
+            .init(.device, room: .device) { toolbox, _ in
+                second = toolbox.lines
+                return nil
+            },
+        ]
+        rig.chat.ask("What did Pooja say?")
+        await rig.until { !first.isEmpty }
+        let kept = first.map(\.id)
+        rig.chat.forget { !kept.contains($0.id) }
+        XCTAssertTrue(rig.chat.isAnswering)
+        isHeld = false
+        await rig.settle()
+        XCTAssertEqual(second?.map(\.id), kept)
+        XCTAssertEqual(rig.chat.turns.last?.sources.map(\.id), kept, "nor under the lines when nobody writes")
+    }
+
+    /// She said it before, and goes on from that. "The second one" is no other one because the first was deleted.
+    @MainActor
+    func testAFollowUpDoesNotGoOnFromWhatWasDeletedMeanwhile() async throws {
+        let rig = Rig(self, now: now)
+        rig.open(record())
+        await rig.settle()
+        rig.draft = nil
+        rig.chat.ask("What did Pooja say?")
+        await rig.settle()
+        let cards = try XCTUnwrap(rig.chat.turns.last?.sources)
+        XCTAssertGreaterThan(cards.count, 1)
+        // Gone from the chat at once, and not a moment later.
+        rig.written = []
+        let all = record()
+        var isHeld = true, gathering = false
+        rig.chat.means?.gather = { _ in
+            gathering = true
+            while isHeld { try? await Task.sleep(nanoseconds: 5_000_000) }
+            return (all, [:])
+        }
+        rig.chat.ask("Tell me more about the second one")
+        await rig.until { gathering }
+        rig.chat.forget { $0.id == cards[0].id }
+        XCTAssertEqual(rig.chat.turns[1].text, YapLylaTurn.gone)
+        isHeld = false
+        await rig.settle()
+        XCTAssertEqual(rig.written.count, 0)
+        XCTAssertEqual(rig.chat.turns.last?.text, YapLylaTurn.gone)
+        XCTAssertEqual(rig.chat.turns.last?.sources, [])
+    }
+
+    /// Asked in the moment Yap is opened, before what was said earlier is read.
+    @MainActor
+    func testAFollowUpRightAfterOpeningGoesOnFromEarlier() async throws {
+        let rig = Rig(self, now: now)
+        rig.open(record())
+        await rig.settle()
+        rig.draft = nil
+        rig.chat.ask("What did Pooja say?")
+        await rig.settle()
+        let cards = try XCTUnwrap(rig.chat.turns.last?.sources)
+        XCTAssertGreaterThan(cards.count, 1)
+        rig.again()
+        rig.written = []
+        rig.open(record())
+        XCTAssertFalse(rig.chat.hasLoaded)
+        rig.chat.ask("Tell me more about the second one")
+        await rig.settle()
+        XCTAssertEqual(rig.written.first?.sources.prefix(2).map(\.id), cards.prefix(2).map(\.id))
+        XCTAssertEqual(rig.chat.turns.count, 4)
+        XCTAssertTrue(rig.chat.turns.last?.sources.contains(cards[1]) == true)
+    }
+
+    /// The Mac is not left to look while this device still does.
+    @MainActor
+    func testStopAndTheLockCallTheMacsArchiveOffAtOnce() async {
+        for isLock in [false, true] {
+            let rig = Rig(self, now: now)
+            rig.open(record())
+            await rig.settle()
+            var isHeld = true, isAsked = false, isOff = false
+            rig.chat.means?.gather = { _ in
+                while isHeld { try? await Task.sleep(nanoseconds: 5_000_000) }
+                return ([], [:])
+            }
+            rig.chat.means?.archive = { _ in
+                isAsked = true
+                while !Task.isCancelled { try? await Task.sleep(nanoseconds: 5_000_000) }
+                isOff = true
+                return []
+            }
+            rig.chat.ask("What did Pooja say about the van?")
+            await rig.until { isAsked }
+            if isLock {
+                rig.locked.isOn = true
+                rig.chat.setLocked(true)
+            } else { rig.chat.stop() }
+            await rig.until { isOff }
+            XCTAssertTrue(isOff, "lock: \(isLock)")
+            isHeld = false
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+    }
+
     /// Deleted right before the lock came on, and not yet written down by then.
     @MainActor
     func testWhatIsDeletedAsTheLockComesOnIsNotForgotten() async {
@@ -895,6 +1089,13 @@ final class YapLylaTests: XCTestCase {
         await rig.settle()
         XCTAssertNil(rig.chat.stage, "done")
         XCTAssertEqual(stages, [.finding, .writing(by: "Studio"), nil])
+        // It looks something up, and is writing again after that.
+        stages = []
+        rig.lookups = [.recent(range: "yesterday")]
+        rig.chat.ask("What did Pooja say about the lens hood?")
+        await rig.settle()
+        XCTAssertEqual(stages, [.finding, .writing(by: "Studio"), .finding, .writing(by: "Studio"), nil])
+        rig.lookups = []
         XCTAssertEqual(YapLylaChat.Stage.finding.words, "Finding what fits…")
         XCTAssertEqual(YapLylaChat.Stage.writing(by: nil).words, "Writing…")
         // Nothing to look for: she says so at once, and was never looking.
@@ -1072,9 +1273,21 @@ final class YapLylaTests: XCTestCase {
     // MARK: - Who answers
 
     func testTheOrderIsWhatWasChosenAndNothingGoesToAppleUnasked() throws {
-        XCTAssertEqual(YapLylaPriority.allCases.map(\.title), [
-            "Mac → On-Device", "Mac → Apple Private Cloud → On-Device", "Apple Private Cloud → Mac → On-Device", "On-Device Only",
+        XCTAssertEqual(YapLylaPriority.allCases.map { $0.title(onMac: false) }, [
+            "Mac → On-Device", "Mac → Private Cloud Compute → On-Device", "Private Cloud Compute → Mac → On-Device", "On-Device Only",
         ])
+        // On a Mac "Mac" and "On-Device" would be the same thing.
+        XCTAssertEqual(YapLylaPriority.allCases.map { $0.title(onMac: true) }, [
+            "Yap’s Model → Apple Intelligence", "Yap’s Model → Private Cloud Compute → Apple Intelligence",
+            "Private Cloud Compute → Yap’s Model → Apple Intelligence", "Apple Intelligence Only",
+        ])
+        #if os(macOS)
+        XCTAssertEqual(YapLylaPriority.macDevice.title, "Yap’s Model → Apple Intelligence")
+        XCTAssertEqual(YapLylaPriority.macDevice.spoken, "Yap’s Model, then Apple Intelligence")
+        #else
+        XCTAssertEqual(YapLylaPriority.macDevice.title, "Mac → On-Device")
+        XCTAssertEqual(YapLylaPriority.macDevice.spoken, "Mac, then On-Device")
+        #endif
         XCTAssertEqual(YapLylaPriority.allCases.map(\.order), [[.mac, .device], [.mac, .cloud, .device], [.cloud, .mac, .device], [.device]])
         XCTAssertFalse(YapLylaPriority.standard.usesCloud)
         XCTAssertFalse(YapLylaPriority.deviceOnly.usesMac)
@@ -1087,8 +1300,26 @@ final class YapLylaTests: XCTestCase {
         }
         defaults.set("something later", forKey: YapLylaPriority.key)
         XCTAssertEqual(YapLylaPriority.saved(in: defaults), .standard)
-        XCTAssertEqual(YapLylaPlace(.cloud).words, "Apple Private Cloud")
+        XCTAssertEqual(YapLylaPlace(.cloud).words, "Private Cloud Compute")
         XCTAssertEqual(YapLylaPlace(.mac, name: "Raj’s Mac").words, "On Raj’s Mac")
+    }
+
+    /// Nobody is offered what would only be passed over, and what was chosen comes back once it can be.
+    func testPrivateCloudIsOnlyOfferedWhereItMayBeAsked() throws {
+        XCTAssertEqual(YapLylaPriority.offered(mayUseCloud: false), [.macDevice, .deviceOnly])
+        XCTAssertEqual(YapLylaPriority.offered(mayUseCloud: true), YapLylaPriority.allCases)
+        for one in YapLylaPriority.allCases {
+            XCTAssertEqual(one.offered(mayUseCloud: true), one)
+            let shown = one.offered(mayUseCloud: false)
+            XCTAssertTrue(YapLylaPriority.offered(mayUseCloud: false).contains(shown), "something is always ticked")
+            XCTAssertEqual(shown, one.usesCloud ? .macDevice : one)
+        }
+        // Everywhere there is the choice.
+        for file in ["ios/Yap/Views/YapChatLylaViews.swift", "ios/Yap/Views/ComputeSettingsView.swift", "native/Sources/yap-helper/Mesh/ChatLyla.swift", "native/Sources/yap-helper/LylaSettingsSection.swift"] {
+            let text = try String(contentsOf: repository.appendingPathComponent(file), encoding: .utf8)
+            XCTAssertFalse(text.contains("YapLylaPriority.allCases"), file)
+            XCTAssertTrue(text.contains("offered(mayUseCloud: YapLylaAppleEngine.mayUseCloud)"), file)
+        }
     }
 
     @MainActor
@@ -1119,7 +1350,7 @@ final class YapLylaTests: XCTestCase {
         }
         var said = await ask(.cloudMacDevice)
         XCTAssertEqual(asked, [.cloud, .mac, .device])
-        XCTAssertEqual(places.compactMap { $0 }.prefix(2), ["Apple Private Cloud", "On Studio"], "as it goes")
+        XCTAssertEqual(places.compactMap { $0 }.prefix(2), ["Private Cloud Compute", "On Studio"], "as it goes")
         XCTAssertEqual(said?.backend, .device)
         XCTAssertEqual(said?.text, "The lens hood fits the old mount.", "nothing of the halves is left")
         XCTAssertEqual(rig.chat.place, YapLylaPlace(.device))
@@ -1134,7 +1365,7 @@ final class YapLylaTests: XCTestCase {
         ready = [.cloud, .device]
         said = await ask(.macCloudDevice)
         XCTAssertEqual(asked, [.cloud], "one that is known to be away is not waited for")
-        XCTAssertEqual(said?.place, "Apple Private Cloud")
+        XCTAssertEqual(said?.place, "Private Cloud Compute")
         ready = []
         said = await ask(.macCloudDevice)
         XCTAssertEqual(asked, [])
@@ -1443,7 +1674,62 @@ final class YapLylaTests: XCTestCase {
         let wire = Wire(tellsProgress: false)
         _ = await YapMacComputeAPI(transport: wire).chat(
             endpoint, token: "t", request: .init(messages: [], maxTokens: 9), timeout: 5, connectTimeout: 1, maySend: { false }, onText: { _ in XCTFail("locked"); return true })
-        XCTAssertFalse(wire.asked.contains { $0.hasSuffix("progress") })
+        XCTAssertEqual(wire.asked, [], "nor is the question sent")
+    }
+
+    /// A Mac that writes for as long as somebody listens.
+    private final class Endless: YapSyncTransport, @unchecked Sendable {
+        private let lock = NSLock()
+        private var hungUp = false, asks = 0
+        let progress: Int
+        init(progress: Int) { self.progress = progress }
+        var isHungUp: Bool { lock.withLock { hungUp } }
+        var isAsked: Bool { lock.withLock { asks > 0 } }
+
+        func send(_ request: YapHTTPRequest, to endpoint: YapSyncEndpoint, timeout: TimeInterval) async throws -> YapHTTPResponse {
+            try await send(request, to: endpoint, timeout: timeout, connectTimeout: timeout)
+        }
+
+        func send(_ request: YapHTTPRequest, to endpoint: YapSyncEndpoint, timeout: TimeInterval, connectTimeout: TimeInterval) async throws -> YapHTTPResponse {
+            guard request.path.hasSuffix("progress") else {
+                lock.withLock { asks += 1 }
+                do { try await Task.sleep(nanoseconds: 20_000_000_000) } catch {
+                    lock.withLock { hungUp = true }
+                    throw error
+                }
+                return YapHTTPResponse(status: 200, headers: [:], body: Data(#"{"content":"late"}"#.utf8))
+            }
+            try await Task.sleep(nanoseconds: 20_000_000)
+            return YapHTTPResponse(status: progress, headers: [:], body: Data(#"{"content":"one","isDone":false}"#.utf8))
+        }
+    }
+
+    /// Whoever asked is told why, and the Mac stops writing: with one that says how far it is, and with an old one.
+    func testTheMacIsHungUpOnWhenTheLockComesOnOrNobodyWantsTheRest() async throws {
+        let endpoint = YapSyncEndpoint(host: "127.0.0.1", port: 9), body = YapComputeChatRequest(messages: [["role": "user", "content": "?"]], maxTokens: 9)
+        for (status, isLock) in [(200, true), (404, true), (200, false)] {
+            let mac = Endless(progress: status), started = Date()
+            let answer = await YapMacComputeAPI(transport: mac).chat(
+                endpoint, token: "t", request: body, timeout: 20, connectTimeout: 1,
+                maySend: { !isLock || !mac.isAsked || Date().timeIntervalSince(started) < 0.2 }, onText: { _ in isLock })
+            XCTAssertEqual(answer, .failure(.privacyLocked), "\(status) \(isLock)")
+            XCTAssertTrue(mac.isHungUp, "\(status) \(isLock)")
+            XCTAssertLessThan(Date().timeIntervalSince(started), 10, "long before it would have been done")
+        }
+    }
+
+    /// The lock was on for a moment. What was given up is not handed to the next Mac when it is off again.
+    func testWhatTheLockGaveUpIsNotHandedToTheNextMac() async throws {
+        let one = YapPairedMac(macName: "One", token: "a"), two = YapPairedMac(macName: "Two", token: "b")
+        let endpoint = YapSyncEndpoint(host: "127.0.0.1", port: 9), seen = Seen()
+        let report = await YapComputeTextWalk(api: YapMacComputeAPI(transport: Endless(progress: 404))).run(
+            route: YapComputeRoute(macs: [one, two]), knownEndpoints: [one.id: endpoint, two.id: endpoint], deadline: 20, maySend: { true }
+        ) { _, token, _, _ -> Result<YapComputeChatResponse, YapComputeFailure> in
+            seen.add(token)
+            return .failure(.privacyLocked)
+        }
+        XCTAssertNil(report.answer)
+        XCTAssertEqual(seen.all, ["a"])
     }
 
     // MARK: - Where Apple's models are

@@ -6174,6 +6174,8 @@ final class PhoneSyncTests: XCTestCase {
     private func capturingLog(_ body: () async throws -> Void) async throws -> String {
         let url = tmp.appendingPathComponent("stderr-\(UUID().uuidString.prefix(6)).log")
         FileManager.default.createFile(atPath: url.path, contents: nil)
+        // What earlier tests logged goes where it belongs, and not in here.
+        Log.drain()
         fflush(stderr)
         let saved = dup(STDERR_FILENO)
         let descriptor = open(url.path, O_WRONLY | O_APPEND)
@@ -6227,6 +6229,7 @@ final class PhoneSyncTests: XCTestCase {
         }
         let lines = log.split(separator: "\n").filter { $0.contains("phone sync: compute") }.map(String.init)
         XCTAssertEqual(lines.count, 6, log)
+        guard lines.count == 6 else { return }
         XCTAssertTrue(
             lines[0].hasSuffix("phone sync: compute transcribe 1.0s audio → 7 words in "
                 + lines[0].components(separatedBy: " words in ").last!), lines[0])

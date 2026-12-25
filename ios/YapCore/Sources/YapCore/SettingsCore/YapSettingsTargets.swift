@@ -310,7 +310,7 @@ public extension YapSettingsCatalog {
             "mac.pairing": .init(.macSync),
             "mac.unpair": .init(.macSync, section: "Paired Computers & Sync"),
             "mac.compute": .init(.compute),
-            "mac.compute.lyla": .init(.compute, "compute_lyla", section: "Who Answers in Lyla"),
+            "mac.compute.lyla": .init(.compute, "compute_lyla", section: "Lyla in Chats"),
             "mac.compute.server": .init(.compute, "compute_add_server", section: "Linux Servers"),
             "mac.compute.streaming": .init(.compute, "compute_thin_client_streaming", section: "Streaming Offload"),
             "mac.compute.eagerLoad": .init(.compute, "compute_skip_eager_load", section: "Streaming Offload"),
