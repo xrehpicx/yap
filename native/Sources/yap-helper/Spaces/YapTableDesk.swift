@@ -35,6 +35,7 @@ final class YapTableEar {
     private let now: () -> Date
     private let after: (TimeInterval, @escaping () -> Void) -> Void
     private(set) var isOn = false
+    private var isRecording = false
     /// Another one with every recording. What comes back for an earlier one is dropped.
     private var turn = 0
     private var began = Date.distantPast
@@ -53,6 +54,7 @@ final class YapTableEar {
 
     func start() {
         guard !isOn else { return }
+        isRecording = false
         isOn = true
         listen()
     }
@@ -114,11 +116,28 @@ final class YapTableEar {
     func record(for seconds: TimeInterval, _ done: @escaping ([Float]?) -> Void) {
         turn += 1
         let turn = turn
-        microphone.start(heard: { _, _ in }, lost: { [weak self] _ in if self?.turn == turn { self?.turn += 1; done(nil) } })
+        isRecording = true
+        microphone.start(heard: { _, _ in }, lost: { [weak self] _ in
+            guard let self, self.turn == turn else { return }
+            self.turn += 1
+            self.isRecording = false
+            done(nil)
+        })
         after(seconds) { [weak self] in
             guard let self, self.turn == turn else { return }
-            self.microphone.stop({ [weak self] samples in if self?.turn == turn { done(samples) } }, transcript: { _ in })
+            self.microphone.stop({ [weak self] samples in
+                guard let self, self.turn == turn else { return }
+                self.isRecording = false
+                done(samples)
+            }, transcript: { _ in })
         }
+    }
+
+    func cancelRecord() {
+        guard isRecording else { return }
+        turn += 1
+        isRecording = false
+        microphone.cancel()
     }
 }
 
@@ -217,6 +236,7 @@ open class YapTableDesk: ObservableObject, @unchecked Sendable {
         guard !gate.isLocked else { return setLocked(true) }
         if session.wasEnded, ending == nil, session.isSeated, let id = session.id { ending = Ending(id: id, canShare: false) }
         let listens = session.isSeated && !session.isOut && !isMuted && ending == nil && !session.wasEnded
+        if session.phase != .knocking { ear.cancelRecord() }
         if listens { ear.start() } else { ear.stop(keepsLast: ending != nil && !session.isOut) }
         isListening = listens
         if session.isSeated, timer == nil {
@@ -239,6 +259,7 @@ open class YapTableDesk: ObservableObject, @unchecked Sendable {
     open func setLocked(_ locked: Bool) {
         guard locked else { return }
         ear.stop()
+        ear.cancelRecord()
         isListening = false
         timer?.invalidate()
         timer = nil
@@ -267,10 +288,11 @@ open class YapTableDesk: ObservableObject, @unchecked Sendable {
 
     /// Listens for the chime, and sits down when it is made out.
     public func join(_ invitation: YapTableInvitation) {
+        guard !gate.isLocked else { return setLocked(true) }
         problem = nil
         do { try session.knock(invitation) } catch { return problem = YapSpaceWords.problem(error) }
         ear.record(for: Self.chimeWait) { [weak self] samples in
-            guard let self else { return }
+            guard let self, self.session.phase == .knocking, !self.gate.isLocked else { return }
             if samples == nil { self.problem = "The microphone isn’t free. Try again in a moment." }
             self.session.heard(samples ?? [])
             guard self.session.phase == .knocking else { return }

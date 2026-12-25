@@ -280,6 +280,38 @@ final class YapTableDeskTests: XCTestCase {
         XCTAssertEqual(table[1].phase, .idle, "and nobody lets a ghost in")
     }
 
+    /// Turning on Ghost Mode or Privacy Lock during the chime listen window cancels the microphone immediately.
+    func testGhostModeAndPrivacyLockCancelChimeRecordingImmediately() throws {
+        for isLock in [false, true] {
+            let table = try YapTableBench("Ada", "Ben"), microphone = Microphone()
+            var earLater: [() -> Void] = []
+            let ear = YapTableEar(microphone: microphone, now: { table.clock.now }, after: { _, body in earLater.append(body) })
+            let desk = YapTableDesk(
+                session: table[1], engine: try YapSpaceBench(table.seats[1].person, clock: table.clock).engine, gate: table.seats[1].gate, ear: ear,
+                after: { _, _ in })
+            addTeardownBlock { desk.setLocked(true) }
+            try table[0].start(title: "Planning", group: "", inviting: [table.seats[1].person.card])
+            desk.join(try XCTUnwrap(table[1].invitations.first))
+            XCTAssertEqual(table[1].phase, .knocking)
+            XCTAssertTrue(microphone.isOpen)
+
+            if isLock {
+                desk.setLocked(true)
+            } else {
+                desk.setGhost(true)
+            }
+            XCTAssertEqual(table[1].phase, .idle)
+            XCTAssertFalse(microphone.isOpen)
+            XCTAssertEqual(microphone.cancels, 1)
+
+            // Late lost/timer callbacks after cancel must be ignored and set no stale problem.
+            microphone.lost?("taken")
+            earLater.forEach { $0() }
+            XCTAssertNil(desk.problem)
+            XCTAssertEqual(table[1].phase, .idle)
+        }
+    }
+
     func testWhatIsTakenBackAfterTheEndWasAskedForIsNotKept() throws {
         let rig = try rig()
         rig.table.say("from Ada", by: 0)
