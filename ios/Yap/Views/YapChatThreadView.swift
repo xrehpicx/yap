@@ -36,6 +36,10 @@ struct YapChatThreadView: View {
     @State private var footHeight: CGFloat = 0
     @State private var hasLanded = false
     @State private var cameMeanwhile = 0
+    @State private var showJumpButton = false
+    @State private var distanceFromBottom: CGFloat = 0
+    @State private var jumpToken = 0
+    @State private var jumpTask: Task<Void, Never>?
     @State private var flashing: Data?
     @State private var asking: Asking?
     @State private var details: YapMeshMessage?
@@ -72,6 +76,8 @@ struct YapChatThreadView: View {
             .toolbar { if !isLocked { bar } }
             .onAppear { isOnScreen = true }
             .onDisappear {
+                jumpTask?.cancel()
+                jumpTask = nil
                 isOnScreen = false
                 chats.leave(id)
             }
@@ -105,6 +111,28 @@ struct YapChatThreadView: View {
         if !isFollowing { isAtEnd = false }
     }
 
+    private func updateScrollDistance(_ distance: CGFloat) {
+        distanceFromBottom = distance
+        let atBottom = distance <= 36
+        if atBottom {
+            if !isAtEnd { arrivedAtEnd() }
+            if showJumpButton { showJumpButton = false }
+        } else {
+            if !isFollowing && distance > 64 && isAtEnd { isAtEnd = false }
+            let shouldShow = distance > 120
+            if showJumpButton != shouldShow { showJumpButton = shouldShow }
+        }
+    }
+
+    private var showsScrollToBottom: Bool {
+        guard thread.hasLoaded, !thread.recorder.isRecording else { return false }
+        if #available(iOS 18.0, *) {
+            return showJumpButton
+        } else {
+            return !isAtEnd && thread.messages.count > 6
+        }
+    }
+
     private var page: some View {
         GeometryReader { place in
             ScrollViewReader { scroller in
@@ -113,12 +141,51 @@ struct YapChatThreadView: View {
                 }
                 .scrollDismissesKeyboard(.interactively)
                 .modifier(YapChatSoftScrollEdges())
-                .modifier(YapChatHeldAtEnd(isAtEnd: isAtEnd) { isFollowing = false })
+                .modifier(YapChatHeldAtEnd(
+                    isAtEnd: isAtEnd,
+                    jumpToken: jumpToken,
+                    reduceMotion: reduceMotion,
+                    moved: {
+                        jumpTask?.cancel()
+                        jumpTask = nil
+                        isFollowing = false
+                    },
+                    distanceChanged: { updateScrollDistance($0) }
+                ))
                 .onChange(of: thread.rowsRevision) { _, _ in
                     guard isFollowing else { return }
                     // Once it has been laid out.
                     DispatchQueue.main.async { if isFollowing { scroller.scrollTo(Self.end, anchor: .bottom) } }
                 }
+                .overlay(alignment: .bottomTrailing) {
+                    if showsScrollToBottom {
+                        Button { jumpToEnd(scroller) } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .accessibilityHidden(true)
+                                if cameMeanwhile > 0 {
+                                    Text("\(cameMeanwhile)")
+                                        .font(YapChatType.figures(13, .semibold, relativeTo: .footnote, limit: 1.2))
+                                }
+                            }
+                            .padding(.horizontal, cameMeanwhile > 0 ? 12 : 0)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Capsule())
+                            .yapChatGlass(in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityAddTraits(.isButton)
+                        .contentShape(Capsule())
+                        .padding(.trailing, YapChatMetrics.margin)
+                        .padding(.bottom, 10)
+                        .transition(.scale(scale: 0.85).combined(with: .opacity))
+                        .accessibilityLabel(cameMeanwhile > 0 ? "\(cameMeanwhile) new messages" : "To the latest message")
+                        .accessibilityIdentifier("chat_scroll_to_bottom")
+                    }
+                }
+                .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: showsScrollToBottom)
                 .safeAreaInset(edge: .top, spacing: 0) { head }
                 .safeAreaInset(edge: .bottom, spacing: 0) { foot(scroller) }
                 .onChange(of: thread.hasLoaded, initial: true) { _, hasLoaded in if hasLoaded { land(scroller) } }
@@ -262,32 +329,9 @@ struct YapChatThreadView: View {
             note
         }
         .frame(maxWidth: .infinity)
-        // Messages glide visibly behind a soft progressive-blurred header like iOS Messages.
-        .background {
-            ZStack {
-                Rectangle().fill(.ultraThinMaterial)
-                LinearGradient(
-                    stops: [
-                        .init(color: YapEditorialPalette.canvas.opacity(0.72), location: 0),
-                        .init(color: YapEditorialPalette.canvas.opacity(0.35), location: 0.65),
-                        .init(color: YapEditorialPalette.canvas.opacity(0), location: 1)
-                    ],
-                    startPoint: .top, endPoint: .bottom)
-            }
-            .mask {
-                LinearGradient(
-                    stops: [
-                        .init(color: .black, location: 0),
-                        .init(color: .black, location: 0.72),
-                        .init(color: .clear, location: 1)
-                    ],
-                    startPoint: .top, endPoint: .bottom)
-            }
-            .padding(.bottom, -28)
-            .ignoresSafeArea(edges: .top)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
-        }
+        // On iOS 26, `.scrollEdgeEffectStyle(.soft, for: .all)` provides the native progressive blur
+        // without an opaque veil. Earlier iOS versions fall back to a light masked material blur.
+        .modifier(YapChatEdgeBackdrop(edge: .top))
     }
 
     private var standing: (text: String, isNear: Bool) {
@@ -337,21 +381,6 @@ struct YapChatThreadView: View {
                     .padding(.horizontal, 14).padding(.vertical, 8).yapChatGlass(in: Capsule(), isInteractive: false)
                     .transition(.opacity)
             }
-            if !isAtEnd, thread.hasLoaded, thread.messages.count > 6, !thread.recorder.isRecording {
-                Button { toEnd(scroller) } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "chevron.down").font(.system(size: 15, weight: .semibold))
-                        if cameMeanwhile > 0 { Text("\(cameMeanwhile)").font(YapChatType.figures(13, .semibold, relativeTo: .footnote, limit: 1.2)) }
-                    }
-                    .padding(.horizontal, cameMeanwhile > 0 ? 12 : 0)
-                    .frame(minWidth: 44, minHeight: 44)
-                    .yapChatGlass(in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .frame(maxWidth: .infinity, alignment: .trailing)
-                .padding(.trailing, YapChatMetrics.margin)
-                .accessibilityLabel(cameMeanwhile > 0 ? "\(cameMeanwhile) new messages" : "To the latest message")
-            }
             if let part = chats.preparing {
                 HStack(spacing: 10) {
                     ProgressView(value: part).progressViewStyle(.circular)
@@ -373,32 +402,7 @@ struct YapChatThreadView: View {
             }
         }
         .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: thread.toast)
-        // Messages scroll softly blurred behind the floating glass composer bar, matching iOS Messages.
-        .background {
-            ZStack {
-                Rectangle().fill(.ultraThinMaterial)
-                LinearGradient(
-                    stops: [
-                        .init(color: YapEditorialPalette.canvas.opacity(0), location: 0),
-                        .init(color: YapEditorialPalette.canvas.opacity(0.38), location: 0.45),
-                        .init(color: YapEditorialPalette.canvas.opacity(0.78), location: 1)
-                    ],
-                    startPoint: .top, endPoint: .bottom)
-            }
-            .mask {
-                LinearGradient(
-                    stops: [
-                        .init(color: .clear, location: 0),
-                        .init(color: .black, location: 0.34),
-                        .init(color: .black, location: 1)
-                    ],
-                    startPoint: .top, endPoint: .bottom)
-            }
-            .padding(.top, -26)
-            .ignoresSafeArea(edges: .bottom)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
-        }
+        .modifier(YapChatEdgeBackdrop(edge: .bottom))
         .background { GeometryReader { place in Color.clear.onChange(of: place.size.height, initial: true) { _, height in footHeight = height } } }
     }
 
@@ -436,7 +440,36 @@ struct YapChatThreadView: View {
     }
 
     private func toEnd(_ scroller: ScrollViewProxy) {
+        jumpToken &+= 1
         withAnimation(reduceMotion ? nil : .snappy(duration: 0.3)) { scroller.scrollTo(Self.end, anchor: .bottom) }
+    }
+
+    /// Reliably jumps all the way to the bottom even when scrolled far up in a long LazyVStack
+    /// with unmeasured rows or dynamic-height Lyla cards.
+    private func jumpToEnd(_ scroller: ScrollViewProxy) {
+        jumpTask?.cancel()
+        cameMeanwhile = 0
+        if thread.lyla != nil { isFollowing = true }
+        let lastRowID = thread.rows.last?.id
+        jumpToken &+= 1
+        withAnimation(reduceMotion ? nil : .snappy(duration: 0.32)) {
+            if let lastRowID { scroller.scrollTo(lastRowID, anchor: .bottom) }
+            scroller.scrollTo(Self.end, anchor: .bottom)
+        }
+        jumpTask = Task { @MainActor in
+            for delay in [120, 280] {
+                try? await Task.sleep(for: .milliseconds(delay))
+                guard !Task.isCancelled else { return }
+                if distanceFromBottom > 12 || !isAtEnd {
+                    jumpToken &+= 1
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                        scroller.scrollTo(Self.end, anchor: .bottom)
+                    }
+                } else {
+                    break
+                }
+            }
+        }
     }
 
     private func show(_ id: Data, _ scroller: ScrollViewProxy) {
@@ -491,19 +524,100 @@ private struct YapChatSoftScrollEdges: ViewModifier {
     }
 }
 
+/// Progressive edge backdrop behind the floating header/composer.
+/// On iOS 26, `.scrollEdgeEffectStyle(.soft, for: .all)` handles the progressive Gaussian blur cleanly
+/// without painting an opaque veil over messages. On iOS 17–25, a soft masked material provides the blur.
+private struct YapChatEdgeBackdrop: ViewModifier {
+    let edge: VerticalEdge
+
+    func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            content
+        } else {
+            legacyBlur(content)
+        }
+        #else
+        legacyBlur(content)
+        #endif
+    }
+
+    @ViewBuilder private func legacyBlur(_ content: Content) -> some View {
+        let isTop = edge == .top
+        content.background {
+            Rectangle()
+                .fill(.ultraThinMaterial)
+                .mask {
+                    LinearGradient(
+                        stops: isTop
+                            ? [.init(color: .black, location: 0), .init(color: .black, location: 0.55), .init(color: .clear, location: 1)]
+                            : [.init(color: .clear, location: 0), .init(color: .black, location: 0.45), .init(color: .black, location: 1)],
+                        startPoint: .top, endPoint: .bottom)
+                }
+                .padding(isTop ? .bottom : .top, -24)
+                .ignoresSafeArea(edges: isTop ? .top : .bottom)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+    }
+}
+
 /// The end of what was said stays in sight when the page gets lower or what is on it grows: the keyboard, a field with
-/// another line. Only for whoever is at the end: somebody who reads further up is left where they are, also when the
-/// button that leads back down comes in under them. Before iOS 18 one anchor is for all of it.
+/// another line. Only for whoever is at the end: somebody who reads further up is left where they are.
+/// On iOS 18+, also binds `ScrollPosition` and observes exact scroll geometry so the jump-to-bottom button
+/// always reaches the true bottom even when `LazyVStack` has unmeasured rows far below.
 private struct YapChatHeldAtEnd: ViewModifier {
     let isAtEnd: Bool
+    let jumpToken: Int
+    let reduceMotion: Bool
     /// A finger moves the page.
     let moved: () -> Void
+    let distanceChanged: (CGFloat) -> Void
 
     func body(content: Content) -> some View {
         if #available(iOS 18.0, *) {
-            content.defaultScrollAnchor(.bottom, for: .initialOffset).defaultScrollAnchor(isAtEnd ? .bottom : nil, for: .sizeChanges)
-                .onScrollPhaseChange { _, phase in if phase == .interacting { moved() } }
-        } else { content.defaultScrollAnchor(.bottom) }
+            content.modifier(YapChatHeldAtEnd18(
+                isAtEnd: isAtEnd,
+                jumpToken: jumpToken,
+                reduceMotion: reduceMotion,
+                moved: moved,
+                distanceChanged: distanceChanged
+            ))
+        } else {
+            content.defaultScrollAnchor(.bottom)
+        }
+    }
+}
+
+@available(iOS 18.0, *)
+private struct YapChatHeldAtEnd18: ViewModifier {
+    let isAtEnd: Bool
+    let jumpToken: Int
+    let reduceMotion: Bool
+    let moved: () -> Void
+    let distanceChanged: (CGFloat) -> Void
+
+    @State private var scrollPosition = ScrollPosition(edge: .bottom)
+
+    func body(content: Content) -> some View {
+        content
+            .scrollPosition($scrollPosition)
+            .defaultScrollAnchor(.bottom, for: .initialOffset)
+            .defaultScrollAnchor(isAtEnd ? .bottom : nil, for: .sizeChanges)
+            .onScrollPhaseChange { _, phase in
+                if phase == .interacting { moved() }
+            }
+            .onScrollGeometryChange(for: CGFloat.self) { geo in
+                let remaining = geo.contentSize.height - geo.visibleRect.maxY
+                return max(0, remaining)
+            } action: { _, distance in
+                distanceChanged(distance)
+            }
+            .onChange(of: jumpToken) { _, _ in
+                withAnimation(reduceMotion ? nil : .snappy(duration: 0.3)) {
+                    scrollPosition.scrollTo(edge: .bottom)
+                }
+            }
     }
 }
 

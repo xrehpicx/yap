@@ -9,8 +9,9 @@
 // Usage:
 //   node scripts/release.mjs                      # macOS + iOS in parallel
 //   node scripts/release.mjs --macos-only         # macOS DMG + GitHub Release only
-//   node scripts/release.mjs --ios-only           # iOS TestFlight archive + upload only
+//   node scripts/release.mjs --ios-only           # iOS TestFlight archive + upload + public beta only
 //   node scripts/release.mjs --skip-github        # build/notarize without gh release upload
+//   node scripts/release.mjs --skip-public-tf     # upload to TestFlight without external/public beta submission
 //   node scripts/release.mjs --clean-ios          # wipe persistent iOS Release DerivedData first
 //   node scripts/release.mjs --dry-run            # print planned steps & paths without building
 //
@@ -25,17 +26,19 @@ import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import path from 'node:path'
+import { publishToPublicTestFlight } from './testflight-public.mjs'
 
 const args = new Set(process.argv.slice(2))
 const macosOnly = args.has('--macos-only')
 const iosOnly = args.has('--ios-only')
 const skipGithub = args.has('--skip-github')
+const skipPublicTestFlight = args.has('--skip-public-tf')
 const cleanIos = args.has('--clean-ios')
 const dryRun = args.has('--dry-run')
 
 if (args.has('--help') || args.has('-h')) {
   console.log(
-    'usage: node scripts/release.mjs [--macos-only] [--ios-only] [--skip-github] [--clean-ios] [--dry-run]',
+    'usage: node scripts/release.mjs [--macos-only] [--ios-only] [--skip-github] [--skip-public-tf] [--clean-ios] [--dry-run]',
   )
   process.exit(0)
 }
@@ -258,6 +261,12 @@ async function runIOS() {
   } finally {
     rmSync(work, { recursive: true, force: true })
   }
+
+  if (!skipPublicTestFlight) {
+    const tfStarted = Date.now()
+    await publishToPublicTestFlight()
+    console.log(`[iOS:public-testflight] done (${formatDuration(Date.now() - tfStarted)})`)
+  }
 }
 
 const startedAll = Date.now()
@@ -269,6 +278,7 @@ if (dryRun) {
         tag,
         macos: !iosOnly,
         ios: !macosOnly,
+        publicTestFlight: !macosOnly && !skipPublicTestFlight,
         skipGithub,
         iosDerivedData,
         dmgPath,
