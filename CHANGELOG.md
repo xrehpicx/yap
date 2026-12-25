@@ -5,6 +5,10 @@
 - **Spaces AR Relocalization & Compact Finder (iOS):** Fixed ARKit stalling in relocalization on RoomPlan maps by disabling incompatible mesh reconstruction during initial world-map matching, checking tracking state per-frame, and snapshotting the richest `ARWorldMap` during scanning. While locating a room, the camera stays inside a compact rounded finder card with clear guidance, **Open 3D Plan**, and **Use Here** (plus **Update Map** to refresh the anchor) before smoothly expanding to full-screen AR once matched.
 - **Full Pin Studio & Post-Placement Editing (iOS + macOS):** Added a dedicated setup studio with live WYSIWYG previews for every pin type (Notes with 8 papers, 5 fonts, 5 layouts, 4 shapes, alignment, text size, and 10 accents; 3D Stickers with shape, color, and 4 finishes; Photos & Videos with 5 frames including Polaroid captions and video loop; Cut-Out Stickers with white die-cut outlines; and 3D Objects). Every attribute can be edited anytime afterward in the pin inspector with live 3D updates.
 - **Messages Blur & iOS 26 UI Polish (iOS):** Chat messages now glide visibly blurred beneath both the header and bottom composer bar like iOS Messages, destructive swipe-to-delete badges render crisp red instead of white circles in dark mode, and Space/Dimension removal confirmations use centered alerts with explicit Cancel buttons.
+- **Yap for iOS `0.1.88` (Build 30):**
+  - Fixed the chat scroll-to-bottom button hit area, inset jump, and long-thread scroll geometry so it reliably reaches the bottom and hides on arrival.
+  - Made the iOS 26 chat header and bottom composer blur genuinely translucent instead of milky/opaque.
+  - Added easy **Clear Chat History** for Lyla from the `Lyla` header menu, `•••` menu, and swipe-left on Lyla in Chats, with a clean confirmation alert.
 - **Yap for iOS `0.1.88` (Build 29):**
   - Includes the Spaces relocalization fix & compact finder card, full per-type Pin Studio & post-placement editing, blurred chat header/composer, and iOS 26 swipe/alert fixes.
 

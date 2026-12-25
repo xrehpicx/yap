@@ -22,7 +22,15 @@ struct YapChatLylaRow: View {
         .buttonStyle(.plain)
         .accessibilityIdentifier("chat_lyla_row")
         .contextMenu {
-            if !lyla.turns.isEmpty { Button("Clear Chat…", systemImage: "trash", role: .destructive) { isClearing = true } }
+            if !lyla.turns.isEmpty { Button("Clear Chat History…", systemImage: "trash", role: .destructive) { isClearing = true } }
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            if !lyla.turns.isEmpty {
+                Button(role: .destructive) { isClearing = true } label: {
+                    Label("Clear", systemImage: "trash")
+                }
+                .tint(.red)
+            }
         }
         .modifier(YapChatLylaClearing(lyla: lyla, isAsking: $isClearing))
     }
@@ -33,9 +41,12 @@ struct YapChatLylaClearing: ViewModifier {
     @Binding var isAsking: Bool
 
     func body(content: Content) -> some View {
-        content.confirmationDialog("Clear the chat with Lyla?", isPresented: $isAsking, titleVisibility: .visible) {
+        content.alert("Clear Lyla Chat History?", isPresented: $isAsking) {
             Button("Clear Chat", role: .destructive) { lyla.clear() }
-        } message: { Text("What you asked and what she said is deleted. What she found stays where it is.") }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("What you asked and what Lyla replied will be deleted. Your recordings, notes, and photos stay where they are.")
+        }
     }
 }
 
@@ -44,6 +55,7 @@ struct YapChatLylaTitle: View {
     @ObservedObject var lyla: YapLylaChat
     let name: String
     let service: YapLylaService
+    @Binding var isClearing: Bool
     @AppStorage(YapLylaPriority.key) private var priority = YapLylaPriority.standard
 
     var body: some View {
@@ -51,6 +63,9 @@ struct YapChatLylaTitle: View {
             // A line of its own: a section around an inline picker does not show its name.
             Text("Who Answers")
             YapLylaPriorityPicker(lyla: lyla).pickerStyle(.inline)
+            Divider()
+            Button("Clear Chat History…", systemImage: "trash", role: .destructive) { isClearing = true }
+                .disabled(lyla.turns.isEmpty)
         } label: { YapChatTitle(name: name, line: line, sign: "chevron.down") { EmptyView() } }
             .buttonStyle(.plain)
             .accessibilityElement(children: .ignore)
@@ -93,11 +108,11 @@ struct YapChatLylaMenu: View {
                 Label("Who Answers", systemImage: "sparkles")
                 Text(priority.offered(mayUseCloud: YapLylaAppleEngine.mayUseCloud).title)
             }
-            Button("Clear Chat…", systemImage: "trash", role: .destructive) { isClearing = true }.disabled(lyla.turns.isEmpty)
+            Button("Clear Chat History…", systemImage: "trash", role: .destructive) { isClearing = true }
+                .disabled(lyla.turns.isEmpty)
         } label: { Image(systemName: "ellipsis") }
             .accessibilityLabel("More")
             .accessibilityIdentifier("chat_lyla_more")
-            .modifier(YapChatLylaClearing(lyla: lyla, isAsking: $isClearing))
     }
 }
 

@@ -210,6 +210,17 @@ public enum YapChangelog {
     public static let entries: [YapChangelogEntry] = [
         YapChangelogEntry(
             version: "0.1.88",
+            build: 30,
+            date: "2026-12-25",
+            headline: "Rock-solid chat scroll-to-bottom button, crystal-clear translucent iOS 26 chat blur, and easy Lyla chat history clearing from the header menu, More menu, and Chats swipe.",
+            highlights: [
+                YapChangelogHighlight("Reliable Scroll-to-Bottom in Chats", "Moved the floating scroll-to-bottom pill above the composer with full-pill hit testing and iOS 18+ scroll geometry tracking so it always jumps cleanly to the latest message and dismisses on arrival.", category: .design),
+                YapChangelogHighlight("Translucent Chat Header & Input Blur", "Removed the heavy opaque veil on iOS 26 so messages glide softly blurred directly behind the floating glass header and composer bar like iOS Messages.", category: .design),
+                YapChangelogHighlight("Clear Lyla Chat History", "Added Clear Chat History to the Lyla header menu, swipe-to-clear on Lyla in Chats, and a crisp centered confirmation alert with Cancel.", category: .capture)
+            ]
+        ),
+        YapChangelogEntry(
+            version: "0.1.88",
             build: 29,
             date: "2026-12-25",
             headline: "Faster Spaces room detection with a compact finder viewfinder, a full Pin Studio with post-placement editing for every pin type, iOS Messages-style blurred chat chrome, and iOS 26 swipe and alert fixes.",

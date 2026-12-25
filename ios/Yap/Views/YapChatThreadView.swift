@@ -240,6 +240,12 @@ struct YapChatThreadView: View {
                 Text("It will be removed from their devices when they’re next in reach. A copy they were allowed to keep stays.")
             }
         }
+        .alert("Clear Lyla Chat History?", isPresented: $isClearing) {
+            Button("Clear Chat", role: .destructive) { thread.lyla?.clear() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("What you asked and what Lyla replied will be deleted. Your recordings, notes, and photos stay where they are.")
+        }
     }
 
     private func protected<Sheet: View>(@ViewBuilder _ sheet: @escaping () -> Sheet) -> some View {
@@ -309,7 +315,7 @@ struct YapChatThreadView: View {
     /// The name under the picture, and under that what the chat has to say before anything else.
     private var head: some View {
         VStack(spacing: 0) {
-            if let lyla = thread.lyla { YapChatLylaTitle(lyla: lyla, name: name, service: chats.lyla) } else {
+            if let lyla = thread.lyla { YapChatLylaTitle(lyla: lyla, name: name, service: chats.lyla, isClearing: $isClearing) } else {
                 Button { model.chatsNavigation.path.append(.info(id)) } label: {
                     YapChatTitle(name: name, line: standing.text, sign: "chevron.right") {
                         if contact?.trust == .verifiedInPerson {
