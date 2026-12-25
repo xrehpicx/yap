@@ -30,6 +30,9 @@ public final class YapKeyboardStudio: ObservableObject {
     @Published public private(set) var clipboardPeek: String?
     /// The selected text, while a bar of the user's own has something to offer for it.
     @Published public private(set) var selection: String?
+    /// Whether the user tapped the collapsed Edit Options button to reveal selection formatting
+    /// pills (Bold, Case, Cut, Copy, etc.) instead of the default word-replacement suggestions.
+    @Published public var isShowingSelectionTools = false
     @Published public private(set) var canUndo = false
     @Published public private(set) var canRedo = false
     /// The user is typing fast and the bar has stepped back.
@@ -370,14 +373,18 @@ public final class YapKeyboardStudio: ObservableObject {
     func hostDidChange() {
         guard session?.isTypingElsewhere != true else { return }
         let bar = customization.commandBar
-        // Asked of the app only for a bar the user arranged: it is a call into another process.
-        let selected = bar != .default && !isRestricted ? session?.bridge.selectedText : nil
+        // Asked of the app only for a bar the user arranged, and never when restricted or Privacy Locked.
+        let selected = bar != .default && !isRestricted && !isPrivacyLocked ? session?.bridge.selectedText : nil
         let now = selected?.isEmpty == false ? selected : nil
-        if selection != now { selection = now }
+        if selection != now {
+            selection = now
+            if isShowingSelectionTools { isShowingSelectionTools = false }
+        }
     }
 
     func fieldDidChange() {
         if panel != nil { panel = nil }
+        if isShowingSelectionTools { isShowingSelectionTools = false }
         // A dictation that waits belongs to the field it was asked for in.
         clearProof()
         sentences.reset()
@@ -390,6 +397,8 @@ public final class YapKeyboardStudio: ObservableObject {
     /// Privacy Lock went on: nothing that was copied, said or taken out of the text is held.
     func forgetPrivateContent() {
         if clipboardPeek != nil { clipboardPeek = nil }
+        if selection != nil { selection = nil }
+        if isShowingSelectionTools { isShowingSelectionTools = false }
         if panel == .catchUp || panel == .fieldProfile { panel = nil }
         unsavedPresses = [:]
         unsavedHits = []
@@ -410,6 +419,7 @@ public final class YapKeyboardStudio: ObservableObject {
         if mathResult != nil { mathResult = nil }
         if clipboardPeek != nil { clipboardPeek = nil }
         if selection != nil { selection = nil }
+        if isShowingSelectionTools { isShowingSelectionTools = false }
         if dialedTone != nil { dialedTone = nil }
         tape.reset()
         publishTape()
@@ -550,6 +560,7 @@ public final class YapKeyboardStudio: ObservableObject {
         default:
             if let edit = pill.edit { session.editSelection(edit) }
         }
+        if isShowingSelectionTools { isShowingSelectionTools = false }
         hostDidChange()
     }
 

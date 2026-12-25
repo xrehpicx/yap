@@ -646,6 +646,52 @@ final class YapKeyboardCorrectorEngineTests: XCTestCase {
         XCTAssertNil(YapKeyboardCorrectorEngine.trailingToken(in: "'"))
     }
 
+    // MARK: - Selection suggestions
+
+    func testSelectingAMisspelledWordOffersReplacementSuggestionsWithoutAutoApply() {
+        let engine = makeEngine()
+        let bar = engine.barState(in: YapCorrectorContext(contextBefore: "see ", selectedText: "teh"))
+        XCTAssertTrue(bar.isSelectionSuggestions)
+        XCTAssertEqual(bar.primary?.text, "the")
+        XCTAssertEqual(bar.primary?.displayText, "the")
+        XCTAssertEqual(bar.primary?.kind, .selectionReplacement)
+        XCTAssertEqual(bar.primary?.willAutoApply, false)
+    }
+
+    func testSelectingAWordPreservesOuterWhitespaceAndPunctuationInReplacementText() {
+        let engine = makeEngine()
+        let bar = engine.barState(in: YapCorrectorContext(contextBefore: "say ", selectedText: " \"teh\", "))
+        XCTAssertTrue(bar.isSelectionSuggestions)
+        XCTAssertEqual(bar.primary?.displayText, "the")
+        XCTAssertEqual(bar.primary?.text, " \"the\", ")
+        XCTAssertEqual(bar.primary?.kind, .selectionReplacement)
+    }
+
+    func testSelectingAValidWordOffersCaseVariantsAndCompletions() {
+        let checker = MockSpellChecker(completions: ["hello": ["hello", "hellos", "helloworld"]])
+        let engine = makeEngine(checker: checker)
+        let bar = engine.barState(in: YapCorrectorContext(contextBefore: "", selectedText: "hello"))
+        XCTAssertTrue(bar.isSelectionSuggestions)
+        let candidates = bar.slots.compactMap { $0 }
+        let texts = candidates.map(\.text)
+        XCTAssertFalse(texts.contains("hello"), "should not suggest replacing a word with itself")
+        XCTAssertTrue(texts.contains("Hello") || texts.contains("hellos"), "offers alternate casing or completions: \(texts)")
+        XCTAssertTrue(candidates.allSatisfy { $0.kind == .selectionReplacement && !$0.willAutoApply })
+    }
+
+    func testSelectingMultipleWordsOrRestrictedFieldReturnsNoWordSuggestions() {
+        let engine = makeEngine()
+        let phrase = engine.barState(in: YapCorrectorContext(contextBefore: "", selectedText: "hello world"))
+        XCTAssertEqual(phrase, .empty)
+
+        let secure = engine.barState(in: YapCorrectorContext(
+            contextBefore: "",
+            traits: YapTextFieldTraits(isSecureTextEntry: true),
+            selectedText: "teh"
+        ))
+        XCTAssertEqual(secure, .suppressed)
+    }
+
     // MARK: - Memory boundary
 
     /// The extension must stay far below its memory ceiling, so nothing in this folder may

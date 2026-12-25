@@ -1147,7 +1147,21 @@ public struct YapKeyboardView: View {
                     onPress: { followUps.pressed($0) }, onTap: { typing.followUpTapped(slot: $0) }
                 )
             } else if let state = quickTypeState {
-                quickTypeBar(state)
+                if !offeredSelectionPills.isEmpty, !studio.isShowingSelectionTools {
+                    HStack(spacing: 0) {
+                        quickTypeBar(state)
+                        selectionEditToggleButton(labeled: false)
+                    }
+                } else {
+                    quickTypeBar(state)
+                }
+            } else if !offeredSelectionPills.isEmpty, !studio.isShowingSelectionTools {
+                HStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    selectionEditToggleButton(labeled: true)
+                    Spacer(minLength: 0)
+                }
+                .frame(height: barHeight)
             } else {
                 yapControlsBar
             }
@@ -1340,15 +1354,60 @@ public struct YapKeyboardView: View {
         case pills([YapSelectionPill])
     }
 
+    /// Formatting and edit pills available for the currently selected text.
+    private var offeredSelectionPills: [YapSelectionPill] {
+        guard barMode == .standard, !privacyLockEnabled else { return [] }
+        let active = studio.selection ?? typing.selectedText
+        return YapSelectionPill.offered(
+            customization.commandBar.selectionPills, selection: active, hasFullAccess: drawers.hasStorage,
+            isSensitiveField: typing.policy.isRestricted
+        )
+    }
+
+    /// A single button shown beside word suggestions when text is selected; tapping it expands
+    /// the full row of formatting and edit options (Bold, Case, Cut, Copy, etc.).
+    private func selectionEditToggleButton(labeled: Bool) -> some View {
+        Button {
+            typing.feedback.tap()
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
+                studio.isShowingSelectionTools = true
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "textformat")
+                    .font(.system(size: 13, weight: .semibold))
+                if labeled {
+                    Text("Edit")
+                        .font(.system(size: 14, weight: .medium))
+                }
+            }
+            .foregroundStyle(palette.label)
+            .padding(.horizontal, labeled ? 12 : 9)
+            .frame(minWidth: 34, height: candidateCapsuleHeight)
+            .background(Capsule().fill(palette.functionKey))
+            .frame(height: barHeight)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.trailing, labeled ? 0 : 4)
+        .accessibilityLabel("Edit Options")
+        .accessibilityHint("Shows bold, case, cut, copy and other formatting options")
+        .accessibilityIdentifier("yap_bar_selection_options")
+    }
+
     private var takeover: Takeover? {
         guard barMode == .standard else { return nil }
         if studio.proof.state != .empty { return .proof }
         if let panel = studio.panel { return .panel(panel) }
-        let pills = YapSelectionPill.offered(
-            customization.commandBar.selectionPills, selection: studio.selection, hasFullAccess: drawers.hasStorage,
-            isSensitiveField: typing.policy.isRestricted
-        )
-        return pills.isEmpty ? nil : .pills(pills)
+        // On QWERTY (non-Reed), keep word replacement suggestions visible by default and reveal
+        // edit pills when the user taps the Edit button. On Voice-Only / Reed (which have no
+        // QuickType word bar), show the edit pills directly so formatting remains reachable.
+        let revealsPills = studio.isShowingSelectionTools || !isQwerty || isReed
+        if revealsPills {
+            let pills = offeredSelectionPills
+            if !pills.isEmpty { return .pills(pills) }
+        }
+        return nil
     }
 
     @ViewBuilder
@@ -1361,7 +1420,12 @@ public struct YapKeyboardView: View {
                 chips: pills.map { pill in
                     .init(id: pill.rawValue, title: pill.title, symbol: pill.symbolName) { studio.perform(pill) }
                 },
-                palette: palette, height: barHeight, feedback: typing.feedback
+                palette: palette, height: barHeight, feedback: typing.feedback,
+                onClose: {
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
+                        studio.isShowingSelectionTools = false
+                    }
+                }
             )
         case .panel(.snippets):
             YapBarChips(

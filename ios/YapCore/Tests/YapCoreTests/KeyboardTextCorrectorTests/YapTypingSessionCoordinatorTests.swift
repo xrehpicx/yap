@@ -2187,4 +2187,32 @@ final class YapTypingSessionCoordinatorTests: XCTestCase {
         XCTAssertTrue(h.text.hasSuffix("The cat was here and went home. "))
         XCTAssertEqual(h.text.count, 40 * 32)
     }
+
+    // MARK: - Selection replacement suggestions
+
+    func testSelectingAWordShowsReplacementSuggestionsAndReplacesInPlaceWithoutTrailingSpace() throws {
+        let h = TypingHarness(text: "see teh dog")
+        h.bridge.moveCursor(toGraphemeOffset: 4)
+        h.bridge.selectForward(graphemes: 3)
+        let selected = h.hostCallback()
+        XCTAssertEqual(h.coordinator.selectedText, "teh")
+        XCTAssertEqual(selected.quickType?.isSelectionSuggestions, true)
+        let primary = try XCTUnwrap(selected.quickType?.primary)
+        XCTAssertEqual(primary.kind, .selectionReplacement)
+        XCTAssertEqual(primary.text, "the")
+
+        let replaced = h.coordinator.handleSuggestionTap(primary, now: h.now + 0.2)
+        XCTAssertEqual(h.text, "see the dog", "replaces selected word in place without adding an extra space")
+        XCTAssertNil(h.coordinator.selectedText)
+        XCTAssertTrue(replaced.events.contains(.suggestionAccepted))
+    }
+
+    func testRestrictedFieldNeverExposesSelectedTextOrSelectionSuggestions() {
+        let h = TypingHarness(text: "see teh", traits: YapTextFieldTraits(isSecureTextEntry: true))
+        h.bridge.moveCursor(toGraphemeOffset: 4)
+        h.bridge.selectForward(graphemes: 3)
+        let result = h.hostCallback()
+        XCTAssertNil(h.coordinator.selectedText)
+        XCTAssertEqual(result.quickType, .suppressed)
+    }
 }

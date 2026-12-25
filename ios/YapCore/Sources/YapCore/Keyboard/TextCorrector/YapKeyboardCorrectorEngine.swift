@@ -44,6 +44,8 @@ public struct YapQuickTypeCandidate: Equatable, Hashable, Sendable {
         /// The Undo pill after a swipe left from Delete: `text` is everything the swipe
         /// took out, and a tap puts it back.
         case restoreDeleted
+        /// A word suggestion that replaces the currently selected word in place.
+        case selectionReplacement
     }
 
     /// What tapping the candidate puts in the text.
@@ -99,6 +101,11 @@ public struct YapQuickTypeBarState: Equatable, Sendable {
     /// The Undo pill, when that is what the bar is showing.
     public var restoreCandidate: YapQuickTypeCandidate? {
         slots.compactMap { $0 }.first { $0.kind == .restoreDeleted }
+    }
+
+    /// True when the bar is offering word-replacement suggestions for a selected word.
+    public var isSelectionSuggestions: Bool {
+        slots.contains { $0?.kind == .selectionReplacement }
     }
 
     public static let empty = YapQuickTypeBarState()
@@ -187,6 +194,8 @@ public struct YapCorrectorContext: Sendable {
     public var policy: YapKeyboardPrivacyPolicy
     /// The automatic replacement the next Backspace would take back, if any.
     public var pendingUndo: LastAutoReplacement?
+    /// The text currently selected in the field, when any.
+    public var selectedText: String?
 
     public init(
         contextBefore: String,
@@ -195,7 +204,8 @@ public struct YapCorrectorContext: Sendable {
         prefersCurlyApostrophe: Bool = false,
         traits: YapTextFieldTraits = YapTextFieldTraits(),
         policy: YapKeyboardPrivacyPolicy? = nil,
-        pendingUndo: LastAutoReplacement? = nil
+        pendingUndo: LastAutoReplacement? = nil,
+        selectedText: String? = nil
     ) {
         self.contextBefore = contextBefore
         self.startsAtFieldStart = startsAtFieldStart
@@ -204,6 +214,7 @@ public struct YapCorrectorContext: Sendable {
         self.traits = traits
         self.policy = policy ?? traits.policy
         self.pendingUndo = pendingUndo
+        self.selectedText = selectedText
     }
 }
 
@@ -682,6 +693,10 @@ public struct YapKeyboardCorrectorEngine {
     public func barState(in context: YapCorrectorContext) -> YapQuickTypeBarState {
         guard context.policy.allowsPredictions else { return .suppressed }
 
+        if let selected = context.selectedText, !selected.isEmpty {
+            return selectionBarState(for: selected, in: context)
+        }
+
         if let token = Self.trailingToken(in: context.contextBefore) {
             let evaluation = evaluate(token, in: context, includingCandidates: true)
             let emoji = Self.isCorrectable(token) ? emojiCandidate(for: token.text, in: context) : nil
@@ -710,6 +725,129 @@ public struct YapKeyboardCorrectorEngine {
             primary: predictions.first,
             secondary: emojiCandidate(for: nil, in: context) ?? predictions.dropFirst().first
         )
+    }
+
+    /// Word-replacement suggestions for a single selected word (preserving any leading or
+    /// trailing whitespace and outer punctuation). Returns `.empty` for multi-word selections
+    /// or non-word spans.
+    public func selectionBarState(for selected: String, in context: YapCorrectorContext) -> YapQuickTypeBarState {
+        guard context.policy.allowsPredictions, !selected.isEmpty, selected.count <= 256,
+              let span = Self.splitSelectedWord(selected)
+        else { return .empty }
+
+        let token = YapTypedToken(text: span.core, prefix: context.contextBefore + span.leading)
+        guard Self.isCorrectable(token),
+              !YapSmartPunctuationEngine.isCodeLike(contextBefore: context.contextBefore, traits: context.traits)
+        else { return .empty }
+
+        let text = span.core
+        let key = Self.normalized(text)
+        let pattern = Self.casePattern(of: text)
+        func shaped(_ word: String) -> String {
+            Self.apostrophe(Self.applying(pattern, to: word), curly: context.prefersCurlyApostrophe)
+        }
+
+        var seen: Set<String> = [text]
+        var replacements: [YapQuickTypeCandidate] = []
+        func add(_ word: String) {
+            guard !word.isEmpty, replacements.count < 3, seen.insert(word).inserted else { return }
+            replacements.append(YapQuickTypeCandidate(
+                text: span.leading + word + span.trailing,
+                displayText: word,
+                kind: .selectionReplacement,
+                willAutoApply: false
+            ))
+        }
+
+        if let expansion = textReplacements[key] { add(expansion) }
+        if text == "i" { add("I") }
+        if let contraction = Self.contractions[key] { add(shaped(contraction)) }
+        if let ambiguous = Self.ambiguousContractions[key] { add(shaped(ambiguous)) }
+        if let canonical = fieldBox.byKey[key] ?? learnedTerms[key] ?? lexiconTerms[key] { add(canonical) }
+        if let rewrite = learnedRewrites[key] { add(rewrite) }
+
+        if context.traits.spellCheckingEnabled, text.count >= 2,
+           spellChecker.isMisspelled(text, language: language) {
+            for guess in scoredGuesses(for: text).sorted(by: { $0.score > $1.score }) {
+                add(shaped(guess.word))
+            }
+        }
+
+        if replacements.count < 3, text.count >= 2 {
+            let own = personalModel?.completions(for: text) ?? []
+            var completions = (own + spellChecker.completions(forPartialWord: text, language: language))
+                .filter { $0.count > text.count }
+            let recent = recentlyAccepted
+            completions = completions.enumerated().sorted { first, second in
+                let a = recent.contains(Self.normalized(first.element))
+                let b = recent.contains(Self.normalized(second.element))
+                return a == b ? first.offset < second.offset : a
+            }.map(\.element)
+            for completion in completions.prefix(4) {
+                add(shaped(completion))
+            }
+        }
+
+        if replacements.count < 3 {
+            let lower = text.lowercased()
+            let title = Self.applying(.title, to: lower)
+            let upper = text.uppercased()
+            switch pattern {
+            case .lower:
+                add(title)
+                if text.count > 1 { add(upper) }
+            case .title:
+                add(lower)
+                if text.count > 1 { add(upper) }
+            case .upper:
+                add(title)
+                add(lower)
+            case .mixed:
+                add(lower)
+                add(title)
+            }
+        }
+
+        if replacements.count < 3, let emoji = emojiCandidate(for: text, in: context) {
+            add(emoji.text)
+        }
+
+        switch replacements.count {
+        case 0:
+            return .empty
+        case 1:
+            return YapQuickTypeBarState(primary: replacements[0])
+        case 2:
+            return YapQuickTypeBarState(primary: replacements[0], secondary: replacements[1])
+        default:
+            return YapQuickTypeBarState(verbatim: replacements[1], primary: replacements[0], secondary: replacements[2])
+        }
+    }
+
+    /// Splits a single selected word into outer whitespace/punctuation and the core word.
+    /// Returns `nil` for multi-word selections, empty text, or non-word tokens.
+    static func splitSelectedWord(_ selected: String) -> (leading: String, core: String, trailing: String)? {
+        func isOuter(_ character: Character) -> Bool {
+            character.isWhitespace || character.isNewline
+                || (!character.isLetter && !character.isNumber)
+        }
+        var start = selected.startIndex
+        while start < selected.endIndex, isOuter(selected[start]) {
+            start = selected.index(after: start)
+        }
+        var end = selected.endIndex
+        while end > start {
+            let previous = selected.index(before: end)
+            guard isOuter(selected[previous]) else { break }
+            end = previous
+        }
+        guard start < end else { return nil }
+        let core = String(selected[start..<end])
+        guard core.count <= 64,
+              core.contains(where: \.isLetter),
+              core.allSatisfy({ $0.isLetter || YapTextClass.isApostrophe($0) })
+        else { return nil }
+        return (String(selected[..<start]), core, String(selected[end...]))
     }
 
     /// An emoji for the word at the cursor, which it takes the place of when tapped, or,

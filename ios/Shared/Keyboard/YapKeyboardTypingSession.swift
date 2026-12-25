@@ -104,6 +104,8 @@ public final class YapKeyboardTypingSession: ObservableObject {
     // MARK: Published to the bar
 
     @Published public private(set) var quickType = YapQuickTypeBarState.empty
+    /// The selected text currently reported by the host (cleared in restricted fields and under Privacy Lock).
+    @Published public private(set) var selectedText: String?
     @Published public private(set) var policy: YapKeyboardPrivacyPolicy
     @Published public private(set) var field: YapKeyboardFieldContext
     /// The letter keys are showing: Native Keyboard, not the voice-only one. Follows
@@ -326,6 +328,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
                 dropLexicons()
             }
             recentWriting.isPrivacyLocked = newValue
+            coordinator.isPrivacyLocked = newValue
             // One that was only waited for has let go of none of its sentences.
             let hasSentences = wasAwaited && !sentenceEngine.isPrivacyLocked
             sentenceEngine.isPrivacyLocked = newValue
@@ -350,6 +353,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
                 coordinator.forgetSuggestions()
                 newestGeneration.invalidate()
                 displayedGeneration = nil
+                if selectedText != nil { selectedText = nil }
                 if quickType != coordinator.quickType { quickType = coordinator.quickType }
                 if wordState != .unknown {
                     wordState = .unknown
@@ -383,6 +387,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
         leaveInk()
         dropLexicons()
         recentWriting.isPrivacyLocked = true
+        coordinator.isPrivacyLocked = true
         silent.gateMayHaveChanged()
         syncFaultLines()
         refreshSentences(always: true)
@@ -1049,9 +1054,11 @@ public final class YapKeyboardTypingSession: ObservableObject {
         }
         guard quickType.slots.indices.contains(slot), quickType.slots[slot] == coordinator.quickType.slots[slot]
         else { return }
+        let wasSelection = quickType.slots[slot]?.kind == .selectionReplacement
         feedback.barTap()
         let now = Self.now()
         finish(coordinator.handleSuggestionTap(slot: slot, now: now), now: now)
+        if wasSelection { studio.hostDidChange() }
     }
 
     // MARK: Live Ink
@@ -1442,6 +1449,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
         meetingTermLoads += 1
         coordinator.updateFieldTerms([])
         fieldCompletions = []
+        if selectedText != nil { selectedText = nil }
         if !quickType.isEmpty || quickType.isSuppressed { quickType = .empty }
         onResult?(result, Self.now())
     }
@@ -1772,6 +1780,11 @@ public final class YapKeyboardTypingSession: ObservableObject {
             // A field that became secure or restricted keeps no word list; one that
             // stopped being so reads it again.
             syncGlideMemory()
+        }
+        let nextSelection = isPrivacyLocked ? nil : coordinator.selectedText
+        if selectedText != nextSelection {
+            selectedText = nextSelection
+            if studio.isShowingSelectionTools { studio.isShowingSelectionTools = false }
         }
         refreshQuickType()
         refreshSentences()
