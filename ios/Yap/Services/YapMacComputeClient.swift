@@ -265,15 +265,21 @@ final class YapMacComputeClient: @unchecked Sendable {
     ///
     /// - Parameter gate: Privacy Lock as it is saved. Read again before anything is sent, and before what comes
     ///   back is used.
+    /// - Parameter onText: what is written so far, while it is being written. False when nobody wants the rest.
     func chat(
-        _ messages: [[String: String]], maxTokens: Int, route: YapComputeRoute, gate: @escaping @Sendable () -> YapComputeLockGate
+        _ messages: [[String: String]], maxTokens: Int, route: YapComputeRoute, gate: @escaping @Sendable () -> YapComputeLockGate,
+        onText: @escaping @Sendable (String) async -> Bool = { _ in true }
     ) async -> (text: String, by: String)? {
         guard route.usesMac else { return nil }
         let routes = knownRoutes(), api = api, body = YapComputeChatRequest(messages: messages, maxTokens: maxTokens)
         let report = await YapComputeTextWalk(api: api).run(
             route: route, knownEndpoints: routes.endpoints, unreachable: routes.unreachable, deadline: YapComputeTiming.lylaDeadline,
             maySend: { route.macs.allSatisfy { gate().allows($0, for: .lyla) } }
-        ) { await api.chat($0, token: $1, request: body, timeout: $2, connectTimeout: $3) }
+        ) { endpoint, token, timeout, connectTimeout in
+            await api.chat(
+                endpoint, token: token, request: body, timeout: timeout, connectTimeout: connectTimeout,
+                maySend: { route.macs.allSatisfy { gate().allows($0, for: .lyla) } }, onText: onText)
+        }
         for (id, endpoint) in report.reachedEndpoints { remember(id, endpoint: endpoint) }
         for attempt in report.attempts where attempt.failure == .unreachable && !routes.unreachable.contains(attempt.macID) {
             remember(attempt.macID, endpoint: nil)

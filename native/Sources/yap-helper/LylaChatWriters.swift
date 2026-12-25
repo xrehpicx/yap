@@ -1,60 +1,61 @@
 import Foundation
-#if canImport(FoundationModels)
-import FoundationModels
-#endif
 
-/// Who writes Lyla's answers in Chats on this Mac.
+/// Who writes Lyla's answers in Chats on this Mac: its own language model, Apple's in Private Cloud Compute, and the one
+/// of macOS. `YapLylaPriority` says in what order. Never a paired Linux server: what Ambient heard here is not sent to
+/// one (`ComputeServers`), and the model here can do this.
 enum LylaChatWriters {
-    /// The language model on this Mac, and the one of macOS when it is not there. Never a paired Linux server:
-    /// what Ambient heard here is not sent to one (`ComputeServers`), and the model here can do this.
     static func live(keepsModelWarm: @escaping () -> Bool, isOpen: @escaping @Sendable () -> Bool) -> [YapLylaMeans.Writer] {
         [
-            .init(room: .computer) { prompt in
-                let job = PhoneSyncChatJob(messages: prompt.messages, maxTokens: YapLylaPrompt.answerTokens, temperature: 0)
-                guard isOpen(), let written = try? await PhoneSyncComputePipeline.chat(job, keepServerWarm: keepsModelWarm()) else { return nil }
-                return YapLylaDraft(json: written.text).map { ($0, nil) }
+            .init(.mac, room: .computer, isReady: { hasOwnModel }) { toolbox, show in
+                await YapLylaChatModel.answer(toolbox, show: show) { messages, show in
+                    await own(messages, keepsWarm: keepsModelWarm(), isOpen: isOpen, show: show)
+                }.map { .init($0) }
             },
-            .init(room: .device) { prompt in isOpen() ? await apple(prompt).map { ($0, nil) } : nil },
+            .init(.cloud, room: .cloud, isReady: { YapLylaAppleEngine.obstacle(.cloud) == nil }) { toolbox, show in
+                isOpen() ? await YapLylaAppleEngine.answer(.cloud, toolbox, show: show).map { .init($0) } : nil
+            },
+            .init(.device, room: .device, isReady: { YapLylaAppleEngine.obstacle(.device) == nil }) { toolbox, show in
+                isOpen() ? await YapLylaAppleEngine.answer(.device, toolbox, show: show).map { .init($0) } : nil
+            },
         ]
     }
 
-    /// Somebody on this Mac can write an answer: its own language model, on its disk already, or the one of macOS.
-    /// Without either the lines that fit are the answer.
-    static var canWrite: Bool {
-        (SpeechRewriter.isEngineAvailable && SpeechRewriter.isModelCachedOnDisk) || YapCatchUpAppleEngine.unavailability == nil
+    /// Yap's language model is on this Mac's disk already. Nothing is downloaded for a question.
+    static var hasOwnModel: Bool { SpeechRewriter.isEngineAvailable && SpeechRewriter.isModelCachedOnDisk }
+
+    /// Somebody on this Mac can write an answer. Without anybody the lines that fit are the answer.
+    static var canWrite: Bool { hasOwnModel || YapLylaAppleEngine.obstacle(.device) == nil }
+
+    /// Where the next answer is written, going by what is there now.
+    static func next(_ priority: YapLylaPriority) -> YapLylaPlace? {
+        priority.order.first { one in
+            switch one {
+            case .mac: return hasOwnModel
+            case .cloud: return YapLylaAppleEngine.obstacle(.cloud) == nil
+            case .device: return YapLylaAppleEngine.obstacle(.device) == nil
+            }
+        }.map { YapLylaPlace($0) }
     }
 
-    private static func apple(_ prompt: YapLylaPrompt) async -> YapLylaDraft? {
-        #if canImport(FoundationModels)
-        if #available(macOS 26.0, *), YapCatchUpAppleEngine.unavailability == nil {
-            let session = LanguageModelSession(model: SystemLanguageModel.default, instructions: prompt.instructions)
-            guard let written = try? await session.respond(
-                to: prompt.text, generating: LylaWritten.self,
-                options: GenerationOptions(temperature: 0, maximumResponseTokens: YapLylaPrompt.answerTokens)
-            ).content else { return nil }
-            return YapLylaDraft(sentences: written.isAnswered ? written.sentences.map { .init(text: $0.text, lines: $0.lines) } : [])
+    /// What this Mac's own model writes, a piece at a time. The model is let go of as soon as nobody wants the rest.
+    @MainActor
+    private static func own(
+        _ messages: [[String: String]], keepsWarm: Bool, isOpen: @escaping @Sendable () -> Bool, show: @escaping YapLylaChatModel.Show
+    ) async -> String? {
+        guard isOpen() else { return nil }
+        let job = PhoneSyncChatJob(messages: messages, maxTokens: YapLylaPrompt.answerTokens, temperature: 0.2)
+        let (pieces, feed) = AsyncStream.makeStream(of: String.self, bufferingPolicy: .bufferingNewest(1))
+        let work = Task.detached(priority: .userInitiated) { () -> String? in
+            defer { feed.finish() }
+            return try? await PhoneSyncComputePipeline.chat(job, keepServerWarm: keepsWarm) { feed.yield($0) }.text
         }
-        #endif
-        return nil
+        return await withTaskCancellationHandler {
+            for await piece in pieces where !isOpen() || !show(piece) {
+                work.cancel()
+                return nil
+            }
+            let written = await work.value
+            return isOpen() && !Task.isCancelled ? written : nil
+        } onCancel: { work.cancel() }
     }
 }
-
-#if canImport(FoundationModels)
-@available(macOS 26.0, *)
-@Generable(description: "The answer, each sentence with the lines it comes from")
-private struct LylaWritten: Sendable {
-    @Generable
-    struct Sentence: Sendable {
-        @Guide(description: "One short sentence")
-        var text: String
-        @Guide(description: "Names of the lines it comes from, such as T1", .maximumCount(3))
-        var lines: [String]
-    }
-
-    /// First, as it is written first: asked only to leave the sentences out, the model writes one to say so.
-    @Guide(description: "Whether the lines say what the question asks for")
-    var isAnswered: Bool
-    @Guide(description: "The answer. Empty when there is none", .maximumCount(4))
-    var sentences: [Sentence]
-}
-#endif

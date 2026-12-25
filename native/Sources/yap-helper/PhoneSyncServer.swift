@@ -799,7 +799,8 @@ final class YapPhoneSyncServer: @unchecked Sendable {
             session.work = work
             // A clean-up nobody waits for any more would keep the compute slot, and the only place
             // for a large body, for as long as ten minutes.
-            if asksSomebody || request.path == PhoneSyncParityExtraRoute.isolateVoice.rawValue {
+            // So would an answer of Lyla's that was stopped on the iPhone.
+            if asksSomebody || request.path == PhoneSyncParityExtraRoute.isolateVoice.rawValue || request.path == PhoneSyncComputeRoute.chat {
                 watchForHangUp(session)
             }
         }

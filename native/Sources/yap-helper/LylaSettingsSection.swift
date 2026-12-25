@@ -15,7 +15,10 @@ struct LylaSettingsSection: View {
         return "Focus an empty text field and say “Hey Lyla, dictate I’ll arrive in ten minutes.”"
     }
 
+    @AppStorage(YapLylaPriority.key) private var priority = YapLylaPriority.standard
+
     var body: some View {
+        chats
         Section {
             Toggle(isOn: Binding(get: { store.config.lylaEnabled }, set: { enabled in
                 store.updateConfig { $0.lylaEnabled = enabled }
@@ -85,6 +88,36 @@ struct LylaSettingsSection: View {
             Text("Commands run on this Mac. Ambient can save commands and drafts with the recording. Other voices or recordings can trigger LYLA.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
+    }
+
+    /// Who writes her answers in Chats.
+    private var chats: some View {
+        Section {
+            LylaPriorityPicker()
+            ForEach(priority.order, id: \.self) { one in
+                let (name, obstacle) = Self.standing(one)
+                LabeledContent(name) { Text(obstacle ?? "Ready").foregroundStyle(.secondary).multilineTextAlignment(.trailing) }
+            }
+        } header: {
+            Text("Lyla in Chats")
+        } footer: {
+            Text(note).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private static func standing(_ one: YapLylaBackend) -> (String, String?) {
+        switch one {
+        case .mac: return ("Mac: Yap’s own language model", LylaChatWriters.hasOwnModel ? nil : "Not downloaded. Get it in Models.")
+        case .cloud: return ("Apple Private Cloud", YapLylaAppleEngine.obstacle(.cloud))
+        case .device: return ("On-Device: Apple Intelligence", YapLylaAppleEngine.obstacle(.device))
+        }
+    }
+
+    private var note: String {
+        "Lyla asks the first one, and the next when it can’t answer. Under each answer it says who wrote it."
+            + (priority.usesCloud
+                ? " Apple Private Cloud is Apple’s own servers: they get your question, what was said just before, and the lines that fit. Apple says it keeps none of it."
+                : " Nothing you ask leaves this Mac.")
     }
 }
 

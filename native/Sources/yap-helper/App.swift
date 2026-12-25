@@ -1075,6 +1075,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 return actions.confirm(isYes)
             })
         means.isCommand = { actions.command($0) != nil }
+        means.priority = { YapLylaPriority.saved() }
+        means.mac = { [weak self] in self?.lylaControlEngine == nil ? nil : "this Mac" }
         store.mesh.lyla.means = means
         let voice = store.chats.voice
         voice.obstacle = { [weak self] in
@@ -2727,7 +2729,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     /// step, and what they want confirmed is confirmed on the iPhone.
     private func phoneSyncLylaHost() -> PhoneSyncLylaHost {
         let ambient = ambientController
-        return .live(
+        var host = PhoneSyncLylaHost.live(
             state: { [weak self] in
                 guard let self else { return PhoneSyncParityState() }
                 return await MainActor.run {
@@ -2743,6 +2745,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 self?.tellLylaWhereYapIs()
                 return LylaAXLiveCache.shared.snapshotFrontmost(excludedBundleIDs: self?.config.ambientExcludedApps ?? [])
             })
+        host.search = { await PhoneSyncLylaSearch.live($0) }
+        return host
     }
 
     /// Yap's own windows, which nothing of hers may click through.
@@ -2799,10 +2803,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 let keepWarm = await MainActor.run { self.config.localPolish || self.speaker.isSpeaking }
                 return try await PhoneSyncComputePipeline.meetingTitle(job, keepServerWarm: keepWarm)
             },
-            chat: { [weak self] job in
+            chat: { [weak self] job, onText in
                 guard let self else { throw PhoneSyncComputeFailure.unavailable }
                 let keepWarm = await MainActor.run { self.config.localPolish || self.speaker.isSpeaking }
-                return try await PhoneSyncComputePipeline.chat(job, keepServerWarm: keepWarm)
+                return try await PhoneSyncComputePipeline.chat(job, keepServerWarm: keepWarm, onText: onText)
             },
             prewarmPolish: { [weak self] in
                 // A dictation begun here since the iPhone's first piece has this Mac to itself.

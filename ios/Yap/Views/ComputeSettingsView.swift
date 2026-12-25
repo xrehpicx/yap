@@ -1,5 +1,6 @@
 import SwiftUI
 import YapCore
+import YapMesh
 
 /// Settings → Compute & Streaming: where what you dictate is turned into text, and whether
 /// Ambient Listening and meetings are streamed to a paired Mac. A Mac can do the work with
@@ -12,6 +13,7 @@ struct ComputeSettingsView: View {
     @State private var isAddingServer = false
     @State private var showsTestResults = false
     @State private var editMode: EditMode = .inactive
+    @AppStorage(YapLylaPriority.key) private var lylaPriority = YapLylaPriority.standard
 
     private var macs: [YapPairedMac] {
         sync.pairedMacs
@@ -32,6 +34,7 @@ struct ComputeSettingsView: View {
     var body: some View {
         Form {
             modeSection
+            lylaSection
             streamingSection
             macsSection
             serversSection
@@ -166,6 +169,51 @@ struct ComputeSettingsView: View {
             lines.append(YapPrivacyLock.computeNote)
             return lines.joined(separator: "\n\n")
         }
+    }
+
+    // MARK: - Lyla
+
+    /// Who writes Lyla's answers, and who when that one cannot. The same choice as in her chat.
+    private var lylaSection: some View {
+        Section {
+            // The first of them is where a search for it leads.
+            lylaChoice(.macDevice).yapSettingRow("compute_lyla")
+            ForEach(YapLylaPriority.allCases.filter { $0 != .macDevice }) { lylaChoice($0).accessibilityIdentifier("compute_lyla_\($0.rawValue)") }
+        } header: {
+            Text("Who Answers in Lyla")
+        } footer: {
+            Text(lylaFooter)
+        }
+    }
+
+    private func lylaChoice(_ one: YapLylaPriority) -> some View {
+        ComputeChoiceRow(title: one.title, detail: lylaDetail(one), isSelected: lylaPriority == one) {
+            lylaPriority = one
+            model.chats.lyla.chat.priorityChanged()
+        }
+        .accessibilityLabel("\(one.spoken). \(lylaDetail(one))")
+    }
+
+    private func lylaDetail(_ one: YapLylaPriority) -> String {
+        switch one {
+        case .macDevice: return "Your Mac when it’s in reach, and this iPhone when it isn’t."
+        case .macCloudDevice: return "Your Mac first, then Apple’s servers, then this iPhone."
+        case .cloudMacDevice: return "Apple’s servers first, for longer answers."
+        case .deviceOnly: return "Apple Intelligence on this iPhone. Nothing you ask leaves it."
+        }
+    }
+
+    /// What stands in the way of the choice, and what goes to Apple with it.
+    private var lylaFooter: String {
+        let lyla = model.chats.lyla
+        var lines = lylaPriority.order.compactMap(lyla.obstacle)
+        if let next = lyla.next(lylaPriority) { lines.append("Right now Lyla answers \(next.backend == .cloud ? "with \(next.words)" : next.words.lowercasedFirst).") }
+        lines = [lines.joined(separator: " ")].filter { !$0.isEmpty }
+        if lylaPriority.usesCloud {
+            lines.append("Apple Private Cloud is Apple’s own servers. They get your question, what was said just before, and the lines that fit. Apple says it keeps none of it.")
+        }
+        lines.append("Under each answer it says who wrote it.")
+        return lines.joined(separator: "\n\n")
     }
 
     // MARK: - Streaming Offload
@@ -475,4 +523,9 @@ private struct ComputeMacRow: View {
         }
         return "Checking…"
     }
+}
+
+private extension String {
+    /// "on Raj’s Mac", in the middle of a sentence.
+    var lowercasedFirst: String { prefix(1).lowercased() + dropFirst() }
 }

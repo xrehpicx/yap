@@ -549,6 +549,8 @@ public enum YapSettingsCatalog {
         .init(id: "mac.unpair", title: "Unpair This Mac", keywords: ["remove", "forget", "disconnect"],
               page: .mac, isDestructive: true),
         .init(id: "mac.compute", title: "Compute & Streaming", keywords: ["mac", "offload", "remote", "fallback"], page: .mac),
+        .init(id: "mac.compute.lyla", title: "Who Answers in Lyla",
+              keywords: ["lyla", "model", "priority", "private cloud compute", "apple intelligence", "on-device", "assistant", "ai"], page: .mac),
         .init(id: "mac.compute.streaming", title: "Thin-Client Streaming Offload", keywords: ["compute", "live"], page: .mac),
         .init(id: "mac.compute.eagerLoad", title: "Skip Eager iPhone Model Load", keywords: ["compute", "memory"], page: .mac),
         .init(id: "mac.compute.server", title: "Add Linux Server",

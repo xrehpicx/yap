@@ -1044,27 +1044,47 @@ final class MeshChatsTests: XCTestCase {
         await eventually("read") { lyla.hasLoaded }
         lyla.means = YapLylaMeans(
             known: { ["Maya Rao"] }, gather: { _ in (lines, [:]) },
-            writers: [.init(room: .computer) { prompt in
-                guard prompt.question.text.contains("Maya") else { return nil }
-                return (YapLylaDraft(sentences: [
-                    .init(text: "Maya said the lens hood fits the old mount.", lines: ["T1"]),
-                    .init(text: "She also wants to rent the van on Friday and drive up before the light goes.", lines: ["T2"]),
-                ]), nil)
-            }], act: { _ in .init("Run this Shortcut on your Mac?", asks: true) })
+            writers: [.init(.mac, room: .computer) { toolbox, _ in
+                let asked = toolbox.prompt.question.text
+                if asked.contains("second") { return .init("Maya wants to rent the van on Friday, and drive up before the light goes [T2].") }
+                guard asked.contains("Maya") else { return nil }
+                return .init("Maya said the lens hood fits the old mount [T1]. She also wants to rent the van on Friday and drive up before the light goes [T2].")
+            }])
+        lyla.means?.mac = { "this Mac" }
         mac.chats.showLyla()
         for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] where lyla.turns.isEmpty {
             try await save(MainWindowView(store: store), CGSize(width: 900, height: 640), appearance, directory.appendingPathComponent("mac-lyla-empty-\(name).png"))
         }
-        for text in ["What did Maya say yesterday?", "When is the last ferry?", "Run shortcut Packing List"] {
+        for text in ["What did Maya say yesterday?", "Tell me more about the second one", "When is the last ferry?", "Run shortcut Packing List"] {
             lyla.ask(text)
             await eventually("answered") { !lyla.isAnswering }
         }
         XCTAssertNil(lyla.stage, "nothing is being answered")
         for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
+            try await save(
+                Form { LylaSettingsSection(store: store) }.formStyle(.grouped), CGSize(width: 640, height: 620), appearance,
+                directory.appendingPathComponent("mac-lyla-settings-\(name).png"))
+        }
+        for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
             for width in [900, 620] {
                 try await save(MainWindowView(store: store), CGSize(width: width, height: 900), appearance, directory.appendingPathComponent("mac-lyla-thread-\(width)-\(name).png"))
             }
         }
+        // In the middle of an answer, and stopped there.
+        lyla.means?.writers = [.init(.mac, room: .computer) { _, show in
+            while show("Maya said the lens hood fits the old mount [T1]. She also wants to rent the van on Friday and"), !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+            return nil
+        }]
+        lyla.ask("What did Maya say yesterday?")
+        await eventually("writing") { lyla.partial != nil }
+        for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
+            try await save(MainWindowView(store: store), CGSize(width: 900, height: 640), appearance, directory.appendingPathComponent("mac-lyla-writing-\(name).png"))
+        }
+        lyla.stop()
+        XCTAssertEqual(lyla.turns.last?.isStopped, true)
+        try await save(MainWindowView(store: store), CGSize(width: 900, height: 640), .aqua, directory.appendingPathComponent("mac-lyla-stopped-light.png"))
     }
 
     private func save<V: View>(_ view: V, _ size: CGSize, _ appearance: NSAppearance.Name, _ url: URL) async throws {

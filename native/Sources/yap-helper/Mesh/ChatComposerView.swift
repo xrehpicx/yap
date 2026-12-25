@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -21,6 +22,8 @@ struct ChatComposerView: View {
     @State private var told: String?
     @State private var settling: Task<Void, Never>?
     @State private var isDown = false
+    /// Lyla is on an answer, which can be stopped.
+    @State private var isAnswering = false
     /// Falls back by itself, also when the system takes the press away and the gesture never ends.
     @GestureState private var isTouched = false
     private static let preview = Data("preview".utf8)
@@ -38,9 +41,10 @@ struct ChatComposerView: View {
             HStack(alignment: .bottom, spacing: 8) {
                 if recorder.phase == .idle { field } else { recording }
                 Group {
-                    if canSend, recorder.phase == .idle { send.transition(turn) } else if recorder.phase == .idle || recorder.phase == .held { mic.transition(turn) }
+                    if canSend, recorder.phase == .idle { send.transition(turn) } else if isAnswering, recorder.phase == .idle { stop.transition(turn) } else if recorder.phase == .idle || recorder.phase == .held { mic.transition(turn) }
                 }
                 .animation(.spring(duration: 0.22, bounce: 0.2), value: canSend)
+                .animation(.spring(duration: 0.22, bounce: 0.2), value: isAnswering)
             }
         }
         .padding(.horizontal, 12).padding(.vertical, 10)
@@ -50,6 +54,7 @@ struct ChatComposerView: View {
         }
         .sheet(isPresented: $isPicking) { ChatConversationPicker(store: store, thread: thread) { isPicking = false } }
         .onAppear { isWriting = true }
+        .onReceive(thread.lyla?.$isAnswering.eraseToAnyPublisher() ?? Just(false).eraseToAnyPublisher()) { isAnswering = $0 }
         .onChange(of: thread.answering?.id) { _, _ in isWriting = true }
         .onChange(of: thread.editing?.id) { _, _ in isWriting = true }
         // What the chat puts into the field: what was kept, the words of one that is edited, nothing after Send or the lock.
@@ -135,6 +140,14 @@ struct ChatComposerView: View {
                 .foregroundStyle(Palette.paper(scheme)).frame(width: 30, height: 30).background(Circle().fill(Palette.ink(scheme)))
         }
         .buttonStyle(.plain).accessibilityLabel(thread.editing == nil ? "Send" : "Save Changes")
+    }
+
+    private var stop: some View {
+        Button { thread.lyla?.stop() } label: {
+            RoundedRectangle(cornerRadius: 2.5, style: .continuous).fill(Palette.paper(scheme)).frame(width: 10, height: 10)
+                .frame(width: 30, height: 30).background(Circle().fill(Palette.ink(scheme)))
+        }
+        .buttonStyle(.plain).keyboardShortcut(".", modifiers: .command).help("Stop (⌘.)").accessibilityLabel("Stop")
     }
 
     /// Held down, or once for whoever does not hold: then there are buttons for the rest.

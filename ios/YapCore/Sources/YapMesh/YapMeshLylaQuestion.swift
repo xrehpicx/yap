@@ -135,6 +135,12 @@ enum YapLylaText {
         return numberWords[word].flatMap(Int.init)
     }
 
+    /// Without what a model wrote down to think with, also while it is still at it.
+    static func withoutThoughts(_ raw: String) -> String {
+        raw.replacingOccurrences(of: #"(?s)<think>.*?(?:</think>|$)"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     /// About three bytes a token, which counts high for every script.
     static func tokens(_ text: String) -> Int { (text.utf8.count + 2) / 3 }
 
@@ -351,6 +357,9 @@ public struct YapLylaQuestion: Equatable, Sendable, YapperSecret {
         // As they are typed in a hurry, and other words for the same.
         "summerize", "summerise", "summery", "brief", "overview", "digest", "highlights", "takeaways", "rundown", "catchup", "wrap",
         "notes", "record", "recorded", "hear", "heard", "listen", "listened",
+        // What goes on from what was said before.
+        "more", "else", "again", "another", "first", "second", "third", "fourth", "fifth", "one", "ones", "elaborate", "explain", "detail", "details",
+        "continue", "hello", "please",
     ]
     /// Names that are words as well. Taken for somebody only where a name has to stand.
     private static let words: Set<String> = [
@@ -445,19 +454,254 @@ public struct YapLylaQuestion: Equatable, Sendable, YapperSecret {
         return (people, used)
     }
 
-    /// The same question with what it left out, taken from the one before: "and yesterday?", "what about Arjun?".
+    // MARK: Going on from the one before
+
+    /// It asks for more of what was just said, and not for something else: "tell me more", "what else did she say?".
+    private static let goingOn: Set<String> = ["more", "else", "again", "elaborate", "continue", "explain", "details"]
+    private static let places = ["first": 0, "second": 1, "third": 2, "fourth": 3, "fifth": 4, "last": -1]
+
+    /// Which of the things in the last answer it is about: 1 for "the second one", -1 for "the last one".
+    var place: Int? {
+        let names = Self.places.keys.sorted().joined(separator: "|")
+        let said = YapLylaText.matches(
+            #"\b(?:\#(names))\s+(?:one|item|point|thing|part|line|note|photo|bit)\b|\bthe\s+(?:first|second|third|fourth|fifth)\s*[?.!]*$"#, in: text)
+        return said.first.flatMap { YapLylaText.words($0).lazy.compactMap { Self.places[$0] }.first }
+    }
+
+    /// All of a day or a meeting in short, and not one thing out of it.
+    var wantsAll: Bool {
+        !YapLylaText.matches(#"\b(?:summar\w*|recap|overview|digest|highlights|takeaways|rundown|sum up|catch me up)\b|\bwhat happened\b"#, in: YapLylaText.mended(YapLylaText.words(text)).joined(separator: " ")).isEmpty
+    }
+    /// It is about a meeting, by what that is called.
+    var namesAMeeting: Bool { !YapLylaText.stems(["meeting", "call", "standup"]).isDisjoint(with: YapLylaText.stems(YapLylaText.words(text))) || wantsAll }
+
+    /// Something besides what was said already.
+    var wantsOthers: Bool { YapLylaText.words(text).contains("else") }
+
+    /// It cannot be understood by itself.
+    var leansBack: Bool {
+        let words = YapLylaText.words(text)
+        if place != nil || !Self.goingOn.isDisjoint(with: words) { return true }
+        return people.isEmpty && words.contains { ["she", "he", "they", "her", "him", "them", "it", "that", "those", "these"].contains($0) }
+    }
+
+    /// The same question with what it left out, taken from the one before: "and yesterday?", "what about Arjun?",
+    /// "what else did she say?".
     public func following(_ previous: YapLylaQuestion?) -> YapLylaQuestion {
         guard let previous else { return self }
-        let words = YapLylaText.words(text)
-        let isShort = words.count <= 6
-        let leansBack = words.contains { ["she", "he", "they", "her", "him", "them", "it", "that"].contains($0) } && people.isEmpty
+        let words = YapLylaText.words(text), isShort = words.count <= 6
         let goesOn = ["and", "what about", "how about", "also"].contains { words.joined(separator: " ").hasPrefix($0) }
-        guard isShort || leansBack, goesOn || leansBack else { return self }
+        guard leansBack || isShort && goesOn else { return self }
         var next = self
         if next.people.isEmpty { next.people = previous.people }
         if next.when == nil { next.when = previous.when }
         if next.title == nil { next.title = previous.title }
-        if next.terms.isEmpty { next.terms = previous.terms }
+        // "What else" is about anything but that.
+        if next.terms.isEmpty, !wantsOthers { next.terms = previous.terms }
         return next
     }
+
+    /// The same without holding to all of it, the closest first. For when nothing fits all of it: something near is
+    /// a better answer than none, as long as it is said to be only that. Never somebody else's words for theirs.
+    var wider: [YapLylaQuestion] {
+        var all: [YapLylaQuestion] = []
+        if !terms.isEmpty, when != nil || !people.isEmpty || title != nil {
+            var one = self
+            (one.terms, one.doubtful) = ([], [])
+            all.append(one)
+        }
+        if when != nil, !terms.isEmpty || !people.isEmpty || title != nil {
+            var one = self
+            one.when = nil
+            all.append(one)
+        }
+        return all
+    }
+
+    /// What was said around a time.
+    static func around(_ date: Date, minutes: Double = 5) -> YapLylaQuestion {
+        var one = YapLylaQuestion("", known: [], now: date)
+        one.when = YapLylaWhen(range: date.addingTimeInterval(-minutes * 60)..<date.addingTimeInterval(minutes * 60), phrase: "around then", words: [])
+        return one
+    }
+
+    /// What a model asks for in parts. It may leave any of them out, and may put a day or a name into the wrong one.
+    init(query: String, person: String = "", range: String = "", known: [String], now: Date, calendar: Calendar = .current) {
+        self.init(String(query.prefix(300)), known: known, now: now, calendar: calendar)
+        let person = String(YapLylaText.oneLine(person).prefix(60))
+        if person.contains(where: \.isLetter) {
+            let isSelf = ["i", "me", "you", "user", "the user", "myself"].contains(person.lowercased())
+            let theirs = known.filter { YapLylaSearch.isSame(person, $0) }.sorted()
+            people = isSelf ? [Self.me] : theirs.isEmpty ? [person] : theirs
+            terms.subtract(YapLylaText.stems(YapLylaText.words(person)))
+        }
+        if let read = YapLylaWhen.read(String(range.prefix(60)), now: now, calendar: calendar) { when = read }
+    }
+}
+
+// MARK: - Asked of a paired Mac
+
+/// A question as it goes to a paired Mac, sealed, for what that Mac has on the record: who, when and what, and not the
+/// words that were typed. What it has made of it is looked through there as it is here.
+public struct YapLylaArchiveRequest: Codable, Equatable, Sendable, YapperSecret {
+    static let mostWords = 16, mostLines = 40, mostLetters = 600
+
+    var terms: [String]
+    var people: [String]
+    var title: String?
+    /// Seconds since 1970.
+    var from: Double?
+    var until: Double?
+
+    public init(_ question: YapLylaQuestion) {
+        (terms, people, title) = (question.terms.sorted(), question.people, question.title)
+        (from, until) = (question.when?.range.lowerBound.timeIntervalSince1970, question.when?.range.upperBound.timeIntervalSince1970)
+    }
+
+    /// Nil when it is not one this Mac takes.
+    public var question: YapLylaQuestion? {
+        guard terms.count <= Self.mostWords, people.count <= Self.mostWords, (terms + people + [title ?? ""]).allSatisfy({ $0.count <= 200 }) else { return nil }
+        var range: Range<Date>?
+        if from != nil || until != nil {
+            guard let from, let until, from.isFinite, until.isFinite, from < until, abs(from) < 1e11, abs(until) < 1e11 else { return nil }
+            range = Date(timeIntervalSince1970: from)..<Date(timeIntervalSince1970: until)
+        }
+        let one = YapLylaQuestion(terms: Set(terms.filter { !$0.isEmpty }), people: people.filter { !$0.isEmpty }, title: title, range: range)
+        return one.isAnswerable ? one : nil
+    }
+}
+
+public struct YapLylaArchiveAnswer: Codable, Equatable, Sendable, YapperSecret {
+    public var lines: [YapLylaSource]
+
+    /// The best of what a Mac found, no more of it than an answer needs.
+    public init(_ found: [YapLylaSource]) {
+        lines = found.prefix(YapLylaArchiveRequest.mostLines).map { one in
+            var one = one
+            one.text = String(one.text.prefix(YapLylaArchiveRequest.mostLetters))
+            return one
+        }
+    }
+
+    /// As they are shown on an iPhone: from that Mac, whatever it says itself.
+    public func lines(from mac: String) -> [YapLylaSource] {
+        lines.prefix(YapLylaArchiveRequest.mostLines).map { one in
+            var one = one
+            (one.mac, one.text) = (mac, String(one.text.prefix(YapLylaArchiveRequest.mostLetters)))
+            return one
+        }
+    }
+}
+
+extension YapLylaQuestion {
+    fileprivate init(terms: Set<String>, people: [String], title: String?, range: Range<Date>?) {
+        text = ""
+        (self.terms, self.people, self.title) = (terms, people, title)
+        when = range.map { YapLylaWhen(range: $0, phrase: "", words: []) }
+    }
+}
+
+// MARK: - Nothing to look for
+
+/// "Hey", "thanks", "what can you do?": said back at once. Nothing is looked through for it, and no model is asked: a
+/// small one is at its worst here ("That’s in the journal, so thanks").
+enum YapLylaSmallTalk {
+    private static let answers: [(pattern: String, words: String)] = [
+        (#"(?:hi|hiya|hey|hello|yo|good (?:morning|afternoon|evening|day))"#, "Hi. Ask me about anything you heard, wrote down or took a photo of."),
+        (#"(?:thanks|thank you|thx|cheers|ty)(?: (?:so|very) much| a lot)?"#, "Any time."),
+        (#"(?:ok|okay|cool|great|nice|perfect|got it|good|awesome|lovely|sounds good|never mind)"#, "Okay. Ask me anything else whenever you like."),
+        (#"(?:bye|goodbye|good night|see you(?: later)?)"#, "See you."),
+        (#"(?:how are you(?: doing)?(?: today)?|how(?:'s| is) it going|what(?:'s| is) up|sup)"#, "All good here. What would you like to look up?"),
+        (#"(?:who are you|what are you|what(?:'s| is) your name|what can you do(?: for me)?|what do you do|how do you work|how can you help(?: me)?|help(?: me)?)"#,
+         "I’m Lyla. I look through what Yap heard, what you wrote down and your photos, and I show where every answer is from. Ask me what happened yesterday, or what somebody said."),
+    ]
+
+    static func reply(to raw: String) -> String? {
+        let text = YapLylaText.oneLine(raw.replacingOccurrences(of: "’", with: "'")).trimmingCharacters(in: .punctuationCharacters.union(.whitespaces)).lowercased()
+        guard text.count <= 60 else { return nil }
+        return answers.first { !YapLylaText.matches(#"^(?:(?:hey|hi|ok|okay)[, ]+)?\#($0.pattern)[,!. ]*(?:there|lyla|again|then|now)?[,!. ]*(?:lyla)?$"#, in: text).isEmpty }?.words
+    }
+}
+
+// MARK: - Who answers
+
+/// Somebody who can write an answer.
+public enum YapLylaBackend: String, Codable, CaseIterable, Sendable {
+    /// The language model on a paired Mac. On a Mac, its own.
+    case mac
+    /// Apple's own servers for Apple Intelligence.
+    case cloud
+    /// Apple Intelligence on this device.
+    case device
+}
+
+/// Who is asked first, and who after that when the first one cannot. Kept on this device.
+public enum YapLylaPriority: String, CaseIterable, Identifiable, Sendable {
+    case macDevice = "mac-device"
+    case macCloudDevice = "mac-cloud-device"
+    case cloudMacDevice = "cloud-mac-device"
+    case deviceOnly = "device"
+
+    /// Nothing goes to Apple before somebody has chosen that it may.
+    public static let standard = YapLylaPriority.macDevice
+    public static let key = "yap.lyla.priority"
+
+    public var id: String { rawValue }
+    public var order: [YapLylaBackend] {
+        switch self {
+        case .macDevice: return [.mac, .device]
+        case .macCloudDevice: return [.mac, .cloud, .device]
+        case .cloudMacDevice: return [.cloud, .mac, .device]
+        case .deviceOnly: return [.device]
+        }
+    }
+    public var usesCloud: Bool { order.contains(.cloud) }
+    public var usesMac: Bool { order.contains(.mac) }
+
+    public var title: String { order == [.device] ? "On-Device Only" : names.joined(separator: " → ") }
+    /// For whoever hears it.
+    public var spoken: String { order == [.device] ? "On-Device Only" : names.joined(separator: ", then ") }
+    private var names: [String] {
+        order.map { one in
+            switch one {
+            case .mac: return "Mac"
+            case .cloud: return "Apple Private Cloud"
+            case .device: return "On-Device"
+            }
+        }
+    }
+
+    /// What was chosen here. Something that is not known, from a later Yap, counts as nothing chosen.
+    public static func saved(in defaults: UserDefaults = .standard) -> YapLylaPriority {
+        defaults.string(forKey: key).flatMap(YapLylaPriority.init) ?? .standard
+    }
+    public func save(in defaults: UserDefaults = .standard) { defaults.set(rawValue, forKey: Self.key) }
+}
+
+/// Where an answer was written, as it is said under her name and under the answer.
+public struct YapLylaPlace: Equatable, Sendable {
+    public var backend: YapLylaBackend
+    /// The Mac or the server, by name. Nil on the Mac itself.
+    public var name: String?
+
+    public init(_ backend: YapLylaBackend, name: String? = nil) { (self.backend, self.name) = (backend, name) }
+
+    public static let cloudName = "Apple Private Cloud"
+
+    /// "On Raj’s Mac", "Apple Private Cloud", "On this iPhone".
+    public var words: String {
+        switch backend {
+        case .cloud: return Self.cloudName
+        #if os(macOS)
+        case .mac: return name.map { "On \($0)" } ?? "On this Mac · Yap’s model"
+        case .device: return "On this Mac · Apple Intelligence"
+        #else
+        case .mac: return "On \(name ?? "your Mac")"
+        case .device: return "On this iPhone"
+        #endif
+        }
+    }
+
+    /// As it goes into "Writing on …": nil when that is right here.
+    var elsewhere: String? { backend == .cloud ? Self.cloudName : backend == .mac ? name : nil }
 }

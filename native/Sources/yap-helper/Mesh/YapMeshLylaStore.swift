@@ -21,14 +21,26 @@ public struct YapLylaTurn: Codable, Equatable, Identifiable, Sendable, YapperSec
     public var sources: [YapLylaSource] = []
     /// Where it was written, when that was not here: "Mac Studio".
     public var by: String?
+    /// Who wrote it. Nil when nobody did, and in what an earlier Yap kept.
+    public var backend: YapLylaBackend?
+    /// Somebody had her stop in the middle of it.
+    public var isStopped: Bool?
     /// Something on a Mac waits for a yes.
     public var asks = false
     public var voice: Voice?
     /// The one it replies to.
     public var answers: Data?
 
-    init(isMine: Bool, at: Date, text: String) {
-        (id, self.isMine, self.at, self.text) = (YapMesh.randomBytes(16), isMine, at, text)
+    /// In the place of what she said from something that is not there any more.
+    static let gone = "What this was about can’t be shown any more."
+
+    init(id: Data = YapMesh.randomBytes(16), isMine: Bool, at: Date, text: String) {
+        (self.id, self.isMine, self.at, self.text) = (id, isMine, at, text)
+    }
+
+    /// Where it was written, as it stands under it: "On Raj’s Mac", "On this iPhone".
+    public var place: String? {
+        backend.map { YapLylaPlace($0, name: by).words } ?? by.map { "On \($0)" }
     }
 }
 

@@ -25,6 +25,8 @@ public enum YapRemoteMacTiming {
     public static let catchUpTimeout: TimeInterval = 30.0
     /// Start, stop, pause and mark.
     public static let actionTimeout: TimeInterval = 6.0
+    /// What a Mac remembers, for an answer somebody waits for: what is here is enough to answer from.
+    public static let lylaSearchTimeout: TimeInterval = 4.0
     /// One piece of audio. A Mac slower than this is not keeping up with speech.
     public static let chunkTimeout: TimeInterval = 4.0
     /// The same for a piece of `audioSeconds`: one that was put together after Stop is larger.
@@ -69,6 +71,7 @@ public struct YapRemoteMacAPI: Sendable {
     public static let statusPath = "/v1/remote/status"
     public static let actionPath = "/v1/remote/action"
     public static let selectionPath = "/v1/remote/selection"
+    public static let lylaSearchPath = "/v1/remote/lyla/search"
     public static let streamChunkPath = "/v1/compute/stream/chunk"
     public static let streamFinishPath = "/v1/compute/stream/finish"
     public static let streamCancelPath = "/v1/compute/stream/cancel"
@@ -208,6 +211,28 @@ public struct YapRemoteMacAPI: Sendable {
         let response = try await exchange(request, with: mac, over: sealed, timeout: YapRemoteMacTiming.actionTimeout)
         guard !isPrivacyLocked() else { return .privacyLocked }
         return try Self.answer(YapReachSelectionResponse.self, in: response).outcome(from: mac, askedAt: askedAt)
+    }
+
+    // MARK: What a Mac Remembers
+
+    /// `POST /v1/remote/lyla/search`: the lines `mac` has for a question to Lyla. Sealed, or not asked. The Mac says no
+    /// while its screen, its vault or Privacy Mute is locked, or iPhones may not use it.
+    ///
+    /// - Parameters:
+    ///   - body: what the app made of the question, and what comes back is for the app to read as well.
+    ///   - isPrivacyLocked: this iPhone's Privacy Lock, read from the store each time: before the Mac is asked, and
+    ///     again before its answer is handed over.
+    public func searchForLyla(
+        _ body: Data, on mac: YapPairedMac, timeout: TimeInterval = YapRemoteMacTiming.lylaSearchTimeout, isPrivacyLocked: @Sendable () -> Bool
+    ) async throws -> Data {
+        guard !isPrivacyLocked() else { throw YapComputeFailure.privacyLocked }
+        var headers = Self.authorization(mac.token)
+        headers["Content-Type"] = "application/json"
+        let response = try await exchange(
+            YapHTTPRequest(method: "POST", path: Self.lylaSearchPath, headers: headers, body: body), with: mac, over: sealed, timeout: timeout)
+        guard !isPrivacyLocked() else { throw YapComputeFailure.privacyLocked }
+        if let failure = YapMacComputeAPI.failure(for: response) { throw failure }
+        return response.body
     }
 
     // MARK: Streaming Compute

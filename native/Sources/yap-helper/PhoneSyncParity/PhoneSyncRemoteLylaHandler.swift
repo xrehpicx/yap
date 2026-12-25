@@ -71,6 +71,8 @@ struct PhoneSyncLylaHost: Sendable {
     var confirm: @Sendable (UUID) async -> PhoneSyncLylaStep = { _ in .refused("LYLA is off.") }
     /// The emergency stop.
     var stop: @Sendable () async -> Void = {}
+    /// The lines this Mac has for a question, the best first. Nil when it cannot look now.
+    var search: @Sendable (YapLylaQuestion) async -> [YapLylaSource]? = { _ in nil }
 
     /// `engine` is the app's own, so what is asked for shows on this Mac's screen as any LYLA
     /// command does, and Esc Esc there stops it. A ticket is only ever confirmed by its own

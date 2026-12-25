@@ -44,15 +44,42 @@ struct YapChatLylaClearing: ViewModifier {
 struct YapChatLylaTitle: View {
     @ObservedObject var lyla: YapLylaChat
     let name: String
-    /// The Mac or the server that writes her answers, when one does.
-    let computer: String?
+    let service: YapLylaService
+    @AppStorage(YapLylaPriority.key) private var priority = YapLylaPriority.standard
 
     var body: some View {
-        // Where her answers are written when that is not here. Everything else stays on this iPhone. It is said as
-        // long as the chat is open, also while she answers: how far she is stands under it, and not in its place.
-        YapChatTitle(name: name, line: computer.map { "With \($0)" } ?? "On this iPhone", more: lyla.stage?.words) { EmptyView() }
+        // Where the last answer was really written, and before there is one where the next will be. It is said as long
+        // as the chat is open, also while she answers: how far she is stands under it, and not in its place.
+        YapChatTitle(name: name, line: (lyla.place ?? service.next(priority))?.words ?? "On this iPhone", more: lyla.stage?.words) { EmptyView() }
             .accessibilityElement(children: .combine)
             .accessibilityIdentifier("chat_title")
+    }
+}
+
+/// The `•••` of her chat: who answers, and Clear Chat.
+struct YapChatLylaMenu: View {
+    @ObservedObject var lyla: YapLylaChat
+    @Binding var isClearing: Bool
+    @AppStorage(YapLylaPriority.key) private var priority = YapLylaPriority.standard
+
+    var body: some View {
+        Menu {
+            // One row that says what is chosen, and opens the others.
+            Menu {
+                Picker("Who Answers", selection: $priority) {
+                    ForEach(YapLylaPriority.allCases) { Text($0.title).accessibilityLabel($0.spoken).tag($0) }
+                }
+                .pickerStyle(.inline)
+            } label: {
+                Label("Who Answers", systemImage: "sparkles")
+                Text(priority.title)
+            }
+            Button("Clear Chat…", systemImage: "trash", role: .destructive) { isClearing = true }.disabled(lyla.turns.isEmpty)
+        } label: { Image(systemName: "ellipsis") }
+            .accessibilityLabel("More")
+            .accessibilityIdentifier("chat_lyla_more")
+            .onChange(of: priority) { _, _ in lyla.priorityChanged() }
+            .modifier(YapChatLylaClearing(lyla: lyla, isAsking: $isClearing))
     }
 }
 
@@ -67,12 +94,12 @@ struct YapChatLylaStart: View {
         VStack(spacing: 10) {
             YapChatAvatar(card: YapLyla.card, size: 72)
             Text("Lyla").font(.yap(20, .bold, relativeTo: .title3, limit: 2.4))
-            Text("Ask about anything Yap heard, or that you wrote down or took a photo of. Every answer shows where it’s from.")
+            Text("Ask about anything Yap heard, or that you wrote down or took a photo of, and go on from there. Every answer shows where it’s from.")
                 .font(.yap(15, relativeTo: .subheadline, limit: 2.6)).foregroundStyle(.secondary)
                 .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
             if let note = suggestions?.note { quiet(note).accessibilityIdentifier("lyla_nothing_yet") }
             if !service.hasWriter {
-                quiet("Written answers need Apple Intelligence or your Mac. Until then Lyla shows the lines that fit.")
+                quiet("To talk, Lyla needs Apple Intelligence or your Mac. Until then she shows the lines that fit.")
                     .accessibilityIdentifier("lyla_no_writer")
             }
             VStack(spacing: 4) {
@@ -110,8 +137,8 @@ struct YapChatLylaSources: View, Equatable {
     let turn: YapLylaTurn
     let lyla: YapLylaChat
     let maxWidth: CGFloat
-    /// It is not there any more.
-    let onGone: () -> Void
+    /// It is not here: deleted since, or on a Mac.
+    let onGone: (YapLylaSource) -> Void
     @EnvironmentObject private var model: YapAppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showsAll = false
@@ -155,20 +182,26 @@ struct YapChatLylaSources: View, Equatable {
                     Button("Don’t") { lyla.confirm(false) }.buttonStyle(YapQuietActionStyle()).frame(minWidth: 44, minHeight: 44)
                 }
             }
-            if let by = turn.by {
-                Text(turn.sources.isEmpty ? by : "Written on \(by)").font(.yap(12, relativeTo: .caption1, limit: 2)).foregroundStyle(.secondary)
+            if let line {
+                Text(line).font(.yap(12, relativeTo: .caption1, limit: 2)).foregroundStyle(.secondary)
                     .padding(.leading, 12)
             }
         }
         .frame(maxWidth: maxWidth, alignment: .leading)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.top, turn.sources.isEmpty && !turn.asks && turn.by == nil ? 0 : 6)
+        .padding(.top, turn.sources.isEmpty && !turn.asks && line == nil ? 0 : 6)
+    }
+
+    /// Where it was written, and that it is not all of it.
+    private var line: String? {
+        let words = [turn.isStopped == true ? "Stopped" : nil, turn.place].compactMap { $0 }
+        return words.isEmpty ? nil : words.joined(separator: " · ")
     }
 
     private func card(_ source: YapLylaSource, isFirst: Bool) -> some View {
         Button {
             YapHaptics.light()
-            if !model.open(source) { onGone() }
+            if !model.open(source) { onGone(source) }
         } label: {
             HStack(alignment: .top, spacing: 10) {
                 mark(source).frame(width: 26, height: 26)
@@ -214,7 +247,7 @@ struct YapChatLylaSources: View, Equatable {
         let day = YapMeetingLibrary.dayLabel(YapVibesDates.dayKey(for: source.at, calendar: .current))
         let time = source.at.formatted(date: .omitted, time: .shortened)
         let kind = source.kind == .note ? "Note" : source.kind == .visual ? "Photo" : ""
-        return [isFirst ? "\(day), \(time)" : time, kind, source.speaker, isFirst && source.kind != .note ? source.title : ""]
+        return [isFirst ? "\(day), \(time)" : time, kind, source.speaker, isFirst && source.kind != .note ? source.title : "", source.mac ?? ""]
             .filter { !$0.isEmpty }.joined(separator: " · ")
     }
 }

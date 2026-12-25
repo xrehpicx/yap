@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import YapCore
 import YapMesh
@@ -21,6 +22,8 @@ struct YapChatComposerView: View {
     /// What the chat was last told from here. When it says the same, that is no news for the field.
     @State private var told: String?
     @State private var settling: Task<Void, Never>?
+    /// Lyla is on an answer, which can be stopped.
+    @State private var isAnswering = false
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -49,11 +52,14 @@ struct YapChatComposerView: View {
                     Group {
                         if canSend, recorder.phase == .idle {
                             sendButton.transition(turn)
+                        } else if isAnswering, recorder.phase == .idle {
+                            stopButton.transition(turn)
                         } else if recorder.phase == .idle || recorder.phase == .held {
                             YapChatMicButton(recorder: recorder, voice: voice) { thread.show($0) }.transition(turn)
                         }
                     }
                     .animation(.spring(duration: 0.22, bounce: 0.2), value: canSend)
+                    .animation(.spring(duration: 0.22, bounce: 0.2), value: isAnswering)
                 }
             }
         }
@@ -73,6 +79,7 @@ struct YapChatComposerView: View {
         .onChange(of: isWriting) { _, isWriting in if !isWriting { settle() } }
         .onChange(of: scenePhase) { _, phase in if phase != .active { settle() } }
         .onDisappear(perform: settle)
+        .onReceive(thread.lyla?.$isAnswering.eraseToAnyPublisher() ?? Just(false).eraseToAnyPublisher()) { isAnswering = $0 }
     }
 
     /// One symbol in the place of the other. Without motion, it fades.
@@ -155,6 +162,20 @@ struct YapChatComposerView: View {
         .buttonStyle(.plain)
         .accessibilityLabel(thread.editing == nil ? "Send" : "Save Changes")
         .accessibilityIdentifier("chat_send")
+    }
+
+    private var stopButton: some View {
+        Button {
+            YapHaptics.light()
+            thread.lyla?.stop()
+        } label: {
+            RoundedRectangle(cornerRadius: 3, style: .continuous).fill(YapEditorialPalette.canvas).frame(width: 14, height: 14)
+                .frame(width: 44, height: 44)
+                .background(YapEditorialPalette.ink, in: Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Stop")
+        .accessibilityIdentifier("chat_stop")
     }
 
     private func leave() {

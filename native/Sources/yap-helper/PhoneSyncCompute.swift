@@ -16,6 +16,8 @@ enum PhoneSyncComputeRoute {
     static let meetingTitle = "/v1/compute/meeting-title"
     /// A question to Lyla on an iPhone, with the lines it found for it: the same request a Linux server takes.
     static let chat = "/v1/compute/chat"
+    /// How far the answer to one is that is being written.
+    static let chatProgress = "/v1/compute/chat/progress"
     /// One piece of audio from an iPhone that is using this Mac as its recognizer while it records.
     static let streamChunk = "/v1/compute/stream/chunk"
     static let streamFinish = "/v1/compute/stream/finish"
@@ -289,6 +291,8 @@ struct PhoneSyncChatRequest: Decodable, Equatable, Sendable {
     var messages: [Message]
     var maxTokens: Int?
     var temperature: Double?
+    /// What the iPhone asks after while it waits (`PhoneSyncChatProgress`).
+    var streamId: String?
 
     /// Nil when it is not one this Mac takes.
     var job: PhoneSyncChatJob? {
@@ -305,6 +309,66 @@ struct PhoneSyncChatJob: Equatable, Sendable {
     var messages: [[String: String]]
     var maxTokens: Int
     var temperature: Double
+}
+
+/// `POST /v1/compute/chat/progress` body.
+struct PhoneSyncChatProgressRequest: Decodable, Equatable, Sendable {
+    static let maxBodyBytes = 1_024
+
+    var streamId: String
+    /// The bytes of it the iPhone has already.
+    var have: Int
+}
+
+struct PhoneSyncChatProgressResponse: Codable, Equatable, Sendable {
+    var content: String
+    var isDone: Bool
+}
+
+/// What this Mac's language model has written so far of the answers it is on. In memory, for as long as each is being
+/// written, and for the iPhone that asked alone.
+final class PhoneSyncChatProgress: @unchecked Sendable {
+    private struct Key: Hashable { let device: String, stream: String }
+    private let lock = NSLock()
+    private var texts: [Key: String] = [:]
+    /// How long a look waits for more of it.
+    static let patience: TimeInterval = 1
+
+    private static func key(_ device: PhoneSyncDevice, _ stream: String) -> Key? {
+        UUID(uuidString: stream) == nil ? nil : Key(device: device.deviceId, stream: stream)
+    }
+
+    func begin(_ stream: String, for device: PhoneSyncDevice) { set("", stream, device) }
+
+    /// Nothing comes in for one that is over.
+    func write(_ text: String, _ stream: String, for device: PhoneSyncDevice) {
+        guard let key = Self.key(device, stream) else { return }
+        lock.withLock { if texts[key] != nil { texts[key] = text } }
+    }
+
+    func end(_ stream: String, for device: PhoneSyncDevice) { set(nil, stream, device) }
+
+    private func set(_ text: String?, _ stream: String, _ device: PhoneSyncDevice) {
+        guard let key = Self.key(device, stream) else { return }
+        lock.withLock { texts[key] = text }
+    }
+
+    /// Nil when it is not being written, or not for this iPhone.
+    func text(_ stream: String, for device: PhoneSyncDevice) -> String? {
+        Self.key(device, stream).flatMap { key in lock.withLock { texts[key] } }
+    }
+
+    /// When there is more than `have` of it, or after `patience`.
+    func next(_ stream: String, for device: PhoneSyncDevice, past have: Int) async -> PhoneSyncChatProgressResponse {
+        let started = Date()
+        while let text = text(stream, for: device) {
+            if text.utf8.count > have || Task.isCancelled || Date().timeIntervalSince(started) >= Self.patience {
+                return PhoneSyncChatProgressResponse(content: text, isDone: false)
+            }
+            try? await Task.sleep(for: .milliseconds(40), tolerance: .milliseconds(10))
+        }
+        return PhoneSyncChatProgressResponse(content: "", isDone: true)
+    }
 }
 
 /// `POST /v1/compute/chat` reply.
@@ -422,7 +486,10 @@ struct PhoneSyncComputeHost {
         throw PhoneSyncComputeFailure.unavailable
     }
     /// What this Mac's language model writes to an iPhone's prompt. Throws `PhoneSyncComputeFailure.unavailable` without one.
-    var chat: (PhoneSyncChatJob) async throws -> (text: String, model: String?) = { _ in throw PhoneSyncComputeFailure.unavailable }
+    /// It says what is written so far while it is at it.
+    var chat: (PhoneSyncChatJob, @escaping @Sendable (String) -> Void) async throws -> (text: String, model: String?) = { _, _ in
+        throw PhoneSyncComputeFailure.unavailable
+    }
     /// An iPhone has begun a dictation this Mac will polish when it ends: starts the local LLM
     /// if it is cold. Best effort. Nobody waits for it, and it gives way to a dictation here.
     var prewarmPolish: () async -> Void = {}
@@ -1057,14 +1124,18 @@ enum PhoneSyncComputePipeline {
     }
 
     /// `POST /v1/compute/chat`, with the model that is on this Mac's disk. Never downloads one.
-    static func chat(_ job: PhoneSyncChatJob, keepServerWarm: Bool) async throws -> (text: String, model: String?) {
+    ///
+    /// - Parameter onText: what is written so far, while it is being written.
+    static func chat(
+        _ job: PhoneSyncChatJob, keepServerWarm: Bool, onText: @escaping @Sendable (String) -> Void = { _ in }
+    ) async throws -> (text: String, model: String?) {
         guard SpeechRewriter.isEngineAvailable, SpeechRewriter.isModelCachedOnDisk,
               await MeetingTitleServerLease.shared.acquire(
                   keepServerWarm: keepServerWarm, maxWaitSeconds: PhoneSyncProtocol.computeTitleWait, allowDownload: false)
         else { throw PhoneSyncComputeFailure.unavailable }
-        let text = await SpeechRewriter.shared.complete(
+        let text = await SpeechRewriter.shared.completeStreaming(
             messages: job.messages, maxTokens: job.maxTokens, temperature: job.temperature, timeoutSeconds: PhoneSyncChatRequest.timeout,
-            priority: llmPriority)
+            priority: llmPriority, onText: onText)
         let model = await llmLabel()
         await MeetingTitleServerLease.shared.release()
         try Task.checkCancellation()

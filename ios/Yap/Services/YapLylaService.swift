@@ -3,15 +3,12 @@ import YapCore
 import YapMesh
 import YapSearch
 import YapSemantics
-#if canImport(FoundationModels)
-import FoundationModels
-#endif
 
 /// Lyla on this iPhone: a chat among the others, answered from what Yap heard, wrote down and photographed.
 ///
-/// What fits a question is found here, by who, when and what (`YapLylaSearch`). A paired Mac or server writes the
-/// answer from those lines when one is in reach, and Apple's on-device model when none is; without either the
-/// lines are the answer. The chat is kept on this iPhone alone (`YapLylaStore`), and Privacy Lock empties it.
+/// What fits a question is found here, by who, when and what (`YapLylaSearch`), and on a paired Mac. Who writes the
+/// answer from those lines, and who when that one cannot, is `YapLylaPriority`; without anybody the lines are the
+/// answer. The chat is kept on this iPhone alone (`YapLylaStore`), and Privacy Lock empties it.
 @MainActor
 final class YapLylaService {
     let chat: YapLylaChat
@@ -40,17 +37,23 @@ final class YapLylaService {
         chat.means = YapLylaMeans(
             known: { [weak self] in self?.known ?? [] }, gather: { [weak self] in await self?.gather($0) },
             writers: [
-                .init(room: .computer, by: { [weak self] in self?.computer }) { [weak self] in await self?.askComputer($0) },
-                .init(room: .device) { [weak self] in await self?.askThisPhone($0) },
+                .init(.mac, room: .computer, isReady: { [weak self] in self?.computer != nil }, by: { [weak self] in self?.computer }) { [weak self] in
+                    await self?.askComputer($0, show: $1)
+                },
+                .init(.cloud, room: .cloud, isReady: { [weak self] in self?.mayAskApple(.cloud) == true }) { [weak self] in await self?.askApple(.cloud, $0, show: $1) },
+                .init(.device, room: .device, isReady: { [weak self] in self?.mayAskApple(.device) == true }) { [weak self] in await self?.askApple(.device, $0, show: $1) },
             ],
             act: { [weak self] in await self?.act($0) }, confirm: { [weak self] in await self?.confirm($0) ?? .init("Nothing was done.") })
+        chat.means?.priority = { YapLylaPriority.saved() }
+        chat.means?.mac = { [weak self] in self?.commanded?.macName }
+        chat.means?.archive = { [weak self] in await self?.archive($0) ?? [] }
         chat.setLocked(lock.isLocked)
     }
 
     func setLocked(_ locked: Bool) {
         chat.setLocked(locked)
         guard locked else { return }
-        asking = nil
+        (asking, restsUntil) = (nil, [:])
         Task { [remote] in await remote.cancel() }
     }
 
@@ -125,48 +128,97 @@ final class YapLylaService {
     /// The questions there is something to answer from, read from what is here now. None under Privacy Lock.
     func suggestions() async -> YapLylaSuggestions { await chat.suggestions() }
 
+    // MARK: - What a paired Mac has
+
+    /// A Mac that could not say is left alone for a while: nobody waits for it with every question.
+    private var restsUntil: [UUID: Date] = [:]
+
+    /// The lines a paired Mac has for a question. None when it is out of reach, locked itself, or from before it could
+    /// say: what is here is enough to answer from.
+    private func archive(_ question: YapLylaQuestion) async -> [YapLylaSource] {
+        guard !lock.isLocked, let mac = app.sync.computeRoute.macs.first(where: { $0.kind == .mac && !$0.token.isEmpty }),
+              restsUntil[mac.id].map({ $0 < Date() }) ?? true, let body = try? JSONEncoder().encode(YapLylaArchiveRequest(question)) else { return [] }
+        let lock = lock
+        do {
+            let found = try await app.sync.remoteAPI.searchForLyla(body, on: mac, isPrivacyLocked: { lock.isLocked || YapSharedStore.shared.loadPrivacyLockEnabled() })
+            guard !Task.isCancelled, !lock.isLocked, let answer = try? JSONDecoder().decode(YapLylaArchiveAnswer.self, from: found) else { return [] }
+            return answer.lines(from: mac.macName)
+        } catch {
+            if !Task.isCancelled { restsUntil[mac.id] = Date().addingTimeInterval(error as? YapComputeFailure == .unsupported ? 900 : 45) }
+            return []
+        }
+    }
+
     // MARK: - Who writes it
 
     /// The Mac or the server a question would go to now, by name.
     var computer: String? { lock.isLocked ? nil : app.sync.route(for: .lyla).macs.first?.macName }
 
-    /// Somebody can write an answer: a Mac or a server in reach, or Apple Intelligence on this iPhone. Without one the
-    /// lines that fit are the answer.
-    var hasWriter: Bool { app.sync.route(for: .lyla).usesMac || YapOnDeviceRewriter.availability.isAvailable }
-
-    private func askComputer(_ prompt: YapLylaPrompt) async -> (draft: YapLylaDraft, by: String?)? {
-        let sync = app.sync, route = sync.route(for: .lyla), lock = lock
-        guard route.usesMac, !lock.isLocked else { return nil }
-        guard let answer = await sync.compute.chat(prompt.messages, maxTokens: YapLylaPrompt.answerTokens, route: route, gate: {
-            // The lock as it is saved, and as the app was told.
-            lock.isLocked ? .closed : YapSharedStore.shared.loadComputeLockGate()
-        }) else { return nil }
-        return YapLylaDraft(json: answer.text).map { ($0, answer.by) }
+    /// Where the next answer is written, going by what is known now. Nil under the lock, and when nobody could.
+    func next(_ priority: YapLylaPriority) -> YapLylaPlace? {
+        guard !lock.isLocked else { return nil }
+        return priority.order.lazy.compactMap { one in
+            switch one {
+            case .mac: return self.computer.map { YapLylaPlace(.mac, name: $0) }
+            case .cloud, .device: return self.obstacle(one) == nil ? YapLylaPlace(one) : nil
+            }
+        }.first
     }
 
-    private func askThisPhone(_ prompt: YapLylaPrompt) async -> (draft: YapLylaDraft, by: String?)? {
-        guard YapOnDeviceRewriter.availability.isAvailable, !lock.isLocked, app.store.isPrivacyLockConfirmedOff() else { return nil }
-        #if canImport(FoundationModels)
-        if #available(iOS 26.0, *) {
-            return await YapModelRace.first(within: 30) {
-                let session = LanguageModelSession(model: SystemLanguageModel.default, instructions: prompt.instructions)
-                guard let written = try? await session.respond(
-                    to: prompt.text, generating: YapLylaWritten.self,
-                    options: GenerationOptions(temperature: 0, maximumResponseTokens: YapLylaPrompt.answerTokens)
-                ).content else { return nil }
-                return YapLylaDraft(sentences: written.isAnswered ? written.sentences.map { .init(text: $0.text, lines: $0.lines) } : [])
-            }.map { ($0, nil) }
+    /// Why one of them cannot be asked now, for Settings. Nil when it can.
+    func obstacle(_ backend: YapLylaBackend) -> String? {
+        switch backend {
+        case .cloud: return YapLylaAppleEngine.obstacle(.cloud)
+        case .device: return YapLylaAppleEngine.obstacle(.device)
+        case .mac:
+            guard computer == nil else { return nil }
+            let sync = app.sync
+            if sync.pairedMacs.isEmpty, sync.computeServers.isEmpty { return "No Mac is paired." }
+            return sync.computePreference.mode == .thisDeviceOnly ? "This iPhone Only is on, so your Mac isn’t asked." : "Your Mac has no language model yet."
         }
-        #endif
-        return nil
+    }
+
+    /// Somebody can write an answer. Without anybody the lines that fit are the answer.
+    var hasWriter: Bool { next(.saved()) != nil }
+
+    private func askComputer(_ toolbox: YapLylaToolbox, show: @escaping YapLylaChatModel.Show) async -> YapLylaMeans.Written? {
+        let sync = app.sync, route = sync.route(for: .lyla), lock = lock
+        guard route.usesMac, !lock.isLocked else { return nil }
+        var by: String?
+        let text = await YapLylaChatModel.answer(toolbox, show: show) { messages, show in
+            let answer = await sync.compute.chat(messages, maxTokens: YapLylaPrompt.answerTokens, route: route, gate: {
+                // The lock as it is saved, and as the app was told.
+                lock.isLocked ? .closed : YapSharedStore.shared.loadComputeLockGate()
+            }, onText: { await show($0) })
+            by = answer?.by
+            return answer?.text
+        }
+        return text.map { .init($0, by: by) }
+    }
+
+    /// Asked of what is saved, right before anything is given to a model.
+    private func mayAskApple(_ model: YapLylaAppleEngine.Model) -> Bool {
+        !lock.isLocked && app.store.isPrivacyLockConfirmedOff() && YapLylaAppleEngine.obstacle(model) == nil
+    }
+
+    private func askApple(
+        _ model: YapLylaAppleEngine.Model, _ toolbox: YapLylaToolbox, show: @escaping YapLylaChatModel.Show
+    ) async -> YapLylaMeans.Written? {
+        guard mayAskApple(model) else { return nil }
+        return await YapLylaAppleEngine.answer(model, toolbox, show: show).map { .init($0) }
     }
 
     // MARK: - Something to do on a Mac
 
-    private func act(_ command: String) async -> YapLylaMeans.Deed? {
-        let route = app.sync.computeRoute, preferred = route.macs.first { $0.kind == .mac } ?? app.sync.pairedMacs.first { !$0.token.isEmpty }
+    /// The Mac a command goes to.
+    private var commanded: YapPairedMac? {
         guard !lock.isLocked else { return nil }
-        guard let mac = preferred else { return .init("Pair a Mac and I can do that there. Settings › Mac Sync.") }
+        return app.sync.computeRoute.macs.first { $0.kind == .mac } ?? app.sync.pairedMacs.first { !$0.token.isEmpty }
+    }
+
+    private func act(_ command: String) async -> YapLylaMeans.Deed? {
+        guard !lock.isLocked else { return nil }
+        guard let mac = commanded else { return .init("Pair a Mac and I can do that there. Settings › Mac Sync.") }
         let status = await parity.status(of: mac)
         // Called off while the Mac was looked for, also when the lock is off again by now.
         guard !Task.isCancelled, !lock.isLocked else { return nil }
@@ -212,27 +264,6 @@ final class YapLylaService {
         }
     }
 }
-
-#if canImport(FoundationModels)
-@available(iOS 26.0, *)
-@Generable(description: "The answer, each sentence with the lines it comes from")
-private struct YapLylaWritten: Sendable {
-    @Generable
-    struct Sentence: Sendable {
-        @Guide(description: "One short sentence")
-        var text: String
-        @Guide(description: "Names of the lines it comes from, such as T1", .maximumCount(3))
-        var lines: [String]
-    }
-
-    /// Before the sentences, as it is written first. Asked only to leave them out, the model writes one to say
-    /// that there is no answer, and names a line for it.
-    @Guide(description: "Whether the lines say what the question asks for")
-    var isAnswered: Bool
-    @Guide(description: "The answer. Empty when there is none", .maximumCount(4))
-    var sentences: [Sentence]
-}
-#endif
 
 // MARK: - Getting there
 
