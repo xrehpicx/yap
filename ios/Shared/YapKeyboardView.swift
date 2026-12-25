@@ -324,6 +324,8 @@ public struct YapKeyboardActions {
     public var onLayoutChange: ((_ isQwerty: Bool, _ drawerOpen: Bool) -> Void)?
     /// The lip-reading tile in the drawers: the host opens it in Yap. `nil` hides the tile.
     public var onLipRead: (() -> Void)?
+    /// Opens Yap's iOS Stickers importer so the user can bring in stickers saved in Apple's iOS keyboard.
+    public var onImportStickers: (() -> Void)?
     /// The microphone on the note card: speaks into that note, or finishes it. `nil` hides it.
     public var onDictateNote: ((UUID) -> Void)?
     /// What the bar does with Scratchpad drafts, and with a dictation that was cancelled. `nil` where
@@ -350,11 +352,13 @@ public struct YapKeyboardActions {
         onNextKeyboard: (() -> Void)? = nil,
         onLayoutChange: ((_ isQwerty: Bool, _ drawerOpen: Bool) -> Void)? = nil,
         onLipRead: (() -> Void)? = nil,
+        onImportStickers: (() -> Void)? = nil,
         onDictateNote: ((UUID) -> Void)? = nil,
         drafts: YapKeyboardDraftActions? = nil
     ) {
         self.drafts = drafts
         self.onDictateNote = onDictateNote
+        self.onImportStickers = onImportStickers
         self.onVoiceTap = onVoiceTap
         self.onVoiceHoldBegan = onVoiceHoldBegan
         self.onVoiceHoldEnded = onVoiceHoldEnded
@@ -493,6 +497,7 @@ struct YapRepeatingKey<Label: View>: View {
     let palette: YapKeyboardPalette
     var isFunction: Bool = true
     var tone: YapKeycapTone? = nil
+    var drawsKeycap: Bool = true
     var insets: EdgeInsets
     let action: () -> Void
     var acceleratedAction: (() -> Void)? = nil
@@ -505,9 +510,21 @@ struct YapRepeatingKey<Label: View>: View {
 
     var body: some View {
         label()
-            .foregroundStyle(tone?.label ?? (isFunction ? palette.functionKeyLabel : palette.keyLabel))
+            .foregroundStyle(
+                drawsKeycap
+                    ? (tone?.label ?? (isFunction ? palette.functionKeyLabel : palette.keyLabel))
+                    : (isDown ? palette.label : palette.secondaryLabel)
+            )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(YapKeycapShape(palette: palette, isFunction: isFunction, isPressed: isDown, tone: tone))
+            .background {
+                if drawsKeycap {
+                    YapKeycapShape(palette: palette, isFunction: isFunction, isPressed: isDown, tone: tone)
+                } else if isDown {
+                    Circle()
+                        .fill(palette.activeCandidateFill)
+                        .frame(width: 30, height: 30)
+                }
+            }
             .padding(insets)
             .contentShape(Rectangle())
             .gesture(
@@ -918,6 +935,7 @@ public struct YapKeyboardView: View {
                     onDelete: actions.onDeleteBackward,
                     onDeleteWord: actions.onDeleteWord,
                     onLipRead: actions.onLipRead,
+                    onImportStickers: actions.onImportStickers,
                     onJot: typing.canJot ? { typing.beginJotting() } : nil,
                     onDictateNote: actions.onDictateNote,
                     onPasteDraft: actions.drafts?.onPaste,

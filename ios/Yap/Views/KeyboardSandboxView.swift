@@ -522,6 +522,7 @@ struct KeyboardSandboxView: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var sandbox = KeyboardSandboxModel()
     @State private var hasChosenInitialMode = false
+    @State private var isShowingStickerImporter = false
 
     var body: some View {
         List {
@@ -576,6 +577,23 @@ struct KeyboardSandboxView: View {
         }
         .onChange(of: model.settings.privacyLockEnabled, initial: true) { _, isLocked in
             sandbox.session.isPrivacyLocked = isLocked
+            if isLocked { isShowingStickerImporter = false }
+        }
+        .sheet(isPresented: $isShowingStickerImporter, onDismiss: {
+            // Reload saved stickers in the Sandbox drawer if Stickers or inline Emoji Stickers is open.
+            let drawers = sandbox.session.drawers
+            if drawers.open == .stickers {
+                drawers.close()
+                drawers.show(.stickers)
+            } else if drawers.open == .emoji && drawers.showsStickersInEmoji {
+                drawers.showStickersInEmoji(false)
+                drawers.showStickersInEmoji(true)
+            }
+        }) {
+            NavigationStack {
+                YapIOSStickerImportView(isModal: true)
+            }
+            .environmentObject(model)
         }
         .onChange(of: model.history.first?.id) { _, _ in
             // Something may have come from the Mac.
@@ -1063,7 +1081,11 @@ struct KeyboardSandboxView: View {
                         sandbox.drawerOpen = drawerOpen
                     }
                 },
-                onLipRead: { YapLipReadingService.shared.open(in: model) }
+                onLipRead: { YapLipReadingService.shared.open(in: model) },
+                onImportStickers: {
+                    guard !model.settings.privacyLockEnabled, model.store.isPrivacyLockConfirmedOff() else { return }
+                    isShowingStickerImporter = true
+                }
             )
         )
     }

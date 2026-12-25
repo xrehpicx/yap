@@ -30,6 +30,8 @@ struct YapKeyboardDrawerPanel: View {
     /// Opens Silent Lip-Reading in Yap: a keyboard may not use the camera. Without it there
     /// is no tile for it.
     var onLipRead: (() -> Void)?
+    /// Opens Yap's iOS Stickers importer so users can import Apple's sandboxed stickers/Memoji/Genmoji.
+    var onImportStickers: (() -> Void)?
     /// Writes in the open note on the letter keys. Without it there are none to write with.
     var onJot: (() -> Void)?
     /// Speaks into a note. Without it there is no microphone on the card.
@@ -53,10 +55,47 @@ struct YapKeyboardDrawerPanel: View {
             Group {
                 switch model.open {
                 case .emoji:
-                    YapEmojiDrawer(
-                        model: model, palette: palette, feedback: feedback, isCompact: isCompact,
-                        barEnds: coversLetters ? Self.endWidth + Self.margin : nil, onInsert: onInsert
-                    )
+                    let showsStickersTab = !model.isPrivacyLocked && tabs.contains(.stickers)
+                    let isStickersInline = showsStickersTab && model.showsStickersInEmoji
+                    let recentStickers = (showsStickersTab && model.hasStorage) ? model.recentStickers : []
+                    let barHeight = coversLetters ? YapEmojiPickerView.barHeight(isCompact: isCompact) : 30
+                    ZStack {
+                        YapEmojiDrawer(
+                            model: model, thumbnails: thumbnails, palette: palette, feedback: feedback,
+                            isCompact: isCompact, showsStickersTab: showsStickersTab,
+                            isStickersSelected: isStickersInline, recentStickers: recentStickers,
+                            barEnds: coversLetters ? Self.endWidth + Self.margin : nil,
+                            onInsert: onInsert
+                        )
+                        if !isStickersInline, let note = model.note {
+                            VStack {
+                                HStack {
+                                    Spacer(minLength: 0)
+                                    Text(note)
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(palette.secondaryLabel)
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.8)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 2)
+                                        .background(Capsule().fill(palette.backdrop.opacity(0.92)))
+                                        .accessibilityIdentifier("yap_keyboard_drawer_note")
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.top, coversLetters ? 2 : barHeight + 2)
+                                Spacer(minLength: 0)
+                            }
+                            .allowsHitTesting(false)
+                        }
+                        if isStickersInline {
+                            YapEmojiInlineStickersView(
+                                model: model, thumbnails: thumbnails, palette: palette, feedback: feedback,
+                                isCompact: isCompact, onInsert: onInsert, onImportStickers: onImportStickers
+                            )
+                            .padding(.top, coversLetters ? 0 : barHeight)
+                            .padding(.bottom, coversLetters ? barHeight : 0)
+                        }
+                    }
                     .overlay(alignment: .bottom) { if coversLetters { emojiEnds } }
                 case .kaomoji:
                     YapKaomojiDrawer(model: model, palette: palette, feedback: feedback, onInsert: onInsert)
@@ -71,7 +110,8 @@ struct YapKeyboardDrawerPanel: View {
                     )
                 case .stickers:
                     YapStickerDrawer(
-                        model: model, thumbnails: thumbnails, palette: palette, feedback: feedback, onInsert: onInsert
+                        model: model, thumbnails: thumbnails, palette: palette, feedback: feedback,
+                        onInsert: onInsert, onImportStickers: onImportStickers
                     )
                 case nil:
                     Color.clear
@@ -84,13 +124,13 @@ struct YapKeyboardDrawerPanel: View {
         .accessibilityIdentifier("yap_keyboard_drawer")
     }
 
-    /// On either side of the emoji's tabs.
+    /// Symmetrical native iOS corners on either side of the emoji's tabs: `ABC` and borderless Delete.
     private var emojiEnds: some View {
         let height = YapEmojiPickerView.barHeight(isCompact: isCompact)
         return HStack(spacing: 0) {
-            lettersKey(width: Self.endWidth, height: height)
+            lettersKey(width: Self.endWidth, height: height, fontSize: 15, weight: .medium)
             Spacer(minLength: 0)
-            deleteKey(width: Self.endWidth)
+            deleteKey(width: Self.endWidth, drawsKeycap: false)
         }
         .frame(height: height)
         .padding(.horizontal, Self.margin)
@@ -109,13 +149,15 @@ struct YapKeyboardDrawerPanel: View {
         .padding(.horizontal, Self.margin)
     }
 
-    private func lettersKey(width: CGFloat, height: CGFloat) -> some View {
+    private func lettersKey(
+        width: CGFloat, height: CGFloat, fontSize: CGFloat = 16, weight: Font.Weight = .regular
+    ) -> some View {
         Button {
             feedback.keyDown(.modifier)
             model.close()
         } label: {
             Text("ABC")
-                .font(.system(size: 16))
+                .font(.system(size: fontSize, weight: weight))
                 .foregroundStyle(palette.label)
                 .frame(width: width, height: height)
                 .contentShape(Rectangle())
@@ -125,14 +167,14 @@ struct YapKeyboardDrawerPanel: View {
         .accessibilityIdentifier("yap_keyboard_drawer_abc")
     }
 
-    private func deleteKey(width: CGFloat) -> some View {
+    private func deleteKey(width: CGFloat, drawsKeycap: Bool = true) -> some View {
         YapRepeatingKey(
-            palette: palette, tone: palette.deleteTone,
-            insets: EdgeInsets(top: 4, leading: 3, bottom: 4, trailing: 3),
+            palette: palette, tone: palette.deleteTone, drawsKeycap: drawsKeycap,
+            insets: drawsKeycap ? EdgeInsets(top: 4, leading: 3, bottom: 4, trailing: 3) : EdgeInsets(),
             action: onDelete, acceleratedAction: onDeleteWord,
             haptic: { feedback.keyDown(.delete) }
         ) {
-            Image(systemName: "delete.left").font(.system(size: 19))
+            Image(systemName: "delete.left").font(.system(size: 19, weight: drawsKeycap ? .regular : .medium))
         }
         .frame(width: width)
         .accessibilityLabel("Delete")
@@ -219,7 +261,7 @@ struct YapEmojiTopBar: View {
             search()
         } label: {
             HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass").font(.system(size: 14, weight: .medium))
+                Image(systemName: "magnifyingglass").font(.system(size: 13.5, weight: .medium))
                 ViewThatFits(in: .horizontal) {
                     Text("Search Emoji").fixedSize()
                     Text("Search").fixedSize()
@@ -227,10 +269,10 @@ struct YapEmojiTopBar: View {
                 .font(.system(size: 15))
                 Spacer(minLength: 0)
             }
-            .foregroundStyle(palette.functionKeyLabel.opacity(0.6))
-            .padding(.horizontal, 10)
-            .frame(height: min(34, max(height - 10, 22)))
-            .background(Capsule().fill(palette.functionKey))
+            .foregroundStyle(palette.secondaryLabel)
+            .padding(.horizontal, 11)
+            .frame(height: min(34, max(height - 8, 24)))
+            .background(Capsule().fill(palette.functionKey.opacity(0.88)))
             .frame(height: height)
             .contentShape(Rectangle())
         }
@@ -288,9 +330,13 @@ struct YapDrawerMessage: View {
 /// Every emoji there is. `YapEmojiPickerView` draws all of it; this hands it what the model has.
 private struct YapEmojiDrawer: UIViewRepresentable {
     @ObservedObject var model: YapKeyboardDrawerModel
+    let thumbnails: YapStickerThumbnails
     let palette: YapKeyboardPalette
     let feedback: YapKeyboardFeedbackController
     let isCompact: Bool
+    let showsStickersTab: Bool
+    let isStickersSelected: Bool
+    let recentStickers: [YapCustomSticker]
     let barEnds: CGFloat?
     let onInsert: (String) -> Void
 
@@ -302,7 +348,19 @@ private struct YapEmojiDrawer: UIViewRepresentable {
             onInsert(text)
             model.picked(text, tone: tone)
         }
-        view.onCategory = { [model] in model.nowShowing($0) }
+        view.onPickSticker = { [model, feedback, onInsert] sticker in
+            YapStickerAction.use(sticker, model: model, feedback: feedback, playFeedback: false, onInsert: onInsert)
+        }
+        view.loadStickerThumbnail = { [model, thumbnails] sticker, onReady in
+            if let cached = thumbnails.image(for: sticker.id) { return cached }
+            thumbnails.load(sticker, from: model, onReady: onReady)
+            return nil
+        }
+        view.onCategory = { [model] category in
+            model.showStickersInEmoji(false)
+            model.nowShowing(category)
+        }
+        view.onStickers = { [model] in model.showStickersInEmoji(true) }
         view.onPin = { [model] emoji, isPinned in model.setPinned(isPinned, emoji) }
         view.onFeel = { [feedback] feel in
             switch feel {
@@ -314,15 +372,147 @@ private struct YapEmojiDrawer: UIViewRepresentable {
             }
         }
         view.show(YapEmojiPickerView.Content(
-            shelf: model.emojiShelf, tones: model.skinTones, pinned: Set(model.favourites.pinned),
-            canPin: model.canPinEmoji, isPrivacyLocked: model.isPrivacyLocked, category: model.emojiCategory,
-            jump: model.emojiJump, isJumpAnimated: model.hasChosenCategory, isCompact: isCompact, barEnds: barEnds,
+            shelf: model.emojiShelf, recentStickers: recentStickers, tones: model.skinTones,
+            pinned: Set(model.favourites.pinned), canPin: model.canPinEmoji,
+            isPrivacyLocked: model.isPrivacyLocked, category: model.emojiCategory,
+            jump: model.emojiJump, isJumpAnimated: model.hasChosenCategory, isCompact: isCompact,
+            showsStickersTab: showsStickersTab, isStickersSelected: isStickersSelected, barEnds: barEnds,
             look: YapEmojiPickerLook(
                 label: UIColor(palette.label), secondaryLabel: UIColor(palette.secondaryLabel),
                 plate: UIColor(palette.activeCandidateFill), plateLabel: UIColor(palette.activeCandidateLabel),
                 panel: UIColor(palette.backdrop), accent: UIColor(YapTheme.accent)
             )
         ))
+    }
+}
+
+/// Inline Stickers pane shown directly inside the Emoji Picker when its leading Stickers tab is
+/// selected, styled to match Apple's iOS Stickers drawer: minimal `STICKERS` header, leading
+/// circular `+` add tile, and borderless stickers floating directly on the keyboard tray.
+private struct YapEmojiInlineStickersView: View {
+    @ObservedObject var model: YapKeyboardDrawerModel
+    @ObservedObject var thumbnails: YapStickerThumbnails
+    let palette: YapKeyboardPalette
+    let feedback: YapKeyboardFeedbackController
+    let isCompact: Bool
+    let onInsert: (String) -> Void
+    let onImportStickers: (() -> Void)?
+
+    @State private var isEditing = false
+
+    private var tileSize: CGFloat { isCompact ? 56 : 70 }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Text("STICKERS")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(palette.secondaryLabel)
+                    .lineLimit(1)
+                if let note = model.note {
+                    Text(note)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(palette.secondaryLabel)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .accessibilityIdentifier("yap_keyboard_drawer_note")
+                }
+                Spacer(minLength: 4)
+                if model.hasStorage {
+                    if onImportStickers != nil {
+                        Button {
+                            feedback.tap()
+                            model.addSticker(types: YapKeyboardPasteboard.types, read: YapKeyboardPasteboard.sticker)
+                        } label: {
+                            Image(systemName: "doc.on.clipboard")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(palette.secondaryLabel)
+                                .frame(width: 24, height: 22)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Add Copied Sticker")
+                        .accessibilityIdentifier("yap_keyboard_emoji_stickers_add_copied")
+                    }
+                    if !model.stickers.isEmpty {
+                        Button(isEditing ? "Done" : "Edit") {
+                            feedback.tap()
+                            isEditing.toggle()
+                        }
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(palette.secondaryLabel)
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("yap_keyboard_emoji_stickers_edit")
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(height: YapEmojiGrid.headerHeight)
+
+            if !model.hasStorage {
+                YapDrawerMessage(text: "Stickers need Full Access: Settings → Keyboards → Yap Keyboard.", palette: palette)
+            } else if model.stickers.isEmpty {
+                YapAppleStickersEmptyState(
+                    palette: palette,
+                    isCompact: isCompact,
+                    primaryIdentifier: onImportStickers != nil
+                        ? "yap_keyboard_emoji_stickers_import_empty"
+                        : "yap_keyboard_emoji_stickers_add_copied",
+                    onPrimary: {
+                        feedback.tap()
+                        if let onImportStickers {
+                            onImportStickers()
+                        } else {
+                            model.addSticker(types: YapKeyboardPasteboard.types, read: YapKeyboardPasteboard.sticker)
+                        }
+                    },
+                    onAddCopied: onImportStickers != nil ? {
+                        feedback.tap()
+                        model.addSticker(types: YapKeyboardPasteboard.types, read: YapKeyboardPasteboard.sticker)
+                    } : nil
+                )
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHGrid(
+                        rows: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)],
+                        spacing: 10
+                    ) {
+                        YapAppleAddStickerTile(
+                            palette: palette,
+                            diameter: isCompact ? 46 : 56,
+                            tileWidth: tileSize,
+                            tileHeight: nil,
+                            accessibilityLabel: onImportStickers != nil ? "Add iOS Stickers" : "Add Copied Sticker",
+                            accessibilityIdentifier: onImportStickers != nil
+                                ? "yap_keyboard_emoji_stickers_import"
+                                : "yap_keyboard_emoji_stickers_add_copied"
+                        ) {
+                            feedback.tap()
+                            if let onImportStickers {
+                                onImportStickers()
+                            } else {
+                                model.addSticker(types: YapKeyboardPasteboard.types, read: YapKeyboardPasteboard.sticker)
+                            }
+                        }
+                        ForEach(model.stickers) { sticker in
+                            YapStickerTileButton(
+                                sticker: sticker, model: model, thumbnails: thumbnails, palette: palette,
+                                feedback: feedback, isEditing: isEditing, tileWidth: tileSize, tileHeight: nil,
+                                onInsert: onInsert
+                            )
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                }
+                .yapWithoutScrollEdgeEffect()
+            }
+        }
+        .onChange(of: model.stickers.isEmpty) { _, isEmpty in
+            if isEmpty { isEditing = false }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("yap_keyboard_emoji_stickers")
     }
 }
 
@@ -489,6 +679,9 @@ private struct YapClipboardDrawer: View {
                     .yapWithoutScrollEdgeEffect()
                 }
             }
+            .onChange(of: model.stickers.isEmpty) { _, isEmpty in
+                if isEmpty { isEditing = false }
+            }
         } else {
             YapDrawerMessage(text: "The clipboard needs Full Access: Settings → Keyboards → Yap Keyboard.", palette: palette)
         }
@@ -539,103 +732,18 @@ private struct YapClipboardDrawer: View {
 
 // MARK: - Stickers
 
-private struct YapStickerDrawer: View {
-    @ObservedObject var model: YapKeyboardDrawerModel
-    /// The session's, which empties it when the drawer goes.
-    @ObservedObject var thumbnails: YapStickerThumbnails
-    let palette: YapKeyboardPalette
-    let feedback: YapKeyboardFeedbackController
-    let onInsert: (String) -> Void
-
-    @State private var isEditing = false
-
-    var body: some View {
-        if model.hasStorage {
-            VStack(spacing: 0) {
-                YapDrawerHeader(
-                    button: "Add Copied", symbolName: "plus", note: model.note, palette: palette
-                ) {
-                    feedback.tap()
-                    model.addSticker(types: YapKeyboardPasteboard.types, read: YapKeyboardPasteboard.sticker)
-                } trailing: {
-                    if !model.stickers.isEmpty {
-                        Button(isEditing ? "Done" : "Edit") {
-                            feedback.tap()
-                            isEditing.toggle()
-                        }
-                        .font(.system(size: 13))
-                        .foregroundStyle(palette.secondaryLabel)
-                        .buttonStyle(.plain)
-                        .frame(height: 36)
-                    }
-                }
-                if model.stickers.isEmpty {
-                    YapDrawerMessage(
-                        text: "Copy a picture or a line of text, then tap Add Copied to make it a sticker.", palette: palette
-                    )
-                } else {
-                    ScrollView {
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 72), spacing: 6)], spacing: 6) {
-                            ForEach(model.stickers) { sticker in tile(sticker) }
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.bottom, 4)
-                    }
-                    .yapWithoutScrollEdgeEffect()
-                }
-            }
-        } else {
-            YapDrawerMessage(text: "Stickers need Full Access: Settings → Keyboards → Yap Keyboard.", palette: palette)
-        }
-    }
-
-    private func tile(_ sticker: YapCustomSticker) -> some View {
-        Button {
-            if isEditing {
-                feedback.tap()
-                model.delete(sticker)
-            } else {
-                use(sticker)
-            }
-        } label: {
-            Group {
-                if let text = sticker.text {
-                    Text(text)
-                        .font(.system(size: 13))
-                        .foregroundStyle(palette.keyLabel)
-                        .lineLimit(3)
-                        .minimumScaleFactor(0.7)
-                        .multilineTextAlignment(.center)
-                        .padding(6)
-                } else if let image = thumbnails.image(for: sticker.id) {
-                    Image(uiImage: image).resizable().scaledToFit().padding(4)
-                } else {
-                    Color.clear
-                }
-            }
-            .frame(maxWidth: .infinity)
-            .frame(height: 64)
-            .background(YapKeycapShape(palette: palette, cornerRadius: 8))
-            .overlay(alignment: .topTrailing) {
-                if isEditing {
-                    Image(systemName: "minus.circle.fill")
-                        .font(.system(size: 17))
-                        .symbolRenderingMode(.palette)
-                        .foregroundStyle(.white, YapTheme.danger)
-                        .padding(3)
-                }
-            }
-        }
-        .buttonStyle(.plain)
-        .onAppear {
-            if sticker.isImage { thumbnails.load(sticker, from: model) }
-        }
-        .accessibilityLabel(sticker.label.isEmpty ? (sticker.text ?? "Picture sticker") : sticker.label)
-        .accessibilityHint(isEditing ? "Deletes it" : (sticker.isImage ? "Copies it, to paste in the message" : "Types it"))
-    }
-
-    private func use(_ sticker: YapCustomSticker) {
-        feedback.keyDown(.character)
+private enum YapStickerAction {
+    @MainActor
+    static func use(
+        _ sticker: YapCustomSticker,
+        model: YapKeyboardDrawerModel,
+        feedback: YapKeyboardFeedbackController,
+        playFeedback: Bool = true,
+        onInsert: @escaping (String) -> Void
+    ) {
+        guard !model.isPrivacyLocked, model.stickers.contains(where: { $0.id == sticker.id }) else { return }
+        if playFeedback { feedback.keyDown(.character) }
+        model.used(sticker)
         if let text = model.textToInsert(sticker) {
             onInsert(text)
             return
@@ -643,10 +751,290 @@ private struct YapStickerDrawer: View {
         // A keyboard can only type text. A picture is copied, for the user to paste.
         guard case .image(let format, _, _, _) = sticker.content else { return }
         model.loadImage(sticker, decode: { $0 }) { data in
-            guard let data else { return }
+            guard let data, !model.isPrivacyLocked, model.stickers.contains(where: { $0.id == sticker.id }) else { return }
             UIPasteboard.general.setData(data, forPasteboardType: format.uniformTypeIdentifier)
             model.say("Copied. Paste it in the message.")
         }
+    }
+}
+
+private struct YapStickerPressButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.9 : 1)
+            .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
+    }
+}
+
+/// Apple-style circular `+` tile placed at the leading slot of the Stickers grid.
+private struct YapAppleAddStickerTile: View {
+    let palette: YapKeyboardPalette
+    let diameter: CGFloat
+    let tileWidth: CGFloat?
+    let tileHeight: CGFloat?
+    let accessibilityLabel: String
+    let accessibilityIdentifier: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                Circle()
+                    .fill(palette.functionKey)
+                    .frame(width: diameter, height: diameter)
+                Image(systemName: "plus")
+                    .font(.system(size: diameter * 0.42, weight: .medium))
+                    .foregroundStyle(palette.secondaryLabel)
+            }
+            .frame(maxWidth: tileWidth == nil ? .infinity : tileWidth, maxHeight: tileHeight == nil ? .infinity : tileHeight)
+            .frame(width: tileWidth, height: tileHeight)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(YapStickerPressButtonStyle())
+        .accessibilityLabel(accessibilityLabel)
+        .accessibilityIdentifier(accessibilityIdentifier)
+    }
+}
+
+/// Clean Apple-style empty state with a prominent circular `+` action.
+private struct YapAppleStickersEmptyState: View {
+    let palette: YapKeyboardPalette
+    let isCompact: Bool
+    let primaryIdentifier: String
+    let onPrimary: () -> Void
+    let onAddCopied: (() -> Void)?
+
+    var body: some View {
+        VStack(spacing: isCompact ? 6 : 10) {
+            Button(action: onPrimary) {
+                ZStack {
+                    Circle()
+                        .fill(palette.functionKey)
+                        .frame(width: isCompact ? 42 : 52, height: isCompact ? 42 : 52)
+                    Image(systemName: "plus")
+                        .font(.system(size: isCompact ? 19 : 23, weight: .medium))
+                        .foregroundStyle(palette.secondaryLabel)
+                }
+            }
+            .buttonStyle(YapStickerPressButtonStyle())
+            .accessibilityLabel("Add Stickers")
+            .accessibilityIdentifier(primaryIdentifier)
+
+            VStack(spacing: 3) {
+                Text("Add Stickers")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(palette.label)
+                Text("Import your saved iOS stickers, Memoji, or copied images.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(palette.secondaryLabel)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+                    .padding(.horizontal, 24)
+            }
+
+            if let onAddCopied {
+                Button(action: onAddCopied) {
+                    Text("Add Copied from Clipboard")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(palette.secondaryLabel)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(palette.functionKey.opacity(0.75)))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+private struct YapStickerDrawer: View {
+    @ObservedObject var model: YapKeyboardDrawerModel
+    /// The session's, which empties it when the drawer goes.
+    @ObservedObject var thumbnails: YapStickerThumbnails
+    let palette: YapKeyboardPalette
+    let feedback: YapKeyboardFeedbackController
+    let onInsert: (String) -> Void
+    let onImportStickers: (() -> Void)?
+
+    @State private var isEditing = false
+
+    var body: some View {
+        if model.hasStorage {
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Text("STICKERS")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(palette.secondaryLabel)
+                        .lineLimit(1)
+                    if let note = model.note {
+                        Text(note)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(palette.secondaryLabel)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                            .accessibilityIdentifier("yap_keyboard_drawer_note")
+                    }
+                    Spacer(minLength: 4)
+                    if onImportStickers != nil {
+                        Button {
+                            feedback.tap()
+                            model.addSticker(types: YapKeyboardPasteboard.types, read: YapKeyboardPasteboard.sticker)
+                        } label: {
+                            Image(systemName: "doc.on.clipboard")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(palette.secondaryLabel)
+                                .frame(width: 24, height: 24)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Add Copied Sticker")
+                    }
+                    if !model.stickers.isEmpty {
+                        Button(isEditing ? "Done" : "Edit") {
+                            feedback.tap()
+                            isEditing.toggle()
+                        }
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(palette.secondaryLabel)
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .frame(height: 26)
+
+                if model.stickers.isEmpty {
+                    YapAppleStickersEmptyState(
+                        palette: palette,
+                        isCompact: false,
+                        primaryIdentifier: "yap_keyboard_stickers_import",
+                        onPrimary: {
+                            feedback.tap()
+                            if let onImportStickers {
+                                onImportStickers()
+                            } else {
+                                model.addSticker(types: YapKeyboardPasteboard.types, read: YapKeyboardPasteboard.sticker)
+                            }
+                        },
+                        onAddCopied: onImportStickers != nil ? {
+                            feedback.tap()
+                            model.addSticker(types: YapKeyboardPasteboard.types, read: YapKeyboardPasteboard.sticker)
+                        } : nil
+                    )
+                } else {
+                    ScrollView {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 72), spacing: 10)], spacing: 10) {
+                            YapAppleAddStickerTile(
+                                palette: palette,
+                                diameter: 54,
+                                tileWidth: nil,
+                                tileHeight: 68,
+                                accessibilityLabel: onImportStickers != nil ? "Import iOS Stickers" : "Add Copied Sticker",
+                                accessibilityIdentifier: "yap_keyboard_stickers_import"
+                            ) {
+                                feedback.tap()
+                                if let onImportStickers {
+                                    onImportStickers()
+                                } else {
+                                    model.addSticker(types: YapKeyboardPasteboard.types, read: YapKeyboardPasteboard.sticker)
+                                }
+                            }
+                            ForEach(model.stickers) { sticker in
+                                YapStickerTileButton(
+                                    sticker: sticker, model: model, thumbnails: thumbnails, palette: palette,
+                                    feedback: feedback, isEditing: isEditing, tileWidth: nil, tileHeight: 68,
+                                    onInsert: onInsert
+                                )
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                    }
+                    .yapWithoutScrollEdgeEffect()
+                }
+            }
+            .onChange(of: model.stickers.isEmpty) { _, isEmpty in
+                if isEmpty { isEditing = false }
+            }
+        } else {
+            YapDrawerMessage(text: "Stickers need Full Access: Settings → Keyboards → Yap Keyboard.", palette: palette)
+        }
+    }
+}
+
+private struct YapStickerTileButton: View {
+    let sticker: YapCustomSticker
+    @ObservedObject var model: YapKeyboardDrawerModel
+    @ObservedObject var thumbnails: YapStickerThumbnails
+    let palette: YapKeyboardPalette
+    let feedback: YapKeyboardFeedbackController
+    let isEditing: Bool
+    let tileWidth: CGFloat?
+    let tileHeight: CGFloat?
+    let onInsert: (String) -> Void
+
+    var body: some View {
+        Button {
+            if isEditing {
+                feedback.tap()
+                model.delete(sticker)
+            } else {
+                YapStickerAction.use(sticker, model: model, feedback: feedback, onInsert: onInsert)
+            }
+        } label: {
+            Group {
+                if let text = sticker.text {
+                    Text(text)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(palette.keyLabel)
+                        .lineLimit(3)
+                        .minimumScaleFactor(0.7)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(
+                            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                .fill(palette.activeCandidateFill)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                        .stroke(palette.secondaryLabel.opacity(0.18), lineWidth: 0.75)
+                                )
+                                .shadow(color: Color.black.opacity(0.1), radius: 2, x: 0, y: 1)
+                        )
+                        .padding(3)
+                } else if let image = thumbnails.image(for: sticker.id) {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .padding(4)
+                        .shadow(color: Color.black.opacity(0.16), radius: 2.5, x: 0, y: 1.5)
+                } else {
+                    Color.clear
+                }
+            }
+            .frame(maxWidth: tileWidth == nil ? .infinity : tileWidth, maxHeight: tileHeight == nil ? .infinity : tileHeight)
+            .frame(width: tileWidth, height: tileHeight)
+            .scaleEffect(isEditing ? 0.94 : 1)
+            .contentShape(Rectangle())
+            .overlay(alignment: .topTrailing) {
+                if isEditing {
+                    Image(systemName: "minus.circle.fill")
+                        .font(.system(size: 18))
+                        .symbolRenderingMode(.palette)
+                        .foregroundStyle(.white, YapTheme.danger)
+                        .padding(2)
+                }
+            }
+        }
+        .buttonStyle(YapStickerPressButtonStyle())
+        .onAppear {
+            if sticker.isImage { thumbnails.load(sticker, from: model) }
+        }
+        .accessibilityLabel(sticker.label.isEmpty ? (sticker.text ?? "Picture sticker") : sticker.label)
+        .accessibilityHint(isEditing ? "Deletes it" : (sticker.isImage ? "Copies it, to paste in the message" : "Types it"))
     }
 }
 
@@ -661,6 +1049,8 @@ final class YapStickerThumbnails: ObservableObject {
     private let cache = NSCache<NSUUID, UIImage>()
     /// Being read and decoded.
     private(set) var loading: Set<UUID> = []
+    /// Callbacks waiting for an in-flight decode (used by UIKit recent sticker cells).
+    private var waiters: [UUID: [@MainActor (UIImage?) -> Void]] = [:]
     /// Goes up with every purge: a picture that was asked for before it is not kept.
     private var generation = 0
 
@@ -671,24 +1061,45 @@ final class YapStickerThumbnails: ObservableObject {
 
     func image(for id: UUID) -> UIImage? { cache.object(forKey: id as NSUUID) }
 
-    func load(_ sticker: YapCustomSticker, from model: YapKeyboardDrawerModel) {
-        guard image(for: sticker.id) == nil, loading.insert(sticker.id).inserted else { return }
+    func load(
+        _ sticker: YapCustomSticker,
+        from model: YapKeyboardDrawerModel,
+        onReady: (@MainActor (UIImage?) -> Void)? = nil
+    ) {
+        if let existing = image(for: sticker.id) {
+            onReady?(existing)
+            return
+        }
+        if let onReady { waiters[sticker.id, default: []].append(onReady) }
+        guard loading.insert(sticker.id).inserted else { return }
         let asked = generation
         model.loadImage(sticker, decode: { YapStickerImages.thumbnail(of: $0, maximumPixels: Self.maximumPixels) }) { [weak self] image in
             guard let self, self.generation == asked else { return }
             self.loading.remove(sticker.id)
-            guard let image else { return }
+            let callbacks = self.waiters.removeValue(forKey: sticker.id) ?? []
+            guard let image else {
+                callbacks.forEach { $0(nil) }
+                return
+            }
             self.objectWillChange.send()
             let cost = (image.cgImage?.bytesPerRow ?? 0) * (image.cgImage?.height ?? 0)
             self.cache.setObject(image, forKey: sticker.id as NSUUID, cost: cost)
+            callbacks.forEach { $0(image) }
         }
+    }
+
+    /// Cancels in-flight decodes (e.g. when switching between `.stickers` and `.emoji`) without
+    /// evicting already-decoded thumbnails.
+    func cancelPending() {
+        generation += 1
+        loading = []
+        waiters = [:]
     }
 
     /// Lets every picture go, and those still on their way. When the drawer closes, when
     /// Privacy Lock goes on and when memory is short.
     func purge() {
-        generation += 1
-        loading = []
+        cancelPending()
         cache.removeAllObjects()
     }
 }
@@ -713,8 +1124,26 @@ enum YapStickerImages {
            (try? YapCustomStickerStore.validate(image: data)) != nil {
             return .image(data)
         }
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
-              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+            return nil
+        }
+        return sticker(from: source)
+    }
+
+    /// Transcodes in-memory image/HEIC/adaptive-glyph data into a PNG sticker within store limits.
+    static func sticker(from data: Data) -> YapKeyboardDrawerModel.CopiedSticker? {
+        if data.count <= YapCustomStickerStore.maximumImageBytes,
+           (try? YapCustomStickerStore.validate(image: data)) != nil {
+            return .image(data)
+        }
+        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+            return nil
+        }
+        return sticker(from: source)
+    }
+
+    private static func sticker(from source: CGImageSource) -> YapKeyboardDrawerModel.CopiedSticker? {
+        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let width = properties[kCGImagePropertyPixelWidth] as? Int,
               let height = properties[kCGImagePropertyPixelHeight] as? Int else { return nil }
         guard width > 0, height > 0, width <= maximumSourcePixels / height else { return .tooLarge }
@@ -759,15 +1188,26 @@ enum YapKeyboardPasteboard {
     /// Off the main thread: iOS may ask the user first.
     @Sendable static func text() -> String? { UIPasteboard.general.string }
 
-    /// A picture where there is one, and otherwise the text. Off the main thread.
+    /// Apple's adaptive image glyph (iOS 18+ saved stickers / Memoji / Genmoji).
+    private static let adaptiveGlyphTypeIdentifier = "com.apple.adaptive-image-glyph"
+
+    /// A picture or saved iOS sticker where there is one, and otherwise the text. Off the main thread.
     @Sendable static func sticker() -> YapKeyboardDrawerModel.CopiedSticker? {
         let pasteboard = UIPasteboard.general
-        let provider = pasteboard.itemProviders.first { $0.hasItemConformingToTypeIdentifier(UTType.image.identifier) }
-        guard let provider else { return pasteboard.string.map { .text($0) } }
+        let match: (NSItemProvider, String)? = pasteboard.itemProviders.compactMap { provider in
+            if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+                return (provider, UTType.image.identifier)
+            }
+            if provider.hasItemConformingToTypeIdentifier(adaptiveGlyphTypeIdentifier) {
+                return (provider, adaptiveGlyphTypeIdentifier)
+            }
+            return nil
+        }.first
+        guard let (provider, typeIdentifier) = match else { return pasteboard.string.map { .text($0) } }
         // Handed over as a file, so that a large one is never in memory whole.
         let done = DispatchSemaphore(value: 0)
         let result = Box()
-        provider.loadFileRepresentation(forTypeIdentifier: UTType.image.identifier) { url, _ in
+        provider.loadFileRepresentation(forTypeIdentifier: typeIdentifier) { url, _ in
             result.value = url.flatMap(YapStickerImages.sticker(at:))
             done.signal()
         }

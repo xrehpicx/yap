@@ -518,9 +518,19 @@ public final class YapKeyboardTypingSession: ObservableObject {
         self.drawers.setField(field.sensitivity)
         // One thing in the keys' place at a time.
         self.drawers.$open.filter { $0 != nil }.sink { [weak self] _ in self?.silent.show(nil) }.store(in: &stickerPurges)
-        // However it closes, and at once when Privacy Lock goes on.
-        self.drawers.$open.removeDuplicates().filter { $0 != .stickers }
+        // However it closes, and at once when Privacy Lock goes on or storage is revoked. Keep
+        // thumbnails while either Stickers or Emoji (which displays recent stickers and the inline
+        // Stickers tab) is open and unlocked; cancel in-flight loads when switching between them.
+        Publishers.CombineLatest3(self.drawers.$open, self.drawers.$isPrivacyLocked, self.drawers.$hasStorage)
+            .map { open, locked, hasStorage in !locked && hasStorage && (open == .stickers || open == .emoji) }
+            .removeDuplicates()
+            .filter { !$0 }
             .sink { [stickerThumbnails] _ in stickerThumbnails.purge() }
+            .store(in: &stickerPurges)
+        self.drawers.$open
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [stickerThumbnails] _ in stickerThumbnails.cancelPending() }
             .store(in: &stickerPurges)
         self.drawers.$isPrivacyLocked.filter { $0 }
             .sink { [stickerThumbnails] _ in stickerThumbnails.purge() }

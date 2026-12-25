@@ -79,6 +79,8 @@ enum YapSettingsRoute: String, Hashable, CaseIterable {
     case keyboardSandbox = "keyboard-sandbox"
     /// The keyboard's themes. Reached through `keyboard`.
     case keyboardThemes = "keyboard-themes"
+    /// Saved stickers & iOS sticker importer for Yap Keyboard. Reached through `keyboard`.
+    case keyboardStickers = "keyboard-stickers"
     /// Silent & Fast Typing. Reached through `keyboard`.
     case silentTyping = "silent-typing"
     case vibes
@@ -99,6 +101,7 @@ enum YapSettingsRoute: String, Hashable, CaseIterable {
     var path: [YapSettingsRoute] {
         switch self {
         case .keyboardSandbox, .keyboardThemes: return [.keyboard, self]
+        case .keyboardStickers: return [.keyboard, self]
         case .silentTyping: return [.keyboard, self]
         case .privacyLock: return [.privacy, self]
         default: return [self]
@@ -112,6 +115,7 @@ enum YapSettingsRoute: String, Hashable, CaseIterable {
         case "dictate": self = .dictation
         case "sandbox", "keyboard_sandbox": self = .keyboardSandbox
         case "themes", "keyboard_themes", "keyboard-theme": self = .keyboardThemes
+        case "stickers", "keyboard_stickers", "import-stickers": self = .keyboardStickers
         case "silent", "silent_typing", "shorthand": self = .silentTyping
         case "sync", "macsync", "mac_sync": self = .macSync
         case "speech-models", "storage": self = .models

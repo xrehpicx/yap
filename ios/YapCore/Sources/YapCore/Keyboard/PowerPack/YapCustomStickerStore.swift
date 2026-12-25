@@ -114,6 +114,28 @@ public struct YapCustomSticker: Codable, Equatable, Identifiable, Sendable {
     /// What the user calls it. May be empty.
     public var label: String
     public var createdAt: Date
+    /// When the sticker was last tapped from the keyboard (used to order `RECENT` like iOS).
+    public var lastUsedAt: Date?
+
+    public init(
+        id: UUID,
+        content: Content,
+        label: String,
+        createdAt: Date,
+        lastUsedAt: Date? = nil
+    ) {
+        self.id = id
+        self.content = content
+        self.label = label
+        self.createdAt = createdAt
+        self.lastUsedAt = lastUsedAt
+    }
+
+    /// Timestamp used for `RECENT` ordering: most recently used, falling back to when it was added.
+    public var recencyDate: Date {
+        if let lastUsedAt { return max(lastUsedAt, createdAt) }
+        return createdAt
+    }
 
     /// The text it types, for a text sticker.
     public var text: String? {
@@ -147,6 +169,8 @@ public enum YapCustomStickerError: Error, Equatable, Sendable {
 
 public struct YapCustomStickerStore: Sendable {
     public static let maximumCount = 60
+    /// Maximum stickers shown in the Emoji picker's `RECENT` section (4 columns × 2 rows, matching iOS).
+    public static let recentLimit = 8
     public static let maximumImageBytes = 512 * 1_024
     /// All pictures together, counted from what is on disk and not from the list.
     public static let maximumTotalImageBytes = 16 * 1_024 * 1_024
@@ -208,6 +232,35 @@ public struct YapCustomStickerStore: Sendable {
         return data
     }
 
+    /// Orders stickers for the Emoji picker's `RECENT` section: most recently used or newly added
+    /// first, preserving list order on ties, capped to `limit`.
+    public static func orderedForRecents(
+        _ stickers: [YapCustomSticker],
+        limit: Int = recentLimit
+    ) -> [YapCustomSticker] {
+        guard limit > 0, !stickers.isEmpty else { return [] }
+        return stickers
+            .enumerated()
+            .sorted { lhs, rhs in
+                let leftDate = lhs.element.recencyDate
+                let rightDate = rhs.element.recencyDate
+                if leftDate != rightDate { return leftDate > rightDate }
+                return lhs.offset < rhs.offset
+            }
+            .prefix(limit)
+            .map(\.element)
+    }
+
+    /// Records that a sticker was used so it floats to the front of Emoji `RECENT` without
+    /// scrambling the user's manual shelf order in the Stickers tab. Fail-closed under Privacy Lock.
+    public func recordUsed(id: UUID, now: Date = Date()) throws {
+        try requireUnlocked()
+        try update { stickers in
+            guard let index = stickers.firstIndex(where: { $0.id == id }) else { return }
+            stickers[index].lastUsedAt = now
+        }
+    }
+
     // MARK: Changing
     //
     // Every one of these throws a `YapCustomStickerError` and nothing else.
@@ -229,7 +282,8 @@ public struct YapCustomStickerStore: Sendable {
                 let existing = stickers.remove(at: index)
                 if added.label.isEmpty { added.label = existing.label }
                 added = YapCustomSticker(
-                    id: existing.id, content: existing.content, label: added.label, createdAt: existing.createdAt
+                    id: existing.id, content: existing.content, label: added.label,
+                    createdAt: existing.createdAt, lastUsedAt: now
                 )
             }
             guard stickers.count < Self.maximumCount else { throw YapCustomStickerError.full }

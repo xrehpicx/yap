@@ -988,6 +988,29 @@ final class KeyboardExtensionViewModel: ObservableObject {
         }
     }
 
+    /// Opens Yap's saved iOS Stickers importer (`yap://settings/keyboard-stickers`) so users can
+    /// bring Apple's sandboxed stickers/Memoji/Genmoji into Yap Keyboard.
+    func openStickerImporter() {
+        guard hasFullAccess else {
+            flash("Stickers need Full Access")
+            return
+        }
+        // Fail closed by re-reading persisted Privacy Lock state before leaving the keyboard.
+        guard !settings.privacyLockEnabled, store.isPrivacyLockConfirmedOff() else {
+            flash("Turn off Privacy Lock first")
+            return
+        }
+        guard let openHostApp, let url = URL(string: "yap://settings/keyboard-stickers") else { return }
+        log("stickers.import_requested")
+        flash("Opening Yap…", duration: 3)
+        openHostApp(url) { [weak self] opened in
+            Task { @MainActor [weak self] in
+                guard let self, !opened else { return }
+                self.flash("Open Yap → Settings → Keyboard → Saved Stickers", duration: 4)
+            }
+        }
+    }
+
     /// Back from Yap with no sentence chosen: nothing is on its way. One chosen later finds no
     /// request, and waits behind Insert and Discard (`YapSharedStore.stageLipReadText`).
     private func dropUnansweredLipReading() {
@@ -2642,6 +2665,7 @@ final class KeyboardViewController: UIInputViewController {
                 self?.updateHeight(animated: true)
             },
             onLipRead: { [weak self] in self?.viewModel.openLipReading() },
+            onImportStickers: { [weak self] in self?.viewModel.openStickerImporter() },
             onDictateNote: { [weak self] id in
                 self?.viewModel.dictateNote(id, isDraft: self?.typing?.drawers.notes.card?.draft != nil)
             },

@@ -15,6 +15,7 @@ public enum YapSettingsScreen: String, CaseIterable, Sendable {
     case keyboard
     case keyboardSandbox = "keyboard-sandbox"
     case keyboardThemes = "keyboard-themes"
+    case keyboardStickers = "keyboard-stickers"
     case silentTyping = "silent-typing"
     case dictation
     case ambient

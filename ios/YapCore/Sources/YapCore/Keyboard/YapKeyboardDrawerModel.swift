@@ -108,11 +108,27 @@ public final class YapKeyboardDrawerModel: ObservableObject {
     @Published public private(set) var glyphGroup = YapTextGlyphGroup.happy
     @Published public private(set) var clipboard: [YapClipboardItem] = []
     @Published public private(set) var stickers: [YapCustomSticker] = []
+    /// Most recent / newly added stickers shown alongside recent emoji inside the Emoji picker's
+    /// `RECENT` section (mirroring native iOS). Always empty under Privacy Lock or without storage.
+    @Published public private(set) var recentStickers: [YapCustomSticker] = []
+    /// When the emoji drawer is open, whether the user tapped the inline Stickers tab on its
+    /// category bar (matching native iOS's Emoji & Stickers picker). Always `false` under Privacy Lock.
+    @Published public private(set) var showsStickersInEmoji = false
     /// One line about what was just done, or could not be.
     @Published public private(set) var note: String?
     /// The shared store can be read and written. Without Full Access it cannot.
     @Published public var hasStorage: Bool {
-        didSet { if notes.hasStorage != hasStorage { notes.hasStorage = hasStorage } }
+        didSet {
+            if notes.hasStorage != hasStorage { notes.hasStorage = hasStorage }
+            if !hasStorage, oldValue {
+                if !clipboard.isEmpty { clipboard = [] }
+                if !stickers.isEmpty { stickers = [] }
+                if !recentStickers.isEmpty { recentStickers = [] }
+                isRecentStickersOutdated = false
+                if showsStickersInEmoji { showsStickersInEmoji = false }
+                if open == .emoji { restock() }
+            }
+        }
     }
     /// What the notes drawer shows. It has the letters write a line, too, with no drawer open.
     public let notes: YapNoteCardModel
@@ -142,6 +158,8 @@ public final class YapKeyboardDrawerModel: ObservableObject {
     private var expectsOwnEmoji = true
     /// Something was picked or pinned since the Recent section was put in order.
     private var isShelfOutdated = false
+    /// A sticker was used while looking at Recent; defer re-sorting `recentStickers` until they leave.
+    private var isRecentStickersOutdated = false
     /// What was picked and pinned while the kept emoji are being read: what comes back does not
     /// have it yet. `nil` when none are.
     private var changedWhileReading: [(inout YapEmojiRecents, inout YapEmojiFavourites) -> Void]?
@@ -258,7 +276,7 @@ public final class YapKeyboardDrawerModel: ObservableObject {
         tickets.letGo()
         notes.close()
         changedWhileReading = nil
-        expectsOwnEmoji = !ofEverything && (expectsOwnEmoji || hasOwnEmoji)
+        expectsOwnEmoji = !ofEverything && (expectsOwnEmoji || hasOwnRecents)
         if ofEverything || canStoreEmoji {
             // The tone stays for the next time it is opened, but not where all is to be forgotten.
             let none = YapEmojiRecents(preferredSkinTone: ofEverything ? .standard : recents.preferredSkinTone)
@@ -267,6 +285,9 @@ public final class YapKeyboardDrawerModel: ObservableObject {
         }
         if !clipboard.isEmpty { clipboard = [] }
         if !stickers.isEmpty { stickers = [] }
+        if !recentStickers.isEmpty { recentStickers = [] }
+        isRecentStickersOutdated = false
+        if showsStickersInEmoji { showsStickersInEmoji = false }
         if emojiCategory == .recents {
             emojiCategory = .smileys
             emojiJump += 1
@@ -292,25 +313,48 @@ public final class YapKeyboardDrawerModel: ObservableObject {
         case .clipboard:
             run(onlyWhileOpen: true, { YapClipboardHistoryStore(store: store).items() }) { model, items in model.clipboard = items }
         case .stickers:
-            run(onlyWhileOpen: true, { YapCustomStickerStore(store: store).stickers() }) { model, stickers in model.stickers = stickers }
+            run(onlyWhileOpen: true, { YapCustomStickerStore(store: store).stickers() }) { model, stickers in
+                guard !YapDrawerSharedFiles(store: store).isPrivacyLocked else {
+                    model.setPrivacyLocked(true)
+                    return
+                }
+                guard model.open == .stickers, !model.isPrivacyLocked, model.hasStorage else { return }
+                model.stickers = stickers
+            }
         }
     }
 
-    /// The emoji of the user's own.
+    /// The emoji of the user's own, plus saved stickers for the Emoji `RECENT` section (when unlocked).
     private func loadShelf() {
         guard let store, hasStorage else { return }
         shelfReads += 1
         changedWhileReading = []
         let read = shelfReads
+        let loadStickers = open == .emoji && !isPrivacyLocked
         run(onlyWhileOpen: true, {
-            (YapEmojiRecentsStore(store: store).load(), YapEmojiFavouritesStore(store: store).load())
+            (
+                YapEmojiRecentsStore(store: store).load(),
+                YapEmojiFavouritesStore(store: store).load(),
+                loadStickers ? YapCustomStickerStore(store: store).stickers() : []
+            )
         }) { model, kept in
             guard model.shelfReads == read else { return }
-            (model.recents, model.favourites) = kept
+            if YapDrawerSharedFiles(store: store).isPrivacyLocked {
+                model.setPrivacyLocked(true)
+                return
+            }
+            (model.recents, model.favourites) = (kept.0, kept.1)
             for change in model.changedWhileReading ?? [] { change(&model.recents, &model.favourites) }
             model.changedWhileReading = nil
-            model.expectsOwnEmoji = model.hasOwnEmoji
-            if model.open == .emoji { model.showOwnEmoji() }
+            let wasEmpty = model.emojiShelf.emoji.isEmpty && model.recentStickers.isEmpty
+            if model.open == .emoji, !model.isPrivacyLocked, model.hasStorage {
+                model.stickers = kept.2
+                model.restockRecentStickers()
+            } else {
+                if !model.recentStickers.isEmpty { model.recentStickers = [] }
+            }
+            model.expectsOwnEmoji = model.hasOwnRecents
+            if model.open == .emoji { model.showOwnEmoji(wasEmpty: wasEmpty) }
             if let query = model.searchQuery { model.search(for: query) }
         }
     }
@@ -379,8 +423,38 @@ public final class YapKeyboardDrawerModel: ObservableObject {
 
     // MARK: Emoji And Kaomoji
 
+    /// Switches the inline Stickers panel inside the emoji picker on or off (fail-closed under
+    /// Privacy Lock, re-checking persisted settings whenever storage is available).
+    public func showStickersInEmoji(_ show: Bool) {
+        let unlocked = hasStorage ? mayUsePrivateContent() : !isPrivacyLocked
+        let allowed = show && open == .emoji && unlocked
+        guard showsStickersInEmoji != allowed else { return }
+        showsStickersInEmoji = allowed
+        if allowed {
+            guard let store, hasStorage else { return }
+            run(onlyWhileOpen: true, { YapCustomStickerStore(store: store).stickers() }) { model, stickers in
+                guard !YapDrawerSharedFiles(store: store).isPrivacyLocked else {
+                    model.setPrivacyLocked(true)
+                    return
+                }
+                guard model.open == .emoji, !model.isPrivacyLocked, model.hasStorage else { return }
+                model.stickers = stickers
+                if model.showsStickersInEmoji || model.emojiCategory != .recents {
+                    model.restockRecentStickers()
+                    model.restock()
+                } else {
+                    model.isRecentStickersOutdated = true
+                }
+            }
+        } else if open != .emoji, !stickers.isEmpty {
+            stickers = []
+            recentStickers = []
+        }
+    }
+
     /// Takes the grid to a section.
     public func select(_ category: YapEmojiCategory) {
+        if showsStickersInEmoji { showStickersInEmoji(false) }
         nowShowing(category)
         emojiJump += 1
     }
@@ -390,19 +464,26 @@ public final class YapKeyboardDrawerModel: ObservableObject {
     public func nowShowing(_ category: YapEmojiCategory) {
         emojiCategory = category
         hasChosenCategory = true
-        if category != .recents, isShelfOutdated { restock() }
+        if category != .recents {
+            if isShelfOutdated { restock() }
+            if isRecentStickersOutdated { restockRecentStickers() }
+        }
     }
 
     private var hasOwnEmoji: Bool {
         !recents.entries.isEmpty || !favourites.pinned.isEmpty || !favourites.uses.isEmpty
     }
 
+    private var hasOwnRecents: Bool {
+        hasOwnEmoji || (!isPrivacyLocked && !recentStickers.isEmpty)
+    }
+
     private var canStoreEmoji: Bool { store != nil && hasStorage }
 
-    /// The drawer opens on the user's own emoji where there are any.
+    /// The drawer opens on the user's own emoji (or recent stickers) where there are any.
     private func enterEmoji() {
         hasChosenCategory = false
-        if !hasOwnEmoji, expectsOwnEmoji, canStoreEmoji, !isPrivacyLocked {
+        if !hasOwnRecents, expectsOwnEmoji, canStoreEmoji, !isPrivacyLocked {
             // They are being read. What everyone gets is not shown for that moment.
             emojiShelf.emoji = []
             emojiShelf.isOwn = true
@@ -413,21 +494,34 @@ public final class YapKeyboardDrawerModel: ObservableObject {
         }
     }
 
-    private func showOwnEmoji() {
+    private func showOwnEmoji(wasEmpty: Bool? = nil) {
+        let priorEmpty = wasEmpty ?? (emojiShelf.emoji.isEmpty && recentStickers.isEmpty)
         restock()
-        let first = hasOwnEmoji ? YapEmojiCategory.recents : .smileys
-        guard !hasChosenCategory, emojiCategory != first else { return }
-        emojiCategory = first
-        emojiJump += 1
+        let first = hasOwnRecents ? YapEmojiCategory.recents : .smileys
+        guard !hasChosenCategory else { return }
+        let hasNow = !emojiShelf.emoji.isEmpty || !recentStickers.isEmpty
+        if emojiCategory != first || (first == .recents && priorEmpty && hasNow) {
+            emojiCategory = first
+            emojiJump += 1
+        }
+    }
+
+    private func restockRecentStickers() {
+        isRecentStickersOutdated = false
+        let next = (!isPrivacyLocked && hasStorage) ? YapCustomStickerStore.orderedForRecents(stickers) : []
+        if recentStickers != next { recentStickers = next }
     }
 
     /// Puts the Recent section in order.
     private func restock() {
         isShelfOutdated = false
         var shelf = YapEmojiShelf()
-        shelf.emoji = favourites.recentShelf(recents.recent)
-        shelf.isOwn = !shelf.emoji.isEmpty
-        if !shelf.isOwn { shelf.emoji = YapEmojiFavourites.starters.compactMap { YapEmojiCatalog.shared.emoji(for: $0) } }
+        let ownEmoji = favourites.recentShelf(recents.recent)
+        let hasStickers = !isPrivacyLocked && hasStorage && !recentStickers.isEmpty
+        shelf.isOwn = !ownEmoji.isEmpty || hasStickers
+        shelf.emoji = ownEmoji.isEmpty
+            ? YapEmojiFavourites.starters.compactMap { YapEmojiCatalog.shared.emoji(for: $0) }
+            : ownEmoji
         if emojiShelf != shelf { emojiShelf = shelf }
     }
 
@@ -490,6 +584,7 @@ public final class YapKeyboardDrawerModel: ObservableObject {
     /// The user picked or pinned something. It counts from now on, and the grid stays where it is.
     private func remember(_ change: @escaping (inout YapEmojiRecents, inout YapEmojiFavourites) -> Void) {
         change(&recents, &favourites)
+        expectsOwnEmoji = true
         changedWhileReading?.append(change)
         if open == .emoji { hasChosenCategory = true }
         outdateShelf()
@@ -683,7 +778,7 @@ public final class YapKeyboardDrawerModel: ObservableObject {
     /// "Add Copied": a picture, or a line of text, becomes a sticker. Text goes through the
     /// same checks as the clipboard's.
     public func addSticker(types: [String], read: @escaping @Sendable () -> CopiedSticker?) {
-        guard open == .stickers, mayUsePrivateContent(), let store else { return }
+        guard (open == .stickers || (open == .emoji && showsStickersInEmoji)), mayUsePrivateContent(), let store else { return }
         guard !types.contains(where: YapClipboardSafety.isConcealed) else {
             say(Self.explain(.concealed))
             return
@@ -718,6 +813,8 @@ public final class YapKeyboardDrawerModel: ObservableObject {
             return (message, kept.stickers())
         }) { model, result in
             model.stickers = result.1
+            model.restockRecentStickers()
+            if model.open == .emoji { model.restock() }
             model.say(result.0)
         }
     }
@@ -740,7 +837,42 @@ public final class YapKeyboardDrawerModel: ObservableObject {
             let kept = YapCustomStickerStore(store: store)
             try? kept.delete(id: sticker.id)
             return kept.stickers()
-        }) { model, stickers in model.stickers = stickers }
+        }) { model, stickers in
+            guard !YapDrawerSharedFiles(store: store).isPrivacyLocked else {
+                model.setPrivacyLocked(true)
+                return
+            }
+            model.stickers = stickers
+            model.restockRecentStickers()
+            if model.open == .emoji { model.restock() }
+        }
+    }
+
+    /// Records that a sticker was tapped so it moves to the front of Emoji `RECENT` (deferred
+    /// while the user is actively looking at `RECENT`, so nothing shifts under their finger).
+    /// Fail-closed under Privacy Lock.
+    public func used(_ sticker: YapCustomSticker, now: Date = Date()) {
+        guard mayUsePrivateContent(), let store,
+              let index = stickers.firstIndex(where: { $0.id == sticker.id }) else { return }
+        stickers[index].lastUsedAt = now
+        expectsOwnEmoji = true
+        if open == .emoji, emojiCategory == .recents, !showsStickersInEmoji {
+            isRecentStickersOutdated = true
+        } else {
+            restockRecentStickers()
+        }
+        let (tickets, asked) = (tickets, tickets.now)
+        work { [weak self] in
+            try? YapCustomStickerStore(store: store).recordUsed(id: sticker.id, now: now)
+            guard YapDrawerSharedFiles(store: store).isPrivacyLocked else { return }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, tickets.isUnlocked(since: asked) else { return }
+                    self.setPrivacyLocked(true)
+                    if YapDrawerSharedFiles(store: store).unlockedGeneration() != nil { self.setPrivacyLocked(false) }
+                }
+            }
+        }
     }
 
     /// A text sticker's text, to type. `nil` for a picture, and under Privacy Lock.
@@ -750,15 +882,56 @@ public final class YapKeyboardDrawerModel: ObservableObject {
     }
 
     /// A sticker's picture, read and decoded off the main thread, one at a time, each time it
-    /// is asked for: how many are kept is the view's to bound. Once the drawer has gone, one
-    /// that is still waiting is not read, and `finish` is not called.
+    /// is asked for: how many are kept is the view's to bound. Re-checks persisted Privacy Lock
+    /// before reading, after decoding, and on delivery (fail-closed), and always calls `finish`
+    /// (`nil` on cancellation or lock) so callers never leak pending decode state.
     public func loadImage<Value: Sendable>(
         _ sticker: YapCustomSticker, decode: @escaping @Sendable (Data) -> Value?,
         finish: @escaping @MainActor (Value?) -> Void
     ) {
-        guard !isPrivacyLocked, let store, hasStorage else { return }
-        run(onlyWhileOpen: true, { YapCustomStickerStore(store: store).imageData(for: sticker).flatMap(decode) }) { _, value in
-            finish(value)
+        guard mayUsePrivateContent(), let store else {
+            finish(nil)
+            return
+        }
+        let settings = YapDrawerSharedFiles(store: store)
+        guard let generation = settings.unlockedGeneration() else {
+            setPrivacyLocked(true)
+            finish(nil)
+            return
+        }
+        let (tickets, asked) = (tickets, tickets.now)
+        work { [weak self] in
+            let isStillAllowed = {
+                tickets.isCurrent(asked) && tickets.isUnlocked(since: asked) && settings.unlockedGeneration() == generation
+            }
+            guard isStillAllowed() else {
+                let lockedNow = settings.unlockedGeneration() != generation
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        finish(nil)
+                        if lockedNow, let self, tickets.isUnlocked(since: asked) {
+                            self.setPrivacyLocked(true)
+                            if settings.unlockedGeneration() != nil { self.setPrivacyLocked(false) }
+                        }
+                    }
+                }
+                return
+            }
+            let decoded = YapCustomStickerStore(store: store).imageData(for: sticker).flatMap(decode)
+            let allowedAfter = isStillAllowed()
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, allowedAfter, isStillAllowed(), !self.isPrivacyLocked, self.hasStorage else {
+                        finish(nil)
+                        if let self, settings.unlockedGeneration() != generation, tickets.isUnlocked(since: asked) {
+                            self.setPrivacyLocked(true)
+                            if settings.unlockedGeneration() != nil { self.setPrivacyLocked(false) }
+                        }
+                        return
+                    }
+                    finish(decoded)
+                }
+            }
         }
     }
 

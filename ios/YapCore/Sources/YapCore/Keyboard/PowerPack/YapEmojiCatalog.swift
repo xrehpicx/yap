@@ -40,6 +40,22 @@ public enum YapEmojiCategory: String, CaseIterable, Codable, Identifiable, Senda
         }
     }
 
+    /// A filled SF Symbol for the native iOS-style category bar.
+    public var filledSymbolName: String {
+        switch self {
+        case .recents: return "clock.fill"
+        case .smileys: return "face.smiling.fill"
+        case .people: return "hand.wave.fill"
+        case .animals: return "pawprint.fill"
+        case .food: return "fork.knife"
+        case .activities: return "soccerball"
+        case .travel: return "car.fill"
+        case .objects: return "lightbulb.fill"
+        case .symbols: return "heart.fill"
+        case .flags: return "flag.fill"
+        }
+    }
+
     /// An SF Symbol for the tab.
     public var symbolName: String {
         switch self {
