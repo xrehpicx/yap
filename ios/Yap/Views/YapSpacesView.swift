@@ -37,6 +37,9 @@ struct YapSpacesCard: View {
         .padding(.vertical, 4)
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("chats_spaces")
+        .onAppear {
+            if spaces.isLocked, !model.settings.privacyLockEnabled { model.setYapperLocked(false) }
+        }
     }
 
     private var line: String {
@@ -66,7 +69,10 @@ struct YapSpacesView: View {
             .navigationTitle("Spaces")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar(.hidden, for: .tabBar)
-            .onAppear { spaces.setShown(true) }
+            .onAppear {
+                if spaces.isLocked, !model.settings.privacyLockEnabled { model.setYapperLocked(false) }
+                spaces.setShown(true)
+            }
             .onDisappear { if !model.chatsNavigation.path.contains(where: \.isSpace) { spaces.setShown(false) } }
             .onChange(of: isLocked) { _, isLocked in if isLocked { (isScanning, removing) = (false, nil) } }
     }

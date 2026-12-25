@@ -299,7 +299,7 @@ public struct YapSplatBuilder: Sendable {
         cx: Float,
         cy: Float,
         cameraToWorld: simd_float4x4,
-        step: Int = 2,
+        step: Int = 1,
         minConfidence: UInt8 = 1
     ) -> [Sample] {
         guard depthWidth > 4, depthHeight > 4, imageWidth > 4, imageHeight > 4,
@@ -507,7 +507,7 @@ public struct YapSplatBuilder: Sendable {
         opacities.reserveCapacity(n)
         colors.reserveCapacity(n)
 
-        let logTangent = log(voxelSize * 0.98)
+        let logTangent = log(voxelSize * 1.15)
         let logNormal = log(voxelSize * 0.18)
         let invC0 = 1.0 / YapSplatCloud.shC0
         let scaleVec = SIMD3<Float>(logTangent, logTangent, logNormal)

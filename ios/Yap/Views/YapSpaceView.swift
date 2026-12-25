@@ -222,6 +222,7 @@ struct YapSpaceView: View {
 
     private func enter() {
         isShown = true
+        if spaces.isLocked, !model.settings.privacyLockEnabled { model.setYapperLocked(false) }
         spaces.setShown(true)
         guard !isLocked, room != nil else { return }
         stage.scene.data = { [weak spaces] in spaces?.data(of: $0) }

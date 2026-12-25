@@ -249,7 +249,9 @@ public final class YapSpaceEngine: @unchecked Sendable {
 
     private func load() throws -> Session {
         let known: YapSpacePeople?
-        do { known = try people() } catch { throw YapSpaces.Failure.locked }
+        do { known = try people() } catch {
+            throw gate.isLocked ? YapSpaces.Failure.locked : YapSpaces.Failure.unreadable
+        }
         let saved = try files.read(Self.indexName), kept = try secrets.secret(Self.keyAccount)
         guard let saved else {
             let key = kept.map { SymmetricKey(data: $0) } ?? SymmetricKey(size: .bits256)

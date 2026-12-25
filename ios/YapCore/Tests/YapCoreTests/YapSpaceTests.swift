@@ -1084,4 +1084,60 @@ final class YapSpaceTests: XCTestCase {
         try ada.engine.removePin(pin.id, in: dim.id)
         XCTAssertTrue(try ada.again().pins(in: dim.id).isEmpty)
     }
+
+    func testUnreadableVaultDoesNotFalselyLockSpaces() throws {
+        struct TransientVaultError: Error {}
+        final class LockBox: @unchecked Sendable { var isOn = false }
+        let box = LockBox()
+        let gate = YapSpaceGate { box.isOn }
+        gate.say(false)
+        let files = YapSpaceMemoryFiles()
+        let secrets = YapperMemorySecrets()
+        let engine = YapSpaceEngine(gate: gate, files: files, secrets: secrets, people: { throw TransientVaultError() })
+
+        // When Privacy Lock is off, a transient people/vault error throws `.unreadable`, not `.locked`,
+        // so YapSpaceDesk never latches into a false-positive "Privacy Lock Is On" state.
+        XCTAssertThrowsError(try engine.contents()) { error in
+            XCTAssertEqual(error as? YapSpaces.Failure, .unreadable)
+        }
+        let desk = YapSpaceDesk(engine: engine, gate: gate, usesPeerToPeer: false) { false }
+        desk.setLocked(false)
+        XCTAssertFalse(desk.isLocked)
+
+        // When Privacy Lock is actually on, the same failure still fails closed with `.locked`.
+        box.isOn = true
+        XCTAssertThrowsError(try engine.contents()) { error in
+            XCTAssertEqual(error as? YapSpaces.Failure, .locked)
+        }
+        desk.reload()
+        XCTAssertTrue(desk.isLocked)
+    }
+
+    func testSplatExtractionDefaultsToFullDensityToPreventScanlines() throws {
+        let dw = 24, dh = 18
+        let depth = [Float32](repeating: 3.5, count: dw * dh)
+        let conf = [UInt8](repeating: 2, count: dw * dh)
+        let iw = 48, ih = 36
+        let luma = [UInt8](repeating: 160, count: iw * ih)
+        let chroma = [UInt8](repeating: 128, count: (iw / 2) * (ih / 2) * 2)
+        let defaultSamples = depth.withUnsafeBufferPointer { dBuf in
+            conf.withUnsafeBufferPointer { cBuf in
+                luma.withUnsafeBufferPointer { yBuf in
+                    chroma.withUnsafeBufferPointer { cbcrBuf in
+                        YapSplatBuilder.extractSamples(
+                            depthWidth: dw, depthHeight: dh, depthRowStride: dw, depth: dBuf.baseAddress!,
+                            confidenceRowStride: dw, confidence: cBuf.baseAddress!,
+                            imageWidth: iw, imageHeight: ih,
+                            lumaRowStride: iw, luma: yBuf.baseAddress!,
+                            chromaRowStride: iw, chroma: cbcrBuf.baseAddress!,
+                            fx: 28, fy: 28, cx: 12, cy: 9,
+                            cameraToWorld: matrix_identity_float4x4
+                        )
+                    }
+                }
+            }
+        }
+        // With default step = 1, every interior pixel (22 * 16 = 352) on the 3.5 m wall produces a sample.
+        XCTAssertEqual(defaultSamples.count, (dw - 2) * (dh - 2))
+    }
 }
