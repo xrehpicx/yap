@@ -86,6 +86,7 @@ struct TracePlacesView: View {
                     }
                     .swipeActions {
                         Button("Delete", role: .destructive) { deleting = place }
+                            .tint(.red)
                         Button("Move Here") { trace.nameHere(place) }.tint(.gray)
                     }
                     .contextMenu {

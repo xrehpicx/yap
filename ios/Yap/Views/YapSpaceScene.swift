@@ -150,7 +150,9 @@ final class YapSpaceScene {
 
     func show(_ pins: [YapSpacePin]) {
         let wanted = Dictionary(pins.map { ($0.id, $0) }) { a, _ in a }
-        for (id, one) in shown where wanted[id].map({ $0.content != one.pin.content || !one.isWhole }) ?? true { remove(id) }
+        for (id, one) in shown where wanted[id].map({
+            $0.content != one.pin.content || $0.title != one.pin.title || $0.style != one.pin.style || !one.isWhole
+        }) ?? true { remove(id) }
         for pin in pins {
             if let one = shown[pin.id] {
                 shown[pin.id]?.pin = pin
@@ -173,19 +175,38 @@ final class YapSpaceScene {
         holder.transform.matrix = pin.place.matrix
         root.addChild(holder)
         var one = Shown(pin: pin, entity: holder, isWhole: true)
-        let size = pin.content.size
+        let style = pin.style
+        let size = pin.displaySize
         switch pin.content {
-        case .note(let text): one.isWhole = put(YapSpacePaper.note(text, title: pin.title), size, in: holder)
-        case .image(let asset): one.isWhole = picture(asset, 1_600).map { put($0, fit($0, size.x), in: holder) } ?? false
-        case .sticker(let asset): one.isWhole = picture(asset, 768).map { put($0, fit($0, size.x), in: holder, isCutOut: true) } ?? false
-        case .preset(let preset): holder.addChild(YapSpacePresets.entity(preset))
+        case .note(let text):
+            let isGlass = style?.paper.isTranslucent == true
+            one.isWhole = put(
+                YapSpacePaper.note(text, title: pin.title, style: style), size, in: holder,
+                isCutOut: isGlass, backRGB: style?.paper.isDark == true ? 0x24252A : 0xFEFEFE)
+        case .image(let asset):
+            one.isWhole = picture(asset, 1_600).map { image in
+                let fitted = fit(image, pin.content.size.x)
+                return putFramedMedia(image, fitted, style: style, caption: pin.title, in: holder)
+            } ?? false
+        case .sticker(let asset):
+            one.isWhole = picture(asset, 768).map { image in
+                let rendered = style?.stickerBorder == true ? (YapSpacePaper.outlinedSticker(image) ?? image) : image
+                return put(rendered, fit(rendered, pin.content.size.x), in: holder, isCutOut: true)
+            } ?? false
+        case .preset(let preset):
+            holder.addChild(YapSpacePresets.entity(preset, style: style))
         case .video(let asset, let loops):
             guard let url = file(asset), let player = makePlayer(url, loops) else {
                 one.isWhole = false
                 break
             }
+            let mediaSize = pin.content.size
+            let frame = style?.frame ?? .none
+            addMediaFrame(frame, around: mediaSize, accent: style?.accent, caption: pin.title, in: holder)
             let screen = ModelEntity(
-                mesh: .generatePlane(width: size.x, height: size.y, cornerRadius: 0.02), materials: [VideoMaterial(avPlayer: player)])
+                mesh: .generatePlane(width: mediaSize.x, height: mediaSize.y, cornerRadius: frame == .none ? 0.02 : 0.008),
+                materials: [VideoMaterial(avPlayer: player)])
+            if frame == .polaroid { screen.position.y = 0.03 }
             holder.addChild(screen)
             player.isMuted = loops
             if loops, willPlay(player) { player.play() }
@@ -229,18 +250,99 @@ final class YapSpaceScene {
         return ratio > 1 ? [width / ratio, width] : [width, width * ratio]
     }
 
-    private func put(_ image: CGImage?, _ size: SIMD2<Float>, in holder: Entity, isCutOut: Bool = false) -> Bool {
+    private func putFramedMedia(
+        _ image: CGImage, _ mediaSize: SIMD2<Float>, style: YapSpacePinStyle?, caption: String, in holder: Entity
+    ) -> Bool {
+        let frame = style?.frame ?? .none
+        if frame == .none {
+            return put(image, mediaSize, in: holder)
+        }
+        addMediaFrame(frame, around: mediaSize, accent: style?.accent, caption: caption, in: holder)
+        guard let texture = try? TextureResource.generate(from: image, options: .init(semantic: .color)) else { return false }
+        var material: UnlitMaterial
+        if #available(iOS 18.0, macOS 15.0, *) { material = UnlitMaterial(applyPostProcessToneMap: false) } else { material = UnlitMaterial() }
+        material.color = .init(tint: .white, texture: .init(texture))
+        let photo = ModelEntity(
+            mesh: .generatePlane(width: mediaSize.x, height: mediaSize.y, cornerRadius: frame == .glass ? 0.016 : 0.004),
+            materials: [material])
+        photo.position.z = 0.002
+        if frame == .polaroid { photo.position.y = 0.03 }
+        holder.addChild(photo)
+        return true
+    }
+
+    private func addMediaFrame(
+        _ frame: YapSpacePinStyle.MediaFrame, around mediaSize: SIMD2<Float>, accent: UInt32?, caption: String, in holder: Entity
+    ) {
+        guard frame != .none else { return }
+        switch frame {
+        case .none:
+            break
+        case .polaroid:
+            let w = mediaSize.x + 0.05
+            let h = mediaSize.y + 0.11
+            let card = ModelEntity(
+                mesh: .generateBox(size: [w, h, 0.010], cornerRadius: 0.006),
+                materials: [SimpleMaterial(color: YapSpaceColor(rgb: 0xFAF8F3), roughness: 0.92, isMetallic: false)])
+            card.position.z = -0.005
+            holder.addChild(card)
+            if !caption.isEmpty, let strip = YapSpacePaper.polaroidCaption(caption, accent: accent),
+               let tex = try? TextureResource.generate(from: strip, options: .init(semantic: .color)) {
+                var mat: UnlitMaterial
+                if #available(iOS 18.0, macOS 15.0, *) { mat = UnlitMaterial(applyPostProcessToneMap: false) } else { mat = UnlitMaterial() }
+                mat.color = .init(tint: .white, texture: .init(tex))
+                mat.blending = .transparent(opacity: .init(floatLiteral: 1))
+                let label = ModelEntity(mesh: .generatePlane(width: mediaSize.x, height: 0.052), materials: [mat])
+                label.position = [0, -h / 2 + 0.034, 0.002]
+                holder.addChild(label)
+            }
+        case .gallery:
+            let w = mediaSize.x + 0.045
+            let h = mediaSize.y + 0.045
+            let matBoard = ModelEntity(
+                mesh: .generateBox(size: [w, h, 0.012], cornerRadius: 0.005),
+                materials: [SimpleMaterial(color: YapSpaceColor(rgb: 0xF5F2EB), roughness: 0.95, isMetallic: false)])
+            matBoard.position.z = -0.006
+            holder.addChild(matBoard)
+            let rim = Self.outline([w + 0.008, h + 0.008], rgb: accent ?? 0x262629, width: 0.010)
+            rim.position.z = -0.002
+            holder.addChild(rim)
+        case .darkFrame:
+            let w = mediaSize.x + 0.044
+            let h = mediaSize.y + 0.044
+            let board = ModelEntity(
+                mesh: .generateBox(size: [w, h, 0.014], cornerRadius: 0.007),
+                materials: [SimpleMaterial(color: YapSpaceColor(rgb: 0x16171A), roughness: 0.65, isMetallic: false)])
+            board.position.z = -0.007
+            holder.addChild(board)
+            if let accent {
+                let rim = Self.outline([w + 0.004, h + 0.004], rgb: accent, width: 0.005)
+                rim.position.z = -0.001
+                holder.addChild(rim)
+            }
+        case .glass:
+            let w = mediaSize.x + 0.036
+            let h = mediaSize.y + 0.036
+            var glassMat = UnlitMaterial(color: YapSpaceColor(rgb: accent ?? 0xDCE6F2, alpha: 0.28))
+            glassMat.blending = .transparent(opacity: .init(floatLiteral: 0.34))
+            let plate = ModelEntity(mesh: .generateBox(size: [w, h, 0.008], cornerRadius: 0.018), materials: [glassMat])
+            plate.position.z = -0.005
+            holder.addChild(plate)
+        }
+    }
+
+    private func put(_ image: CGImage?, _ size: SIMD2<Float>, in holder: Entity, isCutOut: Bool = false, backRGB: UInt32 = 0xFEFEFE) -> Bool {
         guard let image, let texture = try? TextureResource.generate(from: image, options: .init(semantic: .color)) else { return false }
         // As it is, and not as a camera would see it: paper stays white.
         var material: UnlitMaterial
         if #available(iOS 18.0, macOS 15.0, *) { material = UnlitMaterial(applyPostProcessToneMap: false) } else { material = UnlitMaterial() }
         material.color = .init(tint: .white, texture: .init(texture))
         if isCutOut { material.blending = .transparent(opacity: .init(floatLiteral: 1)) }
-        holder.addChild(ModelEntity(mesh: .generatePlane(width: size.x, height: size.y, cornerRadius: isCutOut ? 0 : 0.012), materials: [material]))
+        holder.addChild(ModelEntity(mesh: .generatePlane(width: size.x, height: size.y, cornerRadius: isCutOut ? 0.018 : 0.012), materials: [material]))
         if !isCutOut {
             let back = ModelEntity(
                 mesh: .generateBox(size: [size.x, size.y, 0.008], cornerRadius: 0.004),
-                materials: [SimpleMaterial(color: YapSpaceColor(rgb: 0xFEFEFE), roughness: 1, isMetallic: false)])
+                materials: [SimpleMaterial(color: YapSpaceColor(rgb: backRGB), roughness: 1, isMetallic: false)])
             back.position.z = -0.006
             holder.addChild(back)
         }
@@ -277,7 +379,7 @@ final class YapSpaceScene {
         ring = nil
         selected = id
         guard let id, let one = shown[id] else { return }
-        let ring = Self.outline(one.pin.content.size + 0.05, width: 0.008)
+        let ring = Self.outline(one.pin.displaySize + 0.05, width: 0.008)
         one.entity.addChild(ring)
         self.ring = ring
     }
@@ -306,7 +408,7 @@ final class YapSpaceScene {
             case .picture: continue
             case .outline:
                 one.entity.children.forEach { $0.isEnabled = false }
-                let outline = Self.outline(one.pin.content.size, rgb: 0x8A857B)
+                let outline = Self.outline(one.pin.displaySize, rgb: 0x8A857B)
                 one.entity.addChild(outline)
                 changed.append((one.entity, outline))
             case .nothing:
@@ -542,11 +644,21 @@ enum YapSpaceFurniture {
 /// Built from simple shapes, so there is no file to send or to load.
 @MainActor
 enum YapSpacePresets {
-    static func entity(_ preset: YapSpacePreset) -> Entity {
-        let whole = Entity(), color = YapSpaceColor(rgb: preset.rgb)
-        let paint = SimpleMaterial(color: color, roughness: 0.35, isMetallic: false)
-        let light = SimpleMaterial(color: YapSpaceColor(rgb: 0xF7F3EA), roughness: 0.6, isMetallic: false)
-        func add(_ mesh: MeshResource, _ material: SimpleMaterial, _ place: SIMD3<Float> = .zero, _ turn: simd_quatf = .init(ix: 0, iy: 0, iz: 0, r: 1)) {
+    static func entity(_ preset: YapSpacePreset, style: YapSpacePinStyle? = nil) -> Entity {
+        let whole = Entity()
+        let rgb = style?.accent ?? preset.rgb
+        let color = YapSpaceColor(rgb: rgb)
+        let finish = style?.finish ?? .matte
+        let paint: any RealityKit.Material = switch finish {
+        case .matte: SimpleMaterial(color: color, roughness: 0.72, isMetallic: false)
+        case .glossy: SimpleMaterial(color: color, roughness: 0.14, isMetallic: false)
+        case .metallic: SimpleMaterial(color: color, roughness: 0.24, isMetallic: true)
+        case .glow: UnlitMaterial(color: color)
+        }
+        let light: any RealityKit.Material = finish == .glow
+            ? UnlitMaterial(color: YapSpaceColor(rgb: 0xFFFDF8))
+            : SimpleMaterial(color: YapSpaceColor(rgb: 0xF7F3EA), roughness: finish == .metallic ? 0.3 : 0.6, isMetallic: finish == .metallic)
+        func add(_ mesh: MeshResource, _ material: any RealityKit.Material, _ place: SIMD3<Float> = .zero, _ turn: simd_quatf = .init(ix: 0, iy: 0, iz: 0, r: 1)) {
             let part = ModelEntity(mesh: mesh, materials: [material])
             part.position = place
             part.orientation = turn
@@ -605,33 +717,212 @@ enum YapSpacePresets {
     }
 }
 
-/// A note as a piece of paper, drawn with the text on it.
+/// A note as a piece of paper, drawn with the text and chosen style on it.
 enum YapSpacePaper {
-    static func note(_ text: String, title: String) -> CGImage? {
-        let width = 1_000, height = 640, margin: CGFloat = 72
+    static func note(_ text: String, title: String, style: YapSpacePinStyle? = nil) -> CGImage? {
+        let resolved = style ?? YapSpacePinStyle()
+        let pixels = resolved.aspect.pixelSize
+        let width = pixels.width, height = pixels.height
+        let margin: CGFloat = resolved.aspect == .banner ? 54 : 72
         guard let space = CGColorSpace(name: CGColorSpace.sRGB), let context = CGContext(
             data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: space,
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
-        func color(_ rgb: UInt32) -> CGColor { YapSpaceColor(rgb: rgb).cgColor }
-        context.setFillColor(color(0xFBF7EE))
-        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
-        context.setFillColor(color(0xFF5A1F))
-        context.fill(CGRect(x: 0, y: 0, width: 16, height: height))
-        func draw(_ text: String, _ size: CGFloat, isBold: Bool, _ rgb: UInt32, in rect: CGRect) {
-            let font = CTFontCreateUIFontForLanguage(isBold ? .emphasizedSystem : .system, size, nil)
-                ?? CTFontCreateWithName("Helvetica" as CFString, size, nil)
-            let words = NSAttributedString(string: text, attributes: [
-                .init(kCTFontAttributeName as String): font, .init(kCTForegroundColorAttributeName as String): color(rgb)
+
+        func color(_ rgb: UInt32, alpha: CGFloat = 1) -> CGColor { YapSpaceColor(rgb: rgb, alpha: alpha).cgColor }
+
+        let paper = resolved.paper
+        let accent = resolved.resolvedAccent
+        let fullBounds = CGRect(x: 0, y: 0, width: width, height: height)
+
+        // Background fill (translucent frosted glass vs solid paper).
+        if paper.isTranslucent {
+            context.setFillColor(color(paper.backgroundRGB, alpha: 0.78))
+            let rounded = CGPath(roundedRect: fullBounds.insetBy(dx: 4, dy: 4), cornerWidth: 36, cornerHeight: 36, transform: nil)
+            context.addPath(rounded)
+            context.fillPath()
+            context.setStrokeColor(color(0xFFFFFF, alpha: 0.36))
+            context.setLineWidth(6)
+            context.addPath(rounded)
+            context.strokePath()
+        } else {
+            context.setFillColor(color(paper.backgroundRGB))
+            context.fill(fullBounds)
+        }
+
+        // Paper decorations: stripe, ruled lines, blueprint/dot grid, colored header band, or clean border.
+        let headerBandHeight: CGFloat = resolved.decoration == .header ? (resolved.aspect == .banner ? 96 : 122) : 0
+        switch resolved.decoration {
+        case .stripe:
+            context.setFillColor(color(accent))
+            context.fill(CGRect(x: 0, y: 0, width: 18, height: height))
+        case .ruled:
+            context.setFillColor(color(accent, alpha: 0.85))
+            context.fill(CGRect(x: 0, y: 0, width: 10, height: height))
+            context.setStrokeColor(color(paper.lineRGB, alpha: paper.isTranslucent ? 0.24 : 0.85))
+            context.setLineWidth(2)
+            let spacing: CGFloat = 68
+            var y = margin + 12
+            while y < CGFloat(height) - margin {
+                context.move(to: CGPoint(x: margin * 0.7, y: y))
+                context.addLine(to: CGPoint(x: CGFloat(width) - margin * 0.7, y: y))
+                y += spacing
+            }
+            context.strokePath()
+        case .grid:
+            context.setStrokeColor(color(paper.lineRGB, alpha: paper.isTranslucent ? 0.20 : 0.65))
+            context.setLineWidth(1.5)
+            let step: CGFloat = 44
+            var gx: CGFloat = step
+            while gx < CGFloat(width) {
+                context.move(to: CGPoint(x: gx, y: 0))
+                context.addLine(to: CGPoint(x: gx, y: CGFloat(height)))
+                gx += step
+            }
+            var gy: CGFloat = step
+            while gy < CGFloat(height) {
+                context.move(to: CGPoint(x: 0, y: gy))
+                context.addLine(to: CGPoint(x: CGFloat(width), y: gy))
+                gy += step
+            }
+            context.strokePath()
+            context.setStrokeColor(color(accent, alpha: 0.75))
+            context.setLineWidth(6)
+            context.stroke(fullBounds.insetBy(dx: 16, dy: 16))
+        case .header:
+            context.setFillColor(color(accent))
+            context.fill(CGRect(x: 0, y: CGFloat(height) - headerBandHeight, width: CGFloat(width), height: headerBandHeight))
+        case .clean:
+            context.setStrokeColor(color(paper.lineRGB, alpha: paper.isTranslucent ? 0.30 : 0.75))
+            context.setLineWidth(4)
+            context.stroke(fullBounds.insetBy(dx: 18, dy: 18))
+        }
+
+        func makeFont(_ size: CGFloat, isBold: Bool) -> CTFont {
+            switch resolved.font {
+            case .sans:
+                return CTFontCreateUIFontForLanguage(isBold ? .emphasizedSystem : .system, size, nil)
+                    ?? CTFontCreateWithName("Helvetica" as CFString, size, nil)
+            case .serif:
+                return CTFontCreateWithName((isBold ? "Georgia-Bold" : "Georgia") as CFString, size, nil)
+            case .mono:
+                return CTFontCreateWithName((isBold ? "Menlo-Bold" : "Menlo-Regular") as CFString, size * 0.90, nil)
+            case .handwritten:
+                return CTFontCreateWithName((isBold ? "MarkerFelt-Wide" : "MarkerFelt-Thin") as CFString, size * 1.04, nil)
+            case .rounded:
+                return CTFontCreateWithName((isBold ? "AvenirNext-Bold" : "AvenirNext-DemiBold") as CFString, size * 0.96, nil)
+            }
+        }
+
+        func paragraphStyle() -> CTParagraphStyle {
+            var align: CTTextAlignment = switch resolved.alignment {
+            case .leading: .left
+            case .center: .center
+            case .trailing: .right
+            }
+            var lineSpacing: CGFloat = 8
+            return withUnsafeBytes(of: &align) { alignPtr in
+                withUnsafeBytes(of: &lineSpacing) { spacePtr in
+                    let settings = [
+                        CTParagraphStyleSetting(spec: .alignment, valueSize: MemoryLayout<CTTextAlignment>.size, value: alignPtr.baseAddress!),
+                        CTParagraphStyleSetting(spec: .lineSpacingAdjustment, valueSize: MemoryLayout<CGFloat>.size, value: spacePtr.baseAddress!)
+                    ]
+                    return CTParagraphStyleCreate(settings, settings.count)
+                }
+            }
+        }
+
+        func draw(_ string: String, _ size: CGFloat, isBold: Bool, _ rgb: UInt32, in rect: CGRect) {
+            let font = makeFont(size, isBold: isBold)
+            let words = NSAttributedString(string: string, attributes: [
+                .init(kCTFontAttributeName as String): font,
+                .init(kCTForegroundColorAttributeName as String): color(rgb),
+                .init(kCTParagraphStyleAttributeName as String): paragraphStyle()
             ])
             let setter = CTFramesetterCreateWithAttributedString(words)
             CTFrameDraw(CTFramesetterCreateFrame(setter, CFRange(), CGPath(rect: rect, transform: nil), nil), context)
         }
-        let full = CGRect(x: 0, y: 0, width: width, height: height).insetBy(dx: margin, dy: margin)
-        let head: CGFloat = title.isEmpty ? 0 : 84
-        if head > 0 { draw(title, 46, isBold: true, 0x7F5A1F, in: CGRect(x: full.minX, y: full.maxY - head, width: full.width, height: head)) }
-        // Smaller, the more there is to say.
-        let size: CGFloat = text.count < 40 ? 84 : text.count < 120 ? 58 : text.count < 260 ? 42 : 32
-        draw(text, size, isBold: text.count < 40, 0x121212, in: CGRect(x: full.minX, y: full.minY, width: full.width, height: full.height - head))
+
+        let headerInk: UInt32 = {
+            let r = CGFloat((accent >> 16) & 0xFF), g = CGFloat((accent >> 8) & 0xFF), b = CGFloat(accent & 0xFF)
+            return (0.299 * r + 0.587 * g + 0.114 * b) > 165 ? 0x141414 : 0xFAF8F3
+        }()
+
+        let full = fullBounds.insetBy(dx: margin, dy: margin)
+        var bodyRect = full
+
+        if resolved.decoration == .header {
+            let headerTitle = title.isEmpty ? "NOTE" : title
+            let headerRect = CGRect(
+                x: margin,
+                y: CGFloat(height) - headerBandHeight + 16,
+                width: CGFloat(width) - margin * 2,
+                height: headerBandHeight - 36)
+            draw(headerTitle, 44, isBold: true, headerInk, in: headerRect)
+            bodyRect = CGRect(
+                x: full.minX,
+                y: full.minY,
+                width: full.width,
+                height: max(80, CGFloat(height) - headerBandHeight - margin * 1.35))
+        } else if !title.isEmpty {
+            let head: CGFloat = 82
+            let titleRGB = resolved.accent ?? paper.secondaryInkRGB
+            draw(title, 44, isBold: true, titleRGB, in: CGRect(x: full.minX, y: full.maxY - head, width: full.width, height: head))
+            bodyRect = CGRect(x: full.minX, y: full.minY, width: full.width, height: max(80, full.height - head))
+        }
+
+        // Adaptive base size scaled by the user's textScale customization.
+        let baseSize: CGFloat = text.count < 36 ? 84 : text.count < 110 ? 58 : text.count < 240 ? 42 : 32
+        let scaled = min(max(baseSize * CGFloat(resolved.textScale), 24), 124)
+        draw(text, scaled, isBold: text.count < 36 && resolved.font != .handwritten, paper.inkRGB, in: bodyRect)
+        return context.makeImage()
+    }
+
+    /// Renders a crisp caption strip for the white chin of a Polaroid-framed photo or video.
+    static func polaroidCaption(_ caption: String, accent: UInt32?) -> CGImage? {
+        let width = 960, height = 110
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB), let context = CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        let font = CTFontCreateWithName("MarkerFelt-Thin" as CFString, 52, nil)
+        var align: CTTextAlignment = .center
+        let para = withUnsafeBytes(of: &align) { ptr in
+            let setting = CTParagraphStyleSetting(spec: .alignment, valueSize: MemoryLayout<CTTextAlignment>.size, value: ptr.baseAddress!)
+            return CTParagraphStyleCreate([setting], 1)
+        }
+        let ink = YapSpaceColor(rgb: accent ?? 0x262629).cgColor
+        let words = NSAttributedString(string: caption, attributes: [
+            .init(kCTFontAttributeName as String): font,
+            .init(kCTForegroundColorAttributeName as String): ink,
+            .init(kCTParagraphStyleAttributeName as String): para
+        ])
+        let setter = CTFramesetterCreateWithAttributedString(words)
+        CTFrameDraw(CTFramesetterCreateFrame(setter, CFRange(), CGPath(rect: CGRect(x: 24, y: 12, width: width - 48, height: height - 24), transform: nil), nil), context)
+        return context.makeImage()
+    }
+
+    /// Adds a clean die-cut white vinyl outline around a transparent cut-out sticker.
+    static func outlinedSticker(_ image: CGImage) -> CGImage? {
+        let pad = max(12, min(image.width, image.height) / 28)
+        let width = image.width + pad * 2, height = image.height + pad * 2
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB), let context = CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        let drawRect = CGRect(x: pad, y: pad, width: image.width, height: image.height)
+        // Stamp silhouette in 12 radial directions in pure white, then composite original on top.
+        context.saveGState()
+        for step in 0..<12 {
+            let angle = CGFloat(step) * .pi / 6
+            let dx = cos(angle) * CGFloat(pad) * 0.72
+            let dy = sin(angle) * CGFloat(pad) * 0.72
+            let shifted = drawRect.offsetBy(dx: dx, dy: dy)
+            context.saveGState()
+            context.clip(to: shifted, mask: image)
+            context.setFillColor(YapSpaceColor(rgb: 0xFAF8F3).cgColor)
+            context.fill(shifted)
+            context.restoreGState()
+        }
+        context.restoreGState()
+        context.draw(image, in: drawRect)
         return context.makeImage()
     }
 }

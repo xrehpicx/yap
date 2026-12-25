@@ -64,6 +64,7 @@ struct YapFilmRecipePage: View {
                                 guard isOpenNow() else { return }
                                 store.remove(recipe.id)
                             }
+                            .tint(.red)
                         }
                 }
                 Button(action: startImport) {

@@ -67,6 +67,7 @@ struct YapChatThreadView: View {
             }
         }
             .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(.hidden, for: .navigationBar)
             .toolbar(.hidden, for: .tabBar)
             .toolbar { if !isLocked { bar } }
             .onAppear { isOnScreen = true }
@@ -111,6 +112,7 @@ struct YapChatThreadView: View {
                     YapChatMessageList(seen: seen(place.size), thread: thread, chats: chats, player: player, does: does(scroller)).equatable()
                 }
                 .scrollDismissesKeyboard(.interactively)
+                .modifier(YapChatSoftScrollEdges())
                 .modifier(YapChatHeldAtEnd(isAtEnd: isAtEnd) { isFollowing = false })
                 .onChange(of: thread.rowsRevision) { _, _ in
                     guard isFollowing else { return }
@@ -260,15 +262,31 @@ struct YapChatThreadView: View {
             note
         }
         .frame(maxWidth: .infinity)
-        // What scrolls on under it fades out there, as it does under the field: gone behind the name, and coming
-        // back below it.
+        // Messages glide visibly behind a soft progressive-blurred header like iOS Messages.
         .background {
-            VStack(spacing: 0) {
-                YapEditorialPalette.canvas
-                LinearGradient(colors: [YapEditorialPalette.canvas, YapEditorialPalette.canvas.opacity(0)], startPoint: .top, endPoint: .bottom)
-                    .frame(height: 22)
+            ZStack {
+                Rectangle().fill(.ultraThinMaterial)
+                LinearGradient(
+                    stops: [
+                        .init(color: YapEditorialPalette.canvas.opacity(0.72), location: 0),
+                        .init(color: YapEditorialPalette.canvas.opacity(0.35), location: 0.65),
+                        .init(color: YapEditorialPalette.canvas.opacity(0), location: 1)
+                    ],
+                    startPoint: .top, endPoint: .bottom)
             }
-            .padding(.bottom, -22).ignoresSafeArea().allowsHitTesting(false).accessibilityHidden(true)
+            .mask {
+                LinearGradient(
+                    stops: [
+                        .init(color: .black, location: 0),
+                        .init(color: .black, location: 0.72),
+                        .init(color: .clear, location: 1)
+                    ],
+                    startPoint: .top, endPoint: .bottom)
+            }
+            .padding(.bottom, -28)
+            .ignoresSafeArea(edges: .top)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
         }
     }
 
@@ -355,12 +373,31 @@ struct YapChatThreadView: View {
             }
         }
         .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: thread.toast)
-        // What scrolls on under the field fades out there: neither read through it, nor cut off below it.
+        // Messages scroll softly blurred behind the floating glass composer bar, matching iOS Messages.
         .background {
-            LinearGradient(
-                stops: [.init(color: YapEditorialPalette.canvas.opacity(0), location: 0), .init(color: YapEditorialPalette.canvas, location: 0.35)],
-                startPoint: .top, endPoint: .bottom)
-                .padding(.top, -20).ignoresSafeArea().allowsHitTesting(false).accessibilityHidden(true)
+            ZStack {
+                Rectangle().fill(.ultraThinMaterial)
+                LinearGradient(
+                    stops: [
+                        .init(color: YapEditorialPalette.canvas.opacity(0), location: 0),
+                        .init(color: YapEditorialPalette.canvas.opacity(0.38), location: 0.45),
+                        .init(color: YapEditorialPalette.canvas.opacity(0.78), location: 1)
+                    ],
+                    startPoint: .top, endPoint: .bottom)
+            }
+            .mask {
+                LinearGradient(
+                    stops: [
+                        .init(color: .clear, location: 0),
+                        .init(color: .black, location: 0.34),
+                        .init(color: .black, location: 1)
+                    ],
+                    startPoint: .top, endPoint: .bottom)
+            }
+            .padding(.top, -26)
+            .ignoresSafeArea(edges: .bottom)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
         }
         .background { GeometryReader { place in Color.clear.onChange(of: place.size.height, initial: true) { _, height in footHeight = height } } }
     }
@@ -438,6 +475,19 @@ struct YapChatTitle<Mark: View>: View {
         .padding(.horizontal, 14).padding(.vertical, 5)
         .yapChatGlass(in: RoundedRectangle(cornerRadius: 17, style: .continuous))
         .padding(.top, 2).padding(.bottom, 6)
+    }
+}
+
+/// Soft progressive scroll edge transitions on iOS 26 so messages glide smoothly behind header and composer glass.
+private struct YapChatSoftScrollEdges: ViewModifier {
+    func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            content.scrollEdgeEffectStyle(.soft, for: .all)
+        } else { content }
+        #else
+        content
+        #endif
     }
 }
 

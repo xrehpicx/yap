@@ -139,6 +139,7 @@ struct YapChatListView: View {
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button("Delete", systemImage: "trash", role: .destructive) { deleting = [chat] }
+                .tint(.red)
             muteButton(chat).tint(.gray)
         }
         .contextMenu {

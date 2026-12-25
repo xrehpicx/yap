@@ -857,4 +857,71 @@ final class YapSpaceTests: XCTestCase {
         if gotDeg > 90 { gotDeg = 180 - gotDeg }
         XCTAssertEqual(gotDeg, 32, accuracy: 5, "Rotating calipers should recover true desk yaw within 5 degrees")
     }
+
+    func testPinStylesRoundTripBackwardCompatAndFullEditing() throws {
+        // 1. Default style omits all keys cleanly and reports isDefault.
+        let def = YapSpacePinStyle()
+        XCTAssertTrue(def.isDefault)
+        let defJSON = try JSONEncoder().encode(def)
+        XCTAssertEqual(String(data: defJSON, encoding: .utf8), "{}")
+        XCTAssertEqual(try JSONDecoder().decode(YapSpacePinStyle.self, from: defJSON), def)
+
+        // 2. Unknown future enum rawValues gracefully fall back to defaults instead of throwing.
+        let futureJSON = Data(#"{"paper":"hologram","font":"comic","alignment":"justify","decoration":"neon","aspect":"ultra","frame":"gold","finish":"chrome","textScale":99.0,"accent":4294901760,"stickerBorder":true}"#.utf8)
+        let decoded = try JSONDecoder().decode(YapSpacePinStyle.self, from: futureJSON)
+        XCTAssertEqual(decoded.paper, .cream)
+        XCTAssertEqual(decoded.font, .sans)
+        XCTAssertEqual(decoded.alignment, .leading)
+        XCTAssertEqual(decoded.decoration, .stripe)
+        XCTAssertEqual(decoded.aspect, .wide)
+        XCTAssertEqual(decoded.frame, .none)
+        XCTAssertEqual(decoded.finish, .matte)
+        XCTAssertEqual(decoded.textScale, YapSpacePinStyle.textScaleRange.upperBound, accuracy: 0.001)
+        XCTAssertEqual(decoded.accent, 0xFF0000)
+        XCTAssertTrue(decoded.stickerBorder)
+
+        // 3. End-to-end engine creation, display sizes, persistence, full post-edit (text + title + style), and removal scrubbing.
+        let ada = try YapSpaceBench(.init("Ada"))
+        let space = try ada.engine.addSpace(name: "Studio")
+        let dim = try ada.engine.addDimension("Personal", access: .personal, in: space.id)
+
+        let bannerStyle = YapSpacePinStyle(aspect: .banner)
+        XCTAssertEqual(YapSpacePin.displaySize(for: .note("hi"), style: bannerStyle), YapSpacePinStyle.Aspect.banner.noteSize)
+        let polaroidStyle = YapSpacePinStyle(frame: .polaroid)
+        let dummyAsset = try ada.engine.keep(YapSpaceBench.picture(), .jpeg)
+        let polaroidSize = YapSpacePin.displaySize(for: .image(dummyAsset), style: polaroidStyle)
+        XCTAssertGreaterThan(polaroidSize.y, YapSpacePin.Content.image(dummyAsset).size.y)
+        let initialStyle = YapSpacePinStyle(
+            paper: .blueprint, font: .mono, alignment: .center, decoration: .grid,
+            aspect: .tall, textScale: 1.25, accent: 0x3B7DD8, frame: .none, finish: .matte, stickerBorder: false
+        )
+        let pin = try ada.engine.addPin(.note("Wi-Fi: yap-5g"), title: "Network", surface: .wall, place: place, in: dim.id) {
+            $0.style = initialStyle
+        }
+        let reloaded = try XCTUnwrap(ada.again().pins(in: dim.id).first)
+        XCTAssertEqual(reloaded.id, pin.id)
+        XCTAssertEqual(reloaded.title, "Network")
+        XCTAssertEqual(reloaded.content, .note("Wi-Fi: yap-5g"))
+        XCTAssertEqual(reloaded.style, initialStyle)
+
+        // Edit note body, title, and style completely after placement.
+        let editedStyle = YapSpacePinStyle(
+            paper: .glass, font: .handwritten, alignment: .trailing, decoration: .header,
+            aspect: .square, textScale: 0.85, accent: 0x6B5BD2
+        )
+        try ada.engine.changePin(pin.id, in: dim.id) {
+            $0.title = "Guest Wi-Fi"
+            $0.content = .note("Wi-Fi: yap-guest-2026")
+            $0.style = editedStyle
+        }
+        let edited = try XCTUnwrap(ada.again().pins(in: dim.id).first)
+        XCTAssertEqual(edited.title, "Guest Wi-Fi")
+        XCTAssertEqual(edited.content, .note("Wi-Fi: yap-guest-2026"))
+        XCTAssertEqual(edited.style, editedStyle)
+        XCTAssertEqual(edited.revision, 2)
+
+        // Removal clears sensitive style & text metadata.
+        try ada.engine.removePin(pin.id, in: dim.id)
+        XCTAssertTrue(try ada.again().pins(in: dim.id).isEmpty)
+    }
 }

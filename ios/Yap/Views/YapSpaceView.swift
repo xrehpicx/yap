@@ -421,12 +421,13 @@ struct YapSpaceView: View {
             } label: { Image(systemName: "ellipsis") }
                 .accessibilityLabel("More")
                 .accessibilityIdentifier("space_more")
-                .confirmationDialog("Remove This Dimension?", isPresented: $isAskingToRemove, titleVisibility: .visible) {
+                .alert("Remove This Dimension?", isPresented: $isAskingToRemove) {
                     Button("Remove from This iPhone", role: .destructive) {
                         guard let opened = spaces.opened else { return }
                         spaces.attempt { try $0.removeDimension(opened) }
                         openFirst()
                     }
+                    Button("Cancel", role: .cancel) {}
                 } message: { Text("With everything in it. Others keep what they have, and the room stays.") }
         }
     }

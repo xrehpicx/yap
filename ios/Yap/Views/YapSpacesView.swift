@@ -79,7 +79,10 @@ struct YapSpacesView: View {
                     Button { model.chatsNavigation.path.append(.space(room.id)) } label: { YapSpaceRow(room: room) }
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("space_row")
-                        .swipeActions { Button("Remove", systemImage: "trash", role: .destructive) { removing = room } }
+                        .swipeActions {
+                            Button("Remove", systemImage: "trash", role: .destructive) { removing = room }
+                                .tint(.red)
+                        }
                 }
                 Button("New Space…", systemImage: "plus") { isScanning = true }.frame(minHeight: 44).accessibilityIdentifier("space_new")
             } footer: {
@@ -122,11 +125,12 @@ struct YapSpacesView: View {
         .fullScreenCover(isPresented: $isScanning) {
             YapSpaceRoomScannerView(spaces: spaces) { model.chatsNavigation.path.append(.space($0)) }
         }
-        .confirmationDialog(
+        .alert(
             "Remove “\(removing?.space.name ?? "")”?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
-            titleVisibility: .visible, presenting: removing
+            presenting: removing
         ) { room in
             Button("Remove from This iPhone", role: .destructive) { spaces.attempt { try $0.removeSpace(room.id) } }
+            Button("Cancel", role: .cancel) { removing = nil }
         } message: { _ in Text("With everything you put into it. Others keep what they have.") }
     }
 }

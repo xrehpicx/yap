@@ -336,6 +336,7 @@ struct LearnedCorrectionsView: View {
                             } label: {
                                 Label("Forget", systemImage: "trash")
                             }
+                            .tint(.red)
                             .accessibilityIdentifier("learned_forget_button")
                         }
                 }

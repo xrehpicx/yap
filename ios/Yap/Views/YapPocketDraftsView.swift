@@ -126,6 +126,7 @@ struct YapPocketDraftsView: View {
                 .accessibilityIdentifier("pocket_draft")
                 .swipeActions {
                     Button("Delete", role: .destructive) { pocket.remove(draft) }
+                        .tint(.red)
                 }
             }
         }
