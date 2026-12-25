@@ -2137,7 +2137,10 @@ final class KeyboardExtensionViewModel: ObservableObject {
 
     /// Called whenever the text or the selection changes. The cursor moving, an edit, or a
     /// different field make Undo unsafe: it is switched off before it can be pressed.
-    func documentChanged() {
+    ///
+    /// - Parameter documentID: Pre-read document identifier for this callback when available,
+    ///   avoiding redundant `UITextDocumentProxy.documentIdentifier` XPC reads per keystroke.
+    func documentChanged(documentID: String?? = nil) {
         checkFieldOfRequest()
         scheduleUndoCheck()
         checkWhetherSent()
@@ -2145,7 +2148,7 @@ final class KeyboardExtensionViewModel: ObservableObject {
         // at the one the cursor just left. Read only the document ID (1 XPC read instead
         // of 5 via `currentAnchor`) and only stamp full anchor when it actually changed.
         if isOnScreen, presenceTimer != nil {
-            let docID = currentDocumentID?() ?? currentAnchor?().documentID
+            let docID = documentID != nil ? documentID! : (currentDocumentID?() ?? currentAnchor?().documentID)
             if docID != presenceAnchor?.documentID {
                 stampPresence()
             }
@@ -3011,10 +3014,10 @@ final class KeyboardViewController: UIInputViewController {
 
     /// What the field says of itself, wherever that is asked: a restricted one is cleared of what
     /// is Yap's before the typing engine starts on it.
-    private func fieldIsNow(_ field: YapKeyboardFieldContext) {
+    private func fieldIsNow(_ field: YapKeyboardFieldContext, documentID: String?? = nil) {
         if field.sensitivity == .restricted { viewModel.enteredRestrictedField() }
-        typing?.hostDidChange(field: field)
-        syncLexicons()
+        typing?.hostDidChange(field: field, documentID: documentID)
+        syncLexicons(documentID: documentID)
     }
 
     override func textDidChange(_ textInput: UITextInput?) {
@@ -3023,20 +3026,22 @@ final class KeyboardViewController: UIInputViewController {
         if viewModel.needsInputModeSwitchKey != needsSwitch {
             viewModel.needsInputModeSwitchKey = needsSwitch
         }
-        viewModel.documentChanged()
+        let documentID = YapSafeDocumentIdentifier.readString(from: textDocumentProxy)
+        viewModel.documentChanged(documentID: .some(documentID))
         // A change made in Yap while its notification could not be delivered (the keyboard
         // was suspended) is picked up here. At most once a second: this runs for every key.
         viewModel.reloadKeyboardPreferences(minimumInterval: Self.preferencesReloadInterval)
         let field = currentField()
-        fieldIsNow(field)
+        fieldIsNow(field, documentID: .some(documentID))
         updateHeight(animated: false)
         viewModel.cadenceField(field)
     }
 
     override func selectionDidChange(_ textInput: UITextInput?) {
         super.selectionDidChange(textInput)
-        viewModel.documentChanged()
-        fieldIsNow(currentField())
+        let documentID = YapSafeDocumentIdentifier.readString(from: textDocumentProxy)
+        viewModel.documentChanged(documentID: .some(documentID))
+        fieldIsNow(currentField(), documentID: .some(documentID))
     }
 
     override func didReceiveMemoryWarning() {
@@ -3152,10 +3157,10 @@ final class KeyboardViewController: UIInputViewController {
     /// Every other field, and every change of what a field says of itself, is a new place: an
     /// answer that was asked for in the last one is dropped when it comes, and asked for again.
     /// A keyboard that comes back has none until it has read that Privacy Lock is off.
-    private func syncLexicons() {
+    private func syncLexicons(documentID: String?? = nil) {
         guard viewModel.isVisible, let typing else { return }
         let place = LexiconPlace(
-            document: viewModel.currentDocumentID?(), traits: typing.field.traits, contentType: typing.field.contentType,
+            document: documentID ?? viewModel.currentDocumentID?(), traits: typing.field.traits, contentType: typing.field.contentType,
             sensitivity: typing.field.sensitivity,
             isPrivacyLocked: typing.isPrivacyLocked || !viewModel.knowsPrivacyLock
         )

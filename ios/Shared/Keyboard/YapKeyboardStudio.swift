@@ -324,25 +324,31 @@ public final class YapKeyboardStudio: ObservableObject {
         guard keepsTape else { return }
         let text = session.coordinator.typingContext.text
         if result.contains(.glideInserted) {
-            tape.record(.swipeBurst, in: tapeField)
+            tape.record(.swipeBurst, in: tapeField())
         } else if let last = text.last, last.isWhitespace,
                   YapTapeJournalEngine.endsSentence(typing: String(last), after: String(text.dropLast())) {
-            tape.record(.sentence, in: tapeField)
+            tape.record(.sentence, in: tapeField())
         }
         publishTape()
     }
 
-    private var tapeField: YapTapeField {
-        YapTapeField(
-            documentIdentifier: session?.bridge.documentIdentifier, isSensitive: isRestricted || isPrivacyLocked,
+    private func tapeField(live: Bool = false) -> YapTapeField {
+        let documentID = live
+            ? session?.bridge.documentIdentifier
+            : (session?.coordinator.shadowEngine.shadow.documentID ?? session?.bridge.documentIdentifier)
+        let hasSelection = live
+            ? session?.bridge.selectedText?.isEmpty == false
+            : session?.coordinator.selectedText?.isEmpty == false
+        return YapTapeField(
+            documentIdentifier: documentID, isSensitive: isRestricted || isPrivacyLocked,
             contextBeforeInput: session?.coordinator.typingContext.text,
-            hasSelection: session?.bridge.selectedText?.isEmpty == false
+            hasSelection: hasSelection
         )
     }
 
     private func syncTape() {
         guard keepsTape, session != nil else { return publishTape() }
-        tape.sync(tapeField)
+        tape.sync(tapeField())
         publishTape()
     }
 
@@ -443,7 +449,7 @@ public final class YapKeyboardStudio: ObservableObject {
         session.onLocalEdit?()
         session.noteExternalEdit()
         if let kind, keepsTape {
-            tape.record(kind, in: tapeField)
+            tape.record(kind, in: tapeField())
             publishTape()
         }
     }
@@ -453,7 +459,7 @@ public final class YapKeyboardStudio: ObservableObject {
     /// A dictation is in the text.
     func noteDictation(_ text: String) {
         guard keepsTape else { return }
-        tape.record(.dictation, inserted: text, in: tapeField)
+        tape.record(.dictation, inserted: text, in: tapeField())
         publishTape()
     }
 
@@ -465,7 +471,9 @@ public final class YapKeyboardStudio: ObservableObject {
             if back { onUndo?() }
             return
         }
-        let field = tapeField
+        // Destructive undo/redo must verify the live host selection and document ID so a
+        // large or just-changed selection can never be deleted by stale cached state.
+        let field = tapeField(live: true)
         guard case .edit(let step) = back ? tape.undo(in: field) : tape.redo(in: field) else {
             // The app changed the text since. Nothing may be touched then.
             session?.feedback.refused()

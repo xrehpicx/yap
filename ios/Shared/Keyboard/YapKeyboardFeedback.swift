@@ -28,6 +28,9 @@ public final class YapKeyboardFeedbackController {
     public static let selectionInterval: TimeInterval = 0.045
     /// Clicks while Delete repeats come no closer together than this.
     public static let repeatClickInterval: TimeInterval = 0.085
+    /// Taptic Engine stays warm for ~1–2 s after a prepare or impact, so skip redundant
+    /// `prepareSoon()` bursts during continuous fast typing.
+    private static let prepareCooldown: TimeInterval = 0.75
 
     public var settings: YapKeyboardRuntimeSettings {
         didSet {
@@ -93,6 +96,7 @@ public final class YapKeyboardFeedbackController {
     private var lastSelectionAt: TimeInterval = -.infinity
     private var lastRepeatClickAt: TimeInterval = -.infinity
     private var lastSweepClickAt: TimeInterval = -.infinity
+    private var lastPreparedAt: TimeInterval = -.infinity
     private var prepareScheduled = false
     /// The keyboard went away. What a last touch asked for is not warmed up any more.
     private var isAtRest = false
@@ -171,6 +175,7 @@ public final class YapKeyboardFeedbackController {
     /// The keyboard is going away: no tick outlives it, and no sound is held.
     func rest() {
         isAtRest = true
+        lastPreparedAt = -.infinity
         deleteEnded()
         flow.reset()
         player?.release()
@@ -184,6 +189,7 @@ public final class YapKeyboardFeedbackController {
     public func prepare() {
         player?.prepare(pack: voice.pack ?? soundPack, config: voice)
         isAtRest = false
+        lastPreparedAt = ProcessInfo.processInfo.systemUptime
         resolve()
         if felt.route == .coreHaptics { typist.wake() }
         if settings.effectiveKeyPressHaptics || settings.effectiveModifierHaptics {
@@ -202,6 +208,9 @@ public final class YapKeyboardFeedbackController {
     /// before anything is done for the key press after this one.
     public func prepareSoon() {
         guard !prepareScheduled else { return }
+        if !isAtRest, ProcessInfo.processInfo.systemUptime - lastPreparedAt < Self.prepareCooldown {
+            return
+        }
         prepareScheduled = true
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }

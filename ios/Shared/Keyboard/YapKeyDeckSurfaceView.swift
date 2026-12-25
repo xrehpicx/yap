@@ -130,6 +130,7 @@ public final class YapKeyDeckSurfaceView: UIView {
     private var pressedKeys: [UInt64: YapKeyID] = [:]
 
     private var timer: Timer?
+    private var scheduledDeadline: TimeInterval?
     private var backspaceDeadline: TimeInterval?
     private var idleDeadline: TimeInterval?
     /// The layer to go back to once no finger is down: the user has switched off the
@@ -312,7 +313,6 @@ public final class YapKeyDeckSurfaceView: UIView {
         // Reed is up: the keys under it are drawn when they come back.
         guard !isShowingReed else { return }
         let snapshot = arbiter.snapshot
-        let scale = max(traitCollection.displayScale, 1)
         let state = DrawnState(
             shiftState: session.shiftState,
             isShiftHeld: arbiter.isShiftHeld,
@@ -322,6 +322,10 @@ public final class YapKeyDeckSurfaceView: UIView {
             voicePhase: session.voicePhase,
             isControlOn: session.studio.control.state != .off
         )
+        // Fast path on every keystroke/move: avoid deep-comparing the full 30-key layout
+        // snapshot when nothing marked the deck dirty and none of the drawn states changed.
+        guard needsRender || needsFullRender || state != drawn else { return }
+        let scale = max(traitCollection.displayScale, 1)
         let geometryChanged = lastRenderedSnapshot != snapshot
         let scaleChanged = lastRenderedScale != scale
         guard needsFullRender || geometryChanged || scaleChanged || state != drawn else {
@@ -763,11 +767,15 @@ public final class YapKeyDeckSurfaceView: UIView {
                 samples = coalesced
             }
             for sample in samples {
-                let prior = arbiter.touches
                 let moved = YapTouchEvent(
                     touchID: touchID, point: sample.location(in: self), timestamp: sample.timestamp
                 )
-                apply(arbiter.touchMoved(moved), now: sample.timestamp, prior: prior)
+                let effects = arbiter.touchMoved(moved)
+                if !effects.isEmpty {
+                    apply(effects, now: sample.timestamp, prior: [])
+                } else {
+                    reschedule()
+                }
                 drag.moved(touchID, to: moved.point, time: moved.timestamp)
             }
         }
@@ -1254,6 +1262,10 @@ public final class YapKeyDeckSurfaceView: UIView {
         if watchesGestures, let d = studioGestures.nextDeadline, earliest == nil || d < earliest! { earliest = d }
         if let d = drag.nextDeadline, earliest == nil || d < earliest! { earliest = d }
         if let d = overlay?.nextDeadline, earliest == nil || d < earliest! { earliest = d }
+        if earliest == scheduledDeadline, earliest == nil || timer != nil {
+            return
+        }
+        scheduledDeadline = earliest
         guard let earliest else {
             timer?.fireDate = .distantFuture
             return
@@ -1263,6 +1275,7 @@ public final class YapKeyDeckSurfaceView: UIView {
     }
 
     private func timerFired() {
+        scheduledDeadline = nil
         let now = YapKeyboardTypingSession.now()
         if let deadline = arbiter.nextDeadline, deadline <= now {
             let prior = arbiter.touches
@@ -1359,6 +1372,7 @@ public final class YapKeyDeckSurfaceView: UIView {
         cancelInteraction()
         timer?.invalidate()
         timer = nil
+        scheduledDeadline = nil
     }
 
     public override func didMoveToWindow() {

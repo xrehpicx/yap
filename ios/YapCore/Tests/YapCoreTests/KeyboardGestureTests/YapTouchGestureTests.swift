@@ -431,4 +431,33 @@ extension YapTouchGestureTests {
         off.down(1, "h", time: 0)
         XCTAssertFalse(off.arbiter.tracksPath(of: 1), "with the glide switched off")
     }
+
+    func testFastLiftPeelDoesNotStartCaretSlideGlideOrDeleteSweep() {
+        // Space tap with a sideways peel on lift types Space instead of starting a 0-frame caret slide.
+        var space = script()
+        space.down(1, key: .space, time: 0)
+        let spaceUp = space.arbiter.touchEnded(
+            YapTouchEvent(touchID: 1, point: slid(space, .space, x: 18), timestamp: 0.04)
+        )
+        XCTAssertEqual(spaceUp.committedText, " ")
+        XCTAssertFalse(spaceUp.contains(.caretSlideBegan(touchID: 1)))
+
+        // Letter tap whose lift coordinate jumps across a neighbor types the lift key instead of a 0-frame glide.
+        var letter = script()
+        letter.down(1, "h", time: 0)
+        let letterUp = letter.arbiter.touchEnded(
+            YapTouchEvent(touchID: 1, point: letter.snapshot.center("j"), timestamp: 0.04)
+        )
+        XCTAssertEqual(letterUp.committedText, "j")
+        XCTAssertFalse(letterUp.hasGlide)
+
+        // Delete tap whose lift coordinate peels left does not start a word-deleting sweep on release.
+        var del = script()
+        del.down(1, key: .delete, time: 0)
+        let delUp = del.arbiter.touchEnded(
+            YapTouchEvent(touchID: 1, point: slid(del, .delete, x: -30), timestamp: 0.04)
+        )
+        XCTAssertEqual(delUp, [.highlight(touchID: 1, key: nil), .backspaceUp(touchID: 1)])
+        XCTAssertEqual(delUp.sweepDeletes, 0)
+    }
 }

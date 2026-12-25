@@ -55,8 +55,13 @@ public struct YapKeyboardFieldContext: Equatable, Sendable {
     /// plain text field would have, and `hasTraits` says whether that hides a private one.
     @MainActor
     public init(inputTraits: any UITextInputTraits, needsInputModeSwitchKey: Bool, showsMic: Bool = false) {
-        let keyboardRawValue = (inputTraits.keyboardType ?? .default).rawValue
-        let contentType = inputTraits.textContentType.flatMap { $0 }?.rawValue
+        // Read each optional proxy trait once: `textDidChange` runs on every keystroke and
+        // each property access on `UITextDocumentProxy` crosses IPC to the host process.
+        let rawKeyboardType = inputTraits.keyboardType
+        let rawContentType = inputTraits.textContentType
+        let rawSecure = inputTraits.isSecureTextEntry
+        let keyboardRawValue = (rawKeyboardType ?? .default).rawValue
+        let contentType = rawContentType.flatMap { $0 }?.rawValue
         self.init(
             keyboardType: YapKeyboardType(uiKeyboardTypeRawValue: keyboardRawValue),
             returnKeyType: YapReturnKeyType(
@@ -75,7 +80,7 @@ public struct YapKeyboardFieldContext: Equatable, Sendable {
                 smartQuotesEnabled: inputTraits.smartQuotesType != .no,
                 smartDashesEnabled: inputTraits.smartDashesType != .no,
                 smartInsertDeleteEnabled: inputTraits.smartInsertDeleteType != .no,
-                isSecureTextEntry: inputTraits.isSecureTextEntry ?? false,
+                isSecureTextEntry: rawSecure ?? false,
                 isCodeOrIdentifierField: YapTextFieldTraits.isIdentifierContentType(contentType),
                 enablesReturnKeyAutomatically: inputTraits.enablesReturnKeyAutomatically ?? false
             ),
@@ -84,9 +89,9 @@ public struct YapKeyboardFieldContext: Equatable, Sendable {
         )
         self.contentType = contentType
         // The outer optional of the content type: a field that has none still answers.
-        hasTraits = inputTraits.isSecureTextEntry != nil
-            && inputTraits.keyboardType != nil
-            && inputTraits.textContentType != nil
+        hasTraits = rawSecure != nil
+            && rawKeyboardType != nil
+            && rawContentType != nil
     }
 }
 
@@ -1435,8 +1440,8 @@ public final class YapKeyboardTypingSession: ObservableObject {
 
     /// `textDidChange` or `selectionDidChange`. A different document starts a clean
     /// session; otherwise the host is compared with what the keyboard typed.
-    public func hostDidChange(field: YapKeyboardFieldContext) {
-        update(field: field, forceNewDocument: false)
+    public func hostDidChange(field: YapKeyboardFieldContext, documentID: String?? = nil) {
+        update(field: field, forceNewDocument: false, knownDocumentID: documentID)
         studio.hostDidChange()
     }
 
@@ -1747,7 +1752,11 @@ public final class YapKeyboardTypingSession: ObservableObject {
         refreshSentences(always: true)
     }
 
-    private func update(field newField: YapKeyboardFieldContext, forceNewDocument: Bool) {
+    private func update(
+        field newField: YapKeyboardFieldContext,
+        forceNewDocument: Bool,
+        knownDocumentID: String?? = nil
+    ) {
         let now = Self.now()
         let wasSearching = isSearchingEmoji
         let wasJotting = isJotting
@@ -1766,7 +1775,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
             searchBridge.end()
             drawers.close()
         }
-        let documentID = bridge.documentIdentifier
+        let documentID = knownDocumentID ?? bridge.documentIdentifier
         let documentChanged = forceNewDocument || wasSearching || wasJotting || documentID != lastDocumentID
         lastDocumentID = documentID
         let fieldChanged = newField != field
