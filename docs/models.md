@@ -47,3 +47,20 @@ Yap uses the Neural Engine. To compare on your own Mac: `yap transcribe <file> -
 | `parakeet-unified` | English | 600 MB | You want to try NVIDIA's newer unified model |
 
 None of them cover Hindi, Chinese, Japanese or Korean. Parakeet models are licensed CC-BY-4.0 by NVIDIA; Ultra is a post-training by Moondream under the same license.
+
+## Local language models (MLX on GPU vs. Neural Engine)
+
+Makima, dictation polish, Read Aloud rewording, and meeting summaries run strictly **on-device**:
+
+- **Allowed models:** Apple Foundation Models (on-device iPhone/Mac) and local open-weight models on your paired Mac (`Qwen 3.5 0.8B`, `Gemma 4 E2B`, or `LFM 2.5 8B-A1B` via `yap-mlx`, with `LFM 2.5 1.2B` GGUF fallback).
+- **Never external cloud LLMs:** Yap does not call external LLM APIs and will not add cloud or BYOK escalation toggles.
+
+### Why local LLMs stay on MLX (GPU) instead of the Neural Engine (ANE)
+
+We evaluated running `Gemma 4 E2B` on the Apple Neural Engine (CoreML/ANE) vs. keeping it on MLX (GPU). While ANE benchmarks show faster prompt prefill (~1.8× faster reading long prompts), lower peak RAM (~1.2 GB vs. ~3.0 GB), and lower CPU overhead, Yap **intentionally keeps local LLMs on MLX (GPU)** and reserves the ANE for speech/audio:
+
+1. **Zero contention with live dictation:** Yap reserves the Neural Engine for latency-critical speech and audio models (`Parakeet TDT`, `SenseVoice`, `Gradium Phonon`, `yap-formatter-65m`, `yap-repair-22m`) and even warms the ANE during the 150 ms key-release tail. Keeping multi-billion-parameter LLM inference on the GPU means live dictation, ambient transcription, and local LLM work can run concurrently without fighting over the ANE.
+2. **~2× faster interactive token generation:** MLX on GPU is roughly 2× faster at writing tokens (~105 tok/s vs. ~58 tok/s on ANE). For interactive dictation polish, Read Aloud streaming, and Makima answers, token-generation speed dominates perceived latency.
+3. **Idle memory is already reclaimed:** `yap-mlx` automatically exits when idle so its unified memory returns to macOS, minimizing the GPU RAM advantage of ANE in day-to-day use.
+
+Only revisit ANE LLM execution if it is strictly gated to idle/non-dictation background work (such as long-context prefill) without adding contention or complexity to the live capture path.

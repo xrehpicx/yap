@@ -20,6 +20,7 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) first for Yap's **life journal** product
    - Nested extensions (`native/Extensions/`, e.g. `YapQuickLook.appex`) must remain cleanly isolated and signed inside-out during packaging.
 4. **No secrets or personal data:** Never print, log, or commit `.p8` keys, `.p12` certs, passwords, tokens, JWTs, or personal user dictations/transcripts.
 5. **Do not touch release metadata in feature branches:** Leave `package.json` version, `CURRENT_PROJECT_VERSION` / `MARKETING_VERSION`, `CHANGELOG.md`, and `YapChangelog.swift` untouched unless explicitly cutting a release.
+6. **Local-only LLMs & ANE/GPU split:** Makima and all language features must run strictly on **Apple Foundation Models** or **local models on the user's own Mac** — never add external cloud LLM APIs or BYOK cloud escalation. Keep local LLMs (e.g. `Gemma 4 E2B` via `yap-mlx`) on **MLX/GPU** and reserve the **Apple Neural Engine (ANE)** for speech/audio models (`Parakeet`, `SenseVoice`, `Phonon`) so dictation never contends with LLM inference and interactive token generation stays fast (see [docs/models.md](docs/models.md)).
 
 ## Fast Verification Checklist (Own Your E2E)
 - Run targeted host tests (`swift test --package-path ios/YapCore --filter ...` and/or `swift test --package-path native --filter ...`).

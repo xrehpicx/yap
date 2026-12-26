@@ -12,6 +12,10 @@ import os
 /// the same OpenAI-style loopback API, and `yap-mlx` exits on its own when idle so its unified memory
 /// goes back to macOS.
 ///
+/// Compute split (see `docs/models.md`): local LLMs intentionally stay on MLX/GPU (and never call external
+/// cloud APIs) so interactive token generation stays ~2× faster than ANE and the Apple Neural Engine remains
+/// dedicated to latency-critical live dictation (`Parakeet`) and audio models without contention.
+///
 /// Falls back cleanly to deterministic `SpeechFormatter` when no engine is available.
 actor SpeechRewriter {
     /// One shared engine so every feature reuses one warmed model instead of spawning several.
