@@ -897,7 +897,7 @@ public final class YapJournalEngine: @unchecked Sendable {
         var sealedCount = 0
         var rows: [[String: Any]] = []
 
-        let meetings = snapshot.meetings.filter { !$0.isAmbient && (span?.contains($0.startedAt) ?? true) }
+        let meetings = snapshot.meetings.filter { (!$0.isAmbient || $0.isSealed) && (span?.contains($0.startedAt) ?? true) }
             .sorted(by: { $0.startedAt > $1.startedAt })
 
         for m in meetings.prefix(limit) {
@@ -931,12 +931,12 @@ public final class YapJournalEngine: @unchecked Sendable {
     private func runMeetingRead(
         _ args: [String: String], snapshot: YapJournalSnapshot, ledger: YapJournalRefLedger
     ) -> ([String: Any], [YapMakimaSource], [String: YapMakimaSource], Int) {
-        let query = (args["id"] ?? args["title"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let query = (args["id"] ?? args["meeting_id"] ?? args["title"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let offset = max(0, Int(args["offset"] ?? "0") ?? 0)
         let limit = max(1, min(200, Int(args["limit"] ?? "80") ?? 80))
         let dateFilter = args["date"].flatMap { parseDay($0, now: now()) }
 
-        let allMeetings = snapshot.meetings.filter { !$0.isAmbient }.sorted(by: { $0.startedAt > $1.startedAt })
+        let allMeetings = snapshot.meetings.filter { !$0.isAmbient || $0.isSealed }.sorted(by: { $0.startedAt > $1.startedAt })
         let lower = query.lowercased()
         let matches: [YapJournalMeeting]
         if let exact = allMeetings.first(where: { $0.id == query || $0.id.lowercased() == lower }) {
@@ -1069,6 +1069,20 @@ public final class YapJournalEngine: @unchecked Sendable {
             $0.name.lowercased().contains(query) || $0.role.lowercased().contains(query) || $0.notes.lowercased().contains(query)
         }
 
+        let firstNameCounts: [String: Int] = snapshot.people.reduce(into: [:]) { acc, person in
+            if let first = person.name.split(separator: " ").first?.lowercased() {
+                acc[first, default: 0] += 1
+            }
+        }
+
+        func matchesPerson(_ text: String, fullName: String, firstName: String, ambiguousFirst: Bool) -> Bool {
+            let lower = text.lowercased()
+            if lower.contains(fullName) { return true }
+            guard !ambiguousFirst else { return false }
+            let words = Set(lower.split { !$0.isLetter && !$0.isNumber }.map(String.init))
+            return words.contains(firstName)
+        }
+
         var rows: [[String: Any]] = []
         for p in matchedPeople {
             let about = [p.role, p.notes].filter { !$0.isEmpty }.joined(separator: " — ")
@@ -1076,13 +1090,20 @@ public final class YapJournalEngine: @unchecked Sendable {
             let ref = track(src)
             let nameLower = p.name.lowercased()
             let firstName = p.name.split(separator: " ").first.map { $0.lowercased() } ?? nameLower
-            let relatedMeetings = snapshot.meetings.filter { !$0.isSealed && !$0.isAmbient && $0.speakers.contains(where: { $0.lowercased().contains(nameLower) || $0.lowercased() == firstName }) }
-                .sorted(by: { $0.startedAt > $1.startedAt }).prefix(5).map { ["id": $0.id, "title": $0.title, "day": dayLabel($0.startedAt)] }
-            let relatedLoops = snapshot.loops.filter { $0.withSpeaker.lowercased().contains(firstName) || $0.text.lowercased().contains(firstName) }
-                .prefix(8).map { l -> [String: Any] in
-                    let lr = track(YapMakimaSource(kind: .loop, session: l.sessionId, item: l.id, title: l.sessionTitle, speaker: l.withSpeaker, text: l.text, at: l.spokenAt))
-                    return ["ref": lr, "text": l.text, "completed": l.completed, "day": dayLabel(l.spokenAt)]
-                }
+            let ambiguousFirst = (firstNameCounts[firstName] ?? 0) > 1
+            let relatedMeetings = snapshot.meetings.filter {
+                !$0.isSealed && !$0.isAmbient
+                    && $0.speakers.contains(where: { matchesPerson($0, fullName: nameLower, firstName: firstName, ambiguousFirst: ambiguousFirst) })
+            }
+            .sorted(by: { $0.startedAt > $1.startedAt }).prefix(5).map { ["id": $0.id, "title": $0.title, "day": dayLabel($0.startedAt)] }
+            let relatedLoops = snapshot.loops.filter {
+                matchesPerson($0.withSpeaker, fullName: nameLower, firstName: firstName, ambiguousFirst: ambiguousFirst)
+                    || matchesPerson($0.text, fullName: nameLower, firstName: firstName, ambiguousFirst: ambiguousFirst)
+            }
+            .prefix(8).map { l -> [String: Any] in
+                let lr = track(YapMakimaSource(kind: .loop, session: l.sessionId, item: l.id, title: l.sessionTitle, speaker: l.withSpeaker, text: l.text, at: l.spokenAt))
+                return ["ref": lr, "text": l.text, "completed": l.completed, "day": dayLabel(l.spokenAt)]
+            }
             rows.append([
                 "ref": ref, "id": p.id, "name": p.name, "role": p.role, "notes": p.notes,
                 "conversationCount": p.conversationCount, "meetings": relatedMeetings, "loops": relatedLoops,

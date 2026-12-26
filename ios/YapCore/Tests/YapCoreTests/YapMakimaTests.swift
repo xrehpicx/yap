@@ -2153,6 +2153,44 @@ final class YapMakimaTests: XCTestCase {
         }
         XCTAssertNil(aborted, "Mid-run Privacy Lock must fail closed and return nil")
     }
+
+    func testPeopleGetDisambiguatesSharedFirstNamesWithoutCrossLeakingLoops() async throws {
+        let snapshot = YapJournalSnapshot(
+            meetings: [
+                YapJournalMeeting(
+                    id: "m1", title: "Design Crit", startedAt: day(-3, 14),
+                    durationSeconds: 900, isAmbient: false, isSealed: false,
+                    speakers: ["Anika", "Pooja Rao"],
+                    turns: [YapJournalTurn(id: "m1#0", speaker: "Pooja Rao", text: "3 screens by Monday.", at: day(-3, 14), offsetSeconds: 10)]
+                ),
+            ],
+            people: [
+                YapJournalPerson(id: "p1", name: "Pooja Rao", role: "Design Lead", notes: "Holds office key", conversationCount: 2),
+                YapJournalPerson(id: "p2", name: "Pooja Shah", role: "Flatmate", notes: "Bandra apartment", conversationCount: 0),
+            ],
+            loops: [
+                YapJournalLoop(
+                    id: "l1", text: "Collect spare studio key from Pooja Rao", completed: true,
+                    withSpeaker: "Pooja Rao", sessionId: "amb1", sessionTitle: "Kitchen chat",
+                    spokenAt: day(-8, 9), contextSummary: "", suggestedDoneQuote: ""
+                ),
+            ]
+        )
+        let engine = YapJournalEngine(snapshot: snapshot, isLocked: { false }, now: { [now] in now }, calendar: calendar)
+        let ledger = YapJournalRefLedger()
+        let out = try await engine.execute(YapJournalToolCall(id: "p", name: "people_get", arguments: ["name": "Pooja"]), ledger: ledger)
+        let data = try XCTUnwrap(out.jsonText.data(using: .utf8))
+        let json = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(json["count"] as? Int, 2)
+        XCTAssertNotNil(json["disambiguationNote"] as? String)
+        let people = try XCTUnwrap(json["people"] as? [[String: Any]])
+        let rao = try XCTUnwrap(people.first { ($0["name"] as? String) == "Pooja Rao" })
+        let shah = try XCTUnwrap(people.first { ($0["name"] as? String) == "Pooja Shah" })
+        XCTAssertEqual((rao["loops"] as? [[String: Any]])?.count, 1)
+        XCTAssertEqual((rao["meetings"] as? [[String: Any]])?.count, 1)
+        XCTAssertEqual((shah["loops"] as? [[String: Any]])?.count, 0, "Pooja Shah must not inherit Pooja Rao's loops")
+        XCTAssertEqual((shah["meetings"] as? [[String: Any]])?.count, 0, "Pooja Shah must not inherit Pooja Rao's meetings")
+    }
 }
 
 /// Names a prompt could have been written with.
