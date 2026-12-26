@@ -22,26 +22,36 @@ struct YapEmojiPickerLook: Equatable {
 
 // MARK: - The Grid
 
-/// Puts everything where the grid's metrics say. It keeps no attributes: those of what is on
-/// screen are made when they are asked for.
+/// Column-major horizontal layout matching the native iOS Emoji Picker, with sticky section
+/// headers. Computes attributes lazily from `YapHorizontalEmojiGridMetrics`.
 final class YapEmojiGridLayout: UICollectionViewLayout {
-    private var metrics: YapEmojiGridMetrics? { (collectionView as? YapEmojiGrid)?.metrics }
+    private var metrics: YapHorizontalEmojiGridMetrics? { (collectionView as? YapEmojiGrid)?.metrics }
 
     override var collectionViewContentSize: CGSize {
-        metrics.map { CGSize(width: $0.width, height: $0.contentHeight) } ?? .zero
+        metrics.map { CGSize(width: $0.contentWidth, height: $0.height) } ?? .zero
     }
 
     override func layoutAttributesForElements(in rect: CGRect) -> [UICollectionViewLayoutAttributes]? {
-        guard let metrics else { return [] }
-        return metrics.sections(from: rect.minY, to: rect.maxY).flatMap { section -> [UICollectionViewLayoutAttributes] in
-            var found = metrics.items(in: section, from: rect.minY, to: rect.maxY).compactMap {
-                layoutAttributesForItem(at: IndexPath(item: $0, section: section))
+        guard let metrics, let collectionView else { return [] }
+        let offsetX = collectionView.contentOffset.x
+        let viewport = collectionView.bounds.width
+        var found: [UICollectionViewLayoutAttributes] = []
+        for section in metrics.sections(from: rect.minX, to: rect.maxX) {
+            for item in metrics.items(in: section, from: rect.minX, to: rect.maxX) {
+                if let attributes = layoutAttributesForItem(at: IndexPath(item: item, section: section)) {
+                    found.append(attributes)
+                }
             }
-            if metrics.header(of: section).intersects(rect), let header = layoutAttributesForSupplementaryView(
-                ofKind: UICollectionView.elementKindSectionHeader, at: IndexPath(item: 0, section: section)
-            ) { found.append(header) }
-            return found
+            let headerFrame = metrics.stickyHeader(of: section, scrolledTo: offsetX, viewportWidth: viewport)
+            if !headerFrame.isEmpty, headerFrame.intersects(rect),
+               let header = layoutAttributesForSupplementaryView(
+                   ofKind: UICollectionView.elementKindSectionHeader,
+                   at: IndexPath(item: 0, section: section)
+               ) {
+                found.append(header)
+            }
         }
+        return found
     }
 
     override func layoutAttributesForItem(at path: IndexPath) -> UICollectionViewLayoutAttributes? {
@@ -54,16 +64,32 @@ final class YapEmojiGridLayout: UICollectionViewLayout {
     override func layoutAttributesForSupplementaryView(
         ofKind kind: String, at path: IndexPath
     ) -> UICollectionViewLayoutAttributes? {
-        guard let metrics else { return nil }
+        guard let metrics, let collectionView else { return nil }
         let attributes = UICollectionViewLayoutAttributes(forSupplementaryViewOfKind: kind, with: path)
-        attributes.frame = metrics.header(of: path.section)
+        attributes.frame = metrics.stickyHeader(
+            of: path.section,
+            scrolledTo: collectionView.contentOffset.x,
+            viewportWidth: collectionView.bounds.width
+        )
+        attributes.zIndex = 2
         return attributes
     }
 
-    override func shouldInvalidateLayout(forBoundsChange bounds: CGRect) -> Bool { bounds.width != metrics?.width }
+    override func shouldInvalidateLayout(forBoundsChange newBounds: CGRect) -> Bool { true }
+
+    override func invalidationContext(forBoundsChange newBounds: CGRect) -> UICollectionViewLayoutInvalidationContext {
+        let context = super.invalidationContext(forBoundsChange: newBounds)
+        guard let collectionView, let metrics, newBounds.size == collectionView.bounds.size else { return context }
+        let visible = metrics.sections(from: newBounds.minX, to: newBounds.maxX)
+        let paths = visible.map { IndexPath(item: 0, section: $0) }
+        if !paths.isEmpty {
+            context.invalidateSupplementaryElements(ofKind: UICollectionView.elementKindSectionHeader, at: paths)
+        }
+        return context
+    }
 }
 
-/// The name of a section, over it.
+/// The name of a section, pinned cleanly at the top-left of its horizontal block.
 final class YapEmojiHeaderView: UICollectionReusableView {
     static let reuseID = "header"
     let label = UILabel()
@@ -71,7 +97,8 @@ final class YapEmojiHeaderView: UICollectionReusableView {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        label.font = .systemFont(ofSize: 11, weight: .semibold)
+        label.font = .systemFont(ofSize: 12, weight: .semibold)
+        label.lineBreakMode = .byTruncatingTail
         addSubview(label)
         isAccessibilityElement = true
         accessibilityTraits = .header
@@ -82,7 +109,7 @@ final class YapEmojiHeaderView: UICollectionReusableView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        label.frame = bounds.inset(by: UIEdgeInsets(top: 2, left: inset, bottom: 0, right: inset))
+        label.frame = bounds.inset(by: UIEdgeInsets(top: 4, left: inset, bottom: 2, right: 4))
     }
 
     func show(_ title: String, color: UIColor) {
@@ -92,17 +119,127 @@ final class YapEmojiHeaderView: UICollectionReusableView {
     }
 }
 
-/// Every emoji, in ten sections.
+/// Borderless sticker cell shown inside the Emoji picker's `RECENT` section, matching iOS.
+final class YapRecentStickerCell: UICollectionViewCell {
+    static let reuseID = "recentSticker"
+
+    private let imageView = UIImageView()
+    private let pill = UIView()
+    private let textLabel = UILabel()
+    private(set) var stickerID: UUID?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        contentView.backgroundColor = .clear
+
+        imageView.contentMode = .scaleAspectFit
+        imageView.clipsToBounds = false
+        imageView.layer.shadowColor = UIColor.black.cgColor
+        imageView.layer.shadowOpacity = 0.16
+        imageView.layer.shadowRadius = 2.5
+        imageView.layer.shadowOffset = CGSize(width: 0, height: 1.5)
+        contentView.addSubview(imageView)
+
+        pill.layer.cornerRadius = 13
+        pill.layer.cornerCurve = .continuous
+        pill.layer.borderWidth = 0.75
+        pill.layer.shadowColor = UIColor.black.cgColor
+        pill.layer.shadowOpacity = 0.1
+        pill.layer.shadowRadius = 2
+        pill.layer.shadowOffset = CGSize(width: 0, height: 1)
+        pill.isHidden = true
+        contentView.addSubview(pill)
+
+        textLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        textLabel.textAlignment = .center
+        textLabel.numberOfLines = 3
+        textLabel.adjustsFontSizeToFitWidth = true
+        textLabel.minimumScaleFactor = 0.7
+        pill.addSubview(textLabel)
+
+        isAccessibilityElement = true
+        accessibilityTraits = .button
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        imageView.frame = contentView.bounds.insetBy(dx: 5, dy: 5)
+        pill.frame = contentView.bounds.insetBy(dx: 5, dy: 8)
+        textLabel.frame = pill.bounds.insetBy(dx: 6, dy: 4)
+    }
+
+    override var isHighlighted: Bool {
+        didSet { if isHighlighted != oldValue { animatePress() } }
+    }
+
+    private func animatePress() {
+        guard !UIAccessibility.isReduceMotionEnabled else { return }
+        if isHighlighted {
+            contentView.transform = CGAffineTransform(scaleX: 0.9, y: 0.9)
+            return
+        }
+        UIView.animate(
+            withDuration: 0.18, delay: 0, options: [.allowUserInteraction, .beginFromCurrentState, .curveEaseOut]
+        ) {
+            self.contentView.transform = .identity
+        }
+    }
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        stickerID = nil
+        contentView.layer.removeAllAnimations()
+        contentView.transform = .identity
+        imageView.image = nil
+        imageView.isHidden = false
+        pill.isHidden = true
+        textLabel.text = nil
+    }
+
+    func show(_ sticker: YapCustomSticker, image: UIImage?, look: YapEmojiPickerLook) {
+        stickerID = sticker.id
+        if let text = sticker.text {
+            imageView.isHidden = true
+            imageView.image = nil
+            pill.isHidden = false
+            pill.backgroundColor = look.plate
+            pill.layer.borderColor = look.secondaryLabel.withAlphaComponent(0.18).cgColor
+            textLabel.textColor = look.label
+            textLabel.text = text
+        } else {
+            pill.isHidden = true
+            imageView.isHidden = false
+            imageView.image = image
+        }
+        accessibilityLabel = sticker.label.isEmpty ? (sticker.text ?? "Picture sticker") : sticker.label
+        accessibilityHint = sticker.isImage ? "Copies it, to paste in the message" : "Types it"
+    }
+
+    func applyImage(_ image: UIImage?, for id: UUID) {
+        guard stickerID == id, !imageView.isHidden else { return }
+        imageView.image = image
+    }
+}
+
+/// Every emoji, in ten horizontal column-major sections matching the native iOS Emoji Picker.
 @MainActor
 final class YapEmojiGrid: UICollectionView, UICollectionViewDataSource, UICollectionViewDelegate {
     static let categories = YapEmojiCategory.allCases
 
-    /// How high a row is, and about how wide a column. Four whole rows and a section's name over
-    /// the letters in portrait, and three on an iPhone on its side.
-    static func side(isCompact: Bool) -> CGFloat { isCompact ? 38 : 40 }
-    static let headerHeight: CGFloat = 18
+    /// Four rows in portrait (larger, airier glyphs like iOS) and three in landscape.
+    static func rows(isCompact: Bool) -> Int { isCompact ? 3 : 4 }
+    static func columnWidth(isCompact: Bool) -> CGFloat { isCompact ? 40 : 44 }
+    static let headerHeight: CGFloat = 22
 
     var onPick: ((YapEmoji) -> Void)?
+    /// User tapped a recent sticker directly inside the `RECENT` section.
+    var onPickSticker: ((YapCustomSticker) -> Void)?
+    /// Returns a cached thumbnail immediately or kicks off async decoding and calls back on MainActor.
+    var loadStickerThumbnail: ((YapCustomSticker, @escaping @MainActor (UIImage?) -> Void) -> UIImage?)?
     /// Whether the finger that is down is there to pick one.
     var mayPick: (() -> Bool)?
     /// The user scrolled to another section.
@@ -111,30 +248,38 @@ final class YapEmojiGrid: UICollectionView, UICollectionViewDataSource, UICollec
     /// VoiceOver asked for what a long press offers.
     var onHold: ((IndexPath) -> Bool)?
 
-    private(set) var metrics = YapEmojiGridMetrics(counts: [], width: 0, side: YapEmojiGrid.side(isCompact: false), headerHeight: 0)
+    private(set) var metrics = YapHorizontalEmojiGridMetrics(
+        counts: [], height: 0, rows: YapEmojiGrid.rows(isCompact: false),
+        columnWidth: YapEmojiGrid.columnWidth(isCompact: false), headerHeight: YapEmojiGrid.headerHeight
+    )
     private(set) var shelf = YapEmojiShelf()
+    private(set) var recentStickers: [YapCustomSticker] = []
     private var tones = YapEmojiSkinTones()
     private var pinned: Set<String> = []
     private var look: YapEmojiPickerLook?
-    private var side = YapEmojiGrid.side(isCompact: false)
+    private var isCompact = false
     /// A section to go to once there is a page to go there on.
     private var awaited: YapEmojiCategory?
     /// The page moves because it was told to, and says nothing of the sections it passes.
     private var isJumping = false
     /// A new order for the Recent section, which is still seen on its way out.
-    private var nextShelf: YapEmojiShelf?
+    private var nextRecents: (shelf: YapEmojiShelf, stickers: [YapCustomSticker])?
 
     init() {
         super.init(frame: .zero, collectionViewLayout: YapEmojiGridLayout())
         backgroundColor = .clear
         yapHideScrollEdgeEffects()
+        showsHorizontalScrollIndicator = false
         showsVerticalScrollIndicator = false
+        alwaysBounceHorizontal = true
+        alwaysBounceVertical = false
         isPrefetchingEnabled = false
         scrollsToTop = false
         // An emoji shows that it is touched the moment it is, and not once this is no scroll.
         delaysContentTouches = false
         contentInsetAdjustmentBehavior = .never
         register(YapEmojiCell.self, forCellWithReuseIdentifier: YapEmojiCell.reuseID)
+        register(YapRecentStickerCell.self, forCellWithReuseIdentifier: YapRecentStickerCell.reuseID)
         register(
             YapEmojiHeaderView.self, forSupplementaryViewOfKind: Self.elementKindSectionHeader,
             withReuseIdentifier: YapEmojiHeaderView.reuseID
@@ -147,21 +292,39 @@ final class YapEmojiGrid: UICollectionView, UICollectionViewDataSource, UICollec
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    private var pointSize: CGFloat { (side * 0.74).rounded() }
+    private var pointSize: CGFloat {
+        let cell = min(metrics.columnWidth, max(metrics.rowHeight, 34))
+        return (cell * (isCompact ? 0.74 : 0.78)).rounded()
+    }
+
+    func sticker(at path: IndexPath) -> YapCustomSticker? {
+        guard path.section == 0, recentStickers.indices.contains(path.item) else { return nil }
+        return recentStickers[path.item]
+    }
 
     func emoji(at path: IndexPath) -> YapEmoji? {
         guard Self.categories.indices.contains(path.section) else { return nil }
-        if path.section == 0 { return shelf.emoji.indices.contains(path.item) ? shelf.emoji[path.item] : nil }
+        if path.section == 0 {
+            let emojiIndex = path.item - recentStickers.count
+            return shelf.emoji.indices.contains(emojiIndex) ? shelf.emoji[emojiIndex] : nil
+        }
         return YapEmojiCatalog.shared.emoji(at: path.item, in: Self.categories[path.section])
     }
 
     private func count(in section: Int) -> Int {
-        section == 0 ? shelf.emoji.count : YapEmojiCatalog.shared.count(in: Self.categories[section])
+        section == 0
+            ? recentStickers.count + shelf.emoji.count
+            : YapEmojiCatalog.shared.count(in: Self.categories[section])
     }
 
-    private func measured() -> YapEmojiGridMetrics {
-        YapEmojiGridMetrics(
-            counts: Self.categories.indices.map(count), width: bounds.width, side: side, headerHeight: Self.headerHeight
+    private func measured() -> YapHorizontalEmojiGridMetrics {
+        YapHorizontalEmojiGridMetrics(
+            counts: Self.categories.indices.map(count),
+            height: bounds.height,
+            rows: Self.rows(isCompact: isCompact),
+            columnWidth: Self.columnWidth(isCompact: isCompact),
+            headerHeight: Self.headerHeight,
+            recentStickerCount: recentStickers.count
         )
     }
 
@@ -169,10 +332,9 @@ final class YapEmojiGrid: UICollectionView, UICollectionViewDataSource, UICollec
 
     func show(tones: YapEmojiSkinTones, pinned: Set<String>, look: YapEmojiPickerLook, isCompact: Bool) {
         let isAnother = tones != self.tones || pinned != self.pinned || look != self.look
-        (self.tones, self.pinned, self.look) = (tones, pinned, look)
-        let side = Self.side(isCompact: isCompact)
-        if side != self.side {
-            self.side = side
+        let compactChanged = isCompact != self.isCompact
+        (self.tones, self.pinned, self.look, self.isCompact) = (tones, pinned, look, isCompact)
+        if compactChanged {
             measureAgain()
             setNeedsLayout()
         }
@@ -183,29 +345,31 @@ final class YapEmojiGrid: UICollectionView, UICollectionViewDataSource, UICollec
     /// it is.
     ///
     /// - Parameter isLater: once the page has arrived where it is on its way to.
-    func show(_ shelf: YapEmojiShelf, isLater: Bool = false) {
+    func show(_ shelf: YapEmojiShelf, recentStickers: [YapCustomSticker] = [], isLater: Bool = false) {
         if isLater {
-            nextShelf = shelf
+            nextRecents = (shelf, recentStickers)
             return
         }
-        nextShelf = nil
-        guard shelf != self.shelf else { return }
-        let old = metrics, offset = contentOffset.y
-        let isSameSize = shelf.emoji.count == self.shelf.emoji.count
+        nextRecents = nil
+        guard shelf != self.shelf || recentStickers != self.recentStickers else { return }
+        let old = metrics, offset = contentOffset.x
+        let isSameShape = shelf.emoji.count == self.shelf.emoji.count
+            && recentStickers.count == self.recentStickers.count
         self.shelf = shelf
-        guard bounds.width > 0, old.width > 0, window != nil else {
+        self.recentStickers = recentStickers
+        guard bounds.width > 0, bounds.height > 0, old.height > 0, window != nil else {
             metrics = measured()
             return reloadData()
         }
-        if isSameSize { return drawAgain() }
+        if isSameShape { return drawAgain() }
         metrics = measured()
         silently {
             UIView.performWithoutAnimation {
                 collectionViewLayout.invalidateLayout()
                 reloadSections([0])
                 layoutIfNeeded()
-                let kept = metrics.offset(keeping: offset, from: old, viewport: bounds.height)
-                if contentOffset.y != kept { contentOffset.y = kept }
+                let kept = metrics.offset(keeping: offset, from: old, viewport: bounds.width)
+                if contentOffset.x != kept { contentOffset.x = kept }
                 layoutIfNeeded()
             }
         }
@@ -220,25 +384,27 @@ final class YapEmojiGrid: UICollectionView, UICollectionViewDataSource, UICollec
         }
         awaited = nil
         layoutIfNeeded()
-        let target = metrics.offset(of: section, viewport: bounds.height)
+        let target = metrics.offset(of: section, viewport: bounds.width)
         let isAnimated = isAnimated && window != nil && !UIAccessibility.isReduceMotionEnabled
         isJumping = true
-        let start = isAnimated ? metrics.approach(to: target, from: contentOffset.y, viewport: bounds.height) : target
+        let start = isAnimated ? metrics.approach(to: target, from: contentOffset.x, viewport: bounds.width) : target
         // Also where it is there already: a page that still runs on stops.
-        setContentOffset(CGPoint(x: 0, y: start), animated: false)
+        setContentOffset(CGPoint(x: start, y: 0), animated: false)
         if abs(target - start) > 0.5 {
-            setContentOffset(CGPoint(x: 0, y: target), animated: true)
+            setContentOffset(CGPoint(x: target, y: 0), animated: true)
         } else {
             arrived()
         }
     }
 
     /// On its way from the Recent section to another, with some of it still on screen.
-    var isLeavingRecents: Bool { isJumping && contentOffset.y < metrics.header(of: 1).minY }
+    var isLeavingRecents: Bool {
+        isJumping && contentOffset.x < max(metrics.sectionLeft(1) - YapHorizontalEmojiGridMetrics.margin, 0)
+    }
 
     private func arrived() {
         isJumping = false
-        if let nextShelf { show(nextShelf) }
+        if let nextRecents { show(nextRecents.shelf, recentStickers: nextRecents.stickers) }
     }
 
     private func silently(_ work: () -> Void) {
@@ -250,35 +416,40 @@ final class YapEmojiGrid: UICollectionView, UICollectionViewDataSource, UICollec
 
     // MARK: Layout
 
-    /// Takes another place in the drawer. UIKit would keep the middle of the page in the middle, and
-    /// what is at the top would be another section: that stays at the top here.
+    /// Takes another place in the drawer, preserving the current horizontal section.
     func place(at frame: CGRect) {
-        let offset = contentOffset.y
+        let offset = contentOffset.x
         silently {
             self.frame = frame
-            if contentOffset.y != offset { contentOffset.y = offset }
+            if contentOffset.x != offset { contentOffset.x = offset }
             layoutIfNeeded()
         }
     }
 
     override func layoutSubviews() {
-        if bounds.width != metrics.width { measureAgain() }
+        if bounds.height != metrics.height || metrics.counts.isEmpty { measureAgain() }
         super.layoutSubviews()
         if let awaited, bounds.width > 0, bounds.height > 0 { jump(to: awaited, isAnimated: false) }
     }
 
-    /// Another width or other sizes: what was at the top stays there.
+    /// Another height or orientation: what was at the leading edge stays there.
     private func measureAgain() {
         let old = metrics
         metrics = measured()
         collectionViewLayout.invalidateLayout()
-        guard old.width > 0, bounds.width > 0 else { return }
-        silently { contentOffset.y = metrics.offset(showingTopOf: contentOffset.y, in: old, viewport: bounds.height) }
-        for case let path in indexPathsForVisibleItems { (cellForItem(at: path) as? YapEmojiCell).map { fill($0, path) } }
+        guard old.height > 0, bounds.height > 0, bounds.width > 0 else { return }
+        silently { contentOffset.x = metrics.offset(showingStartOf: contentOffset.x, in: old, viewport: bounds.width) }
+        for path in indexPathsForVisibleItems { (cellForItem(at: path) as? YapEmojiCell).map { fill($0, path) } }
     }
 
     private func drawAgain() {
-        for path in indexPathsForVisibleItems { (cellForItem(at: path) as? YapEmojiCell).map { fill($0, path) } }
+        for path in indexPathsForVisibleItems {
+            if let cell = cellForItem(at: path) as? YapEmojiCell {
+                fill(cell, path)
+            } else if let cell = cellForItem(at: path) as? YapRecentStickerCell {
+                fillSticker(cell, path)
+            }
+        }
         for path in indexPathsForVisibleSupplementaryElements(ofKind: Self.elementKindSectionHeader) {
             (supplementaryView(forElementKind: Self.elementKindSectionHeader, at: path) as? YapEmojiHeaderView)
                 .map { fill($0, path) }
@@ -286,6 +457,19 @@ final class YapEmojiGrid: UICollectionView, UICollectionViewDataSource, UICollec
     }
 
     // MARK: Cells
+
+    private func fillSticker(_ cell: YapRecentStickerCell, _ path: IndexPath) {
+        guard let sticker = sticker(at: path), let look else { return }
+        if sticker.isImage {
+            let stickerID = sticker.id
+            let cached = loadStickerThumbnail?(sticker) { [weak cell] image in
+                cell?.applyImage(image, for: stickerID)
+            }
+            cell.show(sticker, image: cached, look: look)
+        } else {
+            cell.show(sticker, image: nil, look: look)
+        }
+    }
 
     private func fill(_ cell: YapEmojiCell, _ path: IndexPath) {
         guard let emoji = emoji(at: path), let look else { return }
@@ -302,8 +486,7 @@ final class YapEmojiGrid: UICollectionView, UICollectionViewDataSource, UICollec
 
     private func fill(_ header: YapEmojiHeaderView, _ path: IndexPath) {
         let category = Self.categories[path.section]
-        // In line with the emoji under it, which stand in the middle of their columns.
-        header.inset = max((metrics.frame(of: 0, in: path.section).width - side * 0.8) / 2, 0) + YapEmojiGridMetrics.margin
+        header.inset = 2
         header.show(category == .recents ? shelf.title : category.title, color: look?.secondaryLabel ?? .secondaryLabel)
     }
 
@@ -312,6 +495,11 @@ final class YapEmojiGrid: UICollectionView, UICollectionViewDataSource, UICollec
     func collectionView(_ view: UICollectionView, numberOfItemsInSection section: Int) -> Int { count(in: section) }
 
     func collectionView(_ view: UICollectionView, cellForItemAt path: IndexPath) -> UICollectionViewCell {
+        if sticker(at: path) != nil {
+            let cell = view.dequeueReusableCell(withReuseIdentifier: YapRecentStickerCell.reuseID, for: path)
+            if let cell = cell as? YapRecentStickerCell { fillSticker(cell, path) }
+            return cell
+        }
         let cell = view.dequeueReusableCell(withReuseIdentifier: YapEmojiCell.reuseID, for: path)
         if let cell = cell as? YapEmojiCell { fill(cell, path) }
         return cell
@@ -331,7 +519,11 @@ final class YapEmojiGrid: UICollectionView, UICollectionViewDataSource, UICollec
 
     func collectionView(_ view: UICollectionView, didSelectItemAt path: IndexPath) {
         view.deselectItem(at: path, animated: false)
-        if let emoji = emoji(at: path) { onPick?(emoji) }
+        if let sticker = sticker(at: path) {
+            onPickSticker?(sticker)
+        } else if let emoji = emoji(at: path) {
+            onPick?(emoji)
+        }
     }
 
     // MARK: Scrolling
@@ -344,12 +536,12 @@ final class YapEmojiGrid: UICollectionView, UICollectionViewDataSource, UICollec
     func scrollViewWillEndDragging(
         _ scroll: UIScrollView, withVelocity velocity: CGPoint, targetContentOffset target: UnsafeMutablePointer<CGPoint>
     ) {
-        target.pointee.y = metrics.rest(near: target.pointee.y, viewport: bounds.height)
+        target.pointee.x = metrics.rest(near: target.pointee.x, viewport: bounds.width)
     }
 
     func scrollViewDidScroll(_ scroll: UIScrollView) {
-        guard !isJumping, !metrics.counts.isEmpty, bounds.height > 0 else { return }
-        onSection?(Self.categories[metrics.section(scrolledTo: contentOffset.y, viewport: bounds.height)])
+        guard !isJumping, !metrics.counts.isEmpty, bounds.width > 0 else { return }
+        onSection?(Self.categories[metrics.section(scrolledTo: contentOffset.x, viewport: bounds.width)])
     }
 
     func scrollViewDidEndScrollingAnimation(_ scroll: UIScrollView) { arrived() }
@@ -357,12 +549,39 @@ final class YapEmojiGrid: UICollectionView, UICollectionViewDataSource, UICollec
 
 // MARK: - The Category Bar
 
-/// A tab for each section. A tap goes there, and a finger that slides along goes through all of
-/// them.
+/// Native iOS-style bottom strip: optional Stickers tab followed by filled category symbols,
+/// with circular active highlight and tap/scrub tracking.
 @MainActor
 final class YapEmojiCategoryBar: UIControl {
+    enum Tab: Equatable {
+        case stickers
+        case category(YapEmojiCategory)
+
+        var symbolName: String {
+            switch self {
+            case .stickers: return "star.square.fill"
+            case .category(let category): return category.filledSymbolName
+            }
+        }
+
+        var title: String {
+            switch self {
+            case .stickers: return "Stickers"
+            case .category(let category): return category.title
+            }
+        }
+
+        var accessibilityIdentifier: String {
+            switch self {
+            case .stickers: return "yap_keyboard_emoji_category_stickers"
+            case .category(let category): return "yap_keyboard_emoji_category_\(category.rawValue)"
+            }
+        }
+    }
+
     var onTap: ((YapEmojiCategory) -> Void)?
     var onScrub: ((YapEmojiCategory) -> Void)?
+    var onStickers: (() -> Void)?
 
     private final class Icon: UIImageView {
         var onActivate: (() -> Void)?
@@ -373,13 +592,28 @@ final class YapEmojiCategoryBar: UIControl {
     }
 
     private let plate = UIView()
-    private let icons: [Icon]
+    private var tabs: [Tab] = []
+    private var icons: [Icon] = []
     private var look: YapEmojiPickerLook?
     /// The one the finger is on.
     private var place: Int?
     /// Smaller on the narrowest keyboards, where the symbols would touch.
-    private var symbolSize: CGFloat = 15 {
+    private var symbolSize: CGFloat = 14.5 {
         didSet { if symbolSize != oldValue { setSymbols() } }
+    }
+
+    var showsStickersTab = false {
+        didSet {
+            if showsStickersTab != oldValue {
+                rebuildIcons()
+                setNeedsLayout()
+                if bounds.width > 0 { layoutIfNeeded() }
+            }
+        }
+    }
+
+    var isStickersSelected = false {
+        didSet { if isStickersSelected != oldValue { mark(isAnimated: true) } }
     }
 
     /// The section that is looked at.
@@ -387,29 +621,113 @@ final class YapEmojiCategoryBar: UIControl {
         didSet { if category != oldValue { mark(isAnimated: true) } }
     }
 
+    private var activeTab: Tab {
+        isStickersSelected && showsStickersTab ? .stickers : .category(category)
+    }
+
     init() {
-        icons = YapEmojiGrid.categories.map { category in
-            let icon = Icon(image: UIImage(systemName: category.symbolName))
-            icon.contentMode = .center
-            icon.isAccessibilityElement = true
-            icon.accessibilityLabel = category.title
-            icon.accessibilityIdentifier = "yap_keyboard_emoji_category_\(category.rawValue)"
-            return icon
-        }
         super.init(frame: .zero)
         plate.isUserInteractionEnabled = false
         plate.layer.cornerCurve = .continuous
         addSubview(plate)
-        for (icon, category) in zip(icons, YapEmojiGrid.categories) {
-            icon.onActivate = { [weak self] in self?.onTap?(category) }
-            addSubview(icon)
-        }
-        setSymbols()
+        rebuildIcons()
         accessibilityIdentifier = "yap_keyboard_emoji_categories"
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    private static var stickerGlyphCache: [Int: UIImage] = [:]
+
+    /// Renders Apple's signature peeled-corner round sticker glyph as a crisp template `UIImage`
+    /// (works uniformly across iOS 17–26 without relying on version-gated SF Symbols).
+    static func stickerGlyph(pointSize: CGFloat) -> UIImage {
+        let side = max(Int((pointSize * 1.18).rounded()), 12)
+        if let cached = stickerGlyphCache[side] { return cached }
+        let dimension = CGFloat(side)
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: dimension, height: dimension))
+        let image = renderer.image { context in
+            let cg = context.cgContext
+            let inset = dimension * 0.08
+            let rect = CGRect(x: inset, y: inset, width: dimension - 2 * inset, height: dimension - 2 * inset)
+            let center = CGPoint(x: rect.midX, y: rect.midY)
+            let r = rect.width / 2
+
+            // Clip to the circular sticker silhouette sliced along the bottom-right 45° peel line.
+            let foldClip = UIBezierPath()
+            foldClip.move(to: CGPoint(x: rect.minX - 2, y: rect.minY - 2))
+            foldClip.addLine(to: CGPoint(x: rect.maxX + 2, y: rect.minY - 2))
+            foldClip.addLine(to: CGPoint(x: rect.maxX + 2, y: center.y + r * 0.04))
+            foldClip.addLine(to: CGPoint(x: center.x + r * 0.04, y: rect.maxY + 2))
+            foldClip.addLine(to: CGPoint(x: rect.minX - 2, y: rect.maxY + 2))
+            foldClip.close()
+
+            cg.saveGState()
+            foldClip.addClip()
+            UIColor.black.setFill()
+            UIBezierPath(ovalIn: rect).fill()
+
+            // Peeled-up corner flap tucked along the bottom-right diagonal, separated by a clear crease.
+            let flapInset = r * 0.06
+            let flapTop = center.y + flapInset
+            let flapLeft = center.x + flapInset
+            let cornerRadius = r * 0.34
+            let flap = UIBezierPath()
+            flap.move(to: CGPoint(x: rect.maxX, y: flapTop))
+            flap.addLine(to: CGPoint(x: flapLeft + cornerRadius, y: flapTop))
+            flap.addQuadCurve(
+                to: CGPoint(x: flapLeft, y: flapTop + cornerRadius),
+                controlPoint: CGPoint(x: flapLeft, y: flapTop)
+            )
+            flap.addLine(to: CGPoint(x: flapLeft, y: rect.maxY))
+            flap.addLine(to: CGPoint(x: rect.maxX, y: flapTop))
+            flap.close()
+
+            cg.setBlendMode(.clear)
+            flap.lineWidth = max(dimension * 0.14, 1.8)
+            flap.lineJoinStyle = .round
+            flap.stroke()
+
+            cg.setBlendMode(.normal)
+            UIColor.black.setFill()
+            flap.fill()
+            cg.restoreGState()
+        }.withRenderingMode(.alwaysTemplate)
+        stickerGlyphCache[side] = image
+        return image
+    }
+
+    private func rebuildIcons() {
+        for icon in icons { icon.removeFromSuperview() }
+        var nextTabs: [Tab] = []
+        if showsStickersTab { nextTabs.append(.stickers) }
+        nextTabs.append(contentsOf: YapEmojiGrid.categories.map { .category($0) })
+        tabs = nextTabs
+        icons = nextTabs.map { tab in
+            let image: UIImage? = tab == .stickers
+                ? Self.stickerGlyph(pointSize: symbolSize)
+                : UIImage(systemName: tab.symbolName)
+            let icon = Icon(image: image)
+            icon.contentMode = .center
+            icon.isAccessibilityElement = true
+            icon.accessibilityLabel = tab.title
+            icon.accessibilityIdentifier = tab.accessibilityIdentifier
+            icon.onActivate = { [weak self] in self?.activate(tab, isScrub: false) }
+            addSubview(icon)
+            return icon
+        }
+        setSymbols()
+        mark(isAnimated: false)
+    }
+
+    private func activate(_ tab: Tab, isScrub: Bool) {
+        switch tab {
+        case .stickers:
+            onStickers?()
+        case .category(let category):
+            if isScrub { onScrub?(category) } else { onTap?(category) }
+        }
+    }
 
     func show(_ look: YapEmojiPickerLook) {
         guard look != self.look else { return }
@@ -419,17 +737,24 @@ final class YapEmojiCategoryBar: UIControl {
     }
 
     private func setSymbols() {
-        let size = UIImage.SymbolConfiguration(pointSize: symbolSize, weight: .regular)
-        for icon in icons { icon.preferredSymbolConfiguration = size }
+        let size = UIImage.SymbolConfiguration(pointSize: symbolSize, weight: .medium)
+        for (icon, tab) in zip(icons, tabs) {
+            if tab == .stickers {
+                icon.image = Self.stickerGlyph(pointSize: symbolSize)
+            } else {
+                icon.preferredSymbolConfiguration = size
+            }
+        }
     }
 
     private func mark(isAnimated: Bool) {
-        for (icon, category) in zip(icons, YapEmojiGrid.categories) {
-            let isOn = category == self.category
-            icon.tintColor = isOn ? look?.plateLabel : look?.secondaryLabel
+        let active = activeTab
+        for (icon, tab) in zip(icons, tabs) {
+            let isOn = tab == active
+            icon.tintColor = isOn ? look?.plateLabel : look?.secondaryLabel.withAlphaComponent(0.72)
             icon.accessibilityTraits = isOn ? [.button, .selected] : .button
         }
-        guard bounds.width > 0 else { return }
+        guard bounds.width > 0, !icons.isEmpty, icons.allSatisfy({ $0.frame.width > 0 }) else { return }
         let move = { self.plate.frame = self.plateFrame }
         if isAnimated, window != nil, !UIAccessibility.isReduceMotionEnabled {
             UIView.animate(
@@ -442,15 +767,18 @@ final class YapEmojiCategoryBar: UIControl {
     }
 
     private var plateFrame: CGRect {
-        guard let icon = zip(icons, YapEmojiGrid.categories).first(where: { $0.1 == category })?.0 else { return .zero }
-        let size = CGSize(width: min(icon.frame.width, 40), height: min(bounds.height, 26))
-        return CGRect(x: icon.frame.midX - size.width / 2, y: bounds.midY - size.height / 2, width: size.width, height: size.height)
+        let active = activeTab
+        guard let icon = zip(icons, tabs).first(where: { $0.1 == active })?.0 else { return .zero }
+        let diameter = min(max(icon.frame.width - 2, 24), min(bounds.height - 6, 28))
+        let width = max(diameter, min(icon.frame.width, 30))
+        return CGRect(x: icon.frame.midX - width / 2, y: bounds.midY - diameter / 2, width: width, height: diameter)
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        let step = bounds.width / CGFloat(icons.count)
-        symbolSize = step < 26 ? 12 : 15
+        let count = max(icons.count, 1)
+        let step = bounds.width / CGFloat(count)
+        symbolSize = step < 25 ? 12 : 14.5
         for (place, icon) in icons.enumerated() {
             icon.frame = CGRect(x: step * CGFloat(place), y: 0, width: step, height: bounds.height)
         }
@@ -468,17 +796,19 @@ final class YapEmojiCategoryBar: UIControl {
     }
 
     override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
+        guard !tabs.isEmpty else { return false }
         let place = place(under: touch)
         self.place = place
-        onTap?(YapEmojiGrid.categories[place])
+        activate(tabs[place], isScrub: false)
         return true
     }
 
     override func continueTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
+        guard !tabs.isEmpty else { return false }
         let place = place(under: touch)
         if place != self.place {
             self.place = place
-            onScrub?(YapEmojiGrid.categories[place])
+            activate(tabs[place], isScrub: true)
         }
         return true
     }
@@ -509,6 +839,7 @@ final class YapEmojiPopoverView: UIView {
     private let look: YapEmojiPickerLook
     private let name = UILabel()
     private let row = UIView()
+    private let toneDivider = UIView()
     private var tones: [(tone: YapEmojiSkinTone, button: UIButton)] = []
     private var pin: UIButton?
     private let current: YapEmojiSkinTone
@@ -547,6 +878,9 @@ final class YapEmojiPopoverView: UIView {
         if emoji.supportsSkinTones {
             row.accessibilityIdentifier = "yap_keyboard_skin_tones"
             addSubview(row)
+            toneDivider.backgroundColor = look.secondaryLabel.withAlphaComponent(0.24)
+            toneDivider.isUserInteractionEnabled = false
+            row.addSubview(toneDivider)
             for tone in YapEmojiSkinTone.allCases {
                 let button = makeButton(.tone(tone))
                 button.setTitle(emoji.applying(tone), for: .normal)
@@ -611,6 +945,12 @@ final class YapEmojiPopoverView: UIView {
         for (place, tone) in tones.enumerated() {
             tone.button.frame = CGRect(x: step * CGFloat(place), y: 0, width: step, height: row.bounds.height)
         }
+        if tones.count > 1 {
+            toneDivider.isHidden = false
+            toneDivider.frame = CGRect(x: step.rounded() - 0.5, y: 8, width: 1, height: max(row.bounds.height - 16, 0))
+        } else {
+            toneDivider.isHidden = true
+        }
     }
 
     private func mark() {
@@ -658,6 +998,8 @@ final class YapEmojiPickerView: UIView {
     /// Everything the drawer shows, as the model has it.
     struct Content {
         var shelf: YapEmojiShelf
+        /// Recent stickers displayed at the leading edge of `RECENT` (always ignored under Privacy Lock).
+        var recentStickers: [YapCustomSticker] = []
         var tones: YapEmojiSkinTones
         var pinned: Set<String>
         var canPin: Bool
@@ -668,6 +1010,10 @@ final class YapEmojiPickerView: UIView {
         /// The user asked for it, and may see it move.
         var isJumpAnimated: Bool
         var isCompact: Bool
+        /// Whether the leading Stickers tab is shown in the bottom category strip (always false under Privacy Lock).
+        var showsStickersTab: Bool = false
+        /// Whether the inline Stickers tab is currently active (hides the emoji grid while keeping the category bar).
+        var isStickersSelected: Bool = false
         /// Over the letters the tabs are at the bottom, with a key this wide on either side of them.
         /// `nil`: they are over the grid, from one end to the other.
         var barEnds: CGFloat?
@@ -686,8 +1032,14 @@ final class YapEmojiPickerView: UIView {
 
     /// An emoji to type, and the tone where one was picked for it.
     var onPick: ((YapEmoji, YapEmojiSkinTone?) -> Void)?
+    /// A recent sticker tapped inside the `RECENT` section.
+    var onPickSticker: ((YapCustomSticker) -> Void)?
+    /// Returns a cached thumbnail immediately or triggers async decoding on demand.
+    var loadStickerThumbnail: ((YapCustomSticker, @escaping @MainActor (UIImage?) -> Void) -> UIImage?)?
     /// The grid is at another section.
     var onCategory: ((YapEmojiCategory) -> Void)?
+    /// The user tapped the inline Stickers tab on the category strip.
+    var onStickers: (() -> Void)?
     /// Whether it could be done.
     var onPin: ((YapEmoji, Bool) -> Bool)?
     var onFeel: ((Feel) -> Void)?
@@ -716,9 +1068,23 @@ final class YapEmojiPickerView: UIView {
         for view in [grid, bar] { addSubview(view) }
         bar.onTap = { [weak self] in self?.go(to: $0, isAnimated: true, feel: .tap) }
         bar.onScrub = { [weak self] in self?.go(to: $0, isAnimated: false, feel: .tick) }
+        bar.onStickers = { [weak self] in
+            guard let self else { return }
+            self.dismiss(isAnimated: false)
+            self.onFeel?(.tap)
+            self.bar.isStickersSelected = true
+            self.onStickers?()
+        }
         grid.onPick = { [weak self] emoji in
             self?.onFeel?(.key)
             self?.onPick?(emoji, nil)
+        }
+        grid.onPickSticker = { [weak self] sticker in
+            self?.onFeel?(.key)
+            self?.onPickSticker?(sticker)
+        }
+        grid.loadStickerThumbnail = { [weak self] sticker, completion in
+            self?.loadStickerThumbnail?(sticker, completion)
         }
         grid.mayPick = { [weak self] in self?.isTouchSpent != true }
         grid.onSection = { [weak self] category in
@@ -749,10 +1115,18 @@ final class YapEmojiPickerView: UIView {
         // Before anything else: what it offers may be the user's own.
         if content.isPrivacyLocked, old?.isPrivacyLocked != true { dismiss(isAnimated: false) }
         if old?.look != content.look { bar.show(content.look) }
+        bar.showsStickersTab = content.showsStickersTab && !content.isPrivacyLocked
+        bar.isStickersSelected = content.isStickersSelected && !content.isPrivacyLocked
+        grid.isHidden = bar.isStickersSelected
         grid.show(tones: content.tones, pinned: content.pinned, look: content.look, isCompact: content.isCompact)
         // One order of the user's own after another can wait until the old one is out of sight.
         // What is not theirs, or not any more, cannot.
-        grid.show(content.shelf, isLater: grid.isLeavingRecents && content.shelf.isOwn && grid.shelf.isOwn)
+        let visibleStickers = content.isPrivacyLocked ? [] : content.recentStickers
+        grid.show(
+            content.shelf,
+            recentStickers: visibleStickers,
+            isLater: grid.isLeavingRecents && content.shelf.isOwn && grid.shelf.isOwn && !content.isPrivacyLocked
+        )
         if old == nil || old?.barEnds != content.barEnds || old?.isCompact != content.isCompact { setNeedsLayout() }
         if old == nil || old?.jump != content.jump {
             // Where it goes depends on the size it has.
@@ -788,7 +1162,9 @@ final class YapEmojiPickerView: UIView {
     private func go(to category: YapEmojiCategory, isAnimated: Bool, feel: Feel) {
         dismiss(isAnimated: false)
         onFeel?(feel)
+        bar.isStickersSelected = false
         bar.category = category
+        grid.isHidden = false
         grid.jump(to: category, isAnimated: isAnimated)
         onCategory?(category)
     }

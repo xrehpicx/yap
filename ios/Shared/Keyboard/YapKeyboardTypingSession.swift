@@ -55,8 +55,13 @@ public struct YapKeyboardFieldContext: Equatable, Sendable {
     /// plain text field would have, and `hasTraits` says whether that hides a private one.
     @MainActor
     public init(inputTraits: any UITextInputTraits, needsInputModeSwitchKey: Bool, showsMic: Bool = false) {
-        let keyboardRawValue = (inputTraits.keyboardType ?? .default).rawValue
-        let contentType = inputTraits.textContentType.flatMap { $0 }?.rawValue
+        // Read each optional proxy trait once: `textDidChange` runs on every keystroke and
+        // each property access on `UITextDocumentProxy` crosses IPC to the host process.
+        let rawKeyboardType = inputTraits.keyboardType
+        let rawContentType = inputTraits.textContentType
+        let rawSecure = inputTraits.isSecureTextEntry
+        let keyboardRawValue = (rawKeyboardType ?? .default).rawValue
+        let contentType = rawContentType.flatMap { $0 }?.rawValue
         self.init(
             keyboardType: YapKeyboardType(uiKeyboardTypeRawValue: keyboardRawValue),
             returnKeyType: YapReturnKeyType(
@@ -75,7 +80,7 @@ public struct YapKeyboardFieldContext: Equatable, Sendable {
                 smartQuotesEnabled: inputTraits.smartQuotesType != .no,
                 smartDashesEnabled: inputTraits.smartDashesType != .no,
                 smartInsertDeleteEnabled: inputTraits.smartInsertDeleteType != .no,
-                isSecureTextEntry: inputTraits.isSecureTextEntry ?? false,
+                isSecureTextEntry: rawSecure ?? false,
                 isCodeOrIdentifierField: YapTextFieldTraits.isIdentifierContentType(contentType),
                 enablesReturnKeyAutomatically: inputTraits.enablesReturnKeyAutomatically ?? false
             ),
@@ -84,9 +89,9 @@ public struct YapKeyboardFieldContext: Equatable, Sendable {
         )
         self.contentType = contentType
         // The outer optional of the content type: a field that has none still answers.
-        hasTraits = inputTraits.isSecureTextEntry != nil
-            && inputTraits.keyboardType != nil
-            && inputTraits.textContentType != nil
+        hasTraits = rawSecure != nil
+            && rawKeyboardType != nil
+            && rawContentType != nil
     }
 }
 
@@ -104,6 +109,8 @@ public final class YapKeyboardTypingSession: ObservableObject {
     // MARK: Published to the bar
 
     @Published public private(set) var quickType = YapQuickTypeBarState.empty
+    /// The selected text currently reported by the host (cleared in restricted fields and under Privacy Lock).
+    @Published public private(set) var selectedText: String?
     @Published public private(set) var policy: YapKeyboardPrivacyPolicy
     @Published public private(set) var field: YapKeyboardFieldContext
     /// The letter keys are showing: Native Keyboard, not the voice-only one. Follows
@@ -269,6 +276,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
     private var requestedGeneration: UInt64?
     private var displayedGeneration: UInt64?
     private var wordState = YapHitboxWordState.unknown
+    private var predictedNextLetters: YapNextLetterDistribution?
     /// The glide decoder, with the user's own names and terms beside the language's
     /// words. Made the first time a finger glides, and again when the vocabulary changes.
     private var glideDecoder: YapGlideDecoder?
@@ -326,6 +334,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
                 dropLexicons()
             }
             recentWriting.isPrivacyLocked = newValue
+            coordinator.isPrivacyLocked = newValue
             // One that was only waited for has let go of none of its sentences.
             let hasSentences = wasAwaited && !sentenceEngine.isPrivacyLocked
             sentenceEngine.isPrivacyLocked = newValue
@@ -350,11 +359,15 @@ public final class YapKeyboardTypingSession: ObservableObject {
                 coordinator.forgetSuggestions()
                 newestGeneration.invalidate()
                 displayedGeneration = nil
+                if selectedText != nil { selectedText = nil }
                 if quickType != coordinator.quickType { quickType = coordinator.quickType }
-                if wordState != .unknown {
+                if wordState != .unknown || predictedNextLetters != nil {
                     wordState = .unknown
-                    onHitboxContextChange?()
+                    predictedNextLetters = nil
                 }
+                onHitboxContextChange?()
+            } else {
+                onHitboxContextChange?()
             }
             // A bar that was never asked for needs no other in its place, and the text
             // field is not to be asked yet.
@@ -383,6 +396,12 @@ public final class YapKeyboardTypingSession: ObservableObject {
         leaveInk()
         dropLexicons()
         recentWriting.isPrivacyLocked = true
+        coordinator.isPrivacyLocked = true
+        if wordState != .unknown || predictedNextLetters != nil {
+            wordState = .unknown
+            predictedNextLetters = nil
+        }
+        onHitboxContextChange?()
         silent.gateMayHaveChanged()
         syncFaultLines()
         refreshSentences(always: true)
@@ -513,9 +532,19 @@ public final class YapKeyboardTypingSession: ObservableObject {
         self.drawers.setField(field.sensitivity)
         // One thing in the keys' place at a time.
         self.drawers.$open.filter { $0 != nil }.sink { [weak self] _ in self?.silent.show(nil) }.store(in: &stickerPurges)
-        // However it closes, and at once when Privacy Lock goes on.
-        self.drawers.$open.removeDuplicates().filter { $0 != .stickers }
+        // However it closes, and at once when Privacy Lock goes on or storage is revoked. Keep
+        // thumbnails while either Stickers or Emoji (which displays recent stickers and the inline
+        // Stickers tab) is open and unlocked; cancel in-flight loads when switching between them.
+        Publishers.CombineLatest3(self.drawers.$open, self.drawers.$isPrivacyLocked, self.drawers.$hasStorage)
+            .map { open, locked, hasStorage in !locked && hasStorage && (open == .stickers || open == .emoji) }
+            .removeDuplicates()
+            .filter { !$0 }
             .sink { [stickerThumbnails] _ in stickerThumbnails.purge() }
+            .store(in: &stickerPurges)
+        self.drawers.$open
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [stickerThumbnails] _ in stickerThumbnails.cancelPending() }
             .store(in: &stickerPurges)
         self.drawers.$isPrivacyLocked.filter { $0 }
             .sink { [stickerThumbnails] _ in stickerThumbnails.purge() }
@@ -542,13 +571,19 @@ public final class YapKeyboardTypingSession: ObservableObject {
             context.keyboardType = field.keyboardType
             return context
         }
+        let isCurrentGeneration = displayedGeneration == coordinator.editGeneration && !isPrivacyLocked
+        let activeWordState: YapHitboxWordState = isCurrentGeneration ? wordState : .unknown
+        let activeNextLetters: YapNextLetterDistribution? = isCurrentGeneration ? predictedNextLetters : nil
         return YapAdaptiveHitboxContext(
             keyboardType: field.keyboardType,
             isSecure: traits.isSecureTextEntry,
             isStrictASCII: traits.keyboardKind.isStrictASCII,
             autocorrectionEnabled: traits.autocorrectionEnabled,
             previousCharacter: coordinator.lastKnownCharacterBeforeCursor,
-            wordState: wordState
+            wordPrefix: coordinator.lastKnownWordPrefixBeforeCursor,
+            nextLetters: activeNextLetters,
+            wordState: activeWordState,
+            thumbDrift: isPrivacyLocked ? .neutral : (coordinator.personalModel?.thumbDrift ?? .neutral)
         )
     }
 
@@ -591,9 +626,18 @@ public final class YapKeyboardTypingSession: ObservableObject {
     // MARK: Keys
 
     @discardableResult
-    func character(_ base: String, isShiftChord: Bool, now: TimeInterval) -> YapTypingResult {
+    func character(
+        _ base: String,
+        isShiftChord: Bool,
+        touchDrift: YapThumbDrift? = nil,
+        now: TimeInterval
+    ) -> YapTypingResult {
         if !isTypingElsewhere { studio.openNote() }
-        return finish(coordinator.handleCharacter(base, now: now, isShiftChord: isShiftChord), now: now)
+        let result = coordinator.handleCharacter(base, now: now, isShiftChord: isShiftChord)
+        if !isPrivacyLocked, let touchDrift, base.count == 1, let letter = base.first, letter.isLetter {
+            coordinator.noteTouch(touchDrift, for: letter)
+        }
+        return finish(result, now: now)
     }
 
     @discardableResult
@@ -950,8 +994,11 @@ public final class YapKeyboardTypingSession: ObservableObject {
     func warmGlide() {
         guard allowsGlide, isDeckActive else { return }
         let epoch = YapGlideLexicon.cacheEpoch
+        let warmPrefixIndex = settings.adaptiveHitboxes && coordinator.policy.allowsAdaptiveLanguageScoring
         scheduleGlideWarmUp {
-            YapGlideLexicon.warmEnglish(ifNotPurgedSince: epoch)
+            if YapGlideLexicon.warmEnglish(ifNotPurgedSince: epoch), warmPrefixIndex {
+                YapReedLexiconIndex.warmEnglish(ifNotPurgedSince: epoch)
+            }
         }
     }
 
@@ -1049,9 +1096,11 @@ public final class YapKeyboardTypingSession: ObservableObject {
         }
         guard quickType.slots.indices.contains(slot), quickType.slots[slot] == coordinator.quickType.slots[slot]
         else { return }
+        let wasSelection = quickType.slots[slot]?.kind == .selectionReplacement
         feedback.barTap()
         let now = Self.now()
         finish(coordinator.handleSuggestionTap(slot: slot, now: now), now: now)
+        if wasSelection { studio.hostDidChange() }
     }
 
     // MARK: Live Ink
@@ -1391,8 +1440,8 @@ public final class YapKeyboardTypingSession: ObservableObject {
 
     /// `textDidChange` or `selectionDidChange`. A different document starts a clean
     /// session; otherwise the host is compared with what the keyboard typed.
-    public func hostDidChange(field: YapKeyboardFieldContext) {
-        update(field: field, forceNewDocument: false)
+    public func hostDidChange(field: YapKeyboardFieldContext, documentID: String?? = nil) {
+        update(field: field, forceNewDocument: false, knownDocumentID: documentID)
         studio.hostDidChange()
     }
 
@@ -1425,6 +1474,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
         requestedGeneration = nil
         displayedGeneration = nil
         wordState = .unknown
+        predictedNextLetters = nil
         reed.end()
         studio.end()
         silent.forget()
@@ -1442,6 +1492,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
         meetingTermLoads += 1
         coordinator.updateFieldTerms([])
         fieldCompletions = []
+        if selectedText != nil { selectedText = nil }
         if !quickType.isEmpty || quickType.isSuppressed { quickType = .empty }
         onResult?(result, Self.now())
     }
@@ -1701,7 +1752,11 @@ public final class YapKeyboardTypingSession: ObservableObject {
         refreshSentences(always: true)
     }
 
-    private func update(field newField: YapKeyboardFieldContext, forceNewDocument: Bool) {
+    private func update(
+        field newField: YapKeyboardFieldContext,
+        forceNewDocument: Bool,
+        knownDocumentID: String?? = nil
+    ) {
         let now = Self.now()
         let wasSearching = isSearchingEmoji
         let wasJotting = isJotting
@@ -1720,7 +1775,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
             searchBridge.end()
             drawers.close()
         }
-        let documentID = bridge.documentIdentifier
+        let documentID = knownDocumentID ?? bridge.documentIdentifier
         let documentChanged = forceNewDocument || wasSearching || wasJotting || documentID != lastDocumentID
         lastDocumentID = documentID
         let fieldChanged = newField != field
@@ -1772,6 +1827,11 @@ public final class YapKeyboardTypingSession: ObservableObject {
             // A field that became secure or restricted keeps no word list; one that
             // stopped being so reads it again.
             syncGlideMemory()
+        }
+        let nextSelection = isPrivacyLocked ? nil : coordinator.selectedText
+        if selectedText != nextSelection {
+            selectedText = nextSelection
+            if studio.isShowingSelectionTools { studio.isShowingSelectionTools = false }
         }
         refreshQuickType()
         refreshSentences()
@@ -1850,8 +1910,9 @@ public final class YapKeyboardTypingSession: ObservableObject {
             requestedGeneration = generation
             displayedGeneration = generation
             if quickType != pinned { quickType = pinned }
-            if wordState != .unknown {
+            if wordState != .unknown || predictedNextLetters != nil {
                 wordState = .unknown
+                predictedNextLetters = nil
                 onHitboxContextChange?()
             }
             return
@@ -1862,8 +1923,9 @@ public final class YapKeyboardTypingSession: ObservableObject {
             displayedGeneration = nil
             let idle: YapQuickTypeBarState = coordinator.policy.allowsPredictions ? .empty : .suppressed
             if quickType != idle { quickType = idle }
-            if wordState != .unknown {
+            if wordState != .unknown || predictedNextLetters != nil {
                 wordState = .unknown
+                predictedNextLetters = nil
                 onHitboxContextChange?()
             }
             return
@@ -1875,6 +1937,7 @@ public final class YapKeyboardTypingSession: ObservableObject {
 
         let job = YapQuickTypeJob(corrector: coordinator.corrector, request: request)
         let newest = newestGeneration
+        let computeNextLetters = settings.adaptiveHitboxes && request.policy.allowsAdaptiveLanguageScoring
         quickTypeQueue.async { [weak self] in
             guard newest.isCurrent(generation) else { return }
             let state = job.corrector.barState(in: job.request)
@@ -1882,22 +1945,33 @@ public final class YapKeyboardTypingSession: ObservableObject {
             if let token = YapKeyboardCorrectorEngine.trailingToken(in: job.request.contextBefore) {
                 word = job.corrector.isKnownWord(token.text) ? .completeValidWord : .incompletePrefix
             }
+            let nextLetters = computeNextLetters
+                ? job.corrector.nextLetterDistribution(in: job.request, barState: state)
+                : nil
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    self?.publish(state, wordState: word, generation: generation)
+                    self?.publish(state, wordState: word, nextLetters: nextLetters, generation: generation)
                 }
             }
         }
     }
 
-    private func publish(_ state: YapQuickTypeBarState, wordState word: YapHitboxWordState, generation: UInt64) {
+    private func publish(
+        _ state: YapQuickTypeBarState,
+        wordState word: YapHitboxWordState,
+        nextLetters: YapNextLetterDistribution?,
+        generation: UInt64
+    ) {
         guard coordinator.publishQuickType(state, forGeneration: generation) else { return }
         displayedGeneration = generation
         // What the coordinator kept: its own bar, if it has pinned one meanwhile.
         let state = coordinator.quickType
         if quickType != state { quickType = state }
-        if wordState != word {
-            wordState = word
+        let safeNextLetters = isPrivacyLocked ? nil : nextLetters
+        let changed = wordState != word || predictedNextLetters != safeNextLetters
+        wordState = word
+        predictedNextLetters = safeNextLetters
+        if changed || word != .unknown || safeNextLetters != nil {
             onHitboxContextChange?()
         }
     }

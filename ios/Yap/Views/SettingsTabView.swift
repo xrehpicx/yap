@@ -119,6 +119,8 @@ struct SettingsTabView: View {
             KeyboardSandboxView()
         case .keyboardThemes:
             KeyboardThemePickerView()
+        case .keyboardStickers:
+            YapIOSStickerImportView()
         case .silentTyping:
             YapSilentTypingSettingsView()
         case .vibes:

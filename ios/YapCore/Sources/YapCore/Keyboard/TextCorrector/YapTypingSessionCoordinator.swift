@@ -243,6 +243,9 @@ public final class YapTypingSessionCoordinator {
     }
 
     private var selection = SelectionKnowledge.unknown
+    /// The selected text last reported by the host (up to `selectionEditLimit`), cleared on
+    /// own edits, restricted/secure fields, session end, or Privacy Lock.
+    private var lastKnownSelection: String?
     /// The host showed what the shadow holds the last time it was looked at, or an earlier
     /// state of the keyboard's own edits that it was still catching up from. Every action
     /// but a letter in running text looks again; the letters between two looks are typed
@@ -345,9 +348,25 @@ public final class YapTypingSessionCoordinator {
     /// inserts replaces a selection whether the keyboard knows of it or not. What the
     /// host answers is kept as what is known of the selection.
     private var hasSelection: Bool {
-        let selected = !(hostSelectedText() ?? "").isEmpty
-        selection = selected ? .some : .none
-        return selected
+        let raw = hostSelectedText()
+        noteSelection(raw)
+        return selection == .some
+    }
+
+    private func noteSelection(_ raw: String?) {
+        let isNonEmpty = !(raw ?? "").isEmpty
+        selection = isNonEmpty ? .some : .none
+        let kept: String?
+        if isNonEmpty, !isPrivacyLocked, !policy.isRestricted, shadowEngine.isEnabled,
+           let raw, raw.count <= Self.selectionEditLimit {
+            kept = raw
+        } else {
+            kept = nil
+        }
+        if lastKnownSelection != kept {
+            lastKnownSelection = kept
+            editGeneration &+= 1
+        }
     }
 
     // MARK: Glide and sweep records
@@ -486,6 +505,7 @@ public final class YapTypingSessionCoordinator {
         touchDeleted = nil
         lastRemoved = nil
         caseCycle = nil
+        lastKnownSelection = nil
         pairClosers = []
         // Not text to give back, but text all the same: neither outlives the session.
         settled = nil
@@ -503,6 +523,7 @@ public final class YapTypingSessionCoordinator {
         if let sweep { held.append(sweep.taken.text) }
         if let sweepUndo { held.append(sweepUndo.text) }
         if let touchDeleted { held.append(touchDeleted.text) }
+        if let lastKnownSelection { held.append(lastKnownSelection) }
         if let lastRemoved { held.append(lastRemoved) }
         if let caseCycle { held.append(caseCycle.text) }
         held += [trackpadBefore, trackpadAfter].compactMap { $0 }
@@ -545,6 +566,23 @@ public final class YapTypingSessionCoordinator {
     public var shiftState: YapShiftState { shift.state }
     public var isUppercaseActive: Bool { shift.isUppercaseActive }
 
+    /// When Privacy Lock is on, selected text is never retained or forwarded to suggestions.
+    public var isPrivacyLocked = false {
+        didSet {
+            guard isPrivacyLocked != oldValue else { return }
+            if isPrivacyLocked, lastKnownSelection != nil {
+                lastKnownSelection = nil
+                editGeneration &+= 1
+            }
+        }
+    }
+
+    /// The selected text last reported by the host, or `nil` in restricted/secure fields or under Privacy Lock.
+    public var selectedText: String? {
+        guard !isPrivacyLocked, !policy.isRestricted, shadowEngine.isEnabled else { return nil }
+        return lastKnownSelection
+    }
+
     /// Return is disabled only when the field asked for that and neither the host nor the
     /// shadow buffer knows of any text.
     public var isReturnEnabled: Bool {
@@ -583,6 +621,23 @@ public final class YapTypingSessionCoordinator {
         if let settled { return settled.text.last }
         if let projected = currentProjection() { return projected.text.last }
         return shadowEngine.shadow.tail.last
+    }
+
+    /// The trailing word prefix before the cursor from the coordinator's local state, without
+    /// querying the host. Empty at word boundaries, in secure/restricted fields, or when
+    /// Privacy Lock is active.
+    public var lastKnownWordPrefixBeforeCursor: String {
+        guard !isPrivacyLocked, shadowEngine.isEnabled else { return "" }
+        let text: String
+        if let settled {
+            text = settled.text
+        } else if let projected = currentProjection() {
+            text = projected.text
+        } else {
+            text = shadowEngine.shadow.tail
+        }
+        guard let token = YapKeyboardCorrectorEngine.trailingToken(in: text) else { return "" }
+        return token.text
     }
 
     /// The field as the app showed it to the last action, for telling when a message was sent.
@@ -1387,6 +1442,19 @@ public final class YapTypingSessionCoordinator {
             guard !hasSelection, undone.candidates.contains(candidate.text) else { return finish([.ignored]) }
             return retype(candidate.text, for: undone, now: now)
         }
+        if candidate.kind == .selectionReplacement {
+            guard !policy.isRestricted, shadowEngine.isEnabled, hasSelection,
+                  let selected = hostSelectedText(), selected.count <= Self.selectionEditLimit
+            else { return finish([.ignored]) }
+            insert(candidate.text, now: now)
+            learner.placeLost()
+            typedRun.forget()
+            shadowEngine.invalidateTransientRecords()
+            punctuation.noteUnrelatedAction()
+            corrector.noteAccepted(candidate.displayText)
+            return finish([.suggestionAccepted])
+        }
+
         if candidate.kind == .glide {
             // One of the other words the swipe could have been: it takes the place of the
             // one that went in, once the host shows that word before the cursor.
@@ -1456,7 +1524,7 @@ public final class YapTypingSessionCoordinator {
             corrector.noteAccepted(candidate.text)
             markAutoSpace(after: candidate.text)
 
-        case .glide, .restoreDeleted:
+        case .glide, .restoreDeleted, .selectionReplacement:
             // Dealt with above.
             return finish([.ignored])
 
@@ -2658,7 +2726,7 @@ public final class YapTypingSessionCoordinator {
         if looksAtSelection {
             _ = hasSelection
         } else if let known = reads.selectedText {
-            selection = (known ?? "").isEmpty ? .none : .some
+            noteSelection(known)
         } else {
             // Not asked: no letter is typed on the shadow's word alone until it is known,
             // by the host's answer or by an edit of the keyboard's own, which leaves none.
@@ -2774,7 +2842,8 @@ public final class YapTypingSessionCoordinator {
             prefersCurlyApostrophe: policy.allowsSmartQuotes,
             traits: traits,
             policy: policy,
-            pendingUndo: pendingUndo
+            pendingUndo: pendingUndo,
+            selectedText: selectedText
         )
     }
 
@@ -2990,6 +3059,7 @@ public final class YapTypingSessionCoordinator {
         forgetTextReads()
         projectedContext = nil
         selection = .none
+        lastKnownSelection = nil
         if inserted, hostAgreedAtLastLook, shadowEngine.isEnabled {
             trustsShadow = true
         } else if !inserted {

@@ -118,6 +118,13 @@ final class YapDeckGestures {
 
     func began(_ id: UInt64, at point: CGPoint, time: TimeInterval) -> Verdict {
         guard !isIdle, let key = host.snapshot.hitKey(at: point) else { return .pass }
+        // A third finger arriving while two rapid thumbs are held in `.pair` means fast typing,
+        // not a two-finger gesture. Replay the first two in landing order before this finger
+        // reaches the arbiter, and do not immediately re-trap the remaining finger with this one.
+        let hadPair = fingers.contains { if case .pair = $0.role { return true } else { return false } }
+        if hadPair {
+            releasePair()
+        }
         var finger = Finger(id: id, role: .typing(key.role), origin: point, point: point, began: time)
         if let action = key.action {
             finger.role = action == .radialPunctuation ? .radial(key) : .action(key, action)
@@ -125,12 +132,12 @@ final class YapDeckGestures {
             press(key, action: action, by: id, at: time)
             return .taken
         }
-        if isPair(with: finger, role: key.role) {
+        if !hadPair, isPair(with: finger, role: key.role) {
             host.withdraw(fingers[0].id, at: time)
             fingers[0].role = .pair
             finger.role = .pair
             fingers.append(finger)
-            pairDeadline = min(fingers[0].began, time) + (claims(.twoFingerHold) && isOnLetters(fingers[0]) && isOnLetters(finger)
+            pairDeadline = min(fingers[0].began, time) + (mayActInMemory(.twoFingerHold) && isOnLetters(fingers[0]) && isOnLetters(finger)
                 ? YapGestureResolver.holdDuration + 0.001 : YapGestureResolver.twoFingerTapDuration)
             return .taken
         }
@@ -168,14 +175,30 @@ final class YapDeckGestures {
         if action == .control { voiceKeyDown[id] = (.code, time) }
     }
 
+    /// Fast in-memory check (zero XPC, zero disk I/O) for whether a claimed two-finger gesture
+    /// could possibly fire right now. Used on `touchesBegan` so fast two-thumb typing is never
+    /// intercepted when Undo/Redo isn't available or the field is restricted/locked.
+    private func mayActInMemory(_ gesture: YapKeyboardGesture) -> Bool {
+        guard let action = owners[gesture], action != .none else { return false }
+        let session = host.session
+        switch action {
+        case .undo: return session.studio.canUndo
+        case .redo: return session.studio.canRedo
+        case .dismiss, .insertNewline: return true
+        default:
+            return !session.isPrivacyLocked && !session.coordinator.policy.isRestricted
+        }
+    }
+
     /// Two fingers on typing keys that came down as one, where a tap of two means something.
     private func isPair(with finger: Finger, role: YapKeyRole) -> Bool {
-        let taps = claims(.twoFingerTap) || claims(.twoFingerDoubleTap)
-        guard taps || claims(.twoFingerHold), fingers.count == 1,
+        let canTap = (mayActInMemory(.twoFingerTap) || mayActInMemory(.twoFingerDoubleTap))
+        let canHold = mayActInMemory(.twoFingerHold)
+        guard canTap || canHold, fingers.count == 1,
               finger.began - fingers[0].began <= YapGestureResolver.twoFingerWindow, fingers[0].moved <= 10,
               case .typing(let first) = fingers[0].role else { return false }
         // Held, it is only for letters: Space held is the cursor.
-        return taps ? Self.isTyping(first) && Self.isTyping(role) : first == .character && role == .character
+        return canTap ? Self.isTyping(first) && Self.isTyping(role) : first == .character && role == .character
     }
 
     /// Whether the finger came down on a letter. With Space in it a pair is never held for anything.
@@ -287,7 +310,15 @@ final class YapDeckGestures {
             let isTap = (claims(.twoFingerTap) || claims(.twoFingerDoubleTap))
                 && time - finger.began <= YapGestureResolver.twoFingerTapDuration
             // One has lifted: they are not being held, and if it was no tap they are two letters.
-            if isTap { finishPair(at: time) } else { releasePair() }
+            if isTap {
+                // If the second finger does not lift within `twoFingerWindow`, it is staggered
+                // rollover typing: shorten the deadline instead of waiting out a hold/tap timer.
+                let liftWindow = time + YapGestureResolver.twoFingerWindow + 0.001
+                pairDeadline = min(pairDeadline ?? liftWindow, liftWindow)
+                finishPair(at: time)
+            } else {
+                releasePair()
+            }
         case .spent:
             fingers.remove(at: index)
         }
@@ -388,20 +419,39 @@ final class YapDeckGestures {
 
     private func finishPair(at time: TimeInterval) {
         let pair = fingers.filter { if case .pair = $0.role { return true } else { return false } }
-        guard pair.count == 2, pair.allSatisfy({ $0.ended != nil }) else { return }
-        guard YapTapCounter.isTwoFingerTap(
-            began: pair[0].began, pair[1].began, ended: time, moved: max(pair[0].moved, pair[1].moved)
-        ) else { return releasePair() }
-        fingers.removeAll { finger in pair.contains { $0.id == finger.id } }
-        pairDeadline = nil
+        guard pair.count == 2, let firstEnd = pair[0].ended, let secondEnd = pair[1].ended else { return }
+        // Staggered lifts are fast two-thumb rollover typing, not a simultaneous two-finger tap.
+        guard abs(firstEnd.time - secondEnd.time) <= YapGestureResolver.twoFingerWindow,
+              YapTapCounter.isTwoFingerTap(
+                  began: pair[0].began, pair[1].began, ended: time, moved: max(pair[0].moved, pair[1].moved)
+              ) else { return releasePair() }
         let isSecond = pairTaps.tapped(at: time)
         if isSecond {
+            guard let resolved = resolve(.twoFingerDoubleTap) else {
+                pairTaps = YapTapCounter()
+                return releasePair()
+            }
+            fingers.removeAll { finger in pair.contains { $0.id == finger.id } }
+            pairDeadline = nil
             singleTapDeadline = nil
-            performTap(.twoFingerDoubleTap)
+            host.session.feedback.gestureRecognized()
+            carryOut(resolved.0, resolved.1)
         } else if !claims(.twoFingerDoubleTap) {
+            guard let resolved = resolve(.twoFingerTap) else {
+                pairTaps = YapTapCounter()
+                return releasePair()
+            }
+            fingers.removeAll { finger in pair.contains { $0.id == finger.id } }
+            pairDeadline = nil
             pairTaps = YapTapCounter()
-            performTap(.twoFingerTap)
+            host.session.feedback.gestureRecognized()
+            carryOut(resolved.0, resolved.1)
+        } else if resolve(.twoFingerTap) == nil && resolve(.twoFingerDoubleTap) == nil {
+            pairTaps = YapTapCounter()
+            return releasePair()
         } else {
+            fingers.removeAll { finger in pair.contains { $0.id == finger.id } }
+            pairDeadline = nil
             // It may be the first of two.
             singleTapDeadline = time + YapGestureResolver.doubleTapInterval + 0.01
         }

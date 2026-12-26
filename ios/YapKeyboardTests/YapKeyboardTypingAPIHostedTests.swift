@@ -1476,15 +1476,21 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
     }
 
     private func go(_ picker: YapEmojiPickerView, to section: Int) {
+        let count = CGFloat(picker.bar.showsStickersTab ? 11 : 10)
+        let tabIndex = CGFloat(picker.bar.showsStickersTab ? section + 1 : section)
         let finger = Finger()
         finger.point = CGPoint(x: picker.bar.bounds.width - 1, y: 15)
         _ = picker.bar.beginTracking(finger, with: nil)
-        finger.point.x = picker.bar.bounds.width * (CGFloat(section) + 0.5) / 10
+        finger.point.x = picker.bar.bounds.width * (tabIndex + 0.5) / count
         _ = picker.bar.continueTracking(finger, with: nil)
         picker.bar.endTracking(finger, with: nil)
         pump(0.1)
         picker.grid.layoutIfNeeded()
-        XCTAssertEqual(picker.grid.contentOffset.y, picker.grid.metrics.header(of: section).minY, accuracy: 0.5)
+        XCTAssertEqual(
+            picker.grid.contentOffset.x,
+            picker.grid.metrics.offset(of: section, viewport: picker.grid.bounds.width),
+            accuracy: 0.5
+        )
     }
 
     private func pick(_ picker: YapEmojiPickerView, _ section: Int, _ item: Int) {
@@ -1502,7 +1508,7 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
         wait("they are read") { grid.shelf.emoji.count == 4 }
         XCTAssertEqual(grid.shelf.emoji.map(\.character), ["🎈", "👍", "🐙", "🍕"])
         XCTAssertEqual(picker.bar.category, .recents)
-        XCTAssertEqual(grid.contentOffset.y, 0)
+        XCTAssertEqual(grid.contentOffset.x, 0)
         XCTAssertEqual(grid.numberOfSections, 10)
         XCTAssertEqual((0..<10).reduce(0) { $0 + grid.numberOfItems(inSection: $1) }, YapEmojiCatalog.shared.all.count + 4)
         XCTAssertFalse(grid.isPrefetchingEnabled)
@@ -1516,24 +1522,25 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
         XCTAssertEqual(grid.shelf.emoji.map(\.character), ["🎈", "👍", "🐙", "🍕"])
         XCTAssertEqual(drawers.recents.recent.first, "🍕")
 
-        // Scrolled on, the tabs follow; and with the pizza in its new place nothing jumped.
-        let smileys = grid.metrics.header(of: 1).minY
-        grid.contentOffset.y = smileys + 60
+        // Scrolled horizontally on, the tabs follow; and with the pizza in its new place nothing jumped.
+        let smileys = grid.metrics.offset(of: 1, viewport: grid.bounds.width)
+        grid.contentOffset.x = smileys + 60
         XCTAssertEqual(picker.bar.category, .smileys)
         XCTAssertEqual(drawers.emojiCategory, .smileys)
         pump(0.1)
         XCTAssertEqual(grid.shelf.emoji.map(\.character), ["🎈", "🍕", "👍", "🐙"])
-        XCTAssertEqual(grid.contentOffset.y, smileys + 60)
-        // Enough of them for another row over it: what is looked at stays in its place.
+        XCTAssertEqual(grid.contentOffset.x, smileys + 60)
+        // Enough of them for a third column before Smileys (1–8 items fit within the 2-column
+        // minimum width reserved for the "RECENT" header): what is looked at stays in its place.
         let shown = try place(picker, 1, 16)
         for item in 0..<8 { pick(picker, 1, item) }
         pump(0.1)
         XCTAssertEqual(grid.shelf.emoji.count, 12)
         XCTAssertEqual(try place(picker, 1, 16), shown)
-        XCTAssertEqual(grid.contentOffset.y, smileys + 60 + grid.metrics.side)
+        XCTAssertEqual(grid.contentOffset.x, smileys + 60 + grid.metrics.columnWidth)
         XCTAssertEqual(picker.bar.category, .smileys)
         // To the very end.
-        grid.contentOffset.y = grid.contentSize.height - grid.bounds.height
+        grid.contentOffset.x = grid.contentSize.width - grid.bounds.width
         XCTAssertEqual(picker.bar.category, .flags)
     }
 
@@ -1541,10 +1548,12 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
         let host = showKeyboard(), picker = try openEmoji(host), grid = picker.grid, bar = picker.bar
         pump(0.1)
         XCTAssertEqual(bar.category, .smileys, "there is nothing of the user's yet")
-        XCTAssertGreaterThanOrEqual(bar.bounds.width / 10, 30, "room for ten between ABC and Delete")
+        let tabCount = CGFloat(bar.showsStickersTab ? 11 : 10)
+        let offset = bar.showsStickersTab ? 1 : 0
+        XCTAssertGreaterThanOrEqual(bar.bounds.width / tabCount, 26, "room for tabs between ABC and Delete")
         func finger(on section: Int) -> Finger {
             let finger = Finger()
-            finger.point = CGPoint(x: bar.bounds.width * (CGFloat(section) + 0.5) / 10, y: 15)
+            finger.point = CGPoint(x: bar.bounds.width * (CGFloat(section + offset) + 0.5) / tabCount, y: 15)
             return finger
         }
         // A tap goes there, all the way in the end.
@@ -1555,11 +1564,11 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
         XCTAssertEqual(host.session.drawers.emojiCategory, .food)
         // Nothing animates in a process without an app: it has come to a screen before it, and
         // the rest is done by hand.
-        let goal = grid.metrics.header(of: 4).minY
-        XCTAssertLessThanOrEqual(abs(grid.contentOffset.y - goal), grid.bounds.height)
-        grid.contentOffset.y = goal - 30
+        let goal = grid.metrics.offset(of: 4, viewport: grid.bounds.width)
+        XCTAssertLessThanOrEqual(abs(grid.contentOffset.x - goal), grid.bounds.width)
+        grid.contentOffset.x = goal - 30
         XCTAssertEqual(bar.category, .food, "what it passes does not count")
-        grid.contentOffset.y = goal
+        grid.contentOffset.x = goal
         grid.scrollViewDidEndScrollingAnimation(grid)
         pump(0.1)
         XCTAssertEqual(bar.category, .food)
@@ -1571,18 +1580,19 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
             sliding.point = finger(on: section).point
             XCTAssertTrue(bar.continueTracking(sliding, with: nil))
             XCTAssertEqual(bar.category, YapEmojiCategory.allCases[section])
-            XCTAssertEqual(grid.contentOffset.y, grid.metrics.header(of: section).minY, accuracy: 0.5)
+            XCTAssertEqual(grid.contentOffset.x, grid.metrics.offset(of: section, viewport: grid.bounds.width), accuracy: 0.5)
             grid.layoutIfNeeded()
             XCTAssertNotNil(grid.cellForItem(at: IndexPath(item: 0, section: section)))
         }
-        sliding.point.x = -30
+        sliding.point = finger(on: 0).point
         XCTAssertTrue(bar.continueTracking(sliding, with: nil))
-        XCTAssertEqual(bar.category, .recents, "past the end is the last one there")
-        XCTAssertEqual(grid.contentOffset.y, 0)
+        XCTAssertEqual(bar.category, .recents)
+        XCTAssertEqual(grid.contentOffset.x, 0)
         bar.endTracking(sliding, with: nil)
         // Every tab says what it is.
         let labels = bar.subviews.filter(\.isAccessibilityElement).compactMap(\.accessibilityLabel)
-        XCTAssertEqual(labels, YapEmojiCategory.allCases.map(\.title))
+        let expectedLabels = (bar.showsStickersTab ? ["Stickers"] : []) + YapEmojiCategory.allCases.map(\.title)
+        XCTAssertEqual(labels, expectedLabels)
         // From the pill on the bar to the letters.
         host.session.beginEmojiSearch()
         XCTAssertTrue(host.session.isSearchingEmoji)
@@ -1607,10 +1617,10 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(frame.height, 170, "\(width)")
             XCTAssertLessThanOrEqual(frame.minY, 40, "\(width): one bar over it")
             XCTAssertLessThanOrEqual(height - frame.maxY, 36, "\(width): one bar under it")
-            XCTAssertEqual(grid.contentOffset.y, 0)
-            XCTAssertEqual(grid.metrics.header(of: 0).minY, 0)
+            XCTAssertEqual(grid.contentOffset.x, 0)
+            XCTAssertEqual(grid.metrics.stickyHeader(of: 0, scrolledTo: 0, viewportWidth: grid.bounds.width).minY, 0)
             let whole = (0..<rows).allSatisfy { row in
-                grid.bounds.contains(grid.metrics.frame(of: row * grid.metrics.columns, in: 1).offsetBy(dx: 0, dy: -grid.metrics.header(of: 1).minY))
+                grid.bounds.contains(grid.metrics.frame(of: row, in: 0))
             }
             XCTAssertTrue(whole, "\(width): \(rows) rows in \(frame.height)")
             for cell in grid.visibleCells {
@@ -1789,7 +1799,11 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
             XCTAssertFalse(picker.bar.frame.intersects(picker.grid.frame), label)
             XCTAssertGreaterThanOrEqual(picker.grid.frame.height, coversLetters ? (isCompact ? 132 : 175) : 96, label)
             XCTAssertGreaterThanOrEqual(picker.bar.bounds.width / 10, size.width < 375 ? 22 : 27, label)
-            XCTAssertEqual(picker.grid.contentOffset.y, picker.grid.metrics.header(of: 2).minY, accuracy: 0.5, label)
+            XCTAssertEqual(
+                picker.grid.contentOffset.x,
+                picker.grid.metrics.offset(of: 2, viewport: picker.grid.bounds.width),
+                accuracy: 0.5, label
+            )
             let point = try place(picker, 2, 0)
             picker.landed(at: point)
             picker.holdBegan(at: point)
@@ -1807,13 +1821,17 @@ final class YapKeyboardTypingAPIHostedTests: XCTestCase {
             }
             picker.dismiss(isAnimated: false)
         }
-        // It is turned, and turned back: the same section is at the top.
+        // It is turned, and turned back: the same section is at the leading edge.
         for size in [CGSize(width: 750, height: 165), CGSize(width: 402, height: 211)] {
             picker.frame = CGRect(origin: .zero, size: size)
             picker.layoutIfNeeded()
             picker.grid.layoutIfNeeded()
             XCTAssertEqual(picker.bar.category, .people)
-            XCTAssertEqual(picker.grid.contentOffset.y, picker.grid.metrics.header(of: 2).minY, accuracy: 0.5, "\(size)")
+            XCTAssertEqual(
+                picker.grid.contentOffset.x,
+                picker.grid.metrics.offset(of: 2, viewport: picker.grid.bounds.width),
+                accuracy: 0.5, "\(size)"
+            )
         }
 
         // Without Full Access what is picked is there for as long as the keyboard is.

@@ -2304,7 +2304,8 @@ final class YapKeyboardHostedLayoutTests: XCTestCase {
         }
         let ways: [(String, () -> Void)] = [
             ("closed", { drawers.close() }),
-            ("another drawer", { drawers.show(.emoji) }),
+            // `.emoji` shows recent stickers alongside recent emoji; `.kaomoji` has no stickers.
+            ("another drawer", { drawers.show(.kaomoji) }),
             ("the keyboard goes", { session.end() }),
             ("Privacy Lock", { session.isPrivacyLocked = true }),
             ("a code field", {

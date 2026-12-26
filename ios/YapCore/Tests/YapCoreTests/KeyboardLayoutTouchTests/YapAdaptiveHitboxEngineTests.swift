@@ -74,7 +74,7 @@ final class YapAdaptiveHitboxEngineTests: XCTestCase {
         let h = snapshot.typing("h")
         let cap = h.visualFrame
         XCTAssertEqual(YapAdaptiveHitboxEngine.score(point: CGPoint(x: cap.midX, y: cap.midY), key: h, logProbability: 0), 0)
-        XCTAssertEqual(YapAdaptiveHitboxEngine.score(point: CGPoint(x: cap.midX, y: cap.midY), key: h, logProbability: -2), -0.44, accuracy: 1e-9)
+        XCTAssertEqual(YapAdaptiveHitboxEngine.score(point: CGPoint(x: cap.midX, y: cap.midY), key: h, logProbability: -2), -0.50, accuracy: 1e-9)
 
         // One spread away horizontally, or vertically, costs half a point.
         let oneAcross = CGPoint(x: cap.midX + 0.55 * cap.width, y: cap.midY)
@@ -87,7 +87,7 @@ final class YapAdaptiveHitboxEngineTests: XCTestCase {
         let dy = -6 / (0.50 * cap.height)
         XCTAssertEqual(
             YapAdaptiveHitboxEngine.score(point: point, key: h, logProbability: -1.5),
-            -0.5 * (dx * dx + dy * dy) + 0.22 * -1.5, accuracy: 1e-9
+            -0.5 * (dx * dx + dy * dy) + YapAdaptiveHitboxEngine.languageWeight * -1.5, accuracy: 1e-9
         )
         // Log-probability is clamped to -6...0.
         XCTAssertEqual(
@@ -168,23 +168,24 @@ final class YapAdaptiveHitboxEngineTests: XCTestCase {
         }
     }
 
-    // MARK: - The 4.5 pt clamp
+    // MARK: - 2D elliptical reach & vertical/prefix expansion
 
-    func testANeighbourMoreThanFourAndAHalfPointsAwayCannotWin() {
+    func testHorizontalReachReachesOuterSkirtAndStopsBeforeCore() {
         let h = snapshot.typing("h")
         let g = snapshot.typing("g")
         let y = g.visualFrame.midY
-        // 4.5 pt from H's keycap it can still win; a hair further and it cannot.
-        XCTAssertEqual(resolve(CGPoint(x: h.visualFrame.minX - 4.5, y: y), context(after: "t")).key?.id, h.id)
-        XCTAssertEqual(resolve(CGPoint(x: h.visualFrame.minX - 4.6, y: y), context(after: "t")).key?.id, g.id)
-        XCTAssertEqual(resolve(CGPoint(x: h.visualFrame.minX - 6, y: y), context(after: "t")).key?.id, g.id)
-        // Outside the core but nowhere near the boundary.
-        let outsideCore = CGPoint(x: YapAdaptiveHitboxEngine.core(of: g).maxX + 1, y: y)
-        XCTAssertFalse(YapAdaptiveHitboxEngine.core(of: g).contains(outsideCore))
-        XCTAssertEqual(resolve(outsideCore, context(after: "t")).key?.id, g.id)
+        let maxX = YapAdaptiveHitboxEngine.maxNeighborReach(in: snapshot).width
+        // Inside G's outer visual skirt (within keyGap + horizontalKeycapIncursion from H): H wins after "t".
+        let insideGSkirt = CGPoint(x: h.visualFrame.minX - maxX + 0.5, y: y)
+        XCTAssertTrue(g.visualFrame.contains(insideGSkirt))
+        XCTAssertFalse(YapAdaptiveHitboxEngine.core(of: g).contains(insideGSkirt))
+        XCTAssertEqual(resolve(insideGSkirt, context(after: "t")).key?.id, h.id)
+        // Just beyond maxX: H cannot win even though still outside G's core.
+        let beyondReach = CGPoint(x: h.visualFrame.minX - maxX - 0.5, y: y)
+        XCTAssertEqual(resolve(beyondReach, context(after: "t")).key?.id, g.id)
     }
 
-    func testNoTouchAnywhereEverJumpsFurtherThanTheClamp() {
+    func testNoTouchAnywhereEverJumpsFurtherThanTheEllipticalReach() {
         var adapted = 0
         var y = snapshot.deckTop
         while y < snapshot.deckBottom {
@@ -200,27 +201,70 @@ final class YapAdaptiveHitboxEngineTests: XCTestCase {
                     adapted += 1
                     XCTAssertTrue(key.isLetter, "\(point) jumped to \(key.id)")
                     XCTAssertTrue(geometric.isLetter, "\(point) jumped off \(geometric.id)")
-                    XCTAssertLessThanOrEqual(YapKeyLayoutSnapshot.distance(from: point, to: key.visualFrame), 4.5 + 1e-9, "\(point) → \(key.id)")
+                    XCTAssertTrue(
+                        YapAdaptiveHitboxEngine.isWithinNeighborReach(point, of: key, in: snapshot),
+                        "\(point) → \(key.id)"
+                    )
                     XCTAssertFalse(YapAdaptiveHitboxEngine.core(of: geometric).contains(point))
                     XCTAssertEqual(resolution.reason, .scoredNeighbor)
                 }
-                x += 2.7
+                x += 3.1
             }
-            y += 3.7
+            y += 4.3
         }
         // The sweep did find touches that were tipped.
         XCTAssertGreaterThan(adapted, 0)
     }
 
-    func testRowsAreTooFarApartInPortraitForAVerticalNeighbourToWin() {
-        // The gap between rows is 11 pt, split down the middle: 5.5 pt from either row.
-        let t = snapshot.typing("t")
-        let g = snapshot.typing("g")
-        let justAboveBoundary = CGPoint(x: g.visualFrame.midX, y: t.hitFrame.maxY - 0.1)
-        for previous in alphabet {
-            let resolution = resolve(justAboveBoundary, context(after: previous))
-            XCTAssertEqual(snapshot.key(resolution.key!.id)?.row, 0, "after \(previous)")
-        }
+    func testVerticalNeighborWinsAcrossPortraitRowGapForPredictedPrefix() {
+        let lexicon = YapReedLexiconIndex.english
+        let e = snapshot.typing("e")
+        let d = snapshot.typing("d")
+        // Just inside D's top outer skirt beneath E: after "th", "the" is vastly likelier than "thd".
+        let overlapX = (max(e.visualFrame.minX, d.visualFrame.minX) + min(e.visualFrame.maxX, d.visualFrame.maxX)) / 2
+        let topSkirtOfD = CGPoint(x: overlapX, y: d.visualFrame.minY + 2.0)
+        XCTAssertEqual(snapshot.hitKey(at: topSkirtOfD)?.id, d.id)
+        XCTAssertFalse(YapAdaptiveHitboxEngine.core(of: d).contains(topSkirtOfD))
+
+        let ctx = YapAdaptiveHitboxContext(previousCharacter: "h", wordPrefix: "th")
+        let resolution = YapAdaptiveHitboxEngine.resolveTouchDown(at: topSkirtOfD, in: snapshot, context: ctx, lexicon: lexicon)
+        XCTAssertEqual(resolution.key?.id, e.id)
+        XCTAssertEqual(resolution.reason, .scoredNeighbor)
+
+        // Core of D still always wins even after "th".
+        let centerOfD = CGPoint(x: d.visualFrame.midX, y: d.visualFrame.midY)
+        XCTAssertEqual(
+            YapAdaptiveHitboxEngine.resolveTouchDown(at: centerOfD, in: snapshot, context: ctx, lexicon: lexicon).key?.id,
+            d.id
+        )
+    }
+
+    func testWholeWordPrefixOverridesSingleLetterBigram() {
+        let lexicon = YapReedLexiconIndex.english
+        let s = snapshot.typing("s")
+        let d = snapshot.typing("d")
+        // Touch inside D's left skirt near S: after "thank", "thanks" makes S far likelier than D
+        // even though bigram "kd" vs "ks" alone would not know the full prefix.
+        let nearSFromD = CGPoint(x: d.visualFrame.minX + 2.0, y: d.visualFrame.midY)
+        XCTAssertEqual(snapshot.hitKey(at: nearSFromD)?.id, d.id)
+        let prefixCtx = YapAdaptiveHitboxContext(previousCharacter: "k", wordPrefix: "thank")
+        let res = YapAdaptiveHitboxEngine.resolveTouchDown(at: nearSFromD, in: snapshot, context: prefixCtx, lexicon: lexicon)
+        XCTAssertEqual(res.key?.id, s.id)
+        XCTAssertEqual(res.reason, .scoredNeighbor)
+
+        // Synchronous Spacebar expansion from wordPrefix when wordState is .unknown:
+        let space = snapshot.required(.space)
+        let aboveSpace = CGPoint(x: space.visualFrame.midX, y: space.hitFrame.minY - 2.0)
+        let completeWordCtx = YapAdaptiveHitboxContext(previousCharacter: "e", wordPrefix: "the", wordState: .unknown)
+        XCTAssertEqual(
+            YapAdaptiveHitboxEngine.resolveTouchDown(at: aboveSpace, in: snapshot, context: completeWordCtx, lexicon: lexicon).key?.id,
+            .space
+        )
+        let incompleteCtx = YapAdaptiveHitboxContext(previousCharacter: "r", wordPrefix: "ther", wordState: .unknown)
+        XCTAssertNotEqual(
+            YapAdaptiveHitboxEngine.resolveTouchDown(at: aboveSpace, in: snapshot, context: incompleteCtx, lexicon: lexicon).key?.id,
+            .space
+        )
     }
 
     // MARK: - Space's upper edge
@@ -229,7 +273,7 @@ final class YapAdaptiveHitboxEngineTests: XCTestCase {
         let space = snapshot.required(.space)
         let edge = space.hitFrame.minY
         let x = space.visualFrame.midX
-        let justAbove = CGPoint(x: x, y: edge - 1.5)
+        let justAbove = CGPoint(x: x, y: edge - 2.0)
         let geometric = snapshot.hitKey(at: justAbove)!
         XCTAssertTrue(geometric.isLetter)
 
@@ -237,22 +281,39 @@ final class YapAdaptiveHitboxEngineTests: XCTestCase {
         XCTAssertEqual(risen.key?.id, .space)
         XCTAssertEqual(risen.reason, .spaceEdge)
         XCTAssertEqual(risen.geometricKeyID, geometric.id)
-        XCTAssertEqual(resolve(CGPoint(x: x, y: edge - 2.5), context(after: "e", word: .completeValidWord)).key?.id, .space)
-        // 2.5 pt and no further.
-        XCTAssertEqual(resolve(CGPoint(x: x, y: edge - 2.6), context(after: "e", word: .completeValidWord)).key?.id, geometric.id)
+        XCTAssertEqual(
+            resolve(CGPoint(x: x, y: edge - YapAdaptiveHitboxEngine.spaceExpansion), context(after: "e", word: .completeValidWord)).key?.id,
+            .space
+        )
+        // Beyond spaceExpansion it stops.
+        XCTAssertEqual(
+            resolve(CGPoint(x: x, y: edge - YapAdaptiveHitboxEngine.spaceExpansion - 0.1), context(after: "e", word: .completeValidWord)).key?.id,
+            geometric.id
+        )
         // Nothing moves without a whole word.
         XCTAssertEqual(resolve(justAbove, context(after: "e", word: .unknown)).key?.id, geometric.id)
         XCTAssertEqual(resolve(justAbove, context(after: "e", word: .incompletePrefix)).key?.id, geometric.id)
         // Only over Space itself: the same height over `123` stays a letter-row key.
         let overToggle = CGPoint(x: snapshot.required(.layerToggle).visualFrame.midX, y: edge - 1.5)
         XCTAssertEqual(resolve(overToggle, context(after: "e", word: .completeValidWord)).key?.id, .shift)
+        // Where Space horizontally overlaps Shift, Space never steals from Shift.
+        let shift = snapshot.required(.shift)
+        if space.hitFrame.minX < shift.hitFrame.maxX {
+            let overlapX = (space.hitFrame.minX + shift.hitFrame.maxX) / 2
+            let onShift = CGPoint(x: overlapX, y: edge - 1.5)
+            XCTAssertEqual(resolve(onShift, context(after: "e", word: .completeValidWord)).key?.id, .shift)
+            let underShift = CGPoint(x: overlapX, y: edge + 1.0)
+            XCTAssertEqual(resolve(underShift, context(after: "h", word: .incompletePrefix)).key?.id, .space)
+        }
+        // Trailing apostrophe never falsely reports a complete word.
+        XCTAssertNil(YapReedLexiconIndex.english.nextLetterProfile(for: "don'"))
     }
 
     func testSpaceDropsBackInTheMiddleOfAWord() {
         let space = snapshot.required(.space)
         let edge = space.hitFrame.minY
         let x = space.visualFrame.midX
-        let justBelow = CGPoint(x: x, y: edge + 1)
+        let justBelow = CGPoint(x: x, y: edge + 1.5)
         let above = snapshot.hitKey(at: CGPoint(x: x, y: edge - 0.5))!
         XCTAssertEqual(snapshot.hitKey(at: justBelow)?.id, .space)
 
@@ -261,9 +322,15 @@ final class YapAdaptiveHitboxEngineTests: XCTestCase {
         XCTAssertEqual(dropped.geometricKeyID, .space)
         XCTAssertEqual(dropped.reason, .spaceEdge)
         XCTAssertTrue(dropped.isAdapted)
-        // 1.5 pt and no further.
-        XCTAssertEqual(resolve(CGPoint(x: x, y: edge + 1.49), context(after: "h", word: .incompletePrefix)).key?.id, above.id)
-        XCTAssertEqual(resolve(CGPoint(x: x, y: edge + 1.5), context(after: "h", word: .incompletePrefix)).key?.id, .space)
+        // Up to spaceRetreat and no further.
+        XCTAssertEqual(
+            resolve(CGPoint(x: x, y: edge + YapAdaptiveHitboxEngine.spaceRetreat - 0.01), context(after: "h", word: .incompletePrefix)).key?.id,
+            above.id
+        )
+        XCTAssertEqual(
+            resolve(CGPoint(x: x, y: edge + YapAdaptiveHitboxEngine.spaceRetreat), context(after: "h", word: .incompletePrefix)).key?.id,
+            .space
+        )
         XCTAssertEqual(resolve(CGPoint(x: x, y: space.visualFrame.midY), context(after: "h", word: .incompletePrefix)).key?.id, .space)
         // Otherwise Space keeps its edge.
         XCTAssertEqual(resolve(justBelow, context(after: "h", word: .unknown)).key?.id, .space)

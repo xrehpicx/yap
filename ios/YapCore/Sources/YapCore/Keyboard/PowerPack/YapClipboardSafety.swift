@@ -61,7 +61,7 @@ public enum YapClipboardSafety {
         types.contains(where: isConcealed) ? nil : read()
     }
 
-    static func isConcealed(_ type: String) -> Bool {
+    public static func isConcealed(_ type: String) -> Bool {
         let type = type.lowercased()
         return concealedTypes.contains(type) || type.hasPrefix("com.agilebits.onepassword")
     }

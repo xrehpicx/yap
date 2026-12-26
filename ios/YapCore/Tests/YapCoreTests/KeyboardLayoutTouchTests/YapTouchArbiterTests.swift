@@ -61,6 +61,20 @@ final class YapTouchArbiterTests: XCTestCase {
         XCTAssertEqual(up.committedText, "r")
     }
 
+    func testLiftPeelOntoAFunctionKeyPreservesTheTappedLetter() {
+        // Fast bottom-row taps often report a final `touchesEnded` coordinate peeled onto
+        // Space, Shift, or Delete with no preceding move. That peel must not drop the letter.
+        var arbiter = YapTouchArbiter(layout: YapKeyLayoutRequest(availableWidth: 390))
+        let snapshot = arbiter.snapshot
+        for (index, pair) in [("m", YapKeyID.delete), ("b", .space), ("z", .shift)].enumerated() {
+            let touchID = UInt64(index + 1)
+            let t0 = TimeInterval(index)
+            _ = arbiter.touchBegan(YapTouchEvent(touchID: touchID, point: snapshot.center(pair.0), timestamp: t0))
+            let up = arbiter.touchEnded(YapTouchEvent(touchID: touchID, point: snapshot.center(of: pair.1), timestamp: t0 + 0.045))
+            XCTAssertEqual(up.committedText, pair.0, "lift peel onto \(pair.1) dropped '\(pair.0)'")
+        }
+    }
+
     func testCalloutShowsACapitalWhileShiftIsOn() {
         for (mode, expected) in [(YapTouchShiftMode.off, "k"), (.once, "K"), (.locked, "K")] {
             var script = YapTouchScript()

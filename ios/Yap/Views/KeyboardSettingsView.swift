@@ -186,6 +186,22 @@ struct KeyboardSettingsView: View {
                 .padding(.vertical, 2)
             }
             .accessibilityIdentifier("keyboard_try_sandbox")
+
+            NavigationLink(value: YapSettingsRoute.keyboardStickers) {
+                Label {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Saved Stickers")
+                            .foregroundStyle(YapTheme.textPrimary)
+                        Text("Import your saved iOS stickers, Memoji, or copied images into Yap Keyboard")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                } icon: {
+                    YapSettingsBadge(systemImage: "star.square.fill")
+                }
+                .padding(.vertical, 2)
+            }
+            .accessibilityIdentifier("keyboard_saved_stickers")
         }
     }
 

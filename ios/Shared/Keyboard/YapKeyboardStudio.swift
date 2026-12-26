@@ -30,6 +30,9 @@ public final class YapKeyboardStudio: ObservableObject {
     @Published public private(set) var clipboardPeek: String?
     /// The selected text, while a bar of the user's own has something to offer for it.
     @Published public private(set) var selection: String?
+    /// Whether the user tapped the collapsed Edit Options button to reveal selection formatting
+    /// pills (Bold, Case, Cut, Copy, etc.) instead of the default word-replacement suggestions.
+    @Published public var isShowingSelectionTools = false
     @Published public private(set) var canUndo = false
     @Published public private(set) var canRedo = false
     /// The user is typing fast and the bar has stepped back.
@@ -321,25 +324,31 @@ public final class YapKeyboardStudio: ObservableObject {
         guard keepsTape else { return }
         let text = session.coordinator.typingContext.text
         if result.contains(.glideInserted) {
-            tape.record(.swipeBurst, in: tapeField)
+            tape.record(.swipeBurst, in: tapeField())
         } else if let last = text.last, last.isWhitespace,
                   YapTapeJournalEngine.endsSentence(typing: String(last), after: String(text.dropLast())) {
-            tape.record(.sentence, in: tapeField)
+            tape.record(.sentence, in: tapeField())
         }
         publishTape()
     }
 
-    private var tapeField: YapTapeField {
-        YapTapeField(
-            documentIdentifier: session?.bridge.documentIdentifier, isSensitive: isRestricted || isPrivacyLocked,
+    private func tapeField(live: Bool = false) -> YapTapeField {
+        let documentID = live
+            ? session?.bridge.documentIdentifier
+            : (session?.coordinator.shadowEngine.shadow.documentID ?? session?.bridge.documentIdentifier)
+        let hasSelection = live
+            ? session?.bridge.selectedText?.isEmpty == false
+            : session?.coordinator.selectedText?.isEmpty == false
+        return YapTapeField(
+            documentIdentifier: documentID, isSensitive: isRestricted || isPrivacyLocked,
             contextBeforeInput: session?.coordinator.typingContext.text,
-            hasSelection: session?.bridge.selectedText?.isEmpty == false
+            hasSelection: hasSelection
         )
     }
 
     private func syncTape() {
         guard keepsTape, session != nil else { return publishTape() }
-        tape.sync(tapeField)
+        tape.sync(tapeField())
         publishTape()
     }
 
@@ -370,14 +379,18 @@ public final class YapKeyboardStudio: ObservableObject {
     func hostDidChange() {
         guard session?.isTypingElsewhere != true else { return }
         let bar = customization.commandBar
-        // Asked of the app only for a bar the user arranged: it is a call into another process.
-        let selected = bar != .default && !isRestricted ? session?.bridge.selectedText : nil
+        // Asked of the app only for a bar the user arranged, and never when restricted or Privacy Locked.
+        let selected = bar != .default && !isRestricted && !isPrivacyLocked ? session?.bridge.selectedText : nil
         let now = selected?.isEmpty == false ? selected : nil
-        if selection != now { selection = now }
+        if selection != now {
+            selection = now
+            if isShowingSelectionTools { isShowingSelectionTools = false }
+        }
     }
 
     func fieldDidChange() {
         if panel != nil { panel = nil }
+        if isShowingSelectionTools { isShowingSelectionTools = false }
         // A dictation that waits belongs to the field it was asked for in.
         clearProof()
         sentences.reset()
@@ -390,6 +403,8 @@ public final class YapKeyboardStudio: ObservableObject {
     /// Privacy Lock went on: nothing that was copied, said or taken out of the text is held.
     func forgetPrivateContent() {
         if clipboardPeek != nil { clipboardPeek = nil }
+        if selection != nil { selection = nil }
+        if isShowingSelectionTools { isShowingSelectionTools = false }
         if panel == .catchUp || panel == .fieldProfile { panel = nil }
         unsavedPresses = [:]
         unsavedHits = []
@@ -410,6 +425,7 @@ public final class YapKeyboardStudio: ObservableObject {
         if mathResult != nil { mathResult = nil }
         if clipboardPeek != nil { clipboardPeek = nil }
         if selection != nil { selection = nil }
+        if isShowingSelectionTools { isShowingSelectionTools = false }
         if dialedTone != nil { dialedTone = nil }
         tape.reset()
         publishTape()
@@ -433,7 +449,7 @@ public final class YapKeyboardStudio: ObservableObject {
         session.onLocalEdit?()
         session.noteExternalEdit()
         if let kind, keepsTape {
-            tape.record(kind, in: tapeField)
+            tape.record(kind, in: tapeField())
             publishTape()
         }
     }
@@ -443,7 +459,7 @@ public final class YapKeyboardStudio: ObservableObject {
     /// A dictation is in the text.
     func noteDictation(_ text: String) {
         guard keepsTape else { return }
-        tape.record(.dictation, inserted: text, in: tapeField)
+        tape.record(.dictation, inserted: text, in: tapeField())
         publishTape()
     }
 
@@ -455,7 +471,9 @@ public final class YapKeyboardStudio: ObservableObject {
             if back { onUndo?() }
             return
         }
-        let field = tapeField
+        // Destructive undo/redo must verify the live host selection and document ID so a
+        // large or just-changed selection can never be deleted by stale cached state.
+        let field = tapeField(live: true)
         guard case .edit(let step) = back ? tape.undo(in: field) : tape.redo(in: field) else {
             // The app changed the text since. Nothing may be touched then.
             session?.feedback.refused()
@@ -550,6 +568,7 @@ public final class YapKeyboardStudio: ObservableObject {
         default:
             if let edit = pill.edit { session.editSelection(edit) }
         }
+        if isShowingSelectionTools { isShowingSelectionTools = false }
         hostDidChange()
     }
 

@@ -191,13 +191,16 @@ public final class YapSilentTypingCoordinator: ObservableObject {
 
     // MARK: - Doing It
 
-    private func context(_ gate: YapSilentGate) -> YapSilentContext? {
+    private func context(_ gate: YapSilentGate, useCachedSelection: Bool = false) -> YapSilentContext? {
         guard let session, !gate.isSensitiveField else { return nil }
         let typed = session.coordinator.typingContext
         let field = session.field
+        let hasSelection = useCachedSelection
+            ? session.coordinator.selectedText?.isEmpty == false
+            : session.bridge.selectedText?.isEmpty == false
         return YapSilentContext(
             before: typed.text, startsAtFieldStart: typed.startsAtFieldStart,
-            hasSelection: session.bridge.selectedText?.isEmpty == false,
+            hasSelection: hasSelection,
             returnActs: YapReturnSlide.newline(returnKeyType: field.returnKeyType, keyboardType: field.keyboardType) != "\n",
             gate: gate
         )
@@ -354,7 +357,9 @@ public final class YapSilentTypingCoordinator: ObservableObject {
         }
         guard lanes.contains(where: { $0.watchesText }) else { return }
         let gate = gateForUse()
-        guard let context = context(gate) else { return }
+        // Runs after every local keystroke: read the coordinator's cached selection instead of
+        // issuing a synchronous `UITextDocumentProxy.selectedText` XPC read on the touch path.
+        guard let context = context(gate, useCachedSelection: isLocalEdit) else { return }
         for lane in lanes where lane.watchesText { lane.textDidChange(in: context) }
         syncOffers(gate)
     }

@@ -792,8 +792,11 @@ final class YapKeyboardStudioHostedTests: XCTestCase {
         field.selected = "loud"
         host.controller.selectionDidChange(nil)
         XCTAssertEqual(studio.selection, "loud")
+        XCTAssertFalse(studio.isShowingSelectionTools, "word suggestions show by default; edit pills stay collapsed")
+        studio.isShowingSelectionTools = true
         try save(picture: host, "state-pills", when: true)
         studio.perform(.bold)
+        XCTAssertFalse(studio.isShowingSelectionTools, "performing an edit collapses the pills again")
         XCTAssertEqual(field.text, "12*3=36**loud**")
         host.controller.selectionDidChange(nil)
         XCTAssertNil(studio.selection)
@@ -802,6 +805,7 @@ final class YapKeyboardStudioHostedTests: XCTestCase {
         field.selected = "loud"
         plain.controller.selectionDidChange(nil)
         XCTAssertNil(plain.session.studio.selection)
+        XCTAssertEqual(plain.session.selectedText, "loud", "typing session tracks selected word for replacement suggestions")
     }
 
     // MARK: - Gestures

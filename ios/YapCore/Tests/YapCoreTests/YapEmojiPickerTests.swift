@@ -602,4 +602,162 @@ final class YapEmojiPickerTests: XCTestCase {
         model.setPrivacyLocked(true)
         XCTAssertEqual(model.searchResults.map(\.character), plain)
     }
+
+    // MARK: - Horizontal Native Grid & Inline Stickers Tab
+
+    func testHorizontalGridMetricsAreColumnMajorWithStickyHeaders() {
+        let grid = YapHorizontalEmojiGridMetrics(
+            counts: [5, 40, 0, 20], height: 178, rows: 4, columnWidth: 44, headerHeight: 22
+        )
+        // Column-major: items 0..3 stack in column 0, item 4 starts column 1.
+        let first = grid.frame(of: 0, in: 0)
+        let second = grid.frame(of: 1, in: 0)
+        let fifth = grid.frame(of: 4, in: 0)
+        XCTAssertEqual(first.minX, second.minX)
+        XCTAssertGreaterThan(second.minY, first.minY)
+        XCTAssertEqual(fifth.minX, first.minX + 44)
+        XCTAssertEqual(fifth.minY, first.minY)
+        XCTAssertGreaterThanOrEqual(first.minY, 22)
+
+        // Sticky header pins at viewport leading edge and stops cleanly before the next section.
+        let header1Start = grid.stickyHeader(of: 1, scrolledTo: 0, viewportWidth: 402)
+        XCTAssertEqual(header1Start.minX, grid.sectionLeft(1))
+        let midSection1 = grid.sectionLeft(1) + 80
+        let header1Pinned = grid.stickyHeader(of: 1, scrolledTo: midSection1, viewportWidth: 402)
+        XCTAssertEqual(header1Pinned.minX, midSection1 + YapHorizontalEmojiGridMetrics.margin)
+
+        // When section 0 grows from empty -> populated while viewing offset 0, stay at 0 (Recent).
+        let emptyRecents = YapHorizontalEmojiGridMetrics(
+            counts: [0, 40, 0, 20], height: 178, rows: 4, columnWidth: 44, headerHeight: 22
+        )
+        XCTAssertEqual(grid.offset(keeping: 0, from: emptyRecents, viewport: 402), 0)
+        // While scrolled into Smileys, growing Recents shifts offsetX so Smileys stays in place.
+        let scrolledSmileys = emptyRecents.sectionLeft(1) + 60
+        let kept = grid.offset(keeping: scrolledSmileys, from: emptyRecents, viewport: 402)
+        XCTAssertEqual(kept - scrolledSmileys, grid.sectionLeft(1) - emptyRecents.sectionLeft(1), accuracy: 0.5)
+    }
+
+    func testEmojiPickerInlineStickersTabFailsClosedUnderPrivacyLock() async throws {
+        let model = makeModel()
+        model.show(.emoji)
+        await settle()
+        XCTAssertFalse(model.showsStickersInEmoji)
+
+        model.showStickersInEmoji(true)
+        await settle()
+        XCTAssertTrue(model.showsStickersInEmoji)
+
+        // Selecting an emoji category leaves inline stickers mode.
+        model.select(.food)
+        XCTAssertFalse(model.showsStickersInEmoji)
+        XCTAssertEqual(model.emojiCategory, .food)
+
+        // Privacy Lock clears inline stickers and prevents re-opening it.
+        model.showStickersInEmoji(true)
+        XCTAssertTrue(model.showsStickersInEmoji)
+        model.setPrivacyLocked(true)
+        XCTAssertFalse(model.showsStickersInEmoji)
+        model.showStickersInEmoji(true)
+        XCTAssertFalse(model.showsStickersInEmoji)
+    }
+
+    func testLoadingOwnRecentsFromEmptyBumpsJumpToRecent() async throws {
+        let model = makeModel()
+        model.show(.emoji)
+        await settle()
+        XCTAssertEqual(model.emojiCategory, .smileys, "starts on Smileys when no recents exist")
+
+        // Record a recent and re-open: must jump cleanly to Recents once loaded.
+        try recents.record("🔥")
+        model.close()
+        model.show(.emoji)
+        let beforeLoadJump = model.emojiJump
+        await settle()
+        XCTAssertEqual(model.emojiCategory, .recents)
+        XCTAssertEqual(shelf(model), ["🔥"])
+        XCTAssertGreaterThan(model.emojiJump, beforeLoadJump)
+    }
+
+    func testHorizontalGridLaysOutRecentStickersBeforeRecentEmoji() {
+        let grid = YapHorizontalEmojiGridMetrics(
+            counts: [3 + 6, 40, 0, 20],
+            height: 178,
+            rows: 4,
+            columnWidth: 44,
+            headerHeight: 22,
+            recentStickerCount: 3
+        )
+        // 3 stickers in 2 rows = 2 columns of taller square tiles before the 4-row emoji columns.
+        let s0 = grid.frame(of: 0, in: 0)
+        let s1 = grid.frame(of: 1, in: 0)
+        let s2 = grid.frame(of: 2, in: 0)
+        let e0 = grid.frame(of: 3, in: 0)
+        let e4 = grid.frame(of: 7, in: 0)
+
+        XCTAssertEqual(s0.minX, s1.minX)
+        XCTAssertEqual(s1.minY, s0.maxY)
+        XCTAssertEqual(s2.minX, s0.maxX)
+        XCTAssertEqual(s2.minY, s0.minY)
+        XCTAssertGreaterThan(s0.height, e0.height)
+        XCTAssertEqual(e0.minX, s2.maxX + YapHorizontalEmojiGridMetrics.stickerEmojiGap)
+        XCTAssertEqual(e0.minY, s0.minY)
+        XCTAssertEqual(e4.minX, e0.maxX)
+        XCTAssertFalse(s2.intersects(e0))
+
+        // Every horizontal window finds the exact set of intersecting items across both blocks.
+        for left in stride(from: CGFloat(-20), to: grid.sectionLeft(1) + 40, by: 19) {
+            let right = left + 110
+            let found = Set(grid.items(in: 0, from: left, to: right))
+            let expected = Set((0..<grid.counts[0]).filter { item in
+                let f = grid.frame(of: item, in: 0)
+                return f.maxX > left && f.minX < right
+            })
+            XCTAssertEqual(found, expected, "window \(left)...\(right)")
+        }
+
+        // Keeping position when recent stickers load while scrolled into Smileys.
+        let before = YapHorizontalEmojiGridMetrics(
+            counts: [6, 40, 0, 20], height: 178, rows: 4, columnWidth: 44, headerHeight: 22
+        )
+        let smileysPos = before.sectionLeft(1) + 50
+        let kept = grid.offset(keeping: smileysPos, from: before, viewport: 402)
+        XCTAssertEqual(kept - smileysPos, grid.sectionLeft(1) - before.sectionLeft(1), accuracy: 0.5)
+        XCTAssertEqual(grid.offset(keeping: 0, from: before, viewport: 402), 0)
+    }
+
+    func testEmojiRecentsIncludesStickersAndTracksUsageFailClosed() async throws {
+        let stickerStore = YapCustomStickerStore(store: store)
+        let first = try stickerStore.addText("on my way!", now: Date(timeIntervalSince1970: 100))
+        let second = try stickerStore.addText("be right there", now: Date(timeIntervalSince1970: 200))
+
+        let model = makeModel()
+        model.show(.emoji)
+        await settle()
+        XCTAssertEqual(model.emojiCategory, .recents, "opens on Recent when saved stickers exist")
+        XCTAssertTrue(model.emojiShelf.isOwn)
+        XCTAssertEqual(model.recentStickers.map(\.id), [second.id, first.id])
+
+        // Tapping an older sticker while viewing Recent defers reordering until leaving Recent.
+        model.used(first, now: Date(timeIntervalSince1970: 500))
+        await settle()
+        XCTAssertEqual(model.recentStickers.map(\.id), [second.id, first.id], "nothing jumps under the finger")
+        model.nowShowing(.smileys)
+        XCTAssertEqual(model.recentStickers.map(\.id), [first.id, second.id], "reordered once leaving Recent")
+        // Shelf order in the Stickers store remains unchanged.
+        XCTAssertEqual(stickerStore.stickers().map(\.id), [second.id, first.id])
+
+        // Privacy Lock clears recent stickers immediately and prevents recording usage.
+        setLock(true)
+        model.setPrivacyLocked(true)
+        XCTAssertTrue(model.recentStickers.isEmpty)
+        XCTAssertTrue(model.stickers.isEmpty)
+        XCTAssertEqual(model.emojiCategory, .smileys)
+        model.used(second, now: Date(timeIntervalSince1970: 900))
+        await settle()
+
+        setLock(false)
+        model.setPrivacyLocked(false)
+        await settle()
+        XCTAssertEqual(model.recentStickers.map(\.id), [first.id, second.id], "locked usage was not persisted")
+    }
 }

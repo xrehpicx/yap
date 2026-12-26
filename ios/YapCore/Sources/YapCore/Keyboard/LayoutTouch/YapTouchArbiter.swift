@@ -539,9 +539,11 @@ public struct YapTouchArbiter: Sendable {
     public mutating func touchEnded(_ event: YapTouchEvent) -> [YapTouchEffect] {
         var effects = fireTimers(now: event.timestamp)
         if let index = index(of: event.touchID) {
-            // Where the finger lifted counts, even if no move reported it.
+            // Where the finger lifted counts, even if no move reported it, but a fast lift
+            // peeling off a key must not start a brand-new drag/glide/sweep gesture or wipe
+            // a character key onto an adjacent function key.
             if touches[index].currentPoint != event.point {
-                effects += moved(at: index, event: event)
+                effects += moved(at: index, event: event, isLift: true)
             }
             effects += ended(at: index)
         }
@@ -757,6 +759,15 @@ public struct YapTouchArbiter: Sendable {
             touch.scrub = YapDeleteScrubEngine(sensitivity: gestures.backspaceSwipeSensitivity)
             touch.scrubLastX = event.point.x
             touch.scrubLastAt = event.timestamp
+            if hitboxContext.isSecure {
+                hitboxContext.previousCharacter = nil
+                hitboxContext.wordPrefix = ""
+            } else if !hitboxContext.wordPrefix.isEmpty {
+                hitboxContext.wordPrefix.removeLast()
+                hitboxContext.previousCharacter = hitboxContext.wordPrefix.last
+            }
+            hitboxContext.nextLetters = nil
+            hitboxContext.wordState = .unknown
             effects.append(.feedback(.keyDown(.delete)))
             effects.append(.highlight(touchID: touchID, key: key.id))
             effects.append(.backspaceDown(touchID: touchID))
@@ -842,7 +853,7 @@ public struct YapTouchArbiter: Sendable {
         point.y < snapshot.deckTop - Self.cancelAbove || point.y > snapshot.deckBottom + Self.cancelBelow
     }
 
-    private mutating func moved(at index: Int, event: YapTouchEvent) -> [YapTouchEffect] {
+    private mutating func moved(at index: Int, event: YapTouchEvent, isLift: Bool = false) -> [YapTouchEffect] {
         touches[index].currentPoint = event.point
         guard !touches[index].cancelled else { return [] }
         switch touches[index].role {
@@ -852,11 +863,11 @@ public struct YapTouchArbiter: Sendable {
                 // Still dropped by leaving the keyboard, like any held key.
                 return hasLeftKeyboard(event.point) ? cancelTouch(at: index) : []
             }
-            guard touches[index].glideCandidate, touches[index].role == .character else {
-                return retarget(at: index, event: event)
+            guard !isLift, touches[index].glideCandidate, touches[index].role == .character else {
+                return retarget(at: index, event: event, isLift: isLift)
             }
             appendGlidePoint(snapshot.clampedToDeck(event.point), at: index)
-            var effects = retarget(at: index, event: event)
+            var effects = retarget(at: index, event: event, isLift: false)
             // Still a letter under the finger, on a second key or further, and further
             // along than a tap ever slips: it is a glide from here.
             if !touches[index].cancelled, touches[index].role == .character,
@@ -903,6 +914,10 @@ public struct YapTouchArbiter: Sendable {
         case .spacebar(isTrackpad: false):
             guard !touches[index].committed else { return [] }
             if hasLeftKeyboard(event.point) { return cancelTouch(at: index) }
+            // Never activate a brand-new caret slide on the lift frame itself: a fast thumb
+            // tapping Space while moving toward the next key should type a Space, not flash a
+            // zero-duration trackpad and drop it.
+            guard !isLift else { return [] }
             let began = touches[index].beganPoint
             let dx = event.point.x - began.x
             let dy = event.point.y - began.y
@@ -935,7 +950,8 @@ public struct YapTouchArbiter: Sendable {
             }
 
         case .backspace:
-            guard touches[index].sweepCandidate, !touches[index].backspaceEnded else { return [] }
+            // Do not begin a word-deleting sweep on the lift frame itself.
+            guard !isLift, touches[index].sweepCandidate, !touches[index].backspaceEnded else { return [] }
             let began = touches[index].beganPoint
             let left = began.x - event.point.x
             let travel = scrubTravel(at: index, to: event), threshold = effectiveSweepThreshold
@@ -1052,6 +1068,9 @@ public struct YapTouchArbiter: Sendable {
         if shiftMode == .once, !isShiftHeld {
             shiftMode = .off
         }
+        hitboxContext.previousCharacter = nil
+        hitboxContext.wordPrefix = ""
+        hitboxContext.nextLetters = nil
         hitboxContext.wordState = .unknown
         return [.glideEnded(touchID: touch.id, points: touch.glidePath, fallback: fallback)]
     }
@@ -1103,12 +1122,17 @@ public struct YapTouchArbiter: Sendable {
 
     /// Follows a sliding finger from key to key. A character finger picks up whatever
     /// character it slides onto; a Shift or layer finger does the same and types it on lift.
-    private mutating func retarget(at index: Int, event: YapTouchEvent) -> [YapTouchEffect] {
+    private mutating func retarget(at index: Int, event: YapTouchEvent, isLift: Bool = false) -> [YapTouchEffect] {
         // Far above or below the deck the finger has left. Past the sides it has only
         // reached the bezel, and still counts as on the edge key.
         if hasLeftKeyboard(event.point) { return cancelTouch(at: index) }
         let point = snapshot.clampedToDeck(event.point)
         guard !isResting(touches[index]), let target = slideTarget(at: point, for: touches[index]) else { return [] }
+        // A fast-lifting thumb peeling off a bottom-row letter onto Space, Shift, or Delete
+        // on the lift frame alone should keep the character it tapped instead of dropping it.
+        if isLift, touches[index].role == .character, touches[index].currentSpec != nil, target.role != .character {
+            return []
+        }
         touches[index].regionID = target.id
         touches[index].regionFrame = target.visualFrame
 
@@ -1334,12 +1358,27 @@ public struct YapTouchArbiter: Sendable {
     }
 
     /// Keeps the hitbox engine's idea of the text before the cursor in step with what has
-    /// just been typed, until the host says how the field really stands. Whether the word
-    /// so far is a whole one is not the arbiter's to know.
+    /// just been typed, until the host says how the field really stands. Updating
+    /// `wordPrefix` lets the next rolled-over finger use prefix prediction immediately, while
+    /// clearing stale `nextLetters` and `wordState` computed for the prior cursor state.
     private mutating func noteTyped(_ text: String) {
+        if hitboxContext.isSecure {
+            hitboxContext.previousCharacter = nil
+            hitboxContext.wordPrefix = ""
+            hitboxContext.nextLetters = nil
+            hitboxContext.wordState = .unknown
+            return
+        }
         guard let last = text.last else { return }
         hitboxContext.previousCharacter = last
+        hitboxContext.nextLetters = nil
         hitboxContext.wordState = .unknown
+        if text.allSatisfy({ $0.isLetter || YapTextClass.isApostrophe($0) }) {
+            let updated = hitboxContext.wordPrefix + text
+            hitboxContext.wordPrefix = updated.count <= YapReedLexiconIndex.maximumKeys ? updated : ""
+        } else {
+            hitboxContext.wordPrefix = ""
+        }
     }
 
     private mutating func afterTyping(_ text: String) {
