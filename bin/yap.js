@@ -7,17 +7,20 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { sourceHash } from '../scripts/source-hash.mjs'
 
 const root = path.resolve(import.meta.dirname, '..')
-const support = path.join(homedir(), 'Library', 'Application Support', 'yap')
+const homeDir = process.env.YAP_HOME_DIR && path.isAbsolute(process.env.YAP_HOME_DIR)
+  ? process.env.YAP_HOME_DIR
+  : homedir()
+const support = path.join(homeDir, 'Library', 'Application Support', 'yap')
 const app = process.env.YAP_APP_PATH ?? '/Applications/Yap.app'
-const helper = path.join(app, 'Contents', 'MacOS', 'Yap')
+const helper = process.env.YAP_HELPER_PATH ?? path.join(app, 'Contents', 'MacOS', 'Yap')
 const buildInfoPath = path.join(support, 'build.json')
 
 const BUNDLE_ID = 'com.yap-dictate.app'
-const configPath = path.join(homedir(), '.config', 'yap', 'config.json')
+const configPath = path.join(homeDir, '.config', 'yap', 'config.json')
 const statePath = path.join(support, 'state.json')
 const historyPath = path.join(support, 'history.jsonl')
-const logPath = path.join(homedir(), 'Library', 'Logs', 'yap', 'yap.log')
-const agentPath = path.join(homedir(), 'Library', 'LaunchAgents', `${BUNDLE_ID}.plist`)
+const logPath = path.join(homeDir, 'Library', 'Logs', 'yap', 'yap.log')
+const agentPath = path.join(homeDir, 'Library', 'LaunchAgents', `${BUNDLE_ID}.plist`)
 
 const MAX_HOTKEYS = 5
 const DEFAULTS = {
@@ -117,6 +120,7 @@ Usage: yap <command>
   server <subcommand>      Let this Linux machine transcribe and polish for your paired devices
                            (init | start | pair | status | revoke; yap server help)
   ambient search <terms>   Search saved Ambient speech (yap ambient search --help)
+  journal <subcommand>     Read-only structured journal tools (day | search | meetings | meeting | ambient | people | loops | notes | photos | dictations | chats)
   meeting <subcommand>     Record, list, show, rename, recover, or diarize long meetings
                            (start | stop | status | list | show <id> | transcribe <file> | rename | recover | panel)
   makima <subcommand>        Manage hands-free commands and dry-run a spoken sentence (yap makima help)
@@ -1227,6 +1231,12 @@ switch (command) {
   case 'lyla': {
     requireHelper()
     const result = spawnSync(helper, ['makima', ...args], { stdio: 'inherit' })
+    process.exit(result.status ?? 1)
+    break
+  }
+  case 'journal': {
+    requireHelper()
+    const result = spawnSync(helper, ['journal', ...args], { stdio: 'inherit' })
     process.exit(result.status ?? 1)
     break
   }

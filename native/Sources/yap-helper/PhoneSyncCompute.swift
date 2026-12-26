@@ -282,11 +282,11 @@ struct PhoneSyncChatRequest: Decodable, Equatable, Sendable {
         var content: String
     }
 
-    static let maxBodyBytes = 128 * 1024
-    static let maxTextBytes = 64 * 1024
-    static let maxMessages = 8
-    static let maxTokens = 1_024
-    static let timeout: TimeInterval = 35
+    static let maxBodyBytes = 512 * 1024
+    static let maxTextBytes = 256 * 1024
+    static let maxMessages = 32
+    static let maxTokens = 2_048
+    static let timeout: TimeInterval = 90
 
     var messages: [Message]
     var maxTokens: Int?

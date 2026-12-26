@@ -94,6 +94,10 @@ public struct YapMakimaMeans {
     public var mac: @MainActor () -> String? = { nil }
     /// A phrase somebody has given something to do, whatever it sounds like.
     public var isCommand: @MainActor (String) -> Bool = { _ in false }
+    /// Optional structured journal tool engine for the multi-step Makima agent loop.
+    public var journalEngine: (@MainActor () -> YapJournalEngine?)? = nil
+    /// Optional tool-calling agent writer for a backend (e.g. Yap Server / large Mac model).
+    public var agentStep: (@MainActor (YapMakimaBackend) -> YapMakimaAgent.ModelStep?)? = nil
     /// Has a Mac do something. Nil when it is no command after all.
     public var act: @MainActor (String) async -> Deed?
     /// The yes or the no to what it asked.
@@ -171,12 +175,15 @@ public final class YapMakimaChat: ObservableObject {
     public enum Stage: Equatable, Sendable {
         /// What there is is being looked through.
         case finding
+        /// A specific journal tool is running (e.g. "Reading Launch Review…").
+        case working(String)
         /// Somebody writes it from the lines that fit. `by` is where, when that is not on this device.
         case writing(by: String?)
 
         public var words: String {
             switch self {
             case .finding: return "Finding what fits…"
+            case .working(let label): return label
             case .writing(let by): return by.map { "Writing on \($0)…" } ?? "Writing…"
             }
         }
@@ -275,6 +282,7 @@ public final class YapMakimaChat: ObservableObject {
         live.values.forEach { $0.cancel() }
         live = [:]
         (work, pending, last, speechless, answers, writing, proposed, isActing) = (nil, 0, nil, [], [], nil, nil, false)
+        inlineContexts = [:]
         loading = nil
         draftSoFar = nil
         if partial != nil { partial = nil }
@@ -333,15 +341,19 @@ public final class YapMakimaChat: ObservableObject {
         }
     }
 
+    /// Optional inline chat context attached to a question asked via `@makima` inside another chat.
+    private var inlineContexts: [Data: YapAgentInlineContext] = [:]
+
     // MARK: Asking
 
     @discardableResult
-    public func ask(_ text: String, answering: Data? = nil) -> Data? {
+    public func ask(_ text: String, answering: Data? = nil, inlineContext: YapAgentInlineContext? = nil) -> Data? {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, isCurrent(turn) else { return nil }
         open()
         var mine = YapMakimaTurn(isMine: true, at: next(), text: String(text.prefix(2_000)))
         mine.answers = answering
+        if let inlineContext { inlineContexts[mine.id] = inlineContext }
         add(mine)
         reply(to: mine)
         return mine.id
@@ -563,7 +575,52 @@ public final class YapMakimaChat: ObservableObject {
         guard isCurrent(turn) else { return nil }
 
         // Said back at once, and to nobody else.
-        if let small = YapMakimaSmallTalk.reply(to: text) { return Reply(text: small) }
+        let inlineCtx = inlineContexts.removeValue(forKey: mine.id)
+        if inlineCtx == nil, let small = YapMakimaSmallTalk.reply(to: text) { return Reply(text: small) }
+
+        // Multi-step native tool-calling agent path when a journal tool engine & capable agent writer are available.
+        if let engine = means.journalEngine?(), let stepProvider = means.agentStep {
+            let history = YapMakimaMemory(turns, for: mine.id, room: .agent, now: now()).exchanges
+            for backend in means.priority().order {
+                guard let writer = means.writers.first(where: { $0.backend == backend && $0.isReady() }),
+                      let step = stepProvider(backend)
+                else { continue }
+                let id = UUID(), where_ = YapMakimaPlace(backend, name: writer.by())
+                (writing, partial, draftSoFar, place) = (id, nil, nil, where_)
+                at(.finding)
+                let agentResult = await YapMakimaAgent.run(
+                    question: text,
+                    history: history,
+                    engine: engine,
+                    now: now(),
+                    inlineContext: inlineCtx,
+                    isOpen: { [weak self] in
+                        self?.writing == id && self?.isCurrent(turn) == true
+                    },
+                    onStage: { [weak self] label in
+                        if self?.writing == id { self?.at(.working(label)) }
+                    },
+                    onStreamText: { [weak self] cleanText in
+                        guard let self, self.writing == id, self.isCurrent(turn) else { return false }
+                        guard !cleanText.isEmpty else { return true }
+                        var hers = self.partial ?? YapMakimaTurn(isMine: false, at: self.next(), text: cleanText)
+                        (hers.text, hers.answers) = (cleanText, self.isApart(mine.id))
+                        if case .finding = self.stage { self.at(.writing(by: where_.elsewhere)) }
+                        self.partial = hers
+                        return true
+                    },
+                    step: step
+                )
+                guard isCurrent(turn) else { return nil }
+                if let agentResult, !agentResult.text.isEmpty {
+                    let there = YapMakimaPlace(backend, name: agentResult.by ?? where_.name)
+                    place = there
+                    return Reply(text: agentResult.text, sources: agentResult.sources, place: there)
+                }
+                (writing, partial, draftSoFar) = (nil, nil, nil)
+            }
+        }
+
         // What it is about, by itself or with what was said before.
         let asked = YapMakimaQuestion(text, known: means.known(), now: now()), question = asked.following(last)
         // "The third one" is of the last answer that had three.

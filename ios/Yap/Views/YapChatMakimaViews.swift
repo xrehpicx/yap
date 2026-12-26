@@ -264,8 +264,21 @@ struct YapChatMakimaSources: View, Equatable {
         } else if plays(source) {
             Image(systemName: "play.circle.fill").font(.system(size: 22)).foregroundStyle(YapEditorialPalette.accent)
         } else {
-            Image(systemName: source.kind == .note ? "note.text" : source.kind == .meeting ? "person.2.wave.2" : source.kind == .visual ? "photo" : "waveform")
+            Image(systemName: symbol(for: source.kind))
                 .font(.system(size: 14, weight: .medium)).foregroundStyle(.secondary)
+        }
+    }
+
+    private func symbol(for kind: YapMakimaSource.Kind) -> String {
+        switch kind {
+        case .note: return "note.text"
+        case .meeting: return "person.2.wave.2"
+        case .visual: return "photo"
+        case .dictation: return "mic"
+        case .person: return "person.crop.circle"
+        case .chat: return "bubble.left.and.bubble.right"
+        case .loop: return "checkmark.circle"
+        case .ambient: return "waveform"
         }
     }
 
@@ -279,7 +292,15 @@ struct YapChatMakimaSources: View, Equatable {
     private func meta(_ source: YapMakimaSource, isFirst: Bool) -> String {
         let day = YapMeetingLibrary.dayLabel(YapVibesDates.dayKey(for: source.at, calendar: .current))
         let time = source.at.formatted(date: .omitted, time: .shortened)
-        let kind = source.kind == .note ? "Note" : source.kind == .visual ? "Photo" : ""
+        let kind: String = switch source.kind {
+        case .note: "Note"
+        case .visual: "Photo"
+        case .dictation: "Dictation"
+        case .person: "Person"
+        case .chat: "Chat"
+        case .loop: "Open loop"
+        case .ambient, .meeting: ""
+        }
         return [isFirst ? "\(day), \(time)" : time, kind, source.speaker, isFirst && source.kind != .note ? source.title : "", source.mac ?? ""]
             .filter { !$0.isEmpty }.joined(separator: " · ")
     }

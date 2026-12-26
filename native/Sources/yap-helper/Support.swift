@@ -2,7 +2,16 @@ import Foundation
 import ServiceManagement
 
 enum Paths {
-    static let home = FileManager.default.homeDirectoryForCurrentUser
+    /// Respects `YAP_HOME_DIR` when set to an absolute path so CLI evaluations and fixtures run in complete isolation
+    /// from the user's real `~/.config/yap` and `~/Library/Application Support/yap`.
+    static let home: URL = {
+        if let raw = ProcessInfo.processInfo.environment["YAP_HOME_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty, raw.hasPrefix("/")
+        {
+            return URL(fileURLWithPath: raw, isDirectory: true)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
+    }()
 
     static let config = home.appendingPathComponent(".config/yap/config.json")
     static let support = home.appendingPathComponent("Library/Application Support/yap", isDirectory: true)
@@ -85,9 +94,11 @@ enum TestDataGuard {
 
     /// True when `url` is the real Yap support directory or anything inside it.
     static func isInsideRealSupportDirectory(_ url: URL) -> Bool {
-        let support = Paths.support.standardizedFileURL.resolvingSymlinksInPath().path
+        let realSupport = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/yap", isDirectory: true)
+            .standardizedFileURL.resolvingSymlinksInPath().path
         let path = url.standardizedFileURL.resolvingSymlinksInPath().path
-        return path == support || path.hasPrefix(support + "/")
+        return path == realSupport || path.hasPrefix(realSupport + "/")
     }
 
     /// Whether maintenance (crash sweep, clock repair, recovery) must refuse to touch `url`.

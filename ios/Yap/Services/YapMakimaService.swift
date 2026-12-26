@@ -47,6 +47,14 @@ final class YapMakimaService {
         chat.means?.priority = { YapMakimaPriority.saved() }
         chat.means?.mac = { [weak self] in self?.commanded?.macName }
         chat.means?.archive = { [weak self] in await self?.archive($0) ?? [] }
+        chat.means?.journalEngine = { [weak self] in
+            guard let self else { return nil }
+            let lock = self.lock
+            return YapJournalEngine(
+                isLocked: { lock.isLocked || YapSharedStore.shared.loadPrivacyLockEnabled() },
+                snapshot: { [weak self] in await self?.buildJournalSnapshot() }
+            )
+        }
         chat.setLocked(lock.isLocked)
     }
 
@@ -99,6 +107,86 @@ final class YapMakimaService {
         let sources = await Task.detached(priority: .userInitiated) { Self.sources(days, entries, notes, photos) }.value
         guard !lock.isLocked else { return nil }
         return (sources, Dictionary(near.map { ($0.passageID, $0.score) }, uniquingKeysWith: max))
+    }
+
+    /// Builds a fail-closed read-only `YapJournalSnapshot` for the shared `YapJournalEngine` tool layer on iOS.
+    private func buildJournalSnapshot() async -> YapJournalSnapshot? {
+        guard !lock.isLocked, !YapSharedStore.shared.loadPrivacyLockEnabled() else { return nil }
+        app.notes.open()
+        let (days, entries) = record
+        let notes = app.notes.notes
+        let photos = YapVisualCaptureService.shared.moments
+        let peopleRecords = app.people.contents.people
+
+        var meetings: [YapJournalMeeting] = []
+        for entry in entries where !entry.isRecording && !entry.isAmbient {
+            if entry.isLocked {
+                meetings.append(YapJournalMeeting(
+                    id: entry.id, title: entry.title, startedAt: entry.startedAt,
+                    durationSeconds: entry.durationSeconds, isAmbient: false, isSealed: true))
+                continue
+            }
+            let turns = entry.turns.map { t in
+                YapJournalTurn(
+                    id: t.id.uuidString, speaker: t.speaker, text: t.text,
+                    at: t.timestamp, offsetSeconds: max(0, t.timestamp.timeIntervalSince(entry.startedAt)))
+            }
+            let decisions = entry.brief.decisions.map { item in item.speaker.map { "\($0): \(item.text)" } ?? item.text }
+            let actions = entry.brief.actions.map { item in item.speaker.map { "\($0): \(item.text)" } ?? item.text }
+            meetings.append(YapJournalMeeting(
+                id: entry.id, title: entry.title, startedAt: entry.startedAt,
+                durationSeconds: entry.durationSeconds, isAmbient: false, isSealed: false,
+                speakers: entry.speakers, summary: entry.brief.summary ?? entry.vibes?.summary ?? "",
+                decisions: decisions, actions: actions, notes: entry.notes, turns: turns))
+        }
+        for episode in days.lazy.flatMap(\.episodes) {
+            let turns = episode.turns.map { t in
+                YapJournalTurn(id: t.id.uuidString, speaker: t.speaker, text: t.text, at: t.timestamp, offsetSeconds: 0)
+            }
+            if let first = turns.first {
+                meetings.append(YapJournalMeeting(
+                    id: episode.id, title: episode.headline, startedAt: first.at,
+                    durationSeconds: episode.durationSeconds,
+                    isAmbient: true, isSealed: false, speakers: episode.speakers, turns: turns))
+            }
+        }
+        let journalNotes = notes.filter { !$0.isBlank }.map { n in
+            YapJournalNote(
+                id: n.id.uuidString, title: n.title, text: n.text,
+                updatedAt: Date(timeIntervalSince1970: Double(n.updatedAtMillis) / 1_000))
+        }
+        let journalPhotos = photos.filter { !$0.isLocked }.map { p in
+            YapJournalPhoto(
+                id: p.id.uuidString, sessionId: nil, kind: "photo",
+                caption: p.caption ?? "", ocrText: p.ocrText ?? "",
+                capturedAt: p.capturedAt, isLocked: false)
+        }
+        let journalPeople = peopleRecords.map { p in
+            YapJournalPerson(id: p.id, name: p.name, role: "", notes: "", conversationCount: 0)
+        }
+        var journalChats: [YapJournalChatMessage] = []
+        if !lock.isLocked, !YapSharedStore.shared.loadPrivacyLockEnabled(), !app.chats.isLocked {
+            let engine = app.chats.engine
+            if let convos = try? await engine.conversations() {
+                for convo in convos where convo.peer != YapMakima.id {
+                    guard !lock.isLocked, !YapSharedStore.shared.loadPrivacyLockEnabled() else { return nil }
+                    let chatIDHex = convo.id.map { String(format: "%02x", $0) }.joined()
+                    guard let msgs = try? await engine.messages(in: convo.address, limit: 60) else { continue }
+                    for msg in msgs {
+                        guard case .text(let body) = msg.body, !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+                        let sender = msg.isMine ? "You" : (app.chats.contact(msg.author)?.name ?? convo.title)
+                        let at = YapMeshClock.date(msg.time)
+                        journalChats.append(YapJournalChatMessage(
+                            id: msg.id.base64EncodedString(), chatId: chatIDHex, chatTitle: convo.title,
+                            sender: sender, isMine: msg.isMine, text: body, at: at))
+                    }
+                }
+            }
+        }
+        guard !lock.isLocked, !YapSharedStore.shared.loadPrivacyLockEnabled() else { return nil }
+        return YapJournalSnapshot(
+            meetings: meetings, notes: journalNotes, photos: journalPhotos,
+            dictations: [], people: journalPeople, loops: [], chats: journalChats)
     }
 
     /// Only what may be read right now: nothing locked, and no meeting that is still going on.
@@ -305,6 +393,8 @@ extension YapAppModel {
         case .visual:
             guard YapVisualCaptureService.shared.moments.contains(where: { $0.id == id && !$0.isLocked }) else { return false }
             jump(.visual)
+        case .dictation, .person, .chat, .loop:
+            jump(.ambientTurn)
         }
         return true
     }

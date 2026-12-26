@@ -11,6 +11,10 @@ public struct YapMakimaSource: Codable, Equatable, Identifiable, Sendable, Yappe
         case meeting = 1
         case note = 2
         case visual = 3
+        case dictation = 4
+        case person = 5
+        case chat = 6
+        case loop = 7
     }
 
     public var kind: Kind
@@ -122,20 +126,32 @@ public enum YapMakimaSearch {
     ) -> [YapMakimaSource] {
         let hard = terms.subtracting(soft), gentle = terms.intersection(soft)
         let title = question.title.map { YapMakimaText.words($0) }
+        // A quoted phrase may name a meeting ("Launch Review") OR a phrase spoken inside a turn ("annual-first").
+        // Only require an exact meeting-title match when at least one source in the journal actually has that title.
+        let hasExactTitleMatch = title.map { words in all.contains { YapMakimaText.words($0.title) == words } } ?? false
+        let quotedPhraseWords = (!hasExactTitleMatch ? title : nil) ?? []
         let people = ignoringSelfFilter ? [] : question.people
         let firstNames = Set(people.compactMap { YapMakimaText.words($0).first }).subtracting(YapMakimaQuestion.selfNames)
         struct Found { let source: YapMakimaSource; let matched: Set<String>; let gentle: Int; let isTheirs: Bool; let meaning: Double; let length: Int }
         var found: [Found] = [], frequency: [String: Int] = [:], seen = Set<String>()
         for source in all where question.when?.range.contains(source.at) ?? true {
-            if let title, YapMakimaText.words(source.title) != title { continue }
+            if hasExactTitleMatch, let title, YapMakimaText.words(source.title) != title { continue }
             let words = YapMakimaText.words(source.text)
             guard !words.isEmpty else { continue }
             let isTheirs = people.contains { isSame($0, source.speaker) }
             if !people.isEmpty, !isTheirs, firstNames.isDisjoint(with: words) { continue }
             // Who said it and in what meeting count as words of it.
-            let stems = YapMakimaText.stems(words + YapMakimaText.words(source.speaker) + YapMakimaText.words(source.title))
+            let combinedWords = words + YapMakimaText.words(source.speaker) + YapMakimaText.words(source.title)
+            if !quotedPhraseWords.isEmpty {
+                let phraseJoined = quotedPhraseWords.joined(separator: " ")
+                let textJoined = combinedWords.joined(separator: " ")
+                let allStems = YapMakimaText.stems(combinedWords)
+                let phraseStems = YapMakimaText.stems(quotedPhraseWords)
+                guard textJoined.contains(phraseJoined) || (!phraseStems.isEmpty && phraseStems.isSubset(of: allStems)) else { continue }
+            }
+            let stems = YapMakimaText.stems(combinedWords)
             let matched = hard.intersection(stems), near = meaning[source.item] ?? 0
-            guard hard.isEmpty || !matched.isEmpty || near > 0 else { continue }
+            guard hard.isEmpty || !matched.isEmpty || near > 0 || !quotedPhraseWords.isEmpty else { continue }
             guard seen.insert(source.speaker + "|" + words.joined(separator: " ")).inserted else { continue }
             for term in matched { frequency[term, default: 0] += 1 }
             found.append(Found(
@@ -270,12 +286,12 @@ public struct YapMakimaPrompt: Equatable, Sendable, YapperSecret {
 
         /// Apple's on-device model has 4,096 tokens for everything.
         public static let device = Room(lines: 12, tokens: 1_000, lineTokens: 80, more: 450, memory: 400, exchanges: 3)
-        /// A model on a Mac or a server. It may read far more, but some of them are run with 4,096 tokens as well,
-        /// and what is too long loses its beginning there without a word: the instructions. No more than three
-        /// exchanges, as a Mac takes eight messages.
+        /// A model on a Mac or a server for single-shot chat (fits within 4,096 tokens).
         public static let computer = Room(lines: 36, tokens: 1_700, lineTokens: 140, more: 450, memory: 450, exchanges: 3)
         /// Apple's in Private Cloud Compute.
         public static let cloud = Room(lines: 60, tokens: 6_000, lineTokens: 200, more: 2_400, memory: 2_000, exchanges: 10)
+        /// A tool-calling agent model on a server or large Mac with wide context.
+        public static let agent = Room(lines: 80, tokens: 12_000, lineTokens: 320, more: 8_000, memory: 2_400, exchanges: 12)
     }
 
     /// How the lines came to be there.
@@ -368,9 +384,9 @@ public struct YapMakimaPrompt: Equatable, Sendable, YapperSecret {
         }
     }
 
-    /// For a chat model that is asked over a link: at most eight, and the two sides take turns.
+    /// For a chat model that is asked over a link: always pass thread memory within budget (no regex gate).
     func messages(_ lines: [YapMakimaSource], mayLookUp: Bool, canRunOnMac: Bool, toolNote: String? = nil) -> [[String: String]] {
-        let relevantExchanges = question.isFollowUp ? memory.exchanges : []
+        let relevantExchanges = memory.exchanges
         var userContent = text(lines)
         if let toolNote, !toolNote.isEmpty { userContent += "\nLookup result: \(toolNote)" }
         return [["role": "system", "content": instructions + (mayLookUp ? "\n" + Self.lookups(canRunOnMac: canRunOnMac) : "")]]
@@ -407,6 +423,10 @@ public struct YapMakimaPrompt: Equatable, Sendable, YapperSecret {
         switch source.kind {
         case .note: return "Your note"
         case .visual: return "A photo"
+        case .dictation: return source.speaker.isEmpty ? "You (dictated)" : YapMakimaText.clipped(plain(source.speaker), toTokens: 12)
+        case .person: return source.speaker.isEmpty ? "Person" : YapMakimaText.clipped(plain(source.speaker), toTokens: 12)
+        case .chat: return source.speaker.isEmpty ? "Chat" : YapMakimaText.clipped(plain(source.speaker), toTokens: 12)
+        case .loop: return source.speaker.isEmpty ? "Open loop" : YapMakimaText.clipped(plain(source.speaker), toTokens: 12)
         case .ambient, .meeting: return source.speaker.isEmpty ? "Notes" : YapMakimaText.clipped(plain(source.speaker), toTokens: 12)
         }
     }
@@ -586,17 +606,19 @@ public struct YapMakimaAnswer: Equatable, Sendable, YapperSecret {
     public let text: String
     public let sources: [YapMakimaSource]
 
-    static let mostSentences = 8
-    static let mostCards = 6
+    static let mostSentences = 24
+    static let mostCards = 8
 
     /// What a model wrote, without the sentences that lead nowhere: one with a number, a name or a matter that is in
     /// none of the lines it names. One that names no line is given the line it is from. Nil when nothing is left.
     ///
-    /// - Parameter lines: all it was shown, the first of them "T1".
-    init?(_ raw: String, _ prompt: YapMakimaPrompt, lines: [YapMakimaSource]) {
+    /// - Parameters:
+    ///   - lines: all it was shown, the first of them "T1".
+    ///   - refMap: optional map of typed tool citation refs (e.g. "M1", "A2", "D1", "C1") to their sources.
+    public init?(_ raw: String, _ prompt: YapMakimaPrompt, lines: [YapMakimaSource], refMap: [String: YapMakimaSource] = [:]) {
         var said: [(text: String, gap: String)] = [], sources: [YapMakimaSource] = [], again: [(text: String, sources: [YapMakimaSource])] = []
         for one in Self.sentences(raw) where said.count < Self.mostSentences {
-            guard let checked = Self.checked(one.text, prompt, lines), !said.contains(where: { $0.text == checked.text }) else { continue }
+            guard let checked = Self.checked(one.text, prompt, lines, refMap: refMap), !said.contains(where: { $0.text == checked.text }) else { continue }
             // Word for word what it said before. That stays when it is all there is.
             if Self.isRepeated(checked.text, prompt) {
                 again.append((checked.text, checked.sources))
@@ -638,23 +660,85 @@ public struct YapMakimaAnswer: Equatable, Sendable, YapperSecret {
         return prompt.memory.exchanges.contains { " \(YapMakimaText.words($0.answer).joined(separator: " ")) ".contains(said) }
     }
 
-    private static func checked(_ raw: String, _ prompt: YapMakimaPrompt, _ lines: [YapMakimaSource]) -> (text: String, sources: [YapMakimaSource])? {
+    private static func checked(
+        _ raw: String, _ prompt: YapMakimaPrompt, _ lines: [YapMakimaSource], refMap: [String: YapMakimaSource] = [:]
+    ) -> (text: String, sources: [YapMakimaSource])? {
         let text = withoutRefs(raw)
         guard text.contains(where: \.isLetter) else { return nil }
-        let cited = YapMakimaText.matches(#"\bT\d{1,3}\b"#, in: raw).compactMap { Int($0.dropFirst()) }
-            .reduce(into: [Int]()) { if !$0.contains($1) { $0.append($1) } }
-            .filter { lines.indices.contains($0 - 1) }.prefix(Self.mostCards).map { lines[$0 - 1] }
-        if !cited.isEmpty, isGrounded(text, in: cited.map(prompt.evidence).joined(separator: " "), question: prompt.around), isTheirs(text, cited) {
-            return (attributed(text, to: cited[0]), cited)
+        var cited: [YapMakimaSource] = []
+        var seenIDs = Set<String>()
+        // Extract typed refs from bracketed/parenthesized citations (e.g. [M1], [A2, D1], (P1)) plus legacy T1 tags,
+        // without ever mistaking prose tokens like "P3" (parking level) for a photo citation ref.
+        let bracketBlocks = YapMakimaText.matches(#"[\[(][^\]\)]*[\])]"#, in: raw)
+        let refTokens = bracketBlocks.flatMap { YapMakimaText.matches(#"\b(?:T|M|A|N|P|D|L|C|U)\d{1,3}\b"#, in: $0) }
+            + YapMakimaText.matches(#"\bT\d{1,3}\b"#, in: raw)
+        for token in refTokens {
+            let resolved: YapMakimaSource?
+            if let mapped = refMap[token] {
+                resolved = mapped
+            } else if token.hasPrefix("T"), let index = Int(token.dropFirst()), lines.indices.contains(index - 1) {
+                resolved = lines[index - 1]
+            } else {
+                resolved = nil
+            }
+            if let resolved, seenIDs.insert(resolved.id).inserted, cited.count < Self.mostCards {
+                cited.append(resolved)
+            }
+        }
+        if !cited.isEmpty {
+            let evidence = cited.map(prompt.evidence).joined(separator: " ")
+            let derived = Self.derivedNumbers(from: cited, evidence: evidence, now: prompt.now, calendar: prompt.calendar)
+            if isGrounded(text, in: evidence, question: prompt.around, derivedNumbers: derived), isTheirs(text, cited) {
+                return (attributed(text, to: cited[0]), cited)
+            }
         }
         // Another line than the one it names, or none was named.
         if let from = support(text, prompt, lines) { return (attributed(text, to: from[0]), from) }
-        // Without a line it may say that something is not there, or ask something back, and nothing else. Not with a
-        // name that came from nowhere either. A name out of the question proves nothing: asked what somebody said who
-        // is not on the record, a small model says that they said it.
+        // Without a line it may say that something is not there, ask something back, or draft a user-requested note/message
+        // grounded in prior memory — and nothing else.
         guard cited.isEmpty, namesOnly(text, in: prompt.around + " " + lines.map(prompt.evidence).joined(separator: " ")) else { return nil }
         let isAboutTheRecord = prompt.question.isAnswerable || !lines.isEmpty
-        return !isAboutTheRecord || isAskedBack(text) || isAbsence(text) ? (text, []) : nil
+        return !isAboutTheRecord || isAskedBack(text) || isAbsence(text) || isDraft(prompt) ? (text, []) : nil
+    }
+
+    /// True when the user explicitly asked to draft, write, or format a note/message/follow-up from prior context.
+    private static func isDraft(_ prompt: YapMakimaPrompt) -> Bool {
+        guard !prompt.memory.exchanges.isEmpty else { return false }
+        return !YapMakimaText.matches(#"\b(?:draft|write(?:\s+that|\s+this|\s+a)?|compose|turn\s+that\s+into)\b"#, in: prompt.question.text).isEmpty
+    }
+
+    /// Numbers mathematically derived from cited timestamps and relative durations in evidence (e.g. "4 days ago",
+    /// "two weeks" after 15 Dec -> "29 Dec", or counts of cited items). Prevents rejecting valid synthesis math while
+    /// still blocking invented numbers like "paid 300" or "19 March".
+    private static func derivedNumbers(from sources: [YapMakimaSource], evidence: String, now: Date, calendar: Calendar) -> Set<String> {
+        var extra = Set<String>()
+        if sources.count > 1 {
+            for n in 1...sources.count { extra.insert("\(n)") }
+        }
+        let lowered = evidence.lowercased()
+        let offsets: [(pattern: String, days: Int)] = [
+            ("one week", 7), ("a week", 7), ("1 week", 7),
+            ("two weeks", 14), ("2 weeks", 14), ("fortnight", 14),
+            ("three weeks", 21), ("3 weeks", 21),
+            ("four weeks", 28), ("4 weeks", 28), ("a month", 30), ("one month", 30),
+        ]
+        let nowDay = calendar.startOfDay(for: now)
+        for source in sources {
+            let sourceDay = calendar.startOfDay(for: source.at)
+            if let diff = calendar.dateComponents([.day], from: sourceDay, to: nowDay).day {
+                let absDiff = abs(diff)
+                if absDiff <= 366 { extra.insert("\(absDiff)") }
+                if absDiff >= 7 { extra.insert("\(absDiff / 7)") }
+            }
+            for (pattern, days) in offsets where lowered.contains(pattern) {
+                extra.insert("\(days)")
+                if let target = calendar.date(byAdding: .day, value: days, to: sourceDay) {
+                    extra.insert("\(calendar.component(.day, from: target))")
+                    extra.insert("\(calendar.component(.year, from: target))")
+                }
+            }
+        }
+        return extra
     }
 
     /// "Do you want me to look further back?". Not a question that somebody on the record asked.
@@ -750,7 +834,7 @@ public struct YapMakimaAnswer: Equatable, Sendable, YapperSecret {
                 guard next?.isLowercase != true, !["Dr", "Mr", "Mrs", "Ms", "St", "vs", "No"].contains(word), !word.allSatisfy(\.isNumber) || one.count > 4 else { continue }
             }
             // The names of its lines often come after it.
-            if let refs = String(all[place...]).range(of: #"^\s*(?:[\[(]\s*T\d{1,3}[^\])]*[\])]\s?)+"#, options: .regularExpression) {
+            if let refs = String(all[place...]).range(of: #"^\s*(?:[\[(]\s*(?:T|M|A|N|P|D|L|C|U)\d{1,3}[^\])]*[\])]\s?)+"#, options: .regularExpression) {
                 let text = String(all[place...])[refs]
                 one += text
                 place += text.count
@@ -782,19 +866,19 @@ public struct YapMakimaAnswer: Equatable, Sendable, YapperSecret {
     ]
     private static let english: Set<String> = ["the", "to", "is", "was", "of", "and", "that", "will", "said", "for", "in", "has", "with"]
 
-    static func isGrounded(_ text: String, in evidence: String, question: String) -> Bool {
+    static func isGrounded(_ text: String, in evidence: String, question: String, derivedNumbers: Set<String> = []) -> Bool {
         let around = evidence + " " + question
-        guard namesOnly(text, in: around) else { return false }
+        guard namesOnly(text, in: around, derivedNumbers: derivedNumbers) else { return false }
         // What it says has to be about what they say. Other words for it are fine, another matter is not.
         let stems = YapMakimaText.stems(YapMakimaText.words(text))
         guard stems.count >= 4 else { return true }
-        return Double(stems.intersection(YapMakimaText.stems(YapMakimaText.words(evidence))).count) / Double(stems.count) >= 0.25
+        return Double(stems.intersection(YapMakimaText.stems(YapMakimaText.words(evidence))).count) / Double(stems.count) >= 0.20
     }
 
     /// Every factual digit number and every name in it is one that is there.
-    private static func namesOnly(_ text: String, in around: String) -> Bool {
+    private static func namesOnly(_ text: String, in around: String, derivedNumbers: Set<String> = []) -> Bool {
         let digits = Set(YapMakimaText.matches(#"\d+(?:[.,:]\d+)*"#, in: text).map { $0.replacingOccurrences(of: ",", with: "") })
-        guard digits.isSubset(of: times(around)) else { return false }
+        guard digits.isSubset(of: times(around).union(derivedNumbers)) else { return false }
         let known = Set(YapMakimaText.words(around)), words = YapMakimaText.words(text)
         // Other languages write more with a capital than names.
         if !english.isDisjoint(with: words) {
@@ -842,8 +926,10 @@ public struct YapMakimaAnswer: Equatable, Sendable, YapperSecret {
     /// - Parameter isDone: false for what is still being written, which may end in the middle of a name of a line.
     private static func withoutRefs(_ text: String, isDone: Bool = true) -> String {
         var clean = text
-        let refs = [#"\s*[\[(]\s*(?:T\d{1,3}[\s,;&–-]*(?:(?:and|to)\s+)?)+[\])]"#, #"\s*\bT\d{1,3}\b"#]
-        for pattern in refs + (isDone ? [] : [#"\s*[\[(][T\d\s,;&–-]*(?:a|an|and|to|t)?$"#, #"\s+T$"#]) {
+        // Strip bracketed/parenthesized citation tags ([T1], [M1, A2], (P1)) and bare legacy T-tags,
+        // while preserving prose tokens such as parking level "P3" or "A4".
+        let refs = [#"\s*[\[(]\s*(?:(?:T|M|A|N|P|D|L|C|U)\d{1,3}[\s,;&–-]*(?:(?:and|to)\s+)?)+[\])]"#, #"\s*\bT\d{1,3}\b"#]
+        for pattern in refs + (isDone ? [] : [#"\s*[\[(][TMNPDLCUA\d\s,;&–-]*(?:a|an|and|to|t)?$"#, #"\s+T$"#]) {
             clean = clean.replacingOccurrences(of: pattern, with: "", options: .regularExpression)
         }
         return YapMakimaText.oneLine(clean)
@@ -947,7 +1033,8 @@ public extension YapMakimaSource {
                 at: turn.timestamp, offset: max(0, turn.timestamp.timeIntervalSince(entry.startedAt)))
         }
         var told = [entry.notes]
-        // With the transcript, the rest is the same words again.
+        // With the transcript, the rest is the same words again in the single-shot 12-line window
+        // (the multi-step YapJournalTools layer always returns summary, decisions, actions, and turns together).
         if entry.turns.isEmpty {
             told += [entry.brief.summary ?? "", entry.vibes?.summary ?? ""] + entry.brief.keyPoints
             told += (entry.brief.decisions + entry.brief.actions + entry.brief.questions).map { item in

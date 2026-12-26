@@ -364,6 +364,7 @@ public struct YapMakimaQuestion: Equatable, Sendable, YapperSecret {
     /// Words of a question that are about the asking.
     private static let asking: Set<String> = [
         "tell", "remind", "remember", "recall", "find", "show", "give", "anyone", "anybody", "someone", "somebody", "everyone",
+        "people", "others", "still", "open", "status", "stand", "stands", "currently", "waiting", "mean", "meant",
         "today", "yesterday", "tonight", "morning", "afternoon", "evening", "week", "last", "past", "time", "day", "days", "hour",
         "hours", "ago", "recent", "latest", "newest", "previous", "happen", "happened", "happening", "going", "new", "talk", "talked", "talking",
         "mention", "mentioned", "discuss", "discussed", "ask", "asked", "summarize", "summarise", "summary", "recap", "sum", "makima", "lyla", "hey",

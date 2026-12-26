@@ -1913,6 +1913,246 @@ final class YapMakimaTests: XCTestCase {
         XCTAssertFalse(YapMakimaMention.suggestsCompletion(in: "@alex"))
         XCTAssertFalse(YapMakimaMention.suggestsCompletion(in: "hello"))
     }
+
+    // MARK: - YapJournalTools, Retrieval Fixes, Agent Loop, and Grounding v2
+
+    func testQuotedPhraseSearchMatchesTranscriptBodyWithoutExactMeetingTitle() {
+        let sources = [
+            YapMakimaSource(
+                kind: .meeting, session: "pricing-sync", item: "t1", title: "Pricing Sync",
+                speaker: "Arjun", text: "We should do annual-first pricing on mobile before Q1.", at: day(-2, 11)
+            ),
+            YapMakimaSource(
+                kind: .meeting, session: "launch-review", item: "t2", title: "Launch Review",
+                speaker: "Priya", text: "Deck is ready.", at: day(-1, 14)
+            ),
+        ]
+        let q = YapMakimaQuestion("Who first brought up \"annual-first\"?", known: ["Arjun", "Priya"], now: now, calendar: calendar)
+        let hits = YapMakimaSearch.find(q, in: sources, limit: 10)
+        XCTAssertEqual(hits.map(\.speaker), ["Arjun"], "Quoted phrase inside transcript must not require exact meeting title match")
+    }
+
+    func testStopWordsDoNotBreakOpenLoopOrPeopleQuestions() {
+        let q = YapMakimaQuestion("What are people still waiting on from me?", known: ["Priya", "Dev"], now: now, calendar: calendar)
+        XCTAssertFalse(q.terms.contains("peopl"), "generic 'people' should be a stop word")
+        XCTAssertFalse(q.terms.contains("still"), "generic 'still' should be a stop word")
+        XCTAssertFalse(q.terms.contains("wait"), "generic 'waiting' should be a stop word")
+    }
+
+    func testGroundingV2PreservesProseTokensLikeP3AndAllowsDerivedDates() {
+        let ledger = YapJournalRefLedger()
+        let photoSrc = YapMakimaSource(
+            kind: .visual, session: "p-park", item: "p1", title: "Parking sign",
+            speaker: "", text: "P3 · C-41 (Thursday 17 Dec 2026)", at: day(-2, 18)
+        )
+        let ref = ledger.register(photoSrc) // P1
+        XCTAssertEqual(ref, "P1")
+
+        let check = YapMakimaGroundingV2.validate(
+            raw: "You parked on level P3, bay C-41 (4 days ago) [P1].",
+            ledger: ledger
+        )
+        XCTAssertFalse(check.needsRepair)
+        XCTAssertEqual(check.validRefs, ["P1"])
+        XCTAssertEqual(check.displayText, "You parked on level P3, bay C-41 (4 days ago).")
+        XCTAssertEqual(check.sources.map(\.id), [photoSrc.id])
+    }
+
+    func testJournalEngineAllElevenToolsSealedHonestyAndFailClosedPrivacyLock() async throws {
+        final class LockFlag: @unchecked Sendable { var value = false }
+        let locked = LockFlag()
+        let snapshot = YapJournalSnapshot(
+            meetings: [
+                YapJournalMeeting(
+                    id: "m-launch-1", title: "Launch Review", startedAt: day(-10, 10),
+                    durationSeconds: 1800, isAmbient: false, isSealed: false,
+                    speakers: ["Anika", "Priya"], summary: "Set initial launch target to 22 Dec.",
+                    decisions: ["Target 22 Dec"], actions: ["Priya: finalize QA deck"],
+                    turns: [
+                        YapJournalTurn(id: "m1#0", speaker: "Priya", text: "We should aim for 22 Dec.", at: day(-10, 10), offsetSeconds: 5),
+                    ]
+                ),
+                YapJournalMeeting(
+                    id: "m-sealed", title: "Term sheet — legal", startedAt: day(-4, 15),
+                    durationSeconds: 2400, isAmbient: false, isSealed: true,
+                    speakers: ["Anika", "Counsel"],
+                    turns: [
+                        YapJournalTurn(id: "s#0", speaker: "Counsel", text: "SECRET CLAUSE NEVER LEAK", at: day(-4, 15), offsetSeconds: 10),
+                    ]
+                ),
+                YapJournalMeeting(
+                    id: "a-physio", title: "Physio", startedAt: day(-4, 9),
+                    durationSeconds: 900, isAmbient: true, isSealed: false,
+                    speakers: ["Dr. Lobo", "Anika"],
+                    turns: [
+                        YapJournalTurn(id: "a#0", speaker: "Dr. Lobo", text: "3 sets of 12, twice daily, no running for two weeks.", at: day(-4, 9), offsetSeconds: 12),
+                    ]
+                ),
+            ],
+            notes: [
+                YapJournalNote(id: "n1", title: "Launch checklist", text: "Verify TestFlight + pricing paywall.", updatedAt: day(-1, 12)),
+            ],
+            photos: [
+                YapJournalPhoto(id: "ph1", sessionId: "m-launch-1", kind: "whiteboard", caption: "Parking sign", ocrText: "P3 · C-41", capturedAt: day(-2, 18)),
+                YapJournalPhoto(id: "ph-locked", sessionId: nil, kind: "photo", caption: "Private", ocrText: "TOP SECRET OCR", capturedAt: day(-1, 10), isLocked: true),
+            ],
+            dictations: [
+                YapJournalDictation(id: "d1", text: "Hi Dev, data room link attached.", app: "com.apple.mail", at: day(-1, 17)),
+            ],
+            people: [
+                YapJournalPerson(id: "u1", name: "Pooja Rao", role: "Design lead", notes: "Owns onboarding", conversationCount: 3),
+                YapJournalPerson(id: "u2", name: "Pooja Shah", role: "Flatmate", notes: "Has spare keys", conversationCount: 1),
+            ],
+            loops: [
+                YapJournalLoop(id: "l1", text: "Send data room link to Dev", completed: false, withSpeaker: "Dev", sessionId: "m-launch-1", sessionTitle: "Launch Review", spokenAt: day(-3, 14)),
+                YapJournalLoop(id: "l2", text: "Book dentist", completed: true, withSpeaker: "Anika", sessionId: "a-physio", sessionTitle: "Physio", spokenAt: day(-5, 11)),
+            ],
+            chats: [
+                YapJournalChatMessage(id: "c1", chatId: "kestrel", chatTitle: "Kestrel crew", sender: "Dev", isMine: false, text: "Can we push the beta link before Friday?", at: day(-1, 16)),
+            ]
+        )
+
+        let engine = YapJournalEngine(
+            isLocked: { locked.value },
+            now: { [now] in now },
+            calendar: calendar,
+            snapshot: { locked.value ? nil : snapshot }
+        )
+        let ledger = YapJournalRefLedger()
+
+        // 1. journal_day
+        let dayOut = try await engine.execute(.init(name: "journal_day", arguments: ["day": "today", "days": "14"]), ledger: ledger)
+        XCTAssertTrue(dayOut.jsonText.contains("Launch Review"))
+        XCTAssertFalse(dayOut.jsonText.contains("SECRET CLAUSE"), "sealed meeting turns must never appear")
+        XCTAssertFalse(dayOut.jsonText.contains("TOP SECRET OCR"), "locked photo must never appear")
+
+        // 2. journal_search
+        let searchOut = try await engine.execute(.init(name: "journal_search", arguments: ["query": "running two weeks"]), ledger: ledger)
+        XCTAssertTrue(searchOut.jsonText.contains("Dr. Lobo"))
+
+        // 3. meetings_list & 4. meeting_read (sealed honesty)
+        let listOut = try await engine.execute(.init(name: "meetings_list", arguments: [:]), ledger: ledger)
+        XCTAssertTrue(listOut.jsonText.contains("Term sheet"))
+        let sealedRead = try await engine.execute(.init(name: "meeting_read", arguments: ["meeting_id": "m-sealed"]), ledger: ledger)
+        XCTAssertTrue(sealedRead.jsonText.contains("\"sealed\":true"))
+        XCTAssertFalse(sealedRead.jsonText.contains("SECRET CLAUSE"))
+
+        // 5. ambient_read
+        let ambOut = try await engine.execute(.init(name: "ambient_read", arguments: ["speaker": "Dr. Lobo"]), ledger: ledger)
+        XCTAssertTrue(ambOut.jsonText.contains("3 sets of 12"))
+
+        // 6. people_get (disambiguates two Poojas)
+        let pplOut = try await engine.execute(.init(name: "people_get", arguments: ["name": "Pooja"]), ledger: ledger)
+        XCTAssertTrue(pplOut.jsonText.contains("Pooja Rao"))
+        XCTAssertTrue(pplOut.jsonText.contains("Pooja Shah"))
+
+        // 7. loops_list
+        let openLoops = try await engine.execute(.init(name: "loops_list", arguments: ["status": "open"]), ledger: ledger)
+        XCTAssertTrue(openLoops.jsonText.contains("Send data room link"))
+        XCTAssertFalse(openLoops.jsonText.contains("Book dentist"))
+
+        // 8. notes_read
+        let notesOut = try await engine.execute(.init(name: "notes_read", arguments: ["query": "TestFlight"]), ledger: ledger)
+        XCTAssertTrue(notesOut.jsonText.contains("Launch checklist"))
+
+        // 9. photos_list
+        let photosOut = try await engine.execute(.init(name: "photos_list", arguments: ["query": "C-41"]), ledger: ledger)
+        XCTAssertTrue(photosOut.jsonText.contains("P3 · C-41"))
+        XCTAssertFalse(photosOut.jsonText.contains("TOP SECRET OCR"))
+
+        // 10. dictations_list
+        let dictOut = try await engine.execute(.init(name: "dictations_list", arguments: ["query": "data room"]), ledger: ledger)
+        XCTAssertTrue(dictOut.jsonText.contains("data room link attached"))
+
+        // 11. chats_search
+        let chatsOut = try await engine.execute(.init(name: "chats_search", arguments: ["query": "beta link"]), ledger: ledger)
+        XCTAssertTrue(chatsOut.jsonText.contains("Kestrel crew"))
+
+        // Fail-closed Privacy Lock check
+        locked.value = true
+        do {
+            _ = try await engine.execute(.init(name: "journal_day", arguments: ["day": "today"]), ledger: ledger)
+            XCTFail("Expected privacyLocked error when locked")
+        } catch YapJournalError.privacyLocked {
+            // Expected fail-closed behavior
+        }
+    }
+
+    @MainActor
+    func testMakimaAgentMultiStepToolCallsRepairTurnAndMidStreamLockAbort() async {
+        let snapshot = YapJournalSnapshot(
+            meetings: [
+                YapJournalMeeting(
+                    id: "m1", title: "Pricing Sync", startedAt: day(-5, 11),
+                    durationSeconds: 1200, isAmbient: false, isSealed: false,
+                    speakers: ["Arjun", "Anika"],
+                    turns: [
+                        YapJournalTurn(id: "m1#0", speaker: "Arjun", text: "Let's test annual-first pricing at ₹999.", at: day(-5, 11), offsetSeconds: 10),
+                    ]
+                ),
+            ],
+            dictations: [
+                YapJournalDictation(id: "d1", text: "Sent Dev the data room link.", app: "Mail", at: day(-1, 17)),
+            ]
+        )
+        final class OpenFlag: @unchecked Sendable { var value = true }
+        let isOpen = OpenFlag()
+        let engine = YapJournalEngine(snapshot: snapshot, isLocked: { !isOpen.value }, now: { [now] in now }, calendar: calendar)
+
+        var stages: [String] = []
+        var stepCount = 0
+        let result = await YapMakimaAgent.run(
+            question: "Who suggested annual-first pricing?",
+            engine: engine,
+            now: now,
+            calendar: calendar,
+            isOpen: { isOpen.value },
+            onStage: { stages.append($0) }
+        ) { messages, _, _ in
+            stepCount += 1
+            if stepCount == 1 {
+                // Round 1: invoke parallel tool calls
+                return YapAgentModelTurn(toolCalls: [
+                    YapJournalToolCall(id: "c1", name: "journal_search", arguments: ["query": "annual-first"]),
+                    YapJournalToolCall(id: "c2", name: "dictations_list", arguments: ["query": "data room"]),
+                ], by: "TestModel")
+            }
+            if stepCount == 2 {
+                // Round 2: intentionally cite an invalid ref [M99] to exercise 1 targeted repair turn
+                return YapAgentModelTurn(content: "Arjun suggested annual-first pricing [M99].", by: "TestModel")
+            }
+            // Round 3 (repair turn): verify repair instruction was provided, then cite valid ref [M1]
+            let lastUser = messages.last?.content ?? ""
+            XCTAssertTrue(lastUser.contains("M99"), "Repair turn must name the invalid ref")
+            return YapAgentModelTurn(content: "Arjun suggested annual-first pricing at ₹999 [M1].", by: "TestModel")
+        }
+
+        XCTAssertNotNil(result)
+        XCTAssertEqual(result?.toolCallsMade.count, 2)
+        XCTAssertEqual(result?.repaired, true)
+        XCTAssertEqual(result?.citedRefs, ["M1"])
+        XCTAssertEqual(result?.invalidRefs, [])
+        XCTAssertEqual(result?.text, "Arjun suggested annual-first pricing at ₹999.")
+        XCTAssertEqual(result?.sources.count, 1)
+        XCTAssertFalse(stages.isEmpty)
+
+        // Mid-run Privacy Lock must abort immediately and return nil
+        var lockStep = 0
+        let aborted = await YapMakimaAgent.run(
+            question: "What did Arjun say?",
+            engine: engine,
+            now: now,
+            calendar: calendar,
+            isOpen: { isOpen.value }
+        ) { _, _, _ in
+            lockStep += 1
+            isOpen.value = false
+            return YapAgentModelTurn(toolCalls: [
+                YapJournalToolCall(id: "c1", name: "journal_search", arguments: ["query": "Arjun"]),
+            ])
+        }
+        XCTAssertNil(aborted, "Mid-run Privacy Lock must fail closed and return nil")
+    }
 }
 
 /// Names a prompt could have been written with.

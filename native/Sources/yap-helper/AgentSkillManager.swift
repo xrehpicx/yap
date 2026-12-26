@@ -169,7 +169,7 @@ struct AgentSkillConfig: Codable, Equatable {
 
 /// Manages coding-agent detection and global `SKILL.md` installation.
 struct AgentSkillManager {
-    static let skillVersion = "1.5.2"
+    static let skillVersion = "1.5.3"
     static let versionMarkerPrefix = "<!-- yap-skill-version: "
     static let versionMarkerSuffix = " -->"
 
@@ -1001,6 +1001,26 @@ struct AgentSkillManager {
         ```
 
         Both interfaces share the same local store and config.
+
+        ## Structured Journal Tools (Same Surface as Makima)
+
+        For cross-source recall (days, meetings, ambient speech, notes, photos/OCR, dictations, people, open loops, and encrypted mesh chats), prefer `yap journal`:
+
+        ```bash
+        yap journal day today --days 7 --json
+        yap journal search "keys chaabi चाबी" --context 2 --json
+        yap journal meetings --json
+        yap journal meeting "Launch Review" --json
+        yap journal ambient --after 2026-12-16T11:15:00+05:30 --json
+        yap journal people Dev --json
+        yap journal loops --all --json
+        yap journal notes "Launch checklist" --json
+        yap journal photos --on Thursday --json
+        yap journal dictations "data room" --json
+        yap journal chats --chat "Kestrel crew" --json
+        ```
+
+        All `yap journal` commands are read-only, fail closed under Privacy Lock, return stable citation refs (`[M1]`, `[A1]`, `[D1]`, `[N1]`, `[P1]`, `[L1]`, `[C1]`, `[U1]`), and report sealed meetings as `sealed: true` without reading their contents.
 
         ## Search saved Ambient conversations first
 

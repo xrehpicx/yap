@@ -1077,6 +1077,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         means.isCommand = { actions.command($0) != nil }
         means.priority = { YapMakimaPriority.saved() }
         means.mac = { [weak self] in self?.makimaControlEngine == nil ? nil : "this Mac" }
+        means.journalEngine = { [weak desk = store.mesh] in
+            YapJournalEngine(
+                isLocked: { desk?.isLockedNow != false || JournalCLI.isPrivacyLocked() },
+                snapshot: { JournalCLI.loadSnapshot() }
+            )
+        }
+        means.agentStep = { [weak self, weak desk = store.mesh] backend in
+            MakimaChatWriters.agentStep(
+                for: backend,
+                keepsModelWarm: { self?.config.localPolish ?? false },
+                isOpen: { desk?.isLockedNow == false }
+            )
+        }
         store.mesh.makima.means = means
         let voice = store.chats.voice
         voice.obstacle = { [weak self] in

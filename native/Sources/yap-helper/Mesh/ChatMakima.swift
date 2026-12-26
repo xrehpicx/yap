@@ -23,14 +23,24 @@ extension YapGlobalSearchIndex {
             // A name narrows it down more than words do, and all of theirs is wanted.
             let some = names.isEmpty ? question.terms.map { "\($0)*" } : names
             let words = some + (question.title.map { YapMakimaText.words($0) } ?? [])
-            guard !words.isEmpty else { return [] }
-            values = [.text(words.map { word in
-                let isStem = word.hasSuffix("*"), bare = (isStem ? String(word.dropLast()) : word).replacingOccurrences(of: "\"", with: "")
-                return "\"\(bare)\"\(isStem ? "*" : "")"
-            }.joined(separator: " OR "))]
-            rule = question.title == nil ? " AND i.rowid IN (SELECT rowid FROM search_fts WHERE search_fts MATCH ?)"
-                // The title is only on the meeting's own row.
-                : " AND i.session_id IN (SELECT session_id FROM search_items WHERE kind = 2 AND rowid IN (SELECT rowid FROM search_fts WHERE search_fts MATCH ?))"
+            if words.isEmpty {
+                guard question.isOpenJournalQuestion || question.wantsLatestMeeting else { return [] }
+                // Open-ended journal question ("Catch me up", "Summarize my last meeting", "Any action items?"):
+                // pull the recent journal window instead of returning empty.
+            } else {
+                let matchExpr = words.map { word in
+                    let isStem = word.hasSuffix("*"), bare = (isStem ? String(word.dropLast()) : word).replacingOccurrences(of: "\"", with: "")
+                    return "\"\(bare)\"\(isStem ? "*" : "")"
+                }.joined(separator: " OR ")
+                if question.title == nil {
+                    values = [.text(matchExpr)]
+                    rule = " AND i.rowid IN (SELECT rowid FROM search_fts WHERE search_fts MATCH ?)"
+                } else {
+                    // Quoted text may be either an exact meeting title (kind = 2) or a phrase spoken inside a turn/note.
+                    values = [.text(matchExpr), .text(matchExpr)]
+                    rule = " AND (i.session_id IN (SELECT session_id FROM search_items WHERE kind = 2 AND rowid IN (SELECT rowid FROM search_fts WHERE search_fts MATCH ?)) OR i.rowid IN (SELECT rowid FROM search_fts WHERE search_fts MATCH ?))"
+                }
+            }
         }
         // Something is sealed or deleted while it looks: once more, without it.
         for _ in 0..<3 {
@@ -54,20 +64,33 @@ private extension YapMakimaSource {
         case .visual:
             kind = .visual
             text = [hit.title, text].filter { !$0.isEmpty }.joined(separator: ". ")
-        case .dictation, .person: return nil
+        case .dictation:
+            kind = .dictation
+        case .person:
+            kind = .person
+            text = [hit.title, hit.subtitle, text].filter { !$0.isEmpty }.joined(separator: " — ")
         }
         guard !text.isEmpty else { return nil }
+        let resolvedSpeaker: String
+        switch hit.kind {
+        case .sessionMeta: resolvedSpeaker = ""
+        case .dictation: resolvedSpeaker = hit.speaker.isEmpty ? "You" : hit.speaker
+        case .person: resolvedSpeaker = hit.title
+        default: resolvedSpeaker = hit.speaker
+        }
         self.init(
             kind: kind, session: hit.sessionID, item: hit.itemID, title: hit.kind.isTurn || kind == .note ? hit.context : hit.kind == .visual ? "" : hit.title,
-            speaker: hit.kind == .sessionMeta ? "" : hit.speaker, text: text, at: hit.date, offset: hit.offset)
+            speaker: resolvedSpeaker, text: text, at: hit.date, offset: hit.offset)
     }
 
     /// The same place, for whatever opens what was searched for.
     var hit: YapSearchHit {
         let kind: YapSearchKind = switch self.kind {
         case .ambient, .meeting: item == session ? .sessionMeta : self.kind == .ambient ? .ambientTurn : .meetingTurn
-        case .note: .bookmark
+        case .note, .loop, .chat: .bookmark
         case .visual: .visual
+        case .dictation: .dictation
+        case .person: .person
         }
         return YapSearchHit(
             uid: id, kind: kind, isAmbient: self.kind != .meeting, sessionID: session, itemID: item, dayKey: "", timestamp: at.timeIntervalSince1970,
@@ -313,6 +336,10 @@ struct ChatMakimaSources: View, Equatable {
         case .meeting: return "person.2.wave.2"
         case .note: return "bookmark"
         case .visual: return "photo"
+        case .dictation: return "mic"
+        case .person: return "person.crop.circle"
+        case .chat: return "bubble.left.and.bubble.right"
+        case .loop: return "checkmark.circle"
         }
     }
 

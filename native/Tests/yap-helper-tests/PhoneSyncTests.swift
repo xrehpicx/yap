@@ -5334,10 +5334,10 @@ final class PhoneSyncTests: XCTestCase {
         let answer = try await ask(["messages": messages, "maxTokens": 9_000, "temperature": 0], token)
         XCTAssertEqual(answer.status, 200, String(decoding: answer.body, as: UTF8.self))
         XCTAssertEqual(try object(answer)["content"] as? String, "{}")
-        XCTAssertEqual(rig.compute.with { $0.chatJobs }, [PhoneSyncChatJob(messages: messages, maxTokens: 1_024, temperature: 0)])
+        XCTAssertEqual(rig.compute.with { $0.chatJobs }, [PhoneSyncChatJob(messages: messages, maxTokens: PhoneSyncChatRequest.maxTokens, temperature: 0)])
         let bad: [Any] = [
             ["messages": [[String: String]]()], ["messages": [["role": "tool", "content": "x"]]], ["messages": [messages[0]]],
-            ["messages": [["role": "user", "content": String(repeating: "a", count: 70_000)]]],
+            ["messages": [["role": "user", "content": String(repeating: "a", count: PhoneSyncChatRequest.maxTextBytes + 1_000)]]],
         ]
         for body in bad {
             let refused = try await ask(body, token)

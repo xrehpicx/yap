@@ -294,7 +294,21 @@ final class ChatThreadModel: YapMeshThread, @unchecked Sendable {
             draft = ""
             keepDraftNow()
             tell(.nothing)
-            if let qID = desk.makima.ask(question) {
+            // Pass the active chat thread's recent visible messages as inline context for Makima (never leaves the device).
+            let chatTitle = group?.name ?? contact.name
+            let chatIDHex = address.key
+            let recentLines: [YapJournalChatMessage] = messages.suffix(12).compactMap { msg in
+                guard case .text(let body) = msg.body else { return nil }
+                let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return nil }
+                let sender = msg.isMine ? "You" : (group?.member(msg.author)?.card.name ?? contact.name)
+                return YapJournalChatMessage(
+                    id: msg.id.base64EncodedString(), chatId: chatIDHex, chatTitle: chatTitle,
+                    sender: sender, isMine: msg.isMine, text: trimmed,
+                    at: YapMeshClock.date(msg.time))
+            }
+            let inlineCtx = YapAgentInlineContext(chatTitle: chatTitle, recentMessages: recentLines)
+            if let qID = desk.makima.ask(question, inlineContext: inlineCtx) {
                 inlineMakimaQuestionID = qID
                 inlineMakimaQuestionText = question
             }

@@ -1294,7 +1294,7 @@ final class YapGlobalSearchIndex: @unchecked Sendable {
             guard db.query("""
                 SELECT i.uid, i.kind, i.is_ambient, i.session_id, i.item_id, i.day_key, i.timestamp_epoch, i.offset_seconds, i.speaker, i.title,
                        i.subtitle, i.context, i.body
-                FROM search_items i WHERE i.kind IN (0, 1, 2, 3, 4)\(rule)\(allowed())\(Self.within(spans))
+                FROM search_items i WHERE i.kind IN (0, 1, 2, 3, 4, 5, 7)\(rule)\(allowed())\(Self.within(spans))
                 ORDER BY i.timestamp_epoch DESC LIMIT \(limit);
                 """, values, keep: false, row: { row in
                     guard let kind = YapSearchKind(rawValue: row.int(1)) else { return true }

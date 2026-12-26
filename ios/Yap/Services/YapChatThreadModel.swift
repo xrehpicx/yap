@@ -183,11 +183,22 @@ final class YapChatThreadModel: YapMeshThread, @unchecked Sendable {
         guard !isLockedNow else { return }
         if makima == nil, editing == nil, let question = YapMakimaMention.question(in: draft), let chats = chats as? YapChatsModel {
             // Trigger ONLY the sender's own private Makima — never send the prompt over the mesh.
+            let chatTitle = group?.name ?? contact.name
+            let chatIDHex = address.key
+            let recent: [YapJournalChatMessage] = messages.suffix(12).compactMap { msg in
+                guard case .text(let body) = msg.body, !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+                let sender = msg.isMine ? "You" : (group?.member(msg.author)?.card.name ?? contact.name)
+                return YapJournalChatMessage(
+                    id: msg.id.base64EncodedString(), chatId: chatIDHex, chatTitle: chatTitle,
+                    sender: sender, isMine: msg.isMine, text: body,
+                    at: YapMeshClock.date(msg.time))
+            }
+            let inlineCtx = YapAgentInlineContext(chatTitle: chatTitle, recentMessages: recent)
             draft = ""
             keepDraftNow()
             tell(.nothing)
             YapHaptics.light()
-            if let qID = chats.makima.chat.ask(question) {
+            if let qID = chats.makima.chat.ask(question, inlineContext: inlineCtx) {
                 inlineMakimaQuestionID = qID
                 inlineMakimaQuestionText = question
             }

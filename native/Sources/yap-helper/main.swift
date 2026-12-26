@@ -1057,6 +1057,9 @@ case "sync":
 case "makima", "lyla":
     MakimaCLI.run(Array(arguments.dropFirst()))
 
+case "journal":
+    JournalCLI.run(Array(arguments.dropFirst()))
+
 case "hook", "hooks":
     HookCLI.run(Array(arguments.dropFirst()))
 
