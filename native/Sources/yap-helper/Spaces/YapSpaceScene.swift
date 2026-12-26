@@ -1304,8 +1304,9 @@ final class YapSpaceSplatMetalView: MTKView, MTKViewDelegate {
         #endif
     }
 
-    func load(_ cloud: YapSplatCloud) -> Bool {
-        guard let device, cloud.count > 0 else { return false }
+    func load(_ rawCloud: YapSplatCloud) -> Bool {
+        guard let device, rawCloud.count > 0 else { return false }
+        let cloud = rawCloud.refinedAdaptiveLiDARIfUniform()
         let n = cloud.count
         let restPerChan = cloud.shRestPerChannel
         let hasRest = restPerChan > 0 && cloud.shRest.count == n * restPerChan * 3

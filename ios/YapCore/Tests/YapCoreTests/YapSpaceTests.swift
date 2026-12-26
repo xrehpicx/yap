@@ -1137,7 +1137,112 @@ final class YapSpaceTests: XCTestCase {
                 }
             }
         }
-        // With default step = 1, every interior pixel (22 * 16 = 352) on the 3.5 m wall produces a sample.
-        XCTAssertEqual(defaultSamples.count, (dw - 2) * (dh - 2))
+        // With default step = 1 and 2x2 RGB sub-pixel supersampling (z <= 4.0 m), every interior pixel (22 * 16 = 352) emits 4 samples.
+        XCTAssertEqual(defaultSamples.count, (dw - 2) * (dh - 2) * 4)
+    }
+
+    func testSplatAdaptiveRefinementAndObliqueWallPreservation() throws {
+        // 1. Uniform LiDAR cloud (>= minVoxels) with a dense patch (1.5cm), a sparse distant wall (4.5cm), and 1 isolated floater.
+        var positions: [SIMD3<Float>] = []
+        var scales: [SIMD3<Float>] = []
+        var rotations: [SIMD4<Float>] = []
+        var opacities: [Float] = []
+        var colors: [SIMD3<Float>] = []
+        let uniformScale = SIMD3<Float>(log(0.0176), log(0.0176), log(0.004))
+        // Dense close wall: 10x10 grid (100 splats) at 1.5 cm spacing
+        for ix in 0..<10 {
+            for iy in 0..<10 {
+                positions.append([Float(ix) * 0.015, Float(iy) * 0.015, -1.0])
+                scales.append(uniformScale)
+                rotations.append([0, 0, 0, 1])
+                opacities.append(2.8)
+                colors.append([0.2, 0.2, 0.2])
+            }
+        }
+        // Sparse distant wall: 10x10 grid (100 splats) at 4.5 cm spacing
+        for ix in 0..<10 {
+            for iy in 0..<10 {
+                positions.append([2.0 + Float(ix) * 0.045, Float(iy) * 0.045, -3.5])
+                scales.append(uniformScale)
+                rotations.append([0, 0, 0, 1])
+                opacities.append(2.8)
+                colors.append([0.1, 0.1, 0.1])
+            }
+        }
+        // Isolated mid-air floater 1 meter away from everything
+        positions.append([0.5, 2.5, -2.0])
+        scales.append(uniformScale)
+        rotations.append([0, 0, 0, 1])
+        opacities.append(2.8)
+        colors.append([0.9, 0.9, 0.9])
+
+        let uniformCloud = YapSplatCloud(
+            positions: positions, scales: scales, rotations: rotations,
+            opacities: opacities, colors: colors
+        )
+        let refined = uniformCloud.refinedAdaptiveLiDARIfUniform()
+        // Floater pruned (200 wall splats remain, floater at y=2.5 dropped).
+        XCTAssertEqual(refined.count, 200)
+        XCTAssertFalse(refined.positions.contains { $0.y > 2.0 })
+        // Sparse wall splats must expand larger than dense close splats to seal scanline gaps.
+        let denseSigma = refined.positions.enumerated()
+            .filter { $0.element.x < 0.5 }
+            .map { exp(refined.scales[$0.offset].x) }
+        let sparseSigma = refined.positions.enumerated()
+            .filter { $0.element.x > 1.5 }
+            .map { exp(refined.scales[$0.offset].x) }
+        let avgDense = denseSigma.reduce(0, +) / Float(denseSigma.count)
+        let avgSparse = sparseSigma.reduce(0, +) / Float(sparseSigma.count)
+        XCTAssertGreaterThan(avgSparse, avgDense * 1.6, "Sparse distant walls must adaptively widen while dense close surfaces stay crisp")
+
+        // 2. Externally trained multi-scale cloud is left completely untouched.
+        let trainedScales = (0..<200).map { i in
+            let s = log(0.005 + Float(i) * 0.0004)
+            return SIMD3<Float>(s, s * 0.9, log(0.003))
+        }
+        let trainedPositions = (0..<200).map { i in SIMD3<Float>(Float(i) * 0.1, 0, -2.0) }
+        let external = YapSplatCloud(
+            positions: trainedPositions,
+            scales: trainedScales,
+            rotations: Array(repeating: [0, 0, 0, 1], count: 200),
+            opacities: Array(repeating: 2.0, count: 200),
+            colors: Array(repeating: [0.3, 0.3, 0.3], count: 200)
+        )
+        let untouched = external.refinedAdaptiveLiDARIfUniform()
+        XCTAssertEqual(untouched.count, external.count)
+        XCTAssertEqual(untouched.scales, external.scales)
+
+        // 3. Oblique flat wall (depth ramps smoothly at 45° across columns) must NOT be deleted by the edge filter.
+        let dw = 24, dh = 18
+        var obliqueDepth = [Float32](repeating: 0, count: dw * dh)
+        for y in 0..<dh {
+            for x in 0..<dw {
+                // Linear ramp z = 1.5 + 0.08 * x (1st derivative = 0.08/px > old threshold, 2nd derivative = 0)
+                obliqueDepth[y * dw + x] = 1.5 + Float(x) * 0.08
+            }
+        }
+        let conf = [UInt8](repeating: 2, count: dw * dh)
+        let iw = 48, ih = 36
+        let luma = [UInt8](repeating: 160, count: iw * ih)
+        let chroma = [UInt8](repeating: 128, count: (iw / 2) * (ih / 2) * 2)
+        let obliqueSamples = obliqueDepth.withUnsafeBufferPointer { dBuf in
+            conf.withUnsafeBufferPointer { cBuf in
+                luma.withUnsafeBufferPointer { yBuf in
+                    chroma.withUnsafeBufferPointer { cbcrBuf in
+                        YapSplatBuilder.extractSamples(
+                            depthWidth: dw, depthHeight: dh, depthRowStride: dw, depth: dBuf.baseAddress!,
+                            confidenceRowStride: dw, confidence: cBuf.baseAddress!,
+                            imageWidth: iw, imageHeight: ih,
+                            lumaRowStride: iw, luma: yBuf.baseAddress!,
+                            chromaRowStride: iw, chroma: cbcrBuf.baseAddress!,
+                            fx: 28, fy: 28, cx: 12, cy: 9,
+                            cameraToWorld: matrix_identity_float4x4
+                        )
+                    }
+                }
+            }
+        }
+        // All interior pixels (22 * 16 = 352) survive, each emitting 2x2 supersampled surfels (z <= 3.34m < 4.0m).
+        XCTAssertEqual(obliqueSamples.count, (dw - 2) * (dh - 2) * 4, "Oblique flat walls must be preserved by 2nd-derivative curvature filtering")
     }
 }

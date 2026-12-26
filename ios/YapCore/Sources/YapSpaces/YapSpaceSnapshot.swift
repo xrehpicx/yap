@@ -227,6 +227,115 @@ public struct YapSplatCloud: Equatable, Sendable {
         out.append(body)
         return out
     }
+
+    /// Detects uniform-scale SH0 LiDAR surfel clouds (such as Yap's real-time voxel builder or legacy scans)
+    /// and computes per-splat 6-NN adaptive tangent radii while pruning isolated floaters.
+    /// Externally trained 3DGS `.ply` clouds (varying scales or SH degree > 0) are returned untouched.
+    public func refinedAdaptiveLiDARIfUniform() -> YapSplatCloud {
+        guard shDegree == 0, count >= YapSplatBuilder.minVoxels else { return self }
+        let probe = min(count, 64)
+        var minSX = Float.greatestFiniteMagnitude, maxSX = -Float.greatestFiniteMagnitude
+        var flatCount = 0
+        for i in 0..<probe {
+            let s = scales[i]
+            if s.x < minSX { minSX = s.x }
+            if s.x > maxSX { maxSX = s.x }
+            if s.z < s.x - 0.5 { flatCount += 1 }
+        }
+        guard (maxSX - minSX) < 0.02, flatCount == probe else { return self }
+        return refinedAdaptiveLiDAR()
+    }
+
+    /// Spatial-hash 6-NN per-splat scale refinement + isolated floater pruning.
+    /// Keeps dense surfaces crisp while expanding sparse distant-wall surfels to bridge scanline gaps.
+    public func refinedAdaptiveLiDAR() -> YapSplatCloud {
+        let n = count
+        guard n >= YapSplatBuilder.minVoxels else { return self }
+        struct CellKey: Hashable { let x: Int32; let y: Int32; let z: Int32 }
+        let cellSize: Float = 0.055
+        let invCell: Float = 1.0 / cellSize
+        let neighborLimitSq: Float = cellSize * cellSize
+
+        var grid: [CellKey: [Int]] = [:]
+        grid.reserveCapacity(n / 2)
+        for i in 0..<n {
+            let p = positions[i]
+            let key = CellKey(
+                x: Int32(floor(p.x * invCell)),
+                y: Int32(floor(p.y * invCell)),
+                z: Int32(floor(p.z * invCell))
+            )
+            grid[key, default: []].append(i)
+        }
+
+        var outPos: [SIMD3<Float>] = []
+        var outScales: [SIMD3<Float>] = []
+        var outRots: [SIMD4<Float>] = []
+        var outOps: [Float] = []
+        var outColors: [SIMD3<Float>] = []
+        outPos.reserveCapacity(n); outScales.reserveCapacity(n); outRots.reserveCapacity(n)
+        outOps.reserveCapacity(n); outColors.reserveCapacity(n)
+
+        for i in 0..<n {
+            let p = positions[i]
+            let cx = Int32(floor(p.x * invCell))
+            let cy = Int32(floor(p.y * invCell))
+            let cz = Int32(floor(p.z * invCell))
+            var k0: Float = 1e9, k1: Float = 1e9, k2: Float = 1e9
+            var k3: Float = 1e9, k4: Float = 1e9, k5: Float = 1e9
+            var neighborCount = 0
+            for dx: Int32 in -1...1 {
+                for dy: Int32 in -1...1 {
+                    for dz: Int32 in -1...1 {
+                        guard let bucket = grid[CellKey(x: cx + dx, y: cy + dy, z: cz + dz)] else { continue }
+                        for j in bucket where j != i {
+                            let d2 = simd_length_squared(positions[j] - p)
+                            if d2 < 1e-7 { continue }
+                            if d2 < neighborLimitSq { neighborCount += 1 }
+                            if d2 < k5 {
+                                if d2 < k0 { k5 = k4; k4 = k3; k3 = k2; k2 = k1; k1 = k0; k0 = d2 }
+                                else if d2 < k1 { k5 = k4; k4 = k3; k3 = k2; k2 = k1; k1 = d2 }
+                                else if d2 < k2 { k5 = k4; k4 = k3; k3 = k2; k2 = d2 }
+                                else if d2 < k3 { k5 = k4; k4 = k3; k3 = d2 }
+                                else if d2 < k4 { k5 = k4; k4 = d2 }
+                                else { k5 = d2 }
+                            }
+                        }
+                    }
+                }
+            }
+            if neighborCount < 2 { continue }
+            let spanDist: Float
+            if k5 < 1e8 {
+                spanDist = (sqrt(k3) + sqrt(k4) + sqrt(k5)) / 3.0
+            } else if k3 < 1e8 {
+                spanDist = sqrt(k3)
+            } else if k1 < 1e8 {
+                spanDist = sqrt(k1)
+            } else {
+                spanDist = sqrt(k0)
+            }
+            let sigmaT = min(max(spanDist * 0.72, 0.007), 0.052)
+            let sigmaN = min(max(sigmaT * 0.20, 0.002), 0.009)
+            let logT = log(sigmaT)
+            outPos.append(p)
+            outScales.append(SIMD3<Float>(logT, logT, log(sigmaN)))
+            outRots.append(rotations[i])
+            outOps.append(opacities[i])
+            outColors.append(colors[i])
+        }
+
+        guard outPos.count >= YapSplatBuilder.minVoxels else { return self }
+        return YapSplatCloud(
+            positions: outPos,
+            scales: outScales,
+            rotations: outRots,
+            opacities: outOps,
+            colors: outColors,
+            shDegree: shDegree,
+            shRest: shRest
+        )
+    }
 }
 
 /// Fuses live LiDAR depth maps and full-resolution camera RGB frames from RoomPlan scanning into a clean,
@@ -263,7 +372,7 @@ public struct YapSplatBuilder: Sendable {
         var hits: UInt16 = 0
     }
 
-    public static let defaultVoxelSize: Float = 0.018
+    public static let defaultVoxelSize: Float = 0.014
     /// High ceiling with adaptive coarsening instead of silent dropping: covers full multi-room scans without missing walls.
     public static let maxVoxels = 550_000
     public static let minVoxels = 150
@@ -356,7 +465,7 @@ public struct YapSplatBuilder: Sendable {
                 let confVal: UInt8 = confidence?[cRow + x] ?? 2
                 if confidence != nil, confVal < minConfidence { continue }
                 let z = depth[dRow + x]
-                guard z.isFinite, z >= 0.25, z <= 4.20 else { continue }
+                guard z.isFinite, z >= 0.25, z <= 5.00 else { continue }
 
                 let zL = depth[dRow + x - 1]
                 let zR = depth[dRow + x + 1]
@@ -364,11 +473,13 @@ public struct YapSplatBuilder: Sendable {
                 let zD = depth[dRowDn + x]
                 guard zL.isFinite, zR.isFinite, zU.isFinite, zD.isFinite else { continue }
 
-                // Reject depth discontinuities (object edges) so silhouette floaters never form.
-                let edgeLimit = max(0.055, 0.032 * z)
-                let dzX = abs(zR - zL)
-                let dzY = abs(zD - zU)
-                if dzX > edgeLimit || dzY > edgeLimit || abs(zR - z) > edgeLimit || abs(zL - z) > edgeLimit || abs(zU - z) > edgeLimit || abs(zD - z) > edgeLimit {
+                // Reject true depth discontinuities (silhouette steps via 2nd-derivative curvature & hard jumps)
+                // while preserving flat walls viewed at oblique angles so walls never turn into black holes.
+                let curvLimit = max(0.035, 0.020 * z)
+                let jumpLimit = max(0.14, 0.075 * z)
+                let lapX = abs(0.5 * (zL + zR) - z)
+                let lapY = abs(0.5 * (zU + zD) - z)
+                if lapX > curvLimit || lapY > curvLimit || abs(zR - z) > jumpLimit || abs(zL - z) > jumpLimit || abs(zU - z) > jumpLimit || abs(zD - z) > jumpLimit {
                     continue
                 }
 
@@ -402,8 +513,8 @@ public struct YapSplatBuilder: Sendable {
                 let viewQuality = cosIncidence / max(0.35, z)
                 let q2 = viewQuality * viewQuality
                 let colorWeight = q2 * q2 * confScale
-                let smoothLimit = max(0.025, 0.018 * z)
-                if dzX < smoothLimit && dzY < smoothLimit && z <= 3.2 {
+                let smoothCurv = max(0.015, 0.010 * z)
+                if lapX < smoothCurv && lapY < smoothCurv && z <= 4.0 {
                     // Smooth surface patch: 2x2 sub-pixel RGB supersampling anchored to local tangent plane.
                     let gradX = (zR - zL) * 0.5
                     let gradY = (zD - zU) * 0.5
@@ -545,7 +656,8 @@ public struct YapSplatBuilder: Sendable {
         }
 
         guard positions.count >= Self.minVoxels else { return nil }
-        return YapSplatCloud(positions: positions, scales: scales, rotations: rotations, opacities: opacities, colors: colors)
+        let raw = YapSplatCloud(positions: positions, scales: scales, rotations: rotations, opacities: opacities, colors: colors)
+        return raw.refinedAdaptiveLiDAR()
     }
 
     public func encodePLY() -> Data? { buildCloud()?.encodePLY() }
