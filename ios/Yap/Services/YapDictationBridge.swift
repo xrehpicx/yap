@@ -4790,7 +4790,7 @@ final class YapAppModel: ObservableObject {
             yapLog(.app, "sound.pack", ["pack": pack.rawValue])
         }
         previewSoundSequence(
-            [(.press, .zero), (.release, .milliseconds(185))],
+            [(.press, .zero), (.release, pack.previewGap(after: .press, usually: 185))],
             in: pack,
             onCue: onCue,
             onComplete: onComplete

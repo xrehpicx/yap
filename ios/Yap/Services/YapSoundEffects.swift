@@ -347,49 +347,34 @@ final class YapSoundEffects {
 
     private func triggerHaptic(for cue: YapSoundCue, in pack: YapSoundPack, leadInMs: Double) {
         hapticFollowUpTask?.cancel()
-        let tick = YapShareHapticTick.tick(for: pack)
-        let style: UIImpactFeedbackGenerator.FeedbackStyle = {
-            switch tick.weight {
-            case .light: return .light
-            case .medium: return .medium
-            case .rigid: return .rigid
-            case .soft: return .soft
-            }
-        }()
-        let baseIntensity = CGFloat(tick.intensity)
-        let intensity: CGFloat = {
-            switch cue {
-            case .press: return min(1.0, baseIntensity)
-            case .release: return max(0.35, baseIntensity * 0.65)
-            case .latch: return min(1.0, baseIntensity * 0.85)
-            }
-        }()
-
-        let firePrimary: @MainActor () -> Void = {
-            let generator = UIImpactFeedbackGenerator(style: style)
-            generator.prepare()
-            generator.impactOccurred(intensity: intensity)
+        let start = ContinuousClock.now + .milliseconds(leadInMs)
+        var beats = pack.hapticBeats(for: cue)[...]
+        // Felt with the sound's own start, not a turn of the run loop after it.
+        if leadInMs <= 0, let first = beats.first, first.delayMs == 0 {
+            Self.impact(first.tick)
+            beats.removeFirst()
         }
-
-        if leadInMs > 0 || cue == .latch {
-            hapticFollowUpTask = Task { @MainActor in
-                if leadInMs > 0 {
-                    try? await Task.sleep(for: .milliseconds(Int(leadInMs)))
-                    guard !Task.isCancelled else { return }
-                }
-                firePrimary()
-                if cue == .latch {
-                    // Match the audible two-stage lock-in ~48 ms after the first strike.
-                    try? await Task.sleep(for: .milliseconds(48))
-                    guard !Task.isCancelled else { return }
-                    let second = UIImpactFeedbackGenerator(style: .rigid)
-                    second.prepare()
-                    second.impactOccurred(intensity: min(1.0, baseIntensity * 1.05))
-                }
+        guard !beats.isEmpty else { return }
+        hapticFollowUpTask = Task { @MainActor in
+            for beat in beats {
+                try? await Task.sleep(until: start + .milliseconds(beat.delayMs), clock: .continuous)
+                guard !Task.isCancelled else { return }
+                Self.impact(beat.tick)
             }
-        } else {
-            firePrimary()
         }
+    }
+
+    private static func impact(_ tick: YapShareHapticTick) {
+        let style: UIImpactFeedbackGenerator.FeedbackStyle
+        switch tick.weight {
+        case .light: style = .light
+        case .medium: style = .medium
+        case .rigid: style = .rigid
+        case .soft: style = .soft
+        }
+        let generator = UIImpactFeedbackGenerator(style: style)
+        generator.prepare()
+        generator.impactOccurred(intensity: CGFloat(tick.intensity))
     }
 
     private func player(for cue: YapSoundCue, in pack: YapSoundPack, coldStart: Bool) -> AVAudioPlayer? {

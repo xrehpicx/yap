@@ -34,7 +34,10 @@ final class SoundPackTests: XCTestCase {
         for id in ["ceramic", "brass", "ribbon", "typewriter", "marimba"] {
             XCTAssertTrue(allIDs.contains(id), "Missing new pack ID: \(id)")
         }
-        XCTAssertEqual(SoundPack.allCases.count, 12)
+        for id in ["pencil", "droplet", "singing-bowl", "split-flap", "pixel"] {
+            XCTAssertTrue(allIDs.contains(id), "Missing new pack ID: \(id)")
+        }
+        XCTAssertEqual(SoundPack.allCases.count, 17)
         for pack in SoundPack.allCases {
             XCTAssertFalse(pack.name.isEmpty, pack.rawValue)
             XCTAssertFalse(pack.subtitle.isEmpty, pack.rawValue)
@@ -58,6 +61,11 @@ final class SoundPackTests: XCTestCase {
             (.ribbon, [3_793, 3_704, 6_262], [0.3205, 0.2362, 0.2728]),
             (.typewriter, [3_351, 2_822, 6_439], [0.8400, 0.6433, 0.5409]),
             (.marimba, [4_234, 4_322, 6_615], [0.4346, 0.3455, 0.3214]),
+            (.pencil, [5_204, 4_586, 11_113], [0.4498, 0.2619, 0.4765]),
+            (.droplet, [6_262, 6_439, 13_230], [0.2806, 0.2477, 0.2334]),
+            (.singingBowl, [8_114, 7_762, 14_553], [0.3069, 0.2275, 0.3365]),
+            (.splitFlap, [5_998, 4_939, 11_025], [0.4933, 0.5409, 0.6731]),
+            (.pixel, [3_528, 3_704, 7_585], [0.2624, 0.2051, 0.2084]),
         ]
         XCTAssertEqual(expected.map(\.0), SoundPack.allCases)
         for (pack, counts, peaks) in expected {
@@ -86,6 +94,32 @@ final class SoundPackTests: XCTestCase {
             XCTAssertTrue(bars.allSatisfy { $0.isFinite && $0 >= 0 && $0 <= 1 })
             XCTAssertEqual(bars.max() ?? 0, 1.0, accuracy: 0.001)
         }
+    }
+
+    /// In a preview no cue cuts off the one before it: `SoundPlayer` stops what is playing.
+    func testPreviewsLetEachCueFinish() {
+        for pack in SoundPack.allCases {
+            for (cue, usual) in [(SoundCue.press, 185.0), (.press, 250), (.latch, 340)] {
+                let length = Double(pack.samples(cue).count) / SoundSynth.sampleRate * 1_000
+                let gap = SoundSynth.previewGap(after: cue, in: pack, usually: usual)
+                XCTAssertGreaterThan(gap, length + 40, "\(pack) \(cue)")
+                XCTAssertGreaterThanOrEqual(gap, usual, "\(pack) \(cue)")
+            }
+        }
+    }
+
+    /// `yap config set soundPack` takes every pack the app has, and the README lists them.
+    func testTheCommandLineKnowsEveryPack() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let script = try String(contentsOf: root.appendingPathComponent("bin/yap.js"), encoding: .utf8)
+        let choices = try XCTUnwrap(script.range(of: #"soundPack: \[[^\]]*\]"#, options: .regularExpression))
+        let ids = script[choices].split(separator: "'").enumerated().filter { $0.offset % 2 == 1 }.map { String($0.element) }
+        XCTAssertEqual(ids, SoundPack.allCases.map(\.rawValue))
+        let readme = try String(contentsOf: root.appendingPathComponent("README.md"), encoding: .utf8)
+        let row = try XCTUnwrap(readme.components(separatedBy: .newlines).first { $0.hasPrefix("| `soundPack` |") })
+        for pack in SoundPack.allCases { XCTAssertTrue(row.contains("`\(pack.rawValue)`"), pack.rawValue) }
     }
 
     func testWavFilesAreWellFormed() {

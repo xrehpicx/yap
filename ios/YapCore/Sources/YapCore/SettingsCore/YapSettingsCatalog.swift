@@ -62,7 +62,8 @@ public enum YapSettingsCatalog {
         // Its value is the choice: nil is Match Deck, which is what a reset goes back to.
         YapSetting<State, String?>(
             id: "sound.pack", title: "Sound Pack",
-            keywords: ["tone", "chime", "match deck", "preview", "audition", "waveform"] + YapSoundPack.allCases.map(\.displayName),
+            keywords: ["tone", "chime", "match deck", "preview", "audition", "waveform", "water", "bell", "departure board", "chiptune", "8-bit"]
+                + YapSoundPack.allCases.map(\.displayName),
             page: .sound,
             get: { $0.overrides.soundPackOverride },
             set: { $0.selectSoundPackID($1) },

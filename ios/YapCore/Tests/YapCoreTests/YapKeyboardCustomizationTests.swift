@@ -865,8 +865,8 @@ final class YapKeyboardCustomizationTests: XCTestCase {
                 downs[zone] = down
             }
             XCTAssertGreaterThan(downs[.space]!.duration, downs[.alphas]!.duration, "\(pack): Space is lower, so longer")
-            // With nothing changed a letter is the pack's own press.
-            let press = pack.samples(for: .press)
+            // With nothing changed a letter is the pack's own key.
+            let press = pack.keySamples(for: .down)
             XCTAssertEqual(downs[.alphas]!.left.count, press.count)
             XCTAssertEqual(downs[.alphas]!.left[40], press[40] * 0.6, accuracy: 1e-4)
         }

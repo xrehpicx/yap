@@ -347,7 +347,7 @@ final class YapSettingsSearchTests: XCTestCase {
 
     /// Each of the packs can be found, chosen apart from any deck, kept, and let go again.
     func testEverySoundPackWorksWithEveryDeck() throws {
-        XCTAssertEqual(YapSoundPack.allCases.count, 12)
+        XCTAssertEqual(YapSoundPack.allCases.count, 17)
         for pack in YapSoundPack.allCases {
             XCTAssertTrue(shown.search(query: pack.displayName).contains { $0.id == "sound.pack" }, pack.displayName)
             for deck in YapHardwareDeckStyle.allCases {

@@ -215,7 +215,7 @@ enum MacSettingsCatalog {
         // Appearance & Sound
         Entry("ambient-deck", .hardwareDeck, "Hardware deck style", "hardware deck style appearance look monolith disc te composer sampler alabaster platter knob keys ambient meeting playback rotary dial theme"),
         Entry("ambient-set", .hardwareDeck, "Hardware set", "match deck companion sound pack sounds curated preset"),
-        Entry("general-sounds", .sounds, "Sounds & sound pack", "play sounds sound pack clicks audio mute press release latch preview audition waveform " + SoundPack.allCases.map(\.name).joined(separator: " ")),
+        Entry("general-sounds", .sounds, "Sounds & sound pack", "play sounds sound pack clicks audio mute press release latch preview audition waveform water bell departure board chiptune 8-bit " + SoundPack.allCases.map(\.name).joined(separator: " ")),
         Entry("general-stats", .homeHeader, "Home stats header style", "stats summary header layout timeline figures cadence sentence waveform heatmap rhythm telemetry chapters tokens appearance home ribbon"),
         Entry("vibes-layout", .vibesLayout, "Voice Vibes layout style", "vibes mood emotion layout style almanac portrait field instrument journal poster orbit spotlight appearance"),
         Entry("general-feedback", .feedback, "Show floating indicators", "feedback hud floating pill indicator chip"),

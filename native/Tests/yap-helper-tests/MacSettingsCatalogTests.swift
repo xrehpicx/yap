@@ -338,7 +338,7 @@ final class MacSettingsCatalogTests: XCTestCase {
     }
 
     func testEverySoundPackCanBeFoundAndKeptApartFromTheDeck() {
-        XCTAssertEqual(SoundPack.allCases.count, 12)
+        XCTAssertEqual(SoundPack.allCases.count, 17)
         for pack in SoundPack.allCases {
             XCTAssertTrue(MacSettingsCatalog.search(pack.name).contains { $0.id == "general-sounds" }, pack.name)
             for deck in HardwareDeckStyle.allCases {

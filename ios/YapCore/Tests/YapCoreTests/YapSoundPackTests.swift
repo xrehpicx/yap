@@ -37,7 +37,11 @@ final class YapSoundPackTests: XCTestCase {
         for id in addedIDs {
             XCTAssertTrue(allIDs.contains(id), "Missing new pack ID: \(id)")
         }
-        XCTAssertEqual(YapSoundPack.allCases.count, 12)
+        let distinctIDs = ["pencil", "droplet", "singing-bowl", "split-flap", "pixel"]
+        for id in distinctIDs {
+            XCTAssertTrue(allIDs.contains(id), "Missing new pack ID: \(id)")
+        }
+        XCTAssertEqual(YapSoundPack.allCases.count, 17)
         for pack in YapSoundPack.allCases {
             XCTAssertFalse(pack.displayName.isEmpty, pack.rawValue)
             XCTAssertFalse(pack.subtitle.isEmpty, pack.rawValue)
@@ -71,6 +75,11 @@ final class YapSoundPackTests: XCTestCase {
             (.ribbon, [3_793, 3_704, 6_262], [0.3205, 0.2362, 0.2728]),
             (.typewriter, [3_351, 2_822, 6_439], [0.8400, 0.6433, 0.5409]),
             (.marimba, [4_234, 4_322, 6_615], [0.4346, 0.3455, 0.3214]),
+            (.pencil, [5_204, 4_586, 11_113], [0.4498, 0.2619, 0.4765]),
+            (.droplet, [6_262, 6_439, 13_230], [0.2806, 0.2477, 0.2334]),
+            (.singingBowl, [8_114, 7_762, 14_553], [0.3069, 0.2275, 0.3365]),
+            (.splitFlap, [5_998, 4_939, 11_025], [0.4933, 0.5409, 0.6731]),
+            (.pixel, [3_528, 3_704, 7_585], [0.2624, 0.2051, 0.2084]),
         ]
         XCTAssertEqual(expected.map(\.0), YapSoundPack.allCases)
         for (pack, counts, peaks) in expected {
@@ -103,6 +112,135 @@ final class YapSoundPackTests: XCTestCase {
             XCTAssertNotEqual(release, latch, pack.rawValue)
             // Latch is always a longer multi-event cue than Press.
             XCTAssertGreaterThan(latch.count, press.count + 1_200, pack.rawValue)
+        }
+    }
+
+    // MARK: Telling them apart
+
+    private static let distinctPacks: [YapSoundPack] = [.pencil, .droplet, .singingBowl, .splitFlap, .pixel]
+
+    /// The first twelve packs are one gesture in twelve materials, and hard to tell apart. Whichever
+    /// pack is most like one of the newer five, it is less like it than two of the twelve usually
+    /// are like each other.
+    func testTheNewerPacksAreFurtherFromEveryPackThanTheFirstTwelveAreFromEachOther() throws {
+        for cue in YapSoundCue.allCases {
+            let pictures = YapSoundPack.allCases.map { ($0, Self.picture($0.samples(for: cue))) }
+            var firstTwelve: [Double] = []
+            var nearest: [YapSoundPack: Double] = [:]
+            for (index, one) in pictures.enumerated() {
+                for other in pictures[(index + 1)...] {
+                    let distance = Self.distance(one.1, other.1)
+                    let newer = [one.0, other.0].filter(Self.distinctPacks.contains)
+                    if newer.isEmpty { firstTwelve.append(distance) }
+                    for pack in newer { nearest[pack] = min(nearest[pack] ?? .infinity, distance) }
+                }
+            }
+            XCTAssertEqual(firstTwelve.count, 66)
+            let usual = firstTwelve.sorted()[33]
+            for pack in Self.distinctPacks {
+                XCTAssertGreaterThan(try XCTUnwrap(nearest[pack]), usual * 1.2, "\(pack) \(cue)")
+            }
+        }
+    }
+
+    /// What sets each of them apart, one trait at a time.
+    func testEachNewerPackHasATraitOfItsOwn() {
+        func traits(_ pack: YapSoundPack, _ cue: YapSoundCue = .press) -> (loudestAt: Double, sustain: Double, centre: Double) {
+            let samples = pack.samples(for: cue)
+            return (Self.loudestMillisecond(samples), Self.millisecondsOfEnergy(samples), Self.centre(samples))
+        }
+        let firstTwelve = YapSoundPack.allCases.filter { !Self.distinctPacks.contains($0) }
+        for pack in firstTwelve {
+            XCTAssertLessThan(traits(pack).loudestAt, 5, "\(pack) is a tap")
+            XCTAssertLessThan(traits(pack).sustain, 50, "\(pack) is a tap")
+        }
+        let others = { (pack: YapSoundPack) in YapSoundPack.allCases.filter { $0 != pack } }
+        // Grain: brighter than anything else, and it swells.
+        XCTAssertGreaterThan(traits(.pencil).centre, others(.pencil).map { traits($0).centre }.max()! * 1.5)
+        XCTAssertGreaterThan(traits(.pencil).loudestAt, 15)
+        // Held longest.
+        XCTAssertGreaterThan(traits(.singingBowl).sustain, 100)
+        // Its last card is its loudest.
+        XCTAssertGreaterThan(traits(.splitFlap).loudestAt, 80)
+        XCTAssertGreaterThan(traits(.splitFlap, .latch).loudestAt, 180)
+        // A drop climbs more than an octave.
+        let drop = YapSoundPack.droplet.samples(for: .press)
+        XCTAssertGreaterThan(Self.centre(Array(drop[1_600..<2_600])), Self.centre(Array(drop[0..<500])) * 2)
+        // A chip jumps, and does not slide: up a fifth on Press, and down one on Release.
+        for (cue, ratio) in [(YapSoundCue.press, 1.5), (.release, 2.0 / 3)] {
+            let chip = YapSoundPack.pixel.samples(for: cue)
+            let before = Self.strongest(Array(chip[150..<1_200])), after = Self.strongest(Array(chip[1_450..<3_000]))
+            XCTAssertEqual(after / before, ratio, accuracy: 0.06, "\(cue)")
+        }
+    }
+
+    /// The sounds that swell or slide start from silence, so they cannot click.
+    func testTheNewerPacksStartWithoutAStep() {
+        for pack in Self.distinctPacks {
+            for cue in YapSoundCue.allCases {
+                XCTAssertLessThan(abs(pack.samples(for: cue)[0]), 0.05, "\(pack) \(cue)")
+            }
+        }
+    }
+
+    /// A key has to answer at once, however long the pack's own cues take.
+    func testEveryKeyIsPromptAndAsLoudAsClassics() {
+        for stroke in YapKeyStroke.allCases {
+            let classic = Self.loudness(YapSoundPack.classic.keySamples(for: stroke))
+            for pack in YapSoundPack.allCases {
+                let samples = pack.keySamples(for: stroke)
+                let name = "\(pack) \(stroke)"
+                XCTAssertLessThan(Self.loudestMillisecond(samples), 12, name)
+                XCTAssertLessThanOrEqual(samples.count, 4_851, name)
+                XCTAssertLessThanOrEqual(samples.map(abs).max() ?? 1, 0.94, name)
+                XCTAssertEqual(samples.last ?? 1, 0, accuracy: 0.00001, name)
+                XCTAssertEqual(samples.map(Double.init).reduce(0, +) / Double(samples.count), 0, accuracy: 0.0001, name)
+                XCTAssertEqual(Self.loudness(samples), classic, accuracy: 0.5, name)
+                XCTAssertEqual(samples, pack.keySamples(for: stroke), name)
+            }
+        }
+        for pack in YapSoundPack.allCases where !Self.distinctPacks.contains(pack) {
+            XCTAssertEqual(pack.keySamples(for: .down), pack.samples(for: .press), "\(pack) is as it was")
+            XCTAssertEqual(pack.keySamples(for: .up), pack.samples(for: .release), "\(pack) is as it was")
+        }
+    }
+
+    /// A tap is felt inside the sound it belongs to, and far enough from the next to be its own.
+    func testEveryCueIsFeltInTimeWithItsSound() {
+        for (pack, cue) in Self.everyCue {
+            let beats = pack.hapticBeats(for: cue)
+            let name = "\(pack) \(cue)"
+            XCTAssertFalse(beats.isEmpty, name)
+            XCTAssertTrue(beats.allSatisfy { (0.1...1).contains($0.tick.intensity) }, name)
+            XCTAssertLessThan(Double(beats.last?.delayMs ?? 0), pack.duration(for: cue) * 1_000, name)
+            for (one, next) in zip(beats, beats.dropFirst()) {
+                XCTAssertGreaterThanOrEqual(
+                    Double(next.delayMs - one.delayMs), YapHapticChoreographyEngine.minimumSpacing * 1_000, name)
+            }
+            if cue == .latch { XCTAssertGreaterThanOrEqual(beats.count, 2, name) }
+        }
+        // The first twelve feel as they did.
+        XCTAssertEqual(YapSoundPack.walnut.hapticBeats(for: .press), [YapSoundHapticBeat(0, .medium, 0.7)])
+        XCTAssertEqual(
+            YapSoundPack.walnut.hapticBeats(for: .latch),
+            [YapSoundHapticBeat(0, .medium, 0.7 * 0.85), YapSoundHapticBeat(48, .rigid, 0.7 * 1.05)])
+        // The heaviest tap of a turn of the board is the card that lands.
+        for cue in [YapSoundCue.press, .latch] {
+            let beats = YapSoundPack.splitFlap.hapticBeats(for: cue)
+            XCTAssertEqual(beats.max { $0.tick.intensity < $1.tick.intensity }, beats.last)
+            XCTAssertEqual(
+                Double(beats.last?.delayMs ?? 0), Self.loudestMillisecond(YapSoundPack.splitFlap.samples(for: cue)), accuracy: 6)
+        }
+    }
+
+    /// In a preview no cue cuts off the one before it.
+    func testPreviewsLetEachCueFinish() {
+        for pack in YapSoundPack.allCases {
+            for (cue, usual) in [(YapSoundCue.press, 185.0), (.press, 250), (.latch, 340)] {
+                let gap = pack.previewGap(after: cue, usually: usual)
+                XCTAssertGreaterThan(gap, .seconds(pack.duration(for: cue)), "\(pack) \(cue)")
+                if !Self.distinctPacks.contains(pack) { XCTAssertEqual(gap, .milliseconds(usual), "\(pack) \(cue)") }
+            }
         }
     }
 
@@ -463,6 +601,80 @@ final class YapSoundPackTests: XCTestCase {
             energy += 2 * (real[bin] * real[bin] + imaginary[bin] * imaginary[bin]) * weight * weight
         }
         return 10 * log10(energy / Double(size))
+    }
+
+    /// When the loudest millisecond of a cue is.
+    private static func loudestMillisecond(_ samples: [Float]) -> Double {
+        var best = (at: 0, energy: Float(0))
+        for start in stride(from: 0, through: samples.count - 44, by: 11) {
+            let energy = samples[start..<start + 44].reduce(0) { $0 + $1 * $1 }
+            if energy > best.energy { best = (start, energy) }
+        }
+        return Double(best.at) / 44.1
+    }
+
+    /// How long a cue takes to give nine tenths of its energy.
+    private static func millisecondsOfEnergy(_ samples: [Float]) -> Double {
+        let total = samples.reduce(0) { $0 + $1 * $1 }
+        var sum: Float = 0
+        let index = samples.firstIndex { sum += $0 * $0; return sum >= 0.9 * total } ?? samples.count
+        return Double(index) / 44.1
+    }
+
+    private static func power(_ samples: [Double], size: Int) -> [Double] {
+        var real = samples + [Double](repeating: 0, count: size - samples.count)
+        var imaginary = [Double](repeating: 0, count: size)
+        transform(&real, &imaginary)
+        return (0..<size / 2).map { real[$0] * real[$0] + imaginary[$0] * imaginary[$0] }
+    }
+
+    /// Where the middle of the energy lies, in hertz.
+    private static func centre(_ samples: [Float]) -> Double {
+        let bins = power(samples.map(Double.init), size: 16_384)
+        let sum = bins.reduce(0, +)
+        return bins.enumerated().reduce(0) { $0 + Double($1.offset) * $1.element } / sum * 44_100 / 16_384
+    }
+
+    /// The strongest frequency, in hertz.
+    private static func strongest(_ samples: [Float]) -> Double {
+        let bins = power(samples.map(Double.init), size: 16_384)
+        return Double(bins.indices.max { bins[$0] < bins[$1] } ?? 0) * 44_100 / 16_384
+    }
+
+    /// What a cue sounds like as the ear has it: how much there is in each of 28 bands of the mel
+    /// scale, every 10 ms for a third of a second, in decibels under its loudest and no further
+    /// than 45. How loud the whole cue is leaves no trace.
+    private static func picture(_ samples: [Float]) -> [Double] {
+        let size = 1_024, bands = 28, frames = 32
+        func mel(_ hertz: Double) -> Double { 2_595 * log10(1 + hertz / 700) }
+        let edges = (0...bands + 1).map { index -> Double in
+            let place = mel(80) + (mel(10_000) - mel(80)) * Double(index) / Double(bands + 1)
+            return 700 * (pow(10, place / 2_595) - 1)
+        }
+        var cells: [Double] = []
+        for frame in 0..<frames {
+            let windowed = (0..<size).map { n -> Double in
+                let at = frame * 441 + n - size / 2
+                guard samples.indices.contains(at) else { return 0 }
+                return Double(samples[at]) * (0.5 - 0.5 * cos(2 * .pi * Double(n) / Double(size)))
+            }
+            let bins = power(windowed, size: size)
+            for band in 0..<bands {
+                let (low, middle, high) = (edges[band], edges[band + 1], edges[band + 2])
+                cells.append(bins.indices.reduce(0) { sum, bin in
+                    let hertz = Double(bin) * 44_100 / Double(size)
+                    guard hertz > low, hertz < high else { return sum }
+                    return sum + bins[bin] * (hertz < middle ? (hertz - low) / (middle - low) : (high - hertz) / (high - middle))
+                })
+            }
+        }
+        let loudest = cells.max() ?? 1
+        return cells.map { max(10 * log10($0 / loudest + 1e-12), -45) }
+    }
+
+    /// The decibels between two pictures, on average.
+    private static func distance(_ one: [Double], _ other: [Double]) -> Double {
+        (zip(one, other).reduce(0) { $0 + ($1.0 - $1.1) * ($1.0 - $1.1) } / Double(one.count)).squareRoot()
     }
 
     /// A radix-2 Fourier transform, in place.

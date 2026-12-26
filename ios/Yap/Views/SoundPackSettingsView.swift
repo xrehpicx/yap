@@ -469,8 +469,8 @@ struct SoundPackSettingsView: View {
         model.previewSoundSequence(
             [
                 (.press, .zero),
-                (.latch, .milliseconds(250)),
-                (.release, .milliseconds(340)),
+                (.latch, pack.previewGap(after: .press, usually: 250)),
+                (.release, pack.previewGap(after: .latch, usually: 340)),
             ],
             in: pack,
             onCue: { cue in

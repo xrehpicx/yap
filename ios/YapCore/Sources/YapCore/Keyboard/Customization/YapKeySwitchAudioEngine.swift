@@ -1,7 +1,7 @@
 import CoreGraphics
 import Foundation
 
-// The sound and the feel of the keys, made from Yap's twelve sound packs. This works out the
+// The sound and the feel of the keys, made from Yap's sound packs. This works out the
 // samples and how loud, how strong and how often; the keyboard plays them.
 
 // MARK: - The mixer
@@ -232,7 +232,7 @@ public struct YapKeySwitchSound: Equatable, Sendable {
 
 /// Makes the strokes of the chosen pack, and keeps the ones it has made.
 ///
-/// A down-stroke is the pack's press and an up-stroke its release, at the zone's own pitch.
+/// The strokes are `YapSoundPack.keySamples`, at the zone's own pitch.
 /// The first of a kind takes a millisecond or so to work out, so call `prepare` when the
 /// keyboard appears. Safe from any thread.
 public final class YapKeySwitchAudioEngine: @unchecked Sendable {
@@ -338,7 +338,7 @@ public final class YapKeySwitchAudioEngine: @unchecked Sendable {
         lock.unlock()
         if let known { return known }
         let sound = Self.resampled(
-            pack.samples(for: stroke == .down ? .press : .release), by: pow(2, Double(cents) / 1_200)
+            pack.keySamples(for: stroke), by: pow(2, Double(cents) / 1_200)
         )
         lock.lock()
         // Another pack, or another mix: start over rather than keep what is no longer played.

@@ -205,7 +205,7 @@ struct MacSoundPackStudioView: View {
     private func selectPack(_ pack: SoundPack) {
         selectedPack = pack
         playSequence(
-            [(.press, .zero), (.release, .milliseconds(185))],
+            [(.press, .zero), (.release, .milliseconds(SoundSynth.previewGap(after: .press, in: pack, usually: 185)))],
             in: pack,
             isCycle: false
         )
@@ -221,8 +221,8 @@ struct MacSoundPackStudioView: View {
         playSequence(
             [
                 (.press, .zero),
-                (.latch, .milliseconds(250)),
-                (.release, .milliseconds(340)),
+                (.latch, .milliseconds(SoundSynth.previewGap(after: .press, in: selectedPack, usually: 250))),
+                (.release, .milliseconds(SoundSynth.previewGap(after: .latch, in: selectedPack, usually: 340))),
             ],
             in: selectedPack,
             isCycle: true

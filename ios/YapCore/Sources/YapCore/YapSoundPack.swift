@@ -1,7 +1,7 @@
 import Foundation
 
-/// The sounds Yap plays as it starts and stops listening. The same twelve packs as Yap on the Mac,
-/// under the same ids. Foundation only: YapCore is linked by the keyboard and the Live Activity,
+/// The sounds Yap plays as it starts and stops listening. The same packs as Yap on the Mac, under the
+/// same ids. Foundation only: YapCore is linked by the keyboard and the Live Activity,
 /// which play nothing. `YapSoundEffects` in the app does the playing.
 public enum YapSoundPack: String, CaseIterable, Identifiable, Sendable {
     case classic
@@ -16,6 +16,11 @@ public enum YapSoundPack: String, CaseIterable, Identifiable, Sendable {
     case ribbon
     case typewriter
     case marimba
+    case pencil
+    case droplet
+    case singingBowl = "singing-bowl"
+    case splitFlap = "split-flap"
+    case pixel
 
     public static let `default`: YapSoundPack = .classic
 
@@ -36,6 +41,12 @@ public enum YapSoundPack: String, CaseIterable, Identifiable, Sendable {
     /// Duration of `cue` in seconds.
     public func duration(for cue: YapSoundCue) -> TimeInterval {
         Double(samples(for: cue).count) / SoundSynth.sampleRate
+    }
+
+    /// How long a preview waits after `cue` before the next one: `usually`, or until a longer cue is
+    /// over.
+    public func previewGap(after cue: YapSoundCue, usually milliseconds: Double) -> Duration {
+        .milliseconds(SoundSynth.previewGap(after: cue.voice, in: voice, usually: milliseconds))
     }
 
     /// Downsampled `0...1` amplitude envelope bars computed directly from the synthesized waveform.
@@ -164,6 +175,11 @@ enum SoundSynth {
         case ribbon
         case typewriter
         case marimba
+        case pencil
+        case droplet
+        case singingBowl = "singing-bowl"
+        case splitFlap = "split-flap"
+        case pixel
 
         /// The pack saved under `id`, or Classic for one this build does not have.
         static func named(_ id: String) -> Pack { Pack(rawValue: id) ?? .classic }
@@ -182,6 +198,11 @@ enum SoundSynth {
             case .ribbon: return "Ribbon"
             case .typewriter: return "Typewriter"
             case .marimba: return "Marimba"
+            case .pencil: return "Pencil"
+            case .droplet: return "Droplet"
+            case .singingBowl: return "Singing Bowl"
+            case .splitFlap: return "Split-Flap"
+            case .pixel: return "Pixel"
             }
         }
 
@@ -199,6 +220,11 @@ enum SoundSynth {
             case .ribbon: return "Warm analog synth chirp"
             case .typewriter: return "Crisp Olympia keybar"
             case .marimba: return "Rosewood harmonic chime"
+            case .pencil: return "Soft lead on paper"
+            case .droplet: return "Drop into still water"
+            case .singingBowl: return "Crystal that swells and shimmers"
+            case .splitFlap: return "Station departure board"
+            case .pixel: return "Sound chip of an old handheld"
             }
         }
 
@@ -216,6 +242,11 @@ enum SoundSynth {
             case .ribbon: return "Analog"
             case .typewriter: return "Keybar"
             case .marimba: return "Harmonic"
+            case .pencil: return "Paper"
+            case .droplet: return "Water"
+            case .singingBowl: return "Shimmer"
+            case .splitFlap: return "Flurry"
+            case .pixel: return "Retro"
             }
         }
 
@@ -233,6 +264,11 @@ enum SoundSynth {
             case .ribbon: return "waveform.path"
             case .typewriter: return "hammer.fill"
             case .marimba: return "tuningfork"
+            case .pencil: return "pencil.tip"
+            case .droplet: return "drop.fill"
+            case .singingBowl: return "bell.fill"
+            case .splitFlap: return "rectangle.split.1x2.fill"
+            case .pixel: return "gamecontroller.fill"
             }
         }
 
@@ -250,6 +286,11 @@ enum SoundSynth {
             case .ribbon: return 0xE11D48
             case .typewriter: return 0x475569
             case .marimba: return 0x16A34A
+            case .pencil: return 0x78716C
+            case .droplet: return 0x2563EB
+            case .singingBowl: return 0x9333EA
+            case .splitFlap: return 0xC2410C
+            case .pixel: return 0x65A30D
             }
         }
     }
@@ -320,6 +361,12 @@ enum SoundSynth {
         return wav([Float](repeating: 0, count: leadCount) + cueSamples)
     }
 
+    /// How long to wait after `cue` before the next one in a preview, in milliseconds: the usual
+    /// pause, or longer for a cue that would still be sounding. The next cue cuts it off.
+    static func previewGap(after cue: Cue, in pack: Pack, usually milliseconds: Double) -> Double {
+        max(milliseconds, Double(samples(pack, cue).count) / sampleRate * 1_000 + 45)
+    }
+
     /// Gentle safety ceiling keeping all samples strictly within [-0.94, 0.94] without hard clipping.
     private static func softLimit(_ samples: [Float]) -> [Float] {
         let ceiling = 0.94
@@ -357,6 +404,11 @@ enum SoundSynth {
         case .ribbon: trims = (-7.5, -7.5, -8.9)
         case .typewriter: trims = (0.0, 0.9, -3.4)
         case .marimba: trims = (-5.3, -4.5, -7.7)
+        case .pencil: trims = (-5.0, -7.2, -4.5)
+        case .droplet: trims = (-6.6, -6.1, -8.2)
+        case .singingBowl: trims = (-2.3, -4.9, -1.5)
+        case .splitFlap: trims = (-4.2, -0.9, -1.5)
+        case .pixel: trims = (-5.6, -5.8, -7.6)
         }
         switch cue {
         case .press: return trims.press
@@ -403,6 +455,21 @@ enum SoundSynth {
         case (.marimba, .press): return Marimba.press()
         case (.marimba, .release): return Marimba.release()
         case (.marimba, .latch): return Marimba.latch()
+        case (.pencil, .press): return Pencil.press()
+        case (.pencil, .release): return Pencil.release()
+        case (.pencil, .latch): return Pencil.latch()
+        case (.droplet, .press): return Droplet.press()
+        case (.droplet, .release): return Droplet.release()
+        case (.droplet, .latch): return Droplet.latch()
+        case (.singingBowl, .press): return SingingBowl.press()
+        case (.singingBowl, .release): return SingingBowl.release()
+        case (.singingBowl, .latch): return SingingBowl.latch()
+        case (.splitFlap, .press): return SplitFlap.press()
+        case (.splitFlap, .release): return SplitFlap.release()
+        case (.splitFlap, .latch): return SplitFlap.latch()
+        case (.pixel, .press): return Pixel.press()
+        case (.pixel, .release): return Pixel.release()
+        case (.pixel, .latch): return Pixel.latch()
         }
     }
 
@@ -1161,6 +1228,248 @@ extension SoundSynth {
                     .init(frequency: fundamental * 9.2, amplitude: 0.10 * bright, decay: 0.004 * scale),
                 ],
                 contact: .init(amplitude: 0.28 * bright, decay: 0.0016, centre: 1_900, sharpness: 0.75))
+        }
+    }
+
+    // The twelve packs above are all one gesture: something is tapped, and rings for a few
+    // hundredths of a second. The five below each move differently in time, which the ear tells
+    // apart long before it tells one tap's overtones from another's.
+
+    /// A soft pencil on paper: no pitch at all, only grain. Press is one upward stroke, Release a
+    /// shorter one falling away, and Latch the two strokes of a check mark.
+    enum Pencil {
+        static func press() -> [Float] {
+            var buffer = Struck.silence(seconds: 0.118)
+            addStroke(to: &buffer, at: 0, length: 0.112, from: 1_700, to: 4_300, lean: 0.34, gain: 1, seed: 0x9E_4C11_0001)
+            return Struck.master(buffer, level: 0.80, fade: 0.012)
+        }
+
+        static func release() -> [Float] {
+            var buffer = Struck.silence(seconds: 0.104)
+            addStroke(to: &buffer, at: 0, length: 0.098, from: 2_900, to: 1_050, lean: 0.24, gain: 1, seed: 0x9E_4C11_0002)
+            return Struck.master(buffer, level: 0.60, fade: 0.012)
+        }
+
+        static func latch() -> [Float] {
+            var buffer = Struck.silence(seconds: 0.252)
+            addStroke(to: &buffer, at: 0, length: 0.070, from: 3_000, to: 1_500, lean: 0.40, gain: 0.72, seed: 0x9E_4C11_0003)
+            addStroke(to: &buffer, at: 0.094, length: 0.152, from: 1_500, to: 5_200, lean: 0.52, gain: 1, seed: 0x9E_4C11_0004)
+            return Struck.master(buffer, level: 0.80, fade: 0.012)
+        }
+
+        /// Noise through a band that slides from one frequency to another as the hand moves, broken
+        /// up by the tooth of the paper. `lean` is where in the stroke the pressure is greatest.
+        static func addStroke(
+            to buffer: inout [Double], at startSeconds: Double, length: Double,
+            from startHz: Double, to endHz: Double, lean: Double, gain: Double, seed: UInt64
+        ) {
+            var noise = Struck.Noise(seed: seed)
+            let start = Int((startSeconds * sampleRate).rounded())
+            let count = min(buffer.count - start, Int(length * sampleRate))
+            guard count > 1 else { return }
+            let damping = 1.15
+            var low = 0.0, band = 0.0, tooth = 0.0, target = 0.0
+            for i in 0..<count {
+                let progress = Double(i) / Double(count - 1)
+                // The paper catches the lead some six hundred times a second, never evenly.
+                if i % 73 == 0 { target = 0.30 + 0.70 * abs(noise.next()) }
+                tooth += (target - tooth) * 0.045
+                // Both halves of the stroke start and end level, so neither end can click.
+                let pressure = progress < lean
+                    ? 0.5 - 0.5 * cos(.pi * progress / lean)
+                    : 0.5 + 0.5 * cos(.pi * (progress - lean) / (1 - lean))
+                let g = tan(.pi * startHz * pow(endHz / startHz, progress) / sampleRate)
+                let a1 = 1 / (1 + g * (g + damping))
+                let v3 = noise.next() - low
+                let v1 = a1 * band + a1 * g * v3
+                let v2 = low + g * v1
+                band = 2 * v1 - band
+                low = 2 * v2 - low
+                buffer[start + i] += gain * damping * v1 * tooth * pressure
+            }
+        }
+    }
+
+    /// Water falling into a still bowl. A drop shuts a bubble under the surface, and the bubble's
+    /// one pure note climbs as it shrinks. Press is a drop and its splash, Release a deeper drop
+    /// and its drip, and Latch three drops, each higher than the last.
+    enum Droplet {
+        static func press() -> [Float] {
+            var buffer = Struck.silence(seconds: 0.142)
+            addBubble(to: &buffer, at: 0, from: 560, to: 1_720, over: 0.062, decay: 0.030, gain: 1)
+            addBubble(to: &buffer, at: 0.070, from: 1_250, to: 2_900, over: 0.040, decay: 0.014, gain: 0.42)
+            return Struck.master(buffer, level: 0.60, fade: 0.020)
+        }
+
+        static func release() -> [Float] {
+            var buffer = Struck.silence(seconds: 0.146)
+            addBubble(to: &buffer, at: 0, from: 360, to: 1_000, over: 0.058, decay: 0.024, gain: 1)
+            addBubble(to: &buffer, at: 0.082, from: 620, to: 1_050, over: 0.036, decay: 0.014, gain: 0.50)
+            return Struck.master(buffer, level: 0.50, fade: 0.024)
+        }
+
+        static func latch() -> [Float] {
+            var buffer = Struck.silence(seconds: 0.300)
+            addBubble(to: &buffer, at: 0, from: 460, to: 1_250, over: 0.060, decay: 0.026, gain: 0.90)
+            addBubble(to: &buffer, at: 0.088, from: 700, to: 1_950, over: 0.056, decay: 0.024, gain: 0.85)
+            addBubble(to: &buffer, at: 0.176, from: 1_060, to: 3_000, over: 0.056, decay: 0.026, gain: 0.80)
+            return Struck.master(buffer, level: 0.60, fade: 0.024)
+        }
+
+        static func addBubble(
+            to buffer: inout [Double], at startSeconds: Double, from startHz: Double, to endHz: Double,
+            over rise: Double, decay: Double, gain: Double, swell: Double = 0.0028
+        ) {
+            let start = Int((startSeconds * sampleRate).rounded())
+            var phase = 0.0
+            for i in 0..<max(0, buffer.count - start) {
+                let t = Double(i) / sampleRate
+                let tail = exp(-t / decay)
+                if tail < 1e-5 { break }
+                let onset = 1 - exp(-t / swell)
+                buffer[start + i] += gain * onset * onset * tail * (sin(phase) + 0.07 * sin(2 * phase))
+                phase += 2 * .pi * startHz * pow(endHz / startHz, min(t / rise, 1.25)) / sampleRate
+            }
+        }
+    }
+
+    /// A crystal singing bowl, touched and not struck. It swells instead of clicking, and holds:
+    /// no bowl is perfectly round, so each of its notes is two a little apart, and they shimmer.
+    enum SingingBowl {
+        static func press() -> [Float] {
+            var buffer = Struck.silence(seconds: 0.184)
+            addBowl(to: &buffer, at: 0, note: 1_567.98, hum: 196.00, swell: 0.011, decay: 0.125, gain: 1)
+            return Struck.master(buffer, level: 0.40, fade: 0.070)
+        }
+
+        static func release() -> [Float] {
+            var buffer = Struck.silence(seconds: 0.176)
+            addBowl(to: &buffer, at: 0, note: 1_046.50, hum: 130.81, swell: 0.016, decay: 0.095, gain: 1)
+            return Struck.master(buffer, level: 0.40, fade: 0.070)
+        }
+
+        static func latch() -> [Float] {
+            var buffer = Struck.silence(seconds: 0.330)
+            addBowl(to: &buffer, at: 0, note: 1_567.98, hum: 196.00, swell: 0.011, decay: 0.110, gain: 0.85)
+            addBowl(to: &buffer, at: 0.112, note: 2_349.32, hum: 293.66, swell: 0.014, decay: 0.130, gain: 0.85)
+            return Struck.master(buffer, level: 0.40, fade: 0.090)
+        }
+
+        static func addBowl(
+            to buffer: inout [Double], at startSeconds: Double, note: Double, hum: Double,
+            swell: Double, decay: Double, gain: Double
+        ) {
+            let start = Int((startSeconds * sampleRate).rounded())
+            // The body's hum, then the rim's three notes with how far apart each pair is.
+            let voices: [(frequency: Double, spread: Double, level: Double, decay: Double)] = [
+                (hum, 0, 0.62, decay),
+                (note, 27, 0.72, decay),
+                (note * 2.71, 41, 0.17, decay * 0.62),
+                (note * 4.18, 58, 0.05, decay * 0.36),
+            ]
+            for voice in voices {
+                let lower = 2 * Double.pi * (voice.frequency - voice.spread / 2) / sampleRate
+                let upper = 2 * Double.pi * (voice.frequency + voice.spread / 2) / sampleRate
+                for i in 0..<max(0, buffer.count - start) {
+                    let t = Double(i) / sampleRate
+                    let rise = 1 - exp(-t / swell)
+                    let level = gain * voice.level * rise * rise * exp(-t / voice.decay)
+                    let n = Double(i)
+                    buffer[start + i] += level * (0.62 * sin(lower * n) + 0.38 * sin(upper * n))
+                }
+            }
+        }
+    }
+
+    /// The departure board of a railway station: not one click but a flurry of card flaps, turning
+    /// over fast and slowing until the last one drops home. Press is a short turn, Release three
+    /// cards coming to rest, and Latch a whole row finding its letter.
+    enum SplitFlap {
+        static func press() -> [Float] {
+            render([0, 13, 27, 44, 66, 95], gains: [0.70, 0.50, 0.54, 0.60, 0.70, 1], tone: 1, seconds: 0.136, level: 0.80, seed: 0xF1A9_0001)
+        }
+
+        static func release() -> [Float] {
+            render([0, 27, 66], gains: [1, 0.66, 0.46], tone: 0.66, seconds: 0.112, level: 0.60, seed: 0xF1A9_0002)
+        }
+
+        static func latch() -> [Float] {
+            render(
+                [0, 12, 24, 36, 48, 61, 75, 91, 110, 134, 165, 206],
+                gains: [0.62, 0.44, 0.48, 0.44, 0.50, 0.48, 0.54, 0.54, 0.60, 0.66, 0.76, 1],
+                tone: 1.12, seconds: 0.250, level: 0.80, seed: 0xF1A9_0003)
+        }
+
+        /// - Parameter tone: how high the cards sound. No two are cut quite alike.
+        static func render(
+            _ milliseconds: [Double], gains: [Double], tone: Double, seconds: Double, level: Double, seed: UInt64
+        ) -> [Float] {
+            var noise = Struck.Noise(seed: seed)
+            var buffer = Struck.silence(seconds: seconds)
+            for (index, time) in milliseconds.enumerated() {
+                let cut = tone * (1 + 0.13 * noise.next())
+                // The loudest card is the one that lands on the stop, with the board behind it.
+                let isStop = gains[index] == 1
+                Struck.add(
+                    .init(
+                        at: time / 1_000, gain: gains[index], attack: 0.00022,
+                        partials: [
+                            .init(frequency: 940 * cut, amplitude: 0.62, decay: 0.0042),
+                            .init(frequency: 2_150 * cut, amplitude: 0.34, decay: 0.0024),
+                            .init(frequency: 390 * tone, amplitude: isStop ? 0.70 : 0.10, decay: 0.0085),
+                        ],
+                        contact: .init(amplitude: 0.58, decay: 0.0019, centre: 1_900 * cut, sharpness: 0.62)),
+                    to: &buffer, noise: &noise)
+            }
+            return Struck.master(buffer, level: level, warmth: 1.2, fade: 0.012)
+        }
+    }
+
+    /// The sound chip of an old handheld: a hollow pulse wave that is on or off, and jumps between
+    /// notes where everything else here rings and fades. Press steps up a fifth, Release back down,
+    /// and Latch runs up a major chord.
+    enum Pixel {
+        static func press() -> [Float] {
+            render([(659.26, 0.030), (987.77, 0.046)], width: 0.25, level: 0.50)
+        }
+
+        static func release() -> [Float] {
+            render([(493.88, 0.030), (329.63, 0.050)], width: 0.25, level: 0.40)
+        }
+
+        static func latch() -> [Float] {
+            render([(659.26, 0.034), (830.61, 0.034), (987.77, 0.034), (1_318.51, 0.066)], width: 0.25, level: 0.50)
+        }
+
+        /// Made of its harmonics, and only those the sample rate has room for, so none fold back.
+        static func render(
+            _ notes: [(frequency: Double, length: Double)], width: Double, level: Double
+        ) -> [Float] {
+            let edge = 0.0016
+            let total = notes.reduce(0) { $0 + $1.length } + 0.004
+            var buffer = Struck.silence(seconds: total)
+            var start = 0
+            for (index, note) in notes.enumerated() {
+                let count = Int(note.length * sampleRate)
+                let harmonics = (1...24).filter { Double($0) * note.frequency < 9_500 }.map { k -> (step: Double, level: Double) in
+                    let frequency = Double(k) * note.frequency
+                    // A little rounding off, as from the handheld's own small speaker.
+                    let speaker = 1 / (1 + pow(frequency / 3_200, 2))
+                    return (2 * .pi * frequency / sampleRate, sin(.pi * Double(k) * width) / Double(k) * speaker)
+                }
+                for i in 0..<count {
+                    let t = Double(i) / sampleRate
+                    let left = note.length - t
+                    let gate = min(1, t / edge, left / edge)
+                    // The chip has few volume steps, and the last note goes down them.
+                    let step = index == notes.count - 1 ? (1 - 0.8 * t / note.length) : 1
+                    let volume = (step * 8).rounded(.up) / 8
+                    let wave = harmonics.reduce(0) { $0 + $1.level * cos($1.step * Double(i)) }
+                    buffer[start + i] = wave * volume * (0.5 - 0.5 * cos(.pi * max(0, gate)))
+                }
+                start += count
+            }
+            return Struck.master(buffer, level: level, fade: 0.006)
         }
     }
 }
