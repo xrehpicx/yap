@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.101 · Dec 26, 2026
+
+- **Meet Makima (formerly Lyla) — Multi-Step Journal Agent (macOS + iOS + CLI):** Renamed Lyla to Makima across iOS, macOS, and CLI (`"Hey Makima"` wake phrase, private `@makima` in any chat or group, and `yap makima`, while keeping legacy `@lyla` / `yap lyla` aliases). Rebuilt Makima on a shared 11-tool `YapJournalEngine` covering days, full-text search, meetings, ambient speech, people (with shared first-name disambiguation), open loops, notes, visual OCR photos, dictations, and encrypted Mesh chats, powered by a multi-step tool-calling loop, Grounding v2 citation validation + repair, active thread context, and `/v1/compute/chat` tool-call pass-through — strictly fail-closed under Privacy Lock with zero sealed-meeting leakage.
+- **`yap journal` CLI (macOS):** Added structured, read-only `yap journal` commands (`day`, `search`, `meetings`, `meeting`, `ambient`, `people`, `loops`, `notes`, `photos`, `dictations`, `chats`) sharing the exact same engine, Privacy Lock fail-closed guard, and sealed-session boundaries as Makima.
+- **Spaces 3D Gaussian Splat Adaptive Refinement & Export (iOS Builds 32–36 + macOS):** Added a pure Metal 3DGS SH0–SH3 renderer, on-device LiDAR splat capture with finer 1.4 cm voxelization, 6-NN per-splat adaptive tangent sizing + floater pruning (automatically eliminating dotted scanline grids on both new and already-saved Spaces without touching externally trained `.ply` files), `.ply` + `.yapscan` export, and fixed a false-positive Privacy Lock prompt when opening Spaces.
+- **Yap for iOS `0.1.88` (Build 36):**
+  - Ships Makima (Lyla → Makima rename, `"Hey Makima"`, multi-step 11-tool journal agent, encrypted Mesh chat recall, and Grounding v2 citations) plus adaptive 6-NN Gaussian splat refinement (auto-cleaning existing saved rooms too).
+
 ## 0.1.100 · Dec 25, 2026
 
 - **Spaces AR & Yap Camera Single-Row Polish + Live AR Zoom (iOS):** Spaces AR now runs truly edge-to-edge full screen with a single-row Space & Dimension dropdown header (`Plan` + `X`), non-truncating round Update Map / Save Room and Snapshot controls flanking `+ Add Pin`, and pinch/pill zoom up to 5× in Spaces AR and 3× in Room Scanner (fail-closed under Privacy Lock). Yap Camera drops its second row in favor of one Spaces dropdown button beside `X`.

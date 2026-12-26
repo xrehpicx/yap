@@ -210,6 +210,55 @@ public enum YapChangelog {
     public static let entries: [YapChangelogEntry] = [
         YapChangelogEntry(
             version: "0.1.88",
+            build: 36,
+            date: "2026-12-26",
+            headline: "Meet Makima (formerly Lyla): rebuilt with a multi-step 11-tool journal agent, encrypted Mesh chat recall, Grounding v2 citations, and \"Hey Makima\" wake phrase.",
+            highlights: [
+                YapChangelogHighlight("Meet Makima", "Renamed Lyla to Makima everywhere across iOS, macOS, and CLI with the new \"Hey Makima\" wake phrase and @makima chat trigger.", category: .design),
+                YapChangelogHighlight("Multi-Step 11-Tool Journal Agent", "Makima now queries days, full-text search, meetings, ambient speech, people, open loops, notes, photo OCR, dictations, and encrypted Mesh chats across multiple tool rounds for sharper, answer-first recall.", category: .compute),
+                YapChangelogHighlight("Grounding v2 & Strict Privacy", "Validated citations keep derived dates and numbers intact, disambiguate people sharing a first name, refuse sealed meetings without guessing, and fail closed under Privacy Lock.", category: .privacy),
+                YapChangelogHighlight("Adaptive 3DGS Splat Refinement", "Replaced uniform LiDAR splat radii with 6-NN per-splat adaptive sizing, 1.4 cm capture voxels, and floater pruning so distant-wall scanline grids disappear on both new and existing Spaces.", category: .design)
+            ]
+        ),
+        YapChangelogEntry(
+            version: "0.1.88",
+            build: 35,
+            date: "2026-12-25",
+            headline: "Fixed false-positive Privacy Lock when opening Spaces and eliminated distant-wall scanlines in 3D Gaussian Splat Plan Mode.",
+            highlights: [
+                YapChangelogHighlight("Spaces Privacy Lock Fix", "Opening the Spaces tab no longer shows a false Privacy Lock warning when Privacy Lock is disabled.", category: .privacy),
+                YapChangelogHighlight("Cleaner Distant Walls in 3DGS", "Smoothed distant-wall splat coverage to eliminate scanline banding in Plan Mode.", category: .design)
+            ]
+        ),
+        YapChangelogEntry(
+            version: "0.1.88",
+            build: 34,
+            date: "2026-12-25",
+            headline: "Export Spaces 3D models as standard .ply Gaussian splats or raw RGB-D .yapscan capture bundles.",
+            highlights: [
+                YapChangelogHighlight("Spaces .ply & .yapscan Export", "Export any scanned Space as a standard .ply Gaussian splat or raw RGB-D .yapscan capture bundle directly from Spaces.", category: .capture)
+            ]
+        ),
+        YapChangelogEntry(
+            version: "0.1.88",
+            build: 33,
+            date: "2026-12-25",
+            headline: "Sharper Spaces 3DGS captures with adaptive coarsening, confidence filtering, and Plan Mode dollhouse cutaway.",
+            highlights: [
+                YapChangelogHighlight("Plan Mode Dollhouse Cutaway & Quality", "Added adaptive coarsening, LiDAR confidence filtering, and a clean dollhouse cutaway view in Spaces Plan Mode.", category: .design)
+            ]
+        ),
+        YapChangelogEntry(
+            version: "0.1.88",
+            build: 32,
+            date: "2026-12-25",
+            headline: "Pure Metal 3D Gaussian Splat renderer for Spaces Plan Mode with on-device LiDAR capture and .ply import.",
+            highlights: [
+                YapChangelogHighlight("Metal 3DGS Spaces Plan Mode", "Render Spaces in full 3D Gaussian Splats (SH0–SH3) with on-device LiDAR capture and standard .ply import.", category: .design)
+            ]
+        ),
+        YapChangelogEntry(
+            version: "0.1.88",
             build: 31,
             date: "2026-12-25",
             headline: "Edge-to-edge Spaces AR with single-row headers and live zoom, private @lyla in any chat or group, on-device Lyla photo search, and always-public Everyone nearby discovery by default.",
