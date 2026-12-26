@@ -1,8 +1,11 @@
 import ARKit
 import AVFoundation
+import CoreImage
+import ImageIO
 import RealityKit
 import RoomPlan
 import SwiftUI
+import Vision
 import YapCore
 import YapSpaces
 
@@ -620,6 +623,27 @@ struct YapSpaceCameraView: View {
                         .background(Color(red: 0.16, green: 0.56, blue: 0.32).opacity(0.92), in: Capsule())
                         .transition(.scale(scale: 0.92).combined(with: .opacity))
                         .accessibilityIdentifier("space_camera_matched")
+                } else if camera.phase == .live, !camera.isCompactFinder, camera.relocalizationState == .searching, camera.visualMatch == .inSpace {
+                    HStack(spacing: 8) {
+                        Label("In \(liveRoom.space.name) · Aligning pins", systemImage: "checkmark.circle.fill")
+                            .font(.yap(13, .semibold, relativeTo: .footnote, limit: 1.5))
+                            .foregroundStyle(.white)
+                        if camera.relocalizeElapsed >= 3 {
+                            Button("Anchor Here") {
+                                YapHaptics.light()
+                                camera.useLocalAnchorHere()
+                            }
+                            .font(.yap(12, .semibold, relativeTo: .caption1, limit: 1.4))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 10).padding(.vertical, 4)
+                            .background(.white, in: Capsule())
+                            .accessibilityIdentifier("space_camera_quick_anchor")
+                        }
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .background(.black.opacity(0.62), in: Capsule())
+                    .transition(.opacity)
+                    .accessibilityIdentifier("space_camera_visual_match")
                 } else if isInteractiveLive, let hint = camera.hint, camera.placingDraft == nil, camera.movingPinID == nil {
                     Text(hint).font(.yap(14, .medium, relativeTo: .subheadline, limit: 1.6)).foregroundStyle(.white)
                         .padding(.horizontal, 14).padding(.vertical, 8).background(.black.opacity(0.55), in: Capsule())
@@ -729,42 +753,95 @@ struct YapSpaceCameraView: View {
     private var compactFinderControls: some View {
         VStack(spacing: 14) {
             VStack(spacing: 6) {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small).tint(.white)
-                    Text("Finding “\(liveRoom.space.name)”")
-                        .font(.yap(17, .semibold, relativeTo: .headline, limit: 1.5))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
+                switch camera.visualMatch {
+                case .inOtherSpace(_, let otherName):
+                    HStack(spacing: 8) {
+                        Image(systemName: "sparkles")
+                            .foregroundStyle(YapEditorialPalette.accent)
+                        Text("Looks like “\(otherName)”")
+                            .font(.yap(17, .semibold, relativeTo: .headline, limit: 1.5))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                    }
+                    Text("You opened \(liveRoom.space.name), but the camera sees \(otherName).")
+                        .font(.yap(14, .regular, relativeTo: .subheadline, limit: 2.2))
+                        .foregroundStyle(.white.opacity(0.78))
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("space_camera_hint")
+                case .notInSpace:
+                    HStack(spacing: 8) {
+                        Image(systemName: "location.slash")
+                            .foregroundStyle(.white.opacity(0.8))
+                        Text("Doesn’t look like “\(liveRoom.space.name)”")
+                            .font(.yap(17, .semibold, relativeTo: .headline, limit: 1.5))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                    }
+                    Text("Open 3D Plan to browse or pin from anywhere, or tap Use Here if the room changed.")
+                        .font(.yap(14, .regular, relativeTo: .subheadline, limit: 2.2))
+                        .foregroundStyle(.white.opacity(0.78))
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("space_camera_hint")
+                case .checking, .inSpace:
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small).tint(.white)
+                        Text("Finding “\(liveRoom.space.name)”")
+                            .font(.yap(17, .semibold, relativeTo: .headline, limit: 1.5))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                    }
+                    Text(camera.relocalizeGuidance)
+                        .font(.yap(14, .regular, relativeTo: .subheadline, limit: 2.2))
+                        .foregroundStyle(.white.opacity(0.78))
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("space_camera_hint")
                 }
-                Text(camera.relocalizeGuidance)
-                    .font(.yap(14, .regular, relativeTo: .subheadline, limit: 2.2))
-                    .foregroundStyle(.white.opacity(0.78))
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("space_camera_hint")
             }
             .padding(.horizontal, 12)
 
             HStack(spacing: 10) {
-                Button(action: close) {
-                    Label("Open 3D Plan", systemImage: "cube")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(YapSpaceCapsuleStyle(isMain: true))
-                .accessibilityIdentifier("space_finder_plan")
+                if case .inOtherSpace(let otherID, let otherName) = camera.visualMatch, let onSwitchSpace {
+                    Button {
+                        YapHaptics.light()
+                        camera.close()
+                        onSwitchSpace(otherID)
+                    } label: {
+                        Label("Switch to \(otherName)", systemImage: "arrow.triangle.swap")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(YapSpaceCapsuleStyle(isMain: true))
+                    .accessibilityIdentifier("space_finder_switch_detected")
 
-                Button {
-                    YapHaptics.light()
-                    camera.useLocalAnchorHere()
-                } label: {
-                    Label("Use Here", systemImage: "scope")
-                        .frame(maxWidth: .infinity)
+                    Button(action: close) {
+                        Label("3D Plan", systemImage: "cube")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(YapSpaceCapsuleStyle())
+                    .accessibilityIdentifier("space_finder_plan")
+                } else {
+                    Button(action: close) {
+                        Label("Open 3D Plan", systemImage: "cube")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(YapSpaceCapsuleStyle(isMain: true))
+                    .accessibilityIdentifier("space_finder_plan")
+
+                    Button {
+                        YapHaptics.light()
+                        camera.useLocalAnchorHere()
+                    } label: {
+                        Label("Use Here", systemImage: "scope")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(YapSpaceCapsuleStyle())
+                    .accessibilityIdentifier("space_finder_use_here")
                 }
-                .buttonStyle(YapSpaceCapsuleStyle())
-                .accessibilityIdentifier("space_finder_use_here")
             }
 
-            if camera.relocalizeElapsed >= 6 {
+            if camera.visualMatch == .checking, camera.relocalizeElapsed >= 6 {
                 Text("Not in this room? Open 3D Plan to browse or pin without the camera. If lighting changed, tap Use Here.")
                     .font(.yap(12, .regular, relativeTo: .caption1, limit: 2.2))
                     .foregroundStyle(.white.opacity(0.55))
@@ -1084,6 +1161,13 @@ final class YapSpaceCamera: YapSpaceEye, @preconcurrency ARSessionDelegate {
         case anchoredHere
     }
 
+    enum VisualMatchState: Equatable {
+        case checking
+        case inSpace
+        case inOtherSpace(id: String, name: String)
+        case notInSpace
+    }
+
     @Published private(set) var hint: String?
     @Published private(set) var canSave = false
     @Published private(set) var selectedPinID: UUID?
@@ -1091,12 +1175,13 @@ final class YapSpaceCamera: YapSpaceEye, @preconcurrency ARSessionDelegate {
     @Published private(set) var movingPinID: UUID?
     @Published private(set) var aimSurface: YapSpaceSurface = .table
     @Published private(set) var relocalizationState: RelocalizationState = .notNeeded
+    @Published private(set) var visualMatch: VisualMatchState = .checking
     @Published private(set) var relocalizeGuidance = "Point at walls, corners, or table edges"
     @Published private(set) var relocalizeElapsed: TimeInterval = 0
     @Published private(set) var justMatched = false
 
-    /// Compact rounded finder card while searching for a saved room map.
-    var isCompactFinder: Bool { phase == .live && relocalizationState == .searching }
+    /// Compact rounded finder card while searching for a saved room map; dismissed immediately on Frame-1 visual match.
+    var isCompactFinder: Bool { phase == .live && relocalizationState == .searching && visualMatch != .inSpace }
 
     private var view: ARView?
     private let scene = YapSpaceScene()
@@ -1109,6 +1194,14 @@ final class YapSpaceCamera: YapSpaceEye, @preconcurrency ARSessionDelegate {
     private var relocalizeStartedAt: Date?
     private var lastElapsedTickAt = Date.distantPast
     private var sawRelocalizing = false
+    private var cachedSignatures: [String: YapSpaceSignature] = [:]
+    private var spaceNamesByID: [String: String] = [:]
+    private var isEvaluatingVisual = false
+    private var lastVisualCheckAt = Date.distantPast
+    private var consecutiveMismatchFrames = 0
+    private var consecutiveOtherSpaceFrames = 0
+    private var pendingOtherSpaceID: String?
+    private var didLearnSignatureThisTurn = false
     /// What the hint says when there is nothing else to say.
     private var restingLine: String?
 
@@ -1180,12 +1273,22 @@ final class YapSpaceCamera: YapSpaceEye, @preconcurrency ARSessionDelegate {
         }
 
         relocalizationState = hasMap ? .searching : (preferLocalAnchor ? .anchoredHere : .notNeeded)
+        visualMatch = .checking
         relocalizeStartedAt = hasMap ? Date() : nil
         lastElapsedTickAt = .distantPast
         relocalizeElapsed = 0
         sawRelocalizing = false
         justMatched = false
         relocalizeGuidance = "Point at walls, corners, or table edges"
+        cachedSignatures = spaces.allSignatures()
+        spaceNamesByID = Dictionary(uniqueKeysWithValues: spaces.contents.rooms.map { ($0.id, $0.space.name) })
+        isEvaluatingVisual = false
+        lastVisualCheckAt = .distantPast
+        consecutiveMismatchFrames = 0
+        consecutiveOtherSpaceFrames = 0
+        pendingOtherSpaceID = nil
+        didLearnSignatureThisTurn = false
+        backfillSignatureFromScanBundleIfNeeded(for: space.id, spaces: spaces)
 
         let anchor = AnchorEntity(world: .zero)
         anchor.addChild(scene.root)
@@ -1232,6 +1335,8 @@ final class YapSpaceCamera: YapSpaceEye, @preconcurrency ARSessionDelegate {
                 guard done != nil else { return self.say("Couldn’t update room map") }
                 self.hasMap = true
                 self.relocalizationState = .found
+                self.visualMatch = .inSpace
+                self.learnCurrentFrameSignature(spaceID: space.id, spaces: spaces)
                 self.say("Room map updated")
                 YapHaptics.success()
             }
@@ -1265,7 +1370,9 @@ final class YapSpaceCamera: YapSpaceEye, @preconcurrency ARSessionDelegate {
         scene.root.removeFromParent()
         (selectedPinID, placingDraft, movingPinID, draggingPinID, originalMovePlace, lockedScreenPoint) = (nil, nil, nil, nil, nil, nil)
         (hint, restingLine, canSave, hasMap, isFound) = (nil, nil, false, false, false)
-        (relocalizationState, relocalizeStartedAt, relocalizeElapsed, sawRelocalizing, justMatched) = (.notNeeded, nil, 0, false, false)
+        (relocalizationState, visualMatch, relocalizeStartedAt, relocalizeElapsed, sawRelocalizing, justMatched) = (.notNeeded, .checking, nil, 0, false, false)
+        (cachedSignatures, spaceNamesByID, isEvaluatingVisual, lastVisualCheckAt) = ([:], [:], false, .distantPast)
+        (consecutiveMismatchFrames, consecutiveOtherSpaceFrames, pendingOtherSpaceID, didLearnSignatureThisTurn) = (0, 0, nil, false)
     }
 
     func show(_ pins: [YapSpacePin]) {
@@ -1653,10 +1760,14 @@ final class YapSpaceCamera: YapSpaceEye, @preconcurrency ARSessionDelegate {
                 if sawRelocalizing || elapsed >= 0.6 {
                     isFound = true
                     relocalizationState = .found
+                    visualMatch = .inSpace
                     justMatched = true
                     hint = nil
                     YapHaptics.success()
                     show(spaces?.pins ?? [])
+                    if let space, let spaces {
+                        learnCurrentFrameSignature(spaceID: space.id, spaces: spaces)
+                    }
                     let currentTurn = turn
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
                         guard let self, self.turn == currentTurn else { return }
@@ -1710,6 +1821,7 @@ final class YapSpaceCamera: YapSpaceEye, @preconcurrency ARSessionDelegate {
                 lastElapsedTickAt = now
                 relocalizeElapsed = now.timeIntervalSince(started)
             }
+            maybeEvaluateVisualFrame(frame, now: now)
         }
         evaluateTracking(frame.camera.trackingState)
 
@@ -1717,6 +1829,102 @@ final class YapSpaceCamera: YapSpaceEye, @preconcurrency ARSessionDelegate {
         if canSave != isMapped { canSave = isMapped }
         if !isCompactFinder, (placingDraft != nil || movingPinID != nil), lockedScreenPoint == nil {
             updateGhost(at: nil)
+        }
+    }
+
+    // MARK: Instant Frame-1 Vision Recognition
+
+    private func maybeEvaluateVisualFrame(_ frame: ARFrame, now: Date) {
+        guard relocalizationState == .searching, visualMatch != .inSpace,
+              !isEvaluatingVisual, let space,
+              now.timeIntervalSince(lastVisualCheckAt) >= 0.35 else { return }
+        if case .limited(.excessiveMotion) = frame.camera.trackingState { return }
+        let signatures = cachedSignatures
+        guard signatures.values.contains(where: { !$0.visualPrints.isEmpty }) else { return }
+        isEvaluatingVisual = true
+        lastVisualCheckAt = now
+        let currentTurn = turn
+        let targetID = space.id
+        let pixelBuffer = frame.capturedImage
+        YapSpaceVisionMatcher.extractFeaturePrint(from: pixelBuffer) { [weak self] vec in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.turn == currentTurn, self.mayGoOn() else { return }
+                    self.isEvaluatingVisual = false
+                    guard self.relocalizationState == .searching, self.visualMatch != .inSpace, let vec else { return }
+                    switch YapSpaceSignature.matchVisual(vec, targetSpaceID: targetID, signatures: signatures) {
+                    case .inSpace:
+                        self.consecutiveMismatchFrames = 0
+                        self.consecutiveOtherSpaceFrames = 0
+                        self.pendingOtherSpaceID = nil
+                        self.visualMatch = .inSpace
+                        YapHaptics.light()
+                    case .inOtherSpace(let otherID, let dist):
+                        self.consecutiveMismatchFrames = 0
+                        if self.pendingOtherSpaceID == otherID {
+                            self.consecutiveOtherSpaceFrames += 1
+                        } else {
+                            self.pendingOtherSpaceID = otherID
+                            self.consecutiveOtherSpaceFrames = 1
+                        }
+                        if dist <= 0.14 || self.consecutiveOtherSpaceFrames >= 2 {
+                            let name = self.spaceNamesByID[otherID] ?? "another Space"
+                            self.visualMatch = .inOtherSpace(id: otherID, name: name)
+                        }
+                    case .notInSpace:
+                        self.consecutiveOtherSpaceFrames = 0
+                        self.pendingOtherSpaceID = nil
+                        self.consecutiveMismatchFrames += 1
+                        if self.consecutiveMismatchFrames >= 3, self.visualMatch == .checking {
+                            self.visualMatch = .notInSpace
+                        }
+                    case .uncertain:
+                        self.consecutiveMismatchFrames = 0
+                        self.consecutiveOtherSpaceFrames = 0
+                        self.pendingOtherSpaceID = nil
+                    }
+                }
+            }
+        }
+    }
+
+    private func learnCurrentFrameSignature(spaceID: String, spaces: YapSpacesModel) {
+        guard !didLearnSignatureThisTurn, mayGoOn() else { return }
+        didLearnSignatureThisTurn = true
+        spaces.recordCurrentPlaceIfAuthorized(for: spaceID)
+        guard let pixelBuffer = view?.session.currentFrame?.capturedImage else { return }
+        let currentTurn = turn
+        YapSpaceVisionMatcher.extractFeaturePrint(from: pixelBuffer) { [weak self, weak spaces] vec in
+            guard let vec, let packed = YapSpaceSignature.pack(vec) else { return }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, let spaces, self.turn == currentTurn, self.mayGoOn() else { return }
+                    spaces.mergeSignature(visualPrints: [packed], for: spaceID)
+                    if let updated = spaces.signature(for: spaceID) {
+                        self.cachedSignatures[spaceID] = updated
+                    }
+                }
+            }
+        }
+    }
+
+    /// Backfills visual prints for rooms scanned before instant recognition if a local `.yapscan` bundle exists.
+    private func backfillSignatureFromScanBundleIfNeeded(for spaceID: String, spaces: YapSpacesModel) {
+        guard cachedSignatures[spaceID]?.visualPrints.isEmpty ?? true,
+              let bundleAsset = spaces.scanBundle(for: spaceID),
+              let bundleData = spaces.data(of: bundleAsset) else { return }
+        let currentTurn = turn
+        YapSpaceVisionMatcher.backfillVisualPrints(fromScanBundle: bundleData) { [weak self, weak spaces] prints in
+            guard !prints.isEmpty else { return }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, let spaces, self.turn == currentTurn, self.mayGoOn() else { return }
+                    spaces.mergeSignature(visualPrints: prints, for: spaceID)
+                    if let updated = spaces.signature(for: spaceID) {
+                        self.cachedSignatures[spaceID] = updated
+                    }
+                }
+            }
         }
     }
 
@@ -1770,6 +1978,7 @@ struct YapSpaceFound: Equatable {
     var map: Data?
     var splat: Data? = nil
     var scanBundle: Data? = nil
+    var signature: YapSpaceSignature? = nil
 }
 
 /// Walks through a room with the camera: RoomPlan where there is a LiDAR scanner, which measures the furniture too, and
@@ -1798,10 +2007,13 @@ final class YapSpaceRoomScanner: YapSpaceEye, @preconcurrency ARSessionDelegate 
     private var depthAccumulator = YapSpaceTableFusion.Accumulator()
     private var splatBuilder = YapSplatBuilder()
     private var scanRecorder = YapScanCapture.Recorder()
+    private var signatureBuilder = YapSpaceSignature()
     private var depthTimer: Timer?
     private var lastDepthSampleAt = Date.distantPast
     private var lastSplatSampleAt = Date.distantPast
     private var lastBundleSampleAt = Date.distantPast
+    private var lastSignatureSampleAt = Date.distantPast
+    private var isSamplingSignature = false
     private var bestWorldMap: ARWorldMap?
     private var bestWorldMapPoints = 0
     private var lastMapSnapshotAt = Date.distantPast
@@ -1848,9 +2060,12 @@ final class YapSpaceRoomScanner: YapSpaceEye, @preconcurrency ARSessionDelegate 
         depthAccumulator = YapSpaceTableFusion.Accumulator()
         splatBuilder = YapSplatBuilder()
         scanRecorder = YapScanCapture.Recorder()
+        signatureBuilder = YapSpaceSignature()
         lastDepthSampleAt = .distantPast
         lastSplatSampleAt = .distantPast
         lastBundleSampleAt = .distantPast
+        lastSignatureSampleAt = .distantPast
+        isSamplingSignature = false
         (bestWorldMap, bestWorldMapPoints, lastMapSnapshotAt, isCapturingMap) = (nil, 0, .distantPast, false)
         if let capture {
             let listener = YapSpaceRoomListener(self, turn: turn)
@@ -1895,8 +2110,11 @@ final class YapSpaceRoomScanner: YapSpaceEye, @preconcurrency ARSessionDelegate 
         depthAccumulator = YapSpaceTableFusion.Accumulator()
         splatBuilder = YapSplatBuilder()
         scanRecorder = YapScanCapture.Recorder()
+        signatureBuilder = YapSpaceSignature()
         lastSplatSampleAt = .distantPast
         lastBundleSampleAt = .distantPast
+        lastSignatureSampleAt = .distantPast
+        isSamplingSignature = false
         (bestWorldMap, bestWorldMapPoints, lastMapSnapshotAt, isCapturingMap) = (nil, 0, .distantPast, false)
         #if DEBUG && targetEnvironment(simulator)
         sample = nil
@@ -1931,6 +2149,25 @@ final class YapSpaceRoomScanner: YapSpaceEye, @preconcurrency ARSessionDelegate 
                                 self.bestWorldMap = map
                                 self.bestWorldMapPoints = count
                             }
+                        }
+                    }
+                }
+            }
+        }
+        // Sample diverse Vision feature prints (~1 Hz) for instant Frame-1 room recognition without retaining ARFrame.
+        if !isSamplingSignature,
+           signatureBuilder.visualPrints.count < YapSpaceSignature.maxVisualPrints,
+           now.timeIntervalSince(lastSignatureSampleAt) >= 0.95 {
+            isSamplingSignature = true
+            lastSignatureSampleAt = now
+            let currentTurn = turn
+            YapSpaceVisionMatcher.extractFeaturePrint(from: frame.capturedImage) { [weak self] vec in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self, self.turn == currentTurn else { return }
+                        self.isSamplingSignature = false
+                        if let vec {
+                            self.signatureBuilder.mergeVisualPrint(vec)
                         }
                     }
                 }
@@ -2127,10 +2364,11 @@ final class YapSpaceRoomScanner: YapSpaceEye, @preconcurrency ARSessionDelegate 
                             voxelSize: self.splatBuilder.voxelSize,
                             splatCount: self.splatBuilder.count
                         )
-                        self.keep(.init(scan: self.scan, map: map, splat: splat, scanBundle: bundle))
+                        let sig = self.finalizedSignature()
+                        self.keep(.init(scan: self.scan, map: map, splat: splat, scanBundle: bundle, signature: sig))
                     }
                 }
-            } else { self.keep(.init(scan: self.scan, map: map)) }
+            } else { self.keep(.init(scan: self.scan, map: map, signature: self.finalizedSignature())) }
         }
         let cachedBestMap = bestWorldMap
         let cachedBestPoints = bestWorldMapPoints
@@ -2240,8 +2478,16 @@ final class YapSpaceRoomScanner: YapSpaceEye, @preconcurrency ARSessionDelegate 
                 )
             }.value
             guard self.turn == turn, self.mayGoOn() else { return }
-            self.keep(.init(scan: finalScan, map: map, splat: splatData, scanBundle: bundleData))
+            self.keep(.init(scan: finalScan, map: map, splat: splatData, scanBundle: bundleData, signature: self.finalizedSignature()))
         }
+    }
+
+    private func finalizedSignature() -> YapSpaceSignature? {
+        var sig = signatureBuilder
+        if let tokens = YapTraceService.shared.currentPlaceTokens, !tokens.isEmpty {
+            sig.mergePlaceTokens(tokens)
+        }
+        return sig.isEmpty ? nil : sig
     }
 
     private static func scan(_ room: CapturedRoom) -> YapSpaceScan {
@@ -2279,7 +2525,30 @@ final class YapSpaceRoomScanner: YapSpaceEye, @preconcurrency ARSessionDelegate 
 
     // MARK: ARSessionDelegate, without LiDAR
 
-    func session(_ session: ARSession, didUpdate frame: ARFrame) { if mayGoOn(), phase == .starting, hasPicture { goLive() } }
+    func session(_ session: ARSession, didUpdate frame: ARFrame) {
+        guard mayGoOn() else { return }
+        if phase == .starting, hasPicture { goLive() }
+        let now = Date()
+        if case .normal = frame.camera.trackingState,
+           !isBuilding, !isSamplingSignature,
+           signatureBuilder.visualPrints.count < YapSpaceSignature.maxVisualPrints,
+           now.timeIntervalSince(lastSignatureSampleAt) >= 0.95 {
+            isSamplingSignature = true
+            lastSignatureSampleAt = now
+            let currentTurn = turn
+            YapSpaceVisionMatcher.extractFeaturePrint(from: frame.capturedImage) { [weak self] vec in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self, self.turn == currentTurn else { return }
+                        self.isSamplingSignature = false
+                        if let vec {
+                            self.signatureBuilder.mergeVisualPrint(vec)
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     func session(_ session: ARSession, didAdd anchors: [ARAnchor]) { take(anchors) }
     func session(_ session: ARSession, didUpdate anchors: [ARAnchor]) { take(anchors) }
@@ -2466,12 +2735,13 @@ struct YapSpaceRoomScannerView: View {
         guard !isSaved() else { return spaces.setLocked(true) }
         let id: String
         if let room {
-            guard spaces.replace(room.id, with: found.scan, map: found.map, splat: found.splat, scanBundle: found.scanBundle) else { return }
+            guard spaces.replace(room.id, with: found.scan, map: found.map, splat: found.splat, scanBundle: found.scanBundle, signature: found.signature) else { return }
             id = room.id
         } else {
-            guard let made = spaces.add(found.scan, name: name, map: found.map, splat: found.splat, scanBundle: found.scanBundle) else { return }
+            guard let made = spaces.add(found.scan, name: name, map: found.map, splat: found.splat, scanBundle: found.scanBundle, signature: found.signature) else { return }
             id = made.id
         }
+        spaces.recordCurrentPlaceIfAuthorized(for: id)
         leave()
         onMade(id)
         YapHaptics.success()
@@ -2660,6 +2930,65 @@ struct YapSpaceMainStyle: ButtonStyle {
             .background(YapEditorialPalette.ink, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .opacity(isEnabled ? (configuration.isPressed ? 0.7 : 1) : 0.35)
             .contentShape(Rectangle())
+    }
+}
+
+/// Fast, off-main-thread Apple Vision feature-print extractor for single-frame Space recognition.
+/// Downscales the `CVPixelBuffer` immediately into a compact `CGImage` before returning so ARKit's
+/// finite pixel-buffer pool is never retained across async hops.
+private enum YapSpaceVisionMatcher {
+    private static let queue = DispatchQueue(label: "com.yap.spaces.vision", qos: .userInitiated)
+    private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+
+    static func extractFeaturePrint(from pixelBuffer: CVPixelBuffer, completion: @escaping @Sendable ([Float]?) -> Void) {
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        guard width > 0, height > 0 else { return completion(nil) }
+        let targetMax: CGFloat = 384
+        let scale = min(1.0, targetMax / CGFloat(max(width, height)))
+        let ci = CIImage(cvPixelBuffer: pixelBuffer).transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        guard let cg = ciContext.createCGImage(ci, from: ci.extent) else { return completion(nil) }
+        queue.async {
+            completion(computeFeaturePrint(cgImage: cg))
+        }
+    }
+
+    static func backfillVisualPrints(fromScanBundle data: Data, completion: @escaping @Sendable ([Data]) -> Void) {
+        queue.async {
+            guard let (manifest, payloadOffset) = try? YapScanCapture.decode(data),
+                  !manifest.frames.isEmpty else { return completion([]) }
+            let frames = manifest.frames
+            let strideStep = max(1, frames.count / 10)
+            var sig = YapSpaceSignature()
+            for index in stride(from: 0, to: frames.count, by: strideStep) {
+                let frame = frames[index]
+                let start = payloadOffset + frame.rgbOffset
+                let end = start + frame.rgbLength
+                guard start >= payloadOffset, end <= data.count else { continue }
+                let jpeg = data[start..<end]
+                guard let source = CGImageSourceCreateWithData(jpeg as CFData, nil),
+                      let cg = CGImageSourceCreateImageAtIndex(source, 0, nil),
+                      let vec = computeFeaturePrint(cgImage: cg) else { continue }
+                sig.mergeVisualPrint(vec)
+                if sig.visualPrints.count >= 8 { break }
+            }
+            completion(sig.visualPrints)
+        }
+    }
+
+    private static func computeFeaturePrint(cgImage: CGImage) -> [Float]? {
+        let request = VNGenerateImageFeaturePrintRequest()
+        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+        do {
+            try handler.perform([request])
+            guard let obs = request.results?.first, obs.elementType == .float, obs.elementCount > 0 else { return nil }
+            let raw: [Float] = obs.data.withUnsafeBytes { buf in
+                Array(buf.bindMemory(to: Float.self).prefix(obs.elementCount))
+            }
+            return YapSpaceSignature.unitNormalize(raw)
+        } catch {
+            return nil
+        }
     }
 }
 

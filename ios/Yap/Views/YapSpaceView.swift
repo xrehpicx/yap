@@ -46,8 +46,10 @@ struct YapSpaceView: View {
     @State private var showsScan = true
     /// On the screen, and not only somewhere in the pages of Chats.
     @State private var isShown = false
-    /// Opens directly into live camera view once when entering a Space.
+    /// Opens directly into live camera view once when entering a Space (unless already known to be away).
     @State private var didAutoOpenCamera = false
+    /// Instant 0 ms place-token check detected the user is away from this Space; opens straight to 3D.
+    @State private var isAwayFromSpace = false
     @State private var topHeight: CGFloat = 0
     @State private var panelHeight: CGFloat = 0
 
@@ -105,6 +107,7 @@ struct YapSpaceView: View {
     private func handleCoverChange(_ cover: Cover?) {
         // A camera needs what Metal holds for the room. It is not on the screen now, and comes back afterwards.
         if cover != nil {
+            isAwayFromSpace = false
             stage.scene.stop()
             spaces.players.stop()
             stage.rest()
@@ -241,11 +244,16 @@ struct YapSpaceView: View {
         spaces.setHere(id, true)
         spaces.remember(space: id)
         openFirst()
-        // Opening a Space launches straight into the live camera with the last selected Dimension.
+        // Opening a Space launches straight into the live camera unless instant place check shows we're away.
         if !didAutoOpenCamera, let opened = spaces.opened {
             didAutoOpenCamera = true
-            cover = .camera(opened)
-            return
+            if spaces.instantPresence(for: id) == .away {
+                isAwayFromSpace = true
+            } else {
+                isAwayFromSpace = false
+                cover = .camera(opened)
+                return
+            }
         }
         drawRoom()
         stage.scene.show(spaces.pins)
@@ -303,6 +311,15 @@ struct YapSpaceView: View {
         .safeAreaInset(edge: .top, spacing: 0) { if !room.dimensions.isEmpty { chooser(room) } }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 10) {
+                if isAwayFromSpace {
+                    Label("Away from \(room.space.name) · Viewing 3D", systemImage: "location.slash")
+                        .font(.yap(12, .medium, relativeTo: .caption1, limit: 1.5))
+                        .foregroundStyle(YapEditorialPalette.ink2)
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        .background(YapEditorialPalette.card.opacity(0.92), in: Capsule())
+                        .overlay { Capsule().strokeBorder(YapEditorialPalette.hairline) }
+                        .accessibilityIdentifier("space_away_badge")
+                }
                 if walk != .plain { scanSwitch }
                 Group { if let dimension { panel(dimension, room) } else { empty(room) } }
                     .frame(maxWidth: 560)

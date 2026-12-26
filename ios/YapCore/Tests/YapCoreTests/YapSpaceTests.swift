@@ -1245,4 +1245,127 @@ final class YapSpaceTests: XCTestCase {
         // All interior pixels (22 * 16 = 352) survive, each emitting 2x2 supersampled surfels (z <= 3.34m < 4.0m).
         XCTAssertEqual(obliqueSamples.count, (dw - 2) * (dh - 2) * 4, "Oblique flat walls must be preserved by 2nd-derivative curvature filtering")
     }
+
+    // MARK: Instant Space Recognition (Visual Prints + HMAC Place Presence)
+
+    func testSpaceSignatureQuantizationPlacePresenceAndVisualMatching() throws {
+        func syntheticEmbedding(seed: Int, dim: Int = 768) -> [Float] {
+            var v = [Float](repeating: 0, count: dim)
+            for i in 0..<dim {
+                let angle = Float((i + 1) * (seed * 17 + 3)) * 0.137
+                v[i] = sin(angle) + 0.5 * cos(angle * 1.7 + Float(seed))
+            }
+            return YapSpaceSignature.unitNormalize(v)!
+        }
+
+        let officeA = syntheticEmbedding(seed: 1)
+        var officeSlightlyShifted = officeA
+        for i in 0..<768 { officeSlightlyShifted[i] += (i % 2 == 0 ? 0.008 : -0.008) }
+        officeSlightlyShifted = YapSpaceSignature.unitNormalize(officeSlightlyShifted)!
+
+        let kitchen = syntheticEmbedding(seed: 2)
+        let cafe = syntheticEmbedding(seed: 3)
+
+        // 1. Packing quantization preserves cosine similarity tightly (772 bytes = 4-byte Float32 scale + 768 Int8)
+        let packedOffice = try XCTUnwrap(YapSpaceSignature.pack(officeA))
+        XCTAssertEqual(packedOffice.count, 4 + 768)
+        let selfDist = try XCTUnwrap(YapSpaceSignature.cosineDistance(officeA, to: packedOffice))
+        XCTAssertLessThan(selfDist, 0.001)
+        let shiftedDist = try XCTUnwrap(YapSpaceSignature.cosineDistance(officeSlightlyShifted, to: packedOffice))
+        XCTAssertLessThan(shiftedDist, 0.05)
+        let kitchenDist = try XCTUnwrap(YapSpaceSignature.cosineDistance(kitchen, to: packedOffice))
+        XCTAssertGreaterThan(kitchenDist, 0.5)
+
+        // 2. Diversity deduplication & cap at maxVisualPrints (16)
+        var sig = YapSpaceSignature()
+        XCTAssertTrue(sig.mergeVisualPrint(officeA))
+        XCTAssertFalse(sig.mergeVisualPrint(officeA), "Near-duplicate angle must be deduplicated")
+        for s in 2...25 {
+            _ = sig.mergeVisualPrint(syntheticEmbedding(seed: s))
+        }
+        XCTAssertEqual(sig.visualPrints.count, YapSpaceSignature.maxVisualPrints)
+
+        // 3. Place presence (0 ms HMAC token intersection)
+        let fixedNow = Date(timeIntervalSince1970: 1_766_740_000)
+        var officeSig = YapSpaceSignature(visualPrints: [packedOffice], placeTokens: ["hmac_home_1", "hmac_home_2"], updatedAt: fixedNow)
+        let kitchenSig = YapSpaceSignature(visualPrints: [try XCTUnwrap(YapSpaceSignature.pack(kitchen))], placeTokens: ["hmac_kitchen_1"], updatedAt: fixedNow)
+        XCTAssertEqual(YapSpaceSignature.placePresence(currentTokens: ["hmac_home_2", "hmac_other"], signature: officeSig), .here)
+        XCTAssertEqual(YapSpaceSignature.placePresence(currentTokens: ["hmac_work_9"], signature: officeSig), .away)
+        XCTAssertEqual(YapSpaceSignature.placePresence(currentTokens: [], signature: officeSig), .unknown)
+        XCTAssertEqual(YapSpaceSignature.placePresence(currentTokens: ["hmac_home_1"], signature: YapSpaceSignature()), .unknown)
+
+        // 4. Visual matching across target + sibling spaces
+        let officeID = "space-office", kitchenID = "space-kitchen"
+        let allSigs = [officeID: officeSig, kitchenID: kitchenSig]
+        let hit = YapSpaceSignature.matchVisual(officeSlightlyShifted, targetSpaceID: officeID, signatures: allSigs)
+        if case .inSpace(let d) = hit {
+            XCTAssertLessThan(d, YapSpaceSignature.matchThreshold)
+        } else {
+            XCTFail("Expected .inSpace for shifted viewpoint, got \(hit)")
+        }
+
+        let otherHit = YapSpaceSignature.matchVisual(kitchen, targetSpaceID: officeID, signatures: allSigs)
+        if case .inOtherSpace(let matchedID, let d) = otherHit {
+            XCTAssertEqual(matchedID, kitchenID)
+            XCTAssertLessThan(d, YapSpaceSignature.otherSpaceThreshold)
+        } else {
+            XCTFail("Expected .inOtherSpace(kitchenID), got \(otherHit)")
+        }
+
+        let mismatch = YapSpaceSignature.matchVisual(cafe, targetSpaceID: officeID, signatures: allSigs)
+        if case .notInSpace(let d) = mismatch {
+            XCTAssertGreaterThanOrEqual(d, YapSpaceSignature.mismatchThreshold)
+        } else {
+            XCTFail("Expected .notInSpace for completely distinct cafe scene, got \(mismatch)")
+        }
+
+        // Empty target signature returns .uncertain
+        XCTAssertEqual(YapSpaceSignature.matchVisual(officeA, targetSpaceID: "space-missing", signatures: [:]), .uncertain(distance: nil))
+
+        // 5. Local-only encrypted persistence, P2P exclusion, Privacy Lock fail-closed, and delete cleanup
+        let ada = try YapSpaceBench(.init("Ada"))
+        let desk = YapSpaceDesk(engine: ada.engine, gate: ada.gate, usesPeerToPeer: false) { false }
+        desk.setLocked(false)
+        let room = try XCTUnwrap(desk.add(
+            YapSpaceScan(planes: YapSpacePlane.room(), objects: []),
+            name: "Office",
+            map: nil,
+            signature: officeSig
+        ))
+        // Persists across cold reload
+        let reloaded = ada.again()
+        let restored = try XCTUnwrap(reloaded.signature(for: room.id))
+        XCTAssertEqual(restored, officeSig)
+        XCTAssertEqual(try reloaded.allSignatures()[room.id], officeSig)
+
+        // Never written in plaintext on disk
+        XCTAssertNil(ada.files.bytes.range(of: Data("hmac_home_1".utf8)), "Place tokens must be encrypted at rest")
+
+        // Never exposed in P2P catalog
+        let catalogData = try ada.engine.catalog().data
+        XCTAssertNil(catalogData.range(of: Data("hmac_home_1".utf8)), "Signatures must never leave the device over Mesh")
+
+        // Merge updates place tokens + visual prints cleanly
+        officeSig.mergePlaceTokens(["hmac_home_3"])
+        try ada.engine.mergeSignature(visualPrints: [try XCTUnwrap(YapSpaceSignature.pack(cafe))], placeTokens: ["hmac_home_3"], for: room.id)
+        let merged = try XCTUnwrap(ada.engine.signature(for: room.id))
+        XCTAssertEqual(merged.visualPrints.count, 2)
+        XCTAssertTrue(merged.placeTokens.contains("hmac_home_3"))
+
+        // Privacy Lock fails closed on signature reads & writes
+        ada.isSavedLocked.isOn = true
+        desk.setLocked(true)
+        XCTAssertThrowsError(try ada.engine.signature(for: room.id))
+        XCTAssertThrowsError(try ada.engine.allSignatures())
+        XCTAssertThrowsError(try ada.engine.mergeSignature(visualPrints: [], placeTokens: ["should_fail"], for: room.id))
+        XCTAssertNil(desk.signature(for: room.id))
+        XCTAssertTrue(desk.allSignatures().isEmpty)
+
+        // Unlock & delete space wipes signature completely
+        ada.isSavedLocked.isOn = false
+        desk.setLocked(false)
+        try ada.engine.removeSpace(room.id)
+        XCTAssertNil(try ada.engine.signature(for: room.id))
+        XCTAssertTrue(try ada.engine.allSignatures().isEmpty)
+    }
 }

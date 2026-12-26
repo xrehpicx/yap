@@ -188,6 +188,21 @@ final class YapTraceService: ObservableObject {
 
     func requestAccess() { monitor?.requestAccess() }
 
+    /// Instant in-memory HMAC tokens for the current stay, or `nil` under Privacy Lock / when unknown.
+    var currentPlaceTokens: [String]? {
+        guard !store.isPrivacyLocked, let tokens = monitor?.latestTokens, !tokens.isEmpty else { return nil }
+        return tokens
+    }
+
+    /// Refreshes opaque HMAC place tokens only when Places is already authorized (never prompts, fails closed under Privacy Lock).
+    func fetchCurrentPlaceTokensIfAuthorized(_ done: @escaping ([String]?) -> Void) {
+        guard !store.isPrivacyLocked, let monitor else { return done(nil) }
+        monitor.currentTokens { [weak self] tokens in
+            guard let self, !self.store.isPrivacyLocked else { return done(nil) }
+            done(tokens)
+        }
+    }
+
     private func follow(_ policy: YapTracePlaceName.Policy) {
         guard let app, pause.arrived(at: policy, isListening: app.isAmbientListening) else { return }
         app.toggleAmbientListening()

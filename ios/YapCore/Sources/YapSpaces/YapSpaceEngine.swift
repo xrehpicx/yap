@@ -127,6 +127,8 @@ public final class YapSpaceEngine: @unchecked Sendable {
         var sources: [UUID: [YapSpaceAsset]] = [:]
         /// Raw LiDAR + RGB scan capture bundles (`.yapscan`), by Space ID. They stay encrypted on this device.
         var scanBundles: [String: YapSpaceAsset]?
+        /// Device-local encrypted visual + HMAC place signatures for instant Space recognition. Never synced.
+        var signatures: [String: YapSpaceSignature]?
         var tables: [YapTableRecord] = []
         /// Dimensions that were deleted here, so that a host does not bring them back.
         var removed: Set<UUID> = []
@@ -431,6 +433,7 @@ public final class YapSpaceEngine: @unchecked Sendable {
             session.index.spaces.removeAll { (try? $0.record.read())?.id == id }
             session.spaces[id] = nil
             session.index.scanBundles?[id] = nil
+            session.index.signatures?[id] = nil
             for one in session.index.removed { session.index.sources[one] = nil }
         }
         try? tidyAssets()
@@ -590,6 +593,48 @@ public final class YapSpaceEngine: @unchecked Sendable {
 
     public func scanBundle(for space: String) throws -> YapSpaceAsset? {
         try perform { $0.index.scanBundles?[space] }
+    }
+
+    /// Saves or replaces the device-local encrypted instant-recognition signature for a Space.
+    public func saveSignature(_ signature: YapSpaceSignature, for space: String) throws {
+        guard !signature.isEmpty else { return }
+        try perform(saves: true) { session in
+            guard session.spaces[space] != nil else { throw YapSpaces.Failure.notHere }
+            var map = session.index.signatures ?? [:]
+            map[space] = signature
+            session.index.signatures = map
+        }
+    }
+
+    /// Merges new diverse visual prints and/or HMAC place tokens into a Space's local encrypted signature.
+    public func mergeSignature(visualPrints: [Data], placeTokens: [String]? = nil, for space: String) throws {
+        guard !visualPrints.isEmpty || (placeTokens?.isEmpty == false) else { return }
+        try perform(saves: true) { session in
+            guard session.spaces[space] != nil else { throw YapSpaces.Failure.notHere }
+            var map = session.index.signatures ?? [:]
+            var sig = map[space] ?? YapSpaceSignature(updatedAt: clock())
+            var changed = false
+            for packed in visualPrints {
+                if sig.mergePackedVisualPrint(packed, now: clock()) { changed = true }
+            }
+            if let tokens = placeTokens, !tokens.isEmpty {
+                let before = sig.placeTokens
+                sig.mergePlaceTokens(tokens, now: clock())
+                if sig.placeTokens != before { changed = true }
+            }
+            if changed || map[space] == nil {
+                map[space] = sig
+                session.index.signatures = map
+            }
+        }
+    }
+
+    public func signature(for space: String) throws -> YapSpaceSignature? {
+        try perform { $0.index.signatures?[space] }
+    }
+
+    public func allSignatures() throws -> [String: YapSpaceSignature] {
+        try perform { $0.index.signatures ?? [:] }
     }
 
     // MARK: - Tables

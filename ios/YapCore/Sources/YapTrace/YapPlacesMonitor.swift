@@ -34,6 +34,8 @@ public final class YapPlacesMonitor {
     private var isRunning = false
     /// The policy of the place this iPhone is at. Not kept: the next visit says it again.
     public private(set) var policy = YapTracePlaceName.Policy.record
+    /// In-memory HMAC place tokens of the most recent active stay/check (cleared on departure and Privacy Lock).
+    public private(set) var latestTokens: [String] = []
     public var onPolicy: ((YapTracePlaceName.Policy) -> Void)?
     public var onAccessChange: (() -> Void)?
 
@@ -75,6 +77,7 @@ public final class YapPlacesMonitor {
             source.start()
         } else {
             source.stop()
+            latestTokens = []
             // The store has ended the stay. What kind of place this is still counts: nobody hears of
             // it being left.
             guard !isLocked else { return }
@@ -111,6 +114,11 @@ public final class YapPlacesMonitor {
         guard isRunning else { return }
         // However it came on, and also when this is the first to hear of it.
         guard !store.isPrivacyLocked else { return apply() }
+        if visit.left == nil, !visit.tokens.isEmpty {
+            latestTokens = visit.tokens
+        } else if visit.left != nil {
+            latestTokens = []
+        }
         guard store.isReadable else { return store.hold(visit) }
         let settings = store.settings
         guard settings.isOn, settings.places else { return }
@@ -220,12 +228,30 @@ public final class YapPlacesMonitor {
         guard !store.isPrivacyLocked else { return done(false) }
         source.whereAmI { [weak self] visit in
             guard let self, let visit, !self.store.isPrivacyLocked else { return done(false) }
+            if !visit.tokens.isEmpty { self.latestTokens = visit.tokens }
             self.store.savePlace(name, tokens: visit.tokens)
             if self.isRunning {
                 // From now on. How long it was here before is not known by that name.
                 self.visited(YapTraceVisit(name: .named(name.id), tokens: visit.tokens, arrived: self.now()))
             }
             done(true)
+        }
+    }
+
+    /// Reads the current opaque HMAC place tokens if already authorized (never triggers a permission prompt).
+    public func currentTokens(_ done: @escaping ([String]?) -> Void) {
+        guard !store.isPrivacyLocked else {
+            latestTokens = []
+            return done(nil)
+        }
+        if !latestTokens.isEmpty { return done(latestTokens) }
+        guard source.access == .always || source.access == .whileUsing else { return done(nil) }
+        source.whereAmI { [weak self] visit in
+            guard let self, !self.store.isPrivacyLocked, let tokens = visit?.tokens, !tokens.isEmpty else {
+                return done(nil)
+            }
+            self.latestTokens = tokens
+            done(tokens)
         }
     }
 }

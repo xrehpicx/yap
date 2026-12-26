@@ -1003,3 +1003,210 @@ public enum YapScanCapture {
         return (manifest, payloadOffset)
     }
 }
+
+/// Device-local encrypted fingerprint for instant Space recognition without waving the camera around.
+///
+/// Combines two privacy-preserving signals (never synced over P2P or Mesh, deleted when the Space is removed):
+/// 1. Compact quantized Vision image feature prints (`visualPrints`, ~772 bytes per angle, up to 16 diverse views)
+///    for single-frame (~12 ms) room recognition across lighting changes.
+/// 2. Opaque HMAC geohash place tokens (`placeTokens`, ~150 m grid + 8 neighbors from Trace, zero raw coordinates)
+///    for 0 ms away/here detection before the camera even opens.
+public struct YapSpaceSignature: Codable, Equatable, Sendable {
+    public enum PlacePresence: Equatable, Sendable {
+        case here
+        case away
+        case unknown
+    }
+
+    public enum VisualVerdict: Equatable, Sendable {
+        case inSpace(distance: Float)
+        case inOtherSpace(spaceID: String, distance: Float)
+        case notInSpace(distance: Float)
+        case uncertain(distance: Float?)
+    }
+
+    public static let maxVisualPrints = 16
+    /// Minimum cosine distance between stored prints so 16 slots cover diverse walls/lighting instead of duplicates.
+    public static let minDiversitySeparation: Float = 0.055
+    /// Calibrated on Apple Vision `VNGenerateImageFeaturePrintRequest` (same room pan/night ~0.05–0.14; different rooms ~0.27–0.45).
+    public static let matchThreshold: Float = 0.19
+    public static let otherSpaceThreshold: Float = 0.18
+    public static let otherSpaceMargin: Float = 0.05
+    public static let mismatchThreshold: Float = 0.26
+
+    public var visualPrints: [Data]
+    public var placeTokens: [String]
+    public var updatedAt: Date
+
+    public init(visualPrints: [Data] = [], placeTokens: [String] = [], updatedAt: Date = Date()) {
+        self.visualPrints = Array(visualPrints.prefix(Self.maxVisualPrints))
+        self.placeTokens = placeTokens
+        self.updatedAt = updatedAt
+    }
+
+    public var isEmpty: Bool { visualPrints.isEmpty && placeTokens.isEmpty }
+
+    /// Normalizes a float embedding and packs it as `[Float32 scale LE][Int8...]` (~772 bytes for 768-D Vision print).
+    public static func pack(_ rawVector: [Float]) -> Data? {
+        guard !rawVector.isEmpty else { return nil }
+        var sumSq: Float = 0
+        for x in rawVector {
+            guard x.isFinite else { return nil }
+            sumSq += x * x
+        }
+        guard sumSq > 1e-12 else { return nil }
+        let invNorm = 1.0 / sqrt(sumSq)
+        var maxAbs: Float = 0
+        for x in rawVector {
+            let a = abs(x * invNorm)
+            if a > maxAbs { maxAbs = a }
+        }
+        let scale = max(maxAbs, 1e-6) / 127.0
+        let invScale = 1.0 / scale
+        var out = Data(count: 4 + rawVector.count)
+        out.withUnsafeMutableBytes { buf in
+            var le = scale.bitPattern.littleEndian
+            memcpy(buf.baseAddress!, &le, 4)
+            let q = buf.baseAddress!.advanced(by: 4).assumingMemoryBound(to: Int8.self)
+            for i in 0..<rawVector.count {
+                let scaled = (rawVector[i] * invNorm) * invScale
+                q[i] = Int8(clamping: Int(scaled.rounded()))
+            }
+        }
+        return out
+    }
+
+    /// Normalizes a float vector in place (returns nil if degenerate or non-finite).
+    public static func unitNormalize(_ rawVector: [Float]) -> [Float]? {
+        guard !rawVector.isEmpty else { return nil }
+        var sumSq: Float = 0
+        for x in rawVector {
+            guard x.isFinite else { return nil }
+            sumSq += x * x
+        }
+        guard sumSq > 1e-12 else { return nil }
+        let invNorm = 1.0 / sqrt(sumSq)
+        return rawVector.map { $0 * invNorm }
+    }
+
+    /// Cosine distance (`0` = identical, `1` = orthogonal) between a unit-normalized float vector and a packed print.
+    public static func cosineDistance(_ unitVector: [Float], to packed: Data) -> Float? {
+        guard packed.count == 4 + unitVector.count, !unitVector.isEmpty else { return nil }
+        return packed.withUnsafeBytes { buf in
+            let bits = buf.loadUnaligned(fromByteOffset: 0, as: UInt32.self).littleEndian
+            let scale = Float(bitPattern: bits)
+            guard scale.isFinite, scale > 0 else { return nil }
+            let q = buf.baseAddress!.advanced(by: 4).assumingMemoryBound(to: Int8.self)
+            var dot: Float = 0
+            for i in 0..<unitVector.count {
+                dot += unitVector[i] * Float(q[i])
+            }
+            return max(0, min(2, 1.0 - dot * scale))
+        }
+    }
+
+    /// Cosine distance between two packed prints.
+    public static func cosineDistance(_ a: Data, _ b: Data) -> Float? {
+        guard a.count == b.count, a.count > 4 else { return nil }
+        let dim = a.count - 4
+        return a.withUnsafeBytes { bufA in
+            b.withUnsafeBytes { bufB in
+                let scaleA = Float(bitPattern: bufA.loadUnaligned(fromByteOffset: 0, as: UInt32.self).littleEndian)
+                let scaleB = Float(bitPattern: bufB.loadUnaligned(fromByteOffset: 0, as: UInt32.self).littleEndian)
+                guard scaleA.isFinite, scaleB.isFinite, scaleA > 0, scaleB > 0 else { return nil }
+                let qA = bufA.baseAddress!.advanced(by: 4).assumingMemoryBound(to: Int8.self)
+                let qB = bufB.baseAddress!.advanced(by: 4).assumingMemoryBound(to: Int8.self)
+                var dot: Float = 0
+                for i in 0..<dim { dot += Float(qA[i]) * Float(qB[i]) }
+                return max(0, min(2, 1.0 - dot * scaleA * scaleB))
+            }
+        }
+    }
+
+    /// Minimum cosine distance from `unitVector` to any stored angle of this Space.
+    public func minVisualDistance(to unitVector: [Float]) -> Float? {
+        var best: Float?
+        for p in visualPrints {
+            guard let d = Self.cosineDistance(unitVector, to: p) else { continue }
+            if best == nil || d < best! { best = d }
+        }
+        return best
+    }
+
+    /// Appends a diverse visual print if it adds new coverage (different angle or lighting).
+    @discardableResult
+    public mutating func mergeVisualPrint(_ rawVector: [Float], now: Date = Date()) -> Bool {
+        guard let unit = Self.unitNormalize(rawVector), let packed = Self.pack(unit) else { return false }
+        return mergePackedVisualPrint(packed, now: now)
+    }
+
+    @discardableResult
+    public mutating func mergePackedVisualPrint(_ packed: Data, now: Date = Date()) -> Bool {
+        guard packed.count > 4 else { return false }
+        for existing in visualPrints {
+            if let d = Self.cosineDistance(existing, packed), d < Self.minDiversitySeparation {
+                return false
+            }
+        }
+        if visualPrints.count >= Self.maxVisualPrints {
+            visualPrints.removeFirst()
+        }
+        visualPrints.append(packed)
+        updatedAt = now
+        return true
+    }
+
+    /// Merges HMAC place tokens (newest current cell first) without duplicating.
+    public mutating func mergePlaceTokens(_ tokens: [String], now: Date = Date()) {
+        guard !tokens.isEmpty else { return }
+        var merged = tokens
+        for existing in placeTokens where !merged.contains(existing) && merged.count < 18 {
+            merged.append(existing)
+        }
+        placeTokens = merged
+        updatedAt = now
+    }
+
+    /// Instant 0 ms presence check using privacy-preserving HMAC geohash tokens (~150 m grid).
+    public static func placePresence(currentTokens: [String]?, signature: YapSpaceSignature?) -> PlacePresence {
+        guard let current = currentTokens, !current.isEmpty,
+              let saved = signature?.placeTokens, !saved.isEmpty else { return .unknown }
+        let savedSet = Set(saved)
+        return current.contains(where: { savedSet.contains($0) }) ? .here : .away
+    }
+
+    /// Evaluates a single live camera frame embedding against the opened Space and all other saved Spaces.
+    public static func matchVisual(
+        _ rawVector: [Float],
+        targetSpaceID: String,
+        signatures: [String: YapSpaceSignature]
+    ) -> VisualVerdict {
+        guard let unit = unitNormalize(rawVector) else { return .uncertain(distance: nil) }
+        let targetDist = signatures[targetSpaceID]?.minVisualDistance(to: unit)
+
+        var bestOtherID: String?
+        var bestOtherDist: Float = .greatestFiniteMagnitude
+        for (id, sig) in signatures where id != targetSpaceID && !sig.visualPrints.isEmpty {
+            if let d = sig.minVisualDistance(to: unit), d < bestOtherDist {
+                bestOtherDist = d
+                bestOtherID = id
+            }
+        }
+
+        if let otherID = bestOtherID, bestOtherDist <= otherSpaceThreshold {
+            let effectiveTarget = targetDist ?? 1.0
+            if bestOtherDist + otherSpaceMargin <= effectiveTarget {
+                return .inOtherSpace(spaceID: otherID, distance: bestOtherDist)
+            }
+        }
+
+        guard let targetDist else { return .uncertain(distance: nil) }
+        if targetDist <= matchThreshold {
+            return .inSpace(distance: targetDist)
+        }
+        if targetDist >= mismatchThreshold {
+            return .notInSpace(distance: targetDist)
+        }
+        return .uncertain(distance: targetDist)
+    }
+}

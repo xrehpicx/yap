@@ -174,6 +174,24 @@ open class YapSpaceDesk: ObservableObject, @unchecked Sendable {
         return try? engine.scanBundle(for: space)
     }
 
+    /// Device-local encrypted instant-recognition signature for a Space (empty/nil under Privacy Lock).
+    public func signature(for space: String) -> YapSpaceSignature? {
+        guard !isLocked, !gate.isLocked else { return nil }
+        return try? engine.signature(for: space)
+    }
+
+    /// All device-local Space signatures for instant visual/place matching (empty under Privacy Lock).
+    public func allSignatures() -> [String: YapSpaceSignature] {
+        guard !isLocked, !gate.isLocked else { return [:] }
+        return (try? engine.allSignatures()) ?? [:]
+    }
+
+    /// Merges newly observed visual prints or HMAC place tokens into a Space's local signature.
+    public func mergeSignature(visualPrints: [Data], placeTokens: [String]? = nil, for space: String) {
+        guard !isLocked, !gate.isLocked else { return }
+        _ = try? engine.mergeSignature(visualPrints: visualPrints, placeTokens: placeTokens, for: space)
+    }
+
     /// The file, or nil while it is on its way.
     public func data(of asset: YapSpaceAsset) -> Data? {
         guard !isLocked else { return nil }
@@ -216,7 +234,7 @@ open class YapSpaceDesk: ObservableObject, @unchecked Sendable {
     ///   - map: what ARKit finds the room by again. Without one the room is as good to look at.
     ///   - splat: optional binary `.ply` 3D Gaussian splat captured alongside the room scan.
     @discardableResult
-    public func add(_ scan: YapSpaceScan, name: String, map: Data?, splat: Data? = nil, scanBundle: Data? = nil) -> YapSpace? {
+    public func add(_ scan: YapSpaceScan, name: String, map: Data?, splat: Data? = nil, scanBundle: Data? = nil, signature: YapSpaceSignature? = nil) -> YapSpace? {
         attempt { engine in
             let space = try engine.addSpace(name: name, planes: scan.planes, objects: scan.objects, map: Self.keep(map, engine), personal: Self.firstName)
             if let keptSplat = Self.keepSplat(splat, engine),
@@ -224,6 +242,7 @@ open class YapSpaceDesk: ObservableObject, @unchecked Sendable {
                 _ = try? engine.changeDimension(first.id, look: .some(YapSpaceLook(splat: keptSplat)))
             }
             if let scanBundle { _ = try? engine.keepScanBundle(scanBundle, for: space.id) }
+            if let signature, !signature.isEmpty { _ = try? engine.saveSignature(signature, for: space.id) }
             return space
         }
     }
@@ -231,7 +250,7 @@ open class YapSpaceDesk: ObservableObject, @unchecked Sendable {
     /// The same room, walked through once more. A camera measures from where it is switched on, so the map goes with
     /// the walls it belongs to, and this person's pins are put up again on the new ones.
     @discardableResult
-    public func replace(_ id: String, with scan: YapSpaceScan, map: Data?, splat: Data? = nil, scanBundle: Data? = nil) -> Bool {
+    public func replace(_ id: String, with scan: YapSpaceScan, map: Data?, splat: Data? = nil, scanBundle: Data? = nil, signature: YapSpaceSignature? = nil) -> Bool {
         let hasDimension = room(id)?.dimensions.isEmpty == false
         let done: Void? = attempt { engine in
             try engine.changeSpace(id, planes: scan.planes, objects: scan.objects, map: .some(Self.keep(map, engine)), movesPins: true)
@@ -245,6 +264,7 @@ open class YapSpaceDesk: ObservableObject, @unchecked Sendable {
                 }
             }
             if let scanBundle { _ = try? engine.keepScanBundle(scanBundle, for: id) }
+            if let signature, !signature.isEmpty { _ = try? engine.saveSignature(signature, for: id) }
         }
         return done != nil
     }

@@ -237,8 +237,9 @@ final class YapSpacesModel: YapSpaceDesk, @unchecked Sendable {
 
     /// Auto-picks the Space the user is most likely in right now:
     /// 1. A saved Space that is actively seen nearby over peer-to-peer discovery
-    /// 2. The last Space the user opened
-    /// 3. The first saved Space
+    /// 2. A saved Space whose encrypted HMAC place tokens match the current stay
+    /// 3. The last Space the user opened
+    /// 4. The first saved Space
     func preferredRoom() -> YapSpaceRoom? {
         guard !isLocked, !lock.isLocked else { return nil }
         let rooms = contents.rooms
@@ -247,11 +248,44 @@ final class YapSpacesModel: YapSpaceDesk, @unchecked Sendable {
         if let nearbyMatch = rooms.first(where: { nearbyIDs.contains($0.id) }) {
             return nearbyMatch
         }
+        if let currentTokens = YapTraceService.shared.currentPlaceTokens, !currentTokens.isEmpty {
+            let signatures = allSignatures()
+            if let lastID = UserDefaults.standard.string(forKey: Self.lastSpaceKey),
+               let lastRoom = rooms.first(where: { $0.id == lastID }),
+               YapSpaceSignature.placePresence(currentTokens: currentTokens, signature: signatures[lastRoom.id]) == .here {
+                return lastRoom
+            }
+            if let hereMatch = rooms.first(where: {
+                YapSpaceSignature.placePresence(currentTokens: currentTokens, signature: signatures[$0.id]) == .here
+            }) {
+                return hereMatch
+            }
+        }
         if let lastID = UserDefaults.standard.string(forKey: Self.lastSpaceKey),
            let lastRoom = rooms.first(where: { $0.id == lastID }) {
             return lastRoom
         }
         return rooms.first
+    }
+
+    /// 0 ms presence check before opening the camera:
+    /// returns `.here` if seen nearby or matching current HMAC place tokens, `.away` if >150m from saved place tokens, else `.unknown`.
+    func instantPresence(for spaceID: String) -> YapSpaceSignature.PlacePresence {
+        guard !isLocked, !lock.isLocked else { return .unknown }
+        if contents.nearby.contains(where: { $0.space.id == spaceID }) { return .here }
+        return YapSpaceSignature.placePresence(
+            currentTokens: YapTraceService.shared.currentPlaceTokens,
+            signature: signature(for: spaceID)
+        )
+    }
+
+    /// Quietly refreshes HMAC place tokens (when Trace Places is already authorized) and attaches them to a confirmed Space.
+    func recordCurrentPlaceIfAuthorized(for spaceID: String) {
+        guard !isLocked, !lock.isLocked else { return }
+        YapTraceService.shared.fetchCurrentPlaceTokensIfAuthorized { [weak self] tokens in
+            guard let self, !self.isLocked, !self.lock.isLocked, let tokens, !tokens.isEmpty else { return }
+            self.mergeSignature(visualPrints: [], placeTokens: tokens, for: spaceID)
+        }
     }
 
     /// Returns the last-selected Dimension for `room`, falling back to its first group or first Dimension.
