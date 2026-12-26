@@ -57,6 +57,8 @@ public struct YapFramelineViewport: Equatable, Sendable {
 public enum YapCameraAspectRatio: String, CaseIterable, Codable, Sendable {
     /// The photo as the camera takes it: nothing is cut off, and no lines are shown.
     case native = "4:3"
+    /// Classic 35mm full-frame proportions.
+    case film35 = "3:2"
     case wide = "16:9"
     case square = "1:1"
     /// Two frames of film side by side.
@@ -67,7 +69,11 @@ public enum YapCameraAspectRatio: String, CaseIterable, Codable, Sendable {
     /// `4 to 3`, for VoiceOver.
     public var spoken: String {
         let sides = rawValue.replacingOccurrences(of: ":", with: " to ")
-        return self == .panorama ? "Panorama, \(sides)" : sides
+        switch self {
+        case .film35: return "35 millimeter, \(sides)"
+        case .panorama: return "Panorama, \(sides)"
+        default: return sides
+        }
     }
 
     /// The one after this, and the first after the last: a key with one shape on it goes round them.
@@ -80,6 +86,7 @@ public enum YapCameraAspectRatio: String, CaseIterable, Codable, Sendable {
     public var value: Double {
         switch self {
         case .native: return 4.0 / 3
+        case .film35: return 3.0 / 2
         case .wide: return 16.0 / 9
         case .square: return 1
         case .panorama: return 65.0 / 24

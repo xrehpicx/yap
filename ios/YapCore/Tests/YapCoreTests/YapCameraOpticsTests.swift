@@ -372,7 +372,7 @@ final class YapCameraOpticsTests: XCTestCase {
     func testThePhotoAsItIsHasNoLinesAndLosesNothing() {
         XCTAssertNil(YapCameraAspectRatio.native.frame(in: upright))
         XCTAssertNil(YapCameraAspectRatio.native.crop(photoWidth: 3_024, photoHeight: 4_032, viewport: upright))
-        XCTAssertEqual(YapCameraAspectRatio.allCases.map(\.label), ["4:3", "16:9", "1:1", "65:24"])
+        XCTAssertEqual(YapCameraAspectRatio.allCases.map(\.label), ["4:3", "3:2", "16:9", "1:1", "65:24"])
     }
 
     func testTheShapeIsTheLargestInsideWhatTheScreenShows() throws {
@@ -691,6 +691,105 @@ final class YapCameraOpticsTests: XCTestCase {
         XCTAssertTrue(try block("private func leaveFramesAsTheyLie() {", in: camera).contains("connection.videoRotationAngle = 0"))
         let tap = try code("Yap/Services/YapCameraFrameTap.swift")
         XCTAssertTrue(tap.contains("func listen(_ key: String, _ listener: Listener?)"))
+    }
+
+    // MARK: - Camera Studio: Built-in Film Stocks, Push/Pull, Halation, Rebates, Kits, EV & Quick-Snap
+
+    func testBuiltInFilmStocksGenerateDistinctValid3DLUTs() throws {
+        let stocks = YapBuiltInFilmStock.all
+        XCTAssertEqual(stocks.count, 9)
+        XCTAssertEqual(Set(stocks.map(\.id)).count, stocks.count, "Unique stock UUIDs")
+        XCTAssertEqual(Set(stocks.map(\.code)).count, stocks.count, "Unique emulsion codes")
+        XCTAssertEqual(Set(stocks.map(\.name)).count, stocks.count, "Unique display names")
+
+        var midSignatures: [String: (Float, Float, Float)] = [:]
+        for stock in stocks {
+            let lut = stock.lut(side: 9)
+            XCTAssertEqual(lut.side, 9)
+            XCTAssertEqual(lut.values.count, 9 * 9 * 9 * 3)
+            XCTAssertTrue(lut.values.allSatisfy { $0.isFinite && $0 >= 0 && $0 <= 1 }, stock.name)
+            // Sample a saturated midtone input (r=0.75, g=0.5, b=0.25 -> indices 6, 4, 2)
+            let idx = (6 + 4 * 9 + 2 * 81) * 3
+            let rgb = (lut.values[idx], lut.values[idx + 1], lut.values[idx + 2])
+            midSignatures[stock.code] = rgb
+            if stock.isMonochrome {
+                XCTAssertEqual(rgb.0, rgb.1, accuracy: 0.04, "\(stock.name) monochrome channel parity")
+                XCTAssertEqual(rgb.1, rgb.2, accuracy: 0.04, "\(stock.name) monochrome channel parity")
+            }
+        }
+        // CineStill 800T ships with pronounced halation; Portra 400 is warmer than Superia 400.
+        let cinestill = try XCTUnwrap(stocks.first { $0.code == "800T" })
+        XCTAssertGreaterThan(cinestill.defaultHalation, 0.5)
+        let portra = try XCTUnwrap(midSignatures["P400"])
+        let superia = try XCTUnwrap(midSignatures["S400"])
+        XCTAssertGreaterThan(portra.0 - portra.2, superia.0 - superia.2, "Portra should skew warmer than Superia")
+    }
+
+    func testPushPullHalationAndBackwardCompatDecoding() throws {
+        // Legacy JSON without halation/pushPull still decodes cleanly with 0 defaults.
+        let id = UUID()
+        let legacyJSON = """
+        {"id":"\(id.uuidString)","name":"Legacy","cubeFileName":"\(YapFilmRecipe.cubeFileName(for: id))","strength":0.8,"grain":0.2,"warmth":0.1,"contrast":-0.1}
+        """
+        let decoded = try JSONDecoder().decode(YapFilmRecipe.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decoded.halation, 0)
+        XCTAssertEqual(decoded.pushPull, 0)
+
+        // Bounds clamping on halation & pushPull.
+        let stock = YapBuiltInFilmStock.all[0]
+        var recipe = stock.makeRecipe(halation: 9.0, pushPull: 12.0)
+        XCTAssertEqual(recipe.halation, 1.0)
+        XCTAssertEqual(recipe.pushPull, 3.0)
+        recipe.pushPull = -9.0
+        XCTAssertEqual(recipe.pushPull, -2.0)
+
+        // Pushing +2 EV brightens mid-gray; pulling -2 EV darkens mid-gray.
+        let lut = stock.lut(side: 9)
+        let neutralGrade = stock.makeRecipe(pushPull: 0).grade(lut)
+        let pushedGrade = stock.makeRecipe(pushPull: 2.0).grade(lut)
+        let pulledGrade = stock.makeRecipe(pushPull: -2.0).grade(lut)
+        func midRed(_ grade: YapFilmGrade) -> Float {
+            let offset = (4 + 4 * 9 + 4 * 81) * 4 * MemoryLayout<Float>.size
+            return grade.table.withUnsafeBytes { $0.load(fromByteOffset: offset, as: Float.self) }
+        }
+        XCTAssertGreaterThan(midRed(pushedGrade), midRed(neutralGrade))
+        XCTAssertLessThan(midRed(pulledGrade), midRed(neutralGrade))
+    }
+
+    func testCameraKitsRebatesEVPolicyAndQuickSnapPrivacyLock() throws {
+        XCTAssertGreaterThanOrEqual(YapCameraKit.all.count, 5)
+        XCTAssertEqual(Set(YapCameraKit.all.map(\.id)).count, YapCameraKit.all.count)
+        for kit in YapCameraKit.all {
+            if let stockID = kit.stockID {
+                XCTAssertNotNil(YapBuiltInFilmStock.stock(id: stockID), kit.name)
+            }
+        }
+
+        // Quartz date stamp formatting
+        var comps = DateComponents(year: 2026, month: 12, day: 26)
+        let cal = Calendar(identifier: .gregorian)
+        let date = try XCTUnwrap(cal.date(from: comps))
+        XCTAssertEqual(YapFilmRebateStyle.quartzDateString(date, calendar: cal), "'26 12 26")
+        comps = DateComponents(year: 2027, month: 1, day: 5)
+        XCTAssertEqual(YapFilmRebateStyle.quartzDateString(try XCTUnwrap(cal.date(from: comps)), calendar: cal), "'27 01 05")
+
+        // EV compensation math: dragging up (negative translation) brightens, clamps to [-2, +2].
+        XCTAssertEqual(YapExposureCompensationPolicy.adjusted(from: 0, verticalTranslation: -85), 1.0, accuracy: 1e-6)
+        XCTAssertEqual(YapExposureCompensationPolicy.adjusted(from: 0, verticalTranslation: 85), -1.0, accuracy: 1e-6)
+        XCTAssertEqual(YapExposureCompensationPolicy.adjusted(from: 1.5, verticalTranslation: -400), 2.0, accuracy: 1e-6)
+        XCTAssertEqual(YapExposureCompensationPolicy.adjusted(from: -1.5, verticalTranslation: 400), -2.0, accuracy: 1e-6)
+        XCTAssertEqual(YapExposureCompensationPolicy.label(for: 0), "0.0 EV")
+        XCTAssertEqual(YapExposureCompensationPolicy.label(for: 0.7), "+0.7 EV")
+        XCTAssertEqual(YapExposureCompensationPolicy.label(for: -1.3), "-1.3 EV")
+
+        // Quick-Snap share button & histogram fail closed under Privacy Lock.
+        let camera = try code("Yap/Views/YapCameraCaptureView.swift")
+        let quick = try block("private func quickShare(_ moment: YapVisualMoment) {", in: camera)
+        XCTAssertTrue(quick.contains("guard !isLockedNow()"))
+        XCTAssertTrue(quick.contains("!now.isLocked"))
+        XCTAssertTrue(camera.contains("quickSharer.dismiss()"))
+        XCTAssertTrue(camera.contains("histogram.purge()"))
+        XCTAssertTrue(camera.contains("\"camera_quick_snap_button\""))
     }
 
     // MARK: - Helpers

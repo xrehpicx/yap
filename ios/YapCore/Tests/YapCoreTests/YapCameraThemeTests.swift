@@ -291,7 +291,7 @@ final class YapCameraThemeTests: XCTestCase {
         }
         XCTAssertEqual(seen, all)
         XCTAssertEqual(ratio, .native)
-        XCTAssertEqual(all.map(\.spoken), ["4 to 3", "16 to 9", "1 to 1", "Panorama, 65 to 24"])
+        XCTAssertEqual(all.map(\.spoken), ["4 to 3", "35 millimeter, 3 to 2", "16 to 9", "1 to 1", "Panorama, 65 to 24"])
     }
 
     // MARK: - Island HUD

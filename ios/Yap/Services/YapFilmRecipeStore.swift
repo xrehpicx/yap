@@ -38,22 +38,44 @@ final class YapFilmRecipeStore: ObservableObject {
     nonisolated static let limit = 40
 
     @Published private var recipes: [YapFilmRecipe] = []
+    @Published private var stockTweaks: [UUID: YapFilmRecipe] = [:]
 
     private init() {
         recipes = Self.load()
+        stockTweaks = Self.loadStockTweaks()
     }
 
     /// The saved settings say, as of now, that Privacy Lock is off.
     func isOpen() -> Bool { YapFilmRecipeAccess.isOpen(.shared) }
 
-    /// The recipes as they may be shown: none under Privacy Lock.
+    /// The user-imported recipes as they may be shown: none under Privacy Lock.
     var shown: [YapFilmRecipe] {
         YapFilmRecipeAccess.shown(recipes, isOpen: isOpen())
     }
 
+    /// Built-in film stocks with any saved user adjustments: none under Privacy Lock.
+    var builtInShown: [YapFilmRecipe] {
+        guard isOpen() else { return [] }
+        return YapBuiltInFilmStock.all.map { stock in
+            stockTweaks[stock.id] ?? stock.makeRecipe()
+        }
+    }
+
+    /// All selectable film stocks & imported `.cube` recipes: none under Privacy Lock.
+    var allShown: [YapFilmRecipe] {
+        builtInShown + shown
+    }
+
+    func isBuiltIn(_ id: UUID) -> Bool {
+        YapBuiltInFilmStock.stock(id: id) != nil
+    }
+
     /// The one that is chosen, to be used and not to be named.
     func armed(_ id: String) -> YapFilmRecipe? {
-        id.isEmpty ? nil : recipes.first { $0.id.uuidString == id }
+        guard !id.isEmpty else { return nil }
+        if let custom = recipes.first(where: { $0.id.uuidString == id }) { return custom }
+        guard let uuid = UUID(uuidString: id), let stock = YapBuiltInFilmStock.stock(id: uuid) else { return nil }
+        return stockTweaks[uuid] ?? stock.makeRecipe()
     }
 
     // MARK: Changes
@@ -93,10 +115,25 @@ final class YapFilmRecipeStore: ObservableObject {
     }
 
     func change(_ recipe: YapFilmRecipe) {
-        guard isOpen(), let index = recipes.firstIndex(where: { $0.id == recipe.id }), recipes[index] != recipe else { return }
-        var changed = recipes
-        changed[index] = recipe
-        save(changed)
+        guard isOpen() else { return }
+        if let index = recipes.firstIndex(where: { $0.id == recipe.id }) {
+            guard recipes[index] != recipe else { return }
+            var changed = recipes
+            changed[index] = recipe
+            save(changed)
+        } else if YapBuiltInFilmStock.stock(id: recipe.id) != nil {
+            guard stockTweaks[recipe.id] != recipe else { return }
+            var next = stockTweaks
+            next[recipe.id] = recipe
+            saveStockTweaks(next)
+        }
+    }
+
+    func resetBuiltIn(_ id: UUID) {
+        guard isOpen(), stockTweaks[id] != nil else { return }
+        var next = stockTweaks
+        next.removeValue(forKey: id)
+        saveStockTweaks(next)
     }
 
     func remove(_ id: UUID) {
@@ -111,6 +148,13 @@ final class YapFilmRecipeStore: ObservableObject {
               Self.write(data, to: list) else { return false }
         recipes = next
         return true
+    }
+
+    private func saveStockTweaks(_ next: [UUID: YapFilmRecipe]) {
+        guard let list = Self.folder?.appendingPathComponent("stock-tweaks.json"),
+              let data = try? JSONEncoder().encode(Array(next.values)),
+              Self.write(data, to: list) else { return }
+        stockTweaks = next
     }
 
     // MARK: Files
@@ -143,6 +187,20 @@ final class YapFilmRecipeStore: ObservableObject {
         guard let list = folder?.appendingPathComponent("recipes.json"), let data = bytes(of: list, atMost: 1_000_000),
               let kept = try? JSONDecoder().decode([Kept].self, from: data) else { return [] }
         return Array(kept.compactMap(\.recipe).prefix(limit))
+    }
+
+    private nonisolated static func loadStockTweaks() -> [UUID: YapFilmRecipe] {
+        struct Kept: Decodable {
+            let recipe: YapFilmRecipe?
+            init(from decoder: Decoder) throws { recipe = try? YapFilmRecipe(from: decoder) }
+        }
+        guard let list = folder?.appendingPathComponent("stock-tweaks.json"), let data = bytes(of: list, atMost: 200_000),
+              let kept = try? JSONDecoder().decode([Kept].self, from: data) else { return [:] }
+        var map: [UUID: YapFilmRecipe] = [:]
+        for item in kept.compactMap(\.recipe) where YapBuiltInFilmStock.stock(id: item.id) != nil {
+            map[item.id] = item
+        }
+        return map
     }
 
     /// No more of a file than `most`. One byte more is asked for, to see that there is none.
@@ -209,7 +267,10 @@ final class YapFilmRecipeStore: ObservableObject {
     /// that is gone, and under Privacy Lock.
     nonisolated static func grade(_ recipe: YapFilmRecipe) -> YapFilmGrade? {
         drawn.grade(recipe, isOpen: { YapFilmRecipeAccess.isOpen(.shared) }) {
-            file(of: recipe).flatMap { bytes(of: $0, atMost: YapCubeLUT.maxStoredBytes) }.flatMap { YapCubeLUT(stored: $0) }
+            if let stock = YapBuiltInFilmStock.stock(id: recipe.id) {
+                return stock.lut()
+            }
+            return file(of: recipe).flatMap { bytes(of: $0, atMost: YapCubeLUT.maxStoredBytes) }.flatMap { YapCubeLUT(stored: $0) }
         }
     }
 }

@@ -1,7 +1,9 @@
+import CoreGraphics
 import CoreImage
 import CoreImage.CIFilterBuiltins
 import Foundation
 import ImageIO
+import UIKit
 import YapCore
 
 /// What a photo is to become, settled as the shutter is pressed.
@@ -10,11 +12,17 @@ struct YapFilmOrder: Equatable, Sendable {
     var recipe: YapFilmRecipe?
     var isNatural = false
     var ratio = YapCameraAspectRatio.native
+    /// Optional archival film rebate or quartz date stamp.
+    var rebate = YapFilmRebateStyle.none
+    /// Short emulsion code printed in the rebate margin (e.g., `P400`, `800T`).
+    var stockCode: String?
+    /// Capture timestamp for optional quartz date stamp.
+    var capturedAt = Date()
     /// What the viewfinder showed, for the lines.
     var viewport: YapFramelineViewport
 
     /// The photo is to be other than the camera takes it.
-    var isAnything: Bool { recipe != nil || isNatural || ratio != .native }
+    var isAnything: Bool { recipe != nil || isNatural || ratio != .native || rebate != .none }
 }
 
 /// Puts a film recipe, Natural and the shape into a photo from the shutter, before Yap keeps it.
@@ -39,7 +47,7 @@ enum YapFilmDeveloper {
         let startedAt = Date()
         // A recipe whose table is gone changes nothing, as the viewfinder shows it.
         let film = order.recipe.flatMap(YapFilmRecipeStore.grade)
-        guard film != nil || order.isNatural || order.ratio != .native else { return nil }
+        guard film != nil || order.isNatural || order.ratio != .native || order.rebate != .none else { return nil }
         let fromSensor = sensor.flatMap { negative($0, order) }
         guard let (picture, own) = fromSensor ?? positive(file, order) else { return nil }
 
@@ -48,11 +56,17 @@ enum YapFilmDeveloper {
         var drawn = picture
         if order.isNatural { drawn = apply(YapNaturalOpticsPlan.grade, to: drawn, in: space) }
         if let film {
+            if film.halation > 0.01 {
+                drawn = halation(film.halation, over: drawn)
+            }
             drawn = apply(film, to: drawn, in: space)
             drawn = grain(film.grain, over: drawn, moved: CGPoint(x: .random(in: 0...4_096), y: .random(in: 0...4_096)))
         }
-        guard let image = context.createCGImage(drawn, from: picture.extent, format: .RGBX8, colorSpace: space),
-              let data = lossless(image) else { return nil }
+        guard var image = context.createCGImage(drawn, from: picture.extent, format: .RGBX8, colorSpace: space) else { return nil }
+        if order.rebate != .none, let framed = applyRebate(order.rebate, stockCode: order.stockCode, date: order.capturedAt, to: image) {
+            image = framed
+        }
+        guard let data = lossless(image) else { return nil }
         yapLog(.app, "camera.developed", [
             "width": image.width, "height": image.height, "ms": Int(Date().timeIntervalSince(startedAt) * 1000)
         ])
@@ -126,6 +140,127 @@ enum YapFilmDeveloper {
         filter.cubeData = grade.table
         filter.colorSpace = space ?? self.space
         return filter
+    }
+
+    /// Warm crimson-orange highlight bloom emulating light bouncing off a film base without remjet backing.
+    static func halation(_ amount: Double, over picture: CIImage, radiusScale: Double = 1.0) -> CIImage {
+        let strength = min(1, max(0, amount))
+        guard strength > 0.01 else { return picture }
+        let extent = picture.extent
+        let longEdge = max(extent.width, extent.height)
+        let blurRadius = max(4.0, longEdge * 0.014 * radiusScale)
+        // Isolate specular highlights above ~0.78 luminance and tint warm crimson-orange.
+        let gain = 4.2 * strength
+        let highlights = picture
+            .applyingFilter("CIColorMatrix", parameters: [
+                "inputRVector": CIVector(x: 1.05 * gain, y: 0.45 * gain, z: 0.15 * gain, w: 0),
+                "inputGVector": CIVector(x: 0.24 * gain, y: 0.12 * gain, z: 0.04 * gain, w: 0),
+                "inputBVector": CIVector(x: 0.04 * gain, y: 0.02 * gain, z: 0.01 * gain, w: 0),
+                "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1),
+                "inputBiasVector": CIVector(x: -1.32 * gain, y: -0.32 * gain, z: -0.06 * gain, w: 0)
+            ])
+            .applyingFilter("CIColorClamp", parameters: [
+                "inputMinComponents": CIVector(x: 0, y: 0, z: 0, w: 0),
+                "inputMaxComponents": CIVector(x: 0.92, y: 0.34, z: 0.12, w: 1)
+            ])
+            .clampedToExtent()
+            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: blurRadius])
+            .cropped(to: extent)
+        return highlights
+            .applyingFilter("CIScreenBlendMode", parameters: [kCIInputBackgroundImageKey: picture])
+            .cropped(to: extent)
+    }
+
+    /// Applies an archival 35mm / 120 negative border or quartz data-back date imprint.
+    private static func applyRebate(_ style: YapFilmRebateStyle, stockCode: String?, date: Date, to image: CGImage) -> CGImage? {
+        let w = CGFloat(image.width), h = CGFloat(image.height)
+        guard w > 32, h > 32 else { return nil }
+        let longEdge = max(w, h)
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 1
+        format.opaque = true
+
+        switch style {
+        case .none:
+            return nil
+        case .dateStamp:
+            let renderer = UIGraphicsImageRenderer(size: CGSize(width: w, height: h), format: format)
+            let ui = renderer.image { ctx in
+                UIImage(cgImage: image).draw(in: CGRect(x: 0, y: 0, width: w, height: h))
+                let stamp = YapFilmRebateStyle.quartzDateString(date)
+                let fontSize = max(14, longEdge * 0.032)
+                let font = UIFont.monospacedDigitSystemFont(ofSize: fontSize, weight: .bold)
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: font,
+                    .foregroundColor: UIColor(red: 1.0, green: 0.42, blue: 0.12, alpha: 0.92),
+                    .kern: fontSize * 0.12
+                ]
+                let size = (stamp as NSString).size(withAttributes: attrs)
+                let margin = longEdge * 0.038
+                let origin = CGPoint(x: w - size.width - margin, y: h - size.height - margin * 0.85)
+                ctx.cgContext.saveGState()
+                ctx.cgContext.setShadow(
+                    offset: .zero,
+                    blur: max(3, fontSize * 0.28),
+                    color: UIColor(red: 1.0, green: 0.26, blue: 0.04, alpha: 0.85).cgColor
+                )
+                (stamp as NSString).draw(at: origin, withAttributes: attrs)
+                ctx.cgContext.restoreGState()
+            }
+            return ui.cgImage
+
+        case .film35, .medium120:
+            let padX = (style == .film35 ? longEdge * 0.032 : longEdge * 0.046).rounded()
+            let padY = (style == .film35 ? longEdge * 0.072 : longEdge * 0.046).rounded()
+            let canvas = CGSize(width: w + padX * 2, height: h + padY * 2)
+            let renderer = UIGraphicsImageRenderer(size: canvas, format: format)
+            let ui = renderer.image { ctx in
+                let cg = ctx.cgContext
+                UIColor(red: 0.055, green: 0.055, blue: 0.058, alpha: 1).setFill()
+                cg.fill(CGRect(origin: .zero, size: canvas))
+
+                let photoRect = CGRect(x: padX, y: padY, width: w, height: h)
+                UIImage(cgImage: image).draw(in: photoRect)
+
+                // Hairline archival negative gate rim
+                UIColor.white.withAlphaComponent(0.10).setStroke()
+                cg.setLineWidth(max(1, longEdge * 0.0012))
+                cg.stroke(photoRect)
+
+                let code = (stockCode?.isEmpty == false ? stockCode! : "YAP").uppercased()
+                let markSize = max(10, padY * (style == .film35 ? 0.24 : 0.34))
+                let markFont = UIFont.monospacedSystemFont(ofSize: markSize, weight: .semibold)
+                let amber = UIColor(red: 0.92, green: 0.67, blue: 0.30, alpha: 0.82)
+                let attrs: [NSAttributedString.Key: Any] = [.font: markFont, .foregroundColor: amber, .kern: markSize * 0.14]
+
+                if style == .film35 {
+                    // Subtle 35mm sprocket perforations along top & bottom rebate rails
+                    let holeW = padY * 0.34, holeH = padY * 0.42
+                    let step = holeW * 2.25
+                    let holeColor = UIColor(red: 0.13, green: 0.13, blue: 0.14, alpha: 1)
+                    holeColor.setFill()
+                    var x = padX + holeW * 0.4
+                    while x + holeW < canvas.width - padX {
+                        let topHole = UIBezierPath(roundedRect: CGRect(x: x, y: (padY - holeH) * 0.32, width: holeW, height: holeH), cornerRadius: holeW * 0.22)
+                        let botHole = UIBezierPath(roundedRect: CGRect(x: x, y: canvas.height - padY + (padY - holeH) * 0.68, width: holeW, height: holeH), cornerRadius: holeW * 0.22)
+                        topHole.fill()
+                        botHole.fill()
+                        x += step
+                    }
+                    let topText = "YAP \(code) · SAFETY FILM" as NSString
+                    let botText = "▲ 24A" as NSString
+                    let topSz = topText.size(withAttributes: attrs)
+                    let botSz = botText.size(withAttributes: attrs)
+                    topText.draw(at: CGPoint(x: padX, y: padY - topSz.height - padY * 0.08), withAttributes: attrs)
+                    botText.draw(at: CGPoint(x: canvas.width - padX - botSz.width, y: canvas.height - padY + padY * 0.08), withAttributes: attrs)
+                } else {
+                    let mark = "YAP 120 · \(code)" as NSString
+                    let sz = mark.size(withAttributes: attrs)
+                    mark.draw(at: CGPoint(x: padX, y: canvas.height - padY + (padY - sz.height) * 0.5), withAttributes: attrs)
+                }
+            }
+            return ui.cgImage
+        }
     }
 
     /// `YapCameraOpticsTests` measures the same steps against the size a photo may have.

@@ -48,9 +48,10 @@ struct YapCameraCraftState: Equatable {
     var hasRecipe: Bool
     /// `nil` without a recipe, and under Privacy Lock.
     var recipeName: String?
+    var rebate: YapFilmRebateStyle = .none
 
     /// A photo taken now is not the camera's own.
-    var isAnythingOn: Bool { isNatural || hasRecipe || ratio != .native }
+    var isAnythingOn: Bool { isNatural || hasRecipe || ratio != .native || rebate != .none }
 }
 
 struct YapCameraCraftActions {

@@ -27,14 +27,17 @@ struct YapFilmStage: YapViewfinderStage, Equatable {
     private final class Cube: @unchecked Sendable {
         private let lock = NSLock()
         private let filter: CIFilter
+        private let halation: Double
 
         init(_ grade: YapFilmGrade) {
             filter = YapFilmDeveloper.filter(for: grade)
+            halation = grade.halation
         }
 
         func draw(_ frame: CIImage) -> CIImage {
             lock.withLock {
-                filter.setValue(frame, forKey: kCIInputImageKey)
+                let input = halation > 0.04 ? YapFilmDeveloper.halation(halation, over: frame, radiusScale: 0.75) : frame
+                filter.setValue(input, forKey: kCIInputImageKey)
                 // The camera wants its frame back.
                 defer { filter.setValue(nil, forKey: kCIInputImageKey) }
                 return filter.outputImage ?? frame
@@ -47,9 +50,11 @@ struct YapFilmStage: YapViewfinderStage, Equatable {
 final class YapCameraCraft: ObservableObject {
     nonisolated static let naturalKey = "yap.camera.natural"
     nonisolated static let ratioKey = "yap.camera.ratio"
+    nonisolated static let rebateKey = "yap.camera.rebate"
 
     @AppStorage(naturalKey) var isNatural = false
     @AppStorage(ratioKey) var ratio = YapCameraAspectRatio.native
+    @AppStorage(rebateKey) var rebate = YapFilmRebateStyle.none
     /// The recipe that is chosen, by its number. What it is called is only asked for to be shown.
     @AppStorage("yap.camera.recipe") private(set) var recipeID = ""
 
@@ -97,10 +102,21 @@ final class YapCameraCraft: ObservableObject {
 
     /// - Parameter showsName: the name is asked for, and with it the saved settings whether it may be shown.
     func state(showsName: Bool) -> YapCameraCraftState {
-        YapCameraCraftState(
+        let activeName: String? = {
+            guard showsName, !recipeID.isEmpty else { return nil }
+            return store.allShown.first { $0.id.uuidString == recipeID }?.name
+        }()
+        return YapCameraCraftState(
             isNatural: isNatural, ratio: ratio, hasRecipe: recipe != nil,
-            recipeName: !showsName || recipeID.isEmpty ? nil : store.shown.first { $0.id.uuidString == recipeID }?.name
+            recipeName: activeName, rebate: rebate
         )
+    }
+
+    func applyKit(_ kit: YapCameraKit) {
+        isNatural = kit.isNatural
+        ratio = kit.ratio
+        rebate = kit.rebate
+        choose(kit.stockID)
     }
 
     /// What the photo that is about to be taken is to become.
@@ -110,8 +126,19 @@ final class YapCameraCraft: ObservableObject {
     /// - Parameter hasPage: a page's edge is on the screen. It is laid flat, and there is no shape to cut.
     func atShutter(kind: YapVisualMomentKind, hasPage: Bool) -> YapFilmOrder? {
         let isBypassed = YapFilmRecipe.isBypassed(kind: kind, hasPage: hasPage)
+        let activeRecipe = isBypassed ? nil : recipe
+        let stockCode: String? = activeRecipe.map { rec in
+            YapBuiltInFilmStock.stock(id: rec.id)?.code ?? String(rec.name.prefix(8))
+        }
         let order = YapFilmOrder(
-            recipe: isBypassed ? nil : recipe, isNatural: isNatural && !isBypassed, ratio: hasPage ? .native : ratio, viewport: viewport)
+            recipe: activeRecipe,
+            isNatural: isNatural && !isBypassed,
+            ratio: hasPage ? .native : ratio,
+            rebate: isBypassed ? .none : rebate,
+            stockCode: stockCode,
+            capturedAt: Date(),
+            viewport: viewport
+        )
         return order.isAnything ? order : nil
     }
 

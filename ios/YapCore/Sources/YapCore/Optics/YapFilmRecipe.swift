@@ -10,6 +10,8 @@ import Foundation
 public struct YapFilmRecipe: Codable, Equatable, Identifiable, Sendable {
     public static let strengthBounds = 0.0...1.0
     public static let grainBounds = 0.0...1.0
+    public static let halationBounds = 0.0...1.0
+    public static let pushPullBounds = -2.0...3.0
     public static let tweakBounds = -1.0...1.0
     public static let maxNameLength = 40
 
@@ -20,6 +22,10 @@ public struct YapFilmRecipe: Codable, Equatable, Identifiable, Sendable {
     public let cubeFileName: String
     public var strength: Double { didSet { strength = Self.bounded(strength, Self.strengthBounds, else: 1) } }
     public var grain: Double { didSet { grain = Self.bounded(grain, Self.grainBounds, else: 0) } }
+    /// Warm crimson glow around bright specular highlights, as on tungsten cinema emulsions.
+    public var halation: Double { didSet { halation = Self.bounded(halation, Self.halationBounds, else: 0) } }
+    /// Push (+) or pull (-) development in stops (−2 to +3).
+    public var pushPull: Double { didSet { pushPull = Self.bounded(pushPull, Self.pushPullBounds, else: 0) } }
     /// Cool below zero, warm above.
     public var warmth: Double { didSet { warmth = Self.bounded(warmth, Self.tweakBounds, else: 0) } }
     public var contrast: Double { didSet { contrast = Self.bounded(contrast, Self.tweakBounds, else: 0) } }
@@ -27,7 +33,8 @@ public struct YapFilmRecipe: Codable, Equatable, Identifiable, Sendable {
     /// `nil` for a file that is not named as Yap names them.
     public init?(
         id: UUID = UUID(), name: String, cubeFileName: String,
-        strength: Double = 1, grain: Double = 0, warmth: Double = 0, contrast: Double = 0
+        strength: Double = 1, grain: Double = 0, halation: Double = 0, pushPull: Double = 0,
+        warmth: Double = 0, contrast: Double = 0
     ) {
         guard Self.isCubeFileName(cubeFileName) else { return nil }
         self.id = id
@@ -35,11 +42,13 @@ public struct YapFilmRecipe: Codable, Equatable, Identifiable, Sendable {
         self.cubeFileName = cubeFileName
         self.strength = Self.bounded(strength, Self.strengthBounds, else: 1)
         self.grain = Self.bounded(grain, Self.grainBounds, else: 0)
+        self.halation = Self.bounded(halation, Self.halationBounds, else: 0)
+        self.pushPull = Self.bounded(pushPull, Self.pushPullBounds, else: 0)
         self.warmth = Self.bounded(warmth, Self.tweakBounds, else: 0)
         self.contrast = Self.bounded(contrast, Self.tweakBounds, else: 0)
     }
 
-    private enum CodingKeys: String, CodingKey { case id, name, cubeFileName, strength, grain, warmth, contrast }
+    private enum CodingKeys: String, CodingKey { case id, name, cubeFileName, strength, grain, halation, pushPull, warmth, contrast }
 
     /// Every number is held to its bounds again, and the file to its name: this was on disk.
     public init(from decoder: Decoder) throws {
@@ -48,7 +57,8 @@ public struct YapFilmRecipe: Codable, Equatable, Identifiable, Sendable {
         guard let recipe = YapFilmRecipe(
             id: try values.decode(UUID.self, forKey: .id), name: (try? values.decode(String.self, forKey: .name)) ?? "",
             cubeFileName: try values.decode(String.self, forKey: .cubeFileName), strength: number(.strength, else: 1),
-            grain: number(.grain, else: 0), warmth: number(.warmth, else: 0), contrast: number(.contrast, else: 0)
+            grain: number(.grain, else: 0), halation: number(.halation, else: 0), pushPull: number(.pushPull, else: 0),
+            warmth: number(.warmth, else: 0), contrast: number(.contrast, else: 0)
         ) else {
             throw DecodingError.dataCorruptedError(forKey: .cubeFileName, in: values, debugDescription: "not a table's file")
         }
@@ -102,7 +112,11 @@ public struct YapFilmRecipe: Codable, Equatable, Identifiable, Sendable {
     /// The recipe over `table`, as one table of red, green, blue and alpha for the filter.
     public func grade(_ table: YapCubeLUT) -> YapFilmGrade {
         let side = table.side, last = Float(side - 1)
-        let strength = Float(strength), warm = Float(warmth) * 0.08, curve = Float(contrast) * 0.5
+        let strength = Float(strength), warm = Float(warmth) * 0.08
+        let push = Float(pushPull)
+        // Pushing film (+EV) raises gain and deepens midtone contrast; pulling (-EV) softens highlights and opens shadows.
+        let exposureGain = powf(2.0, push * 0.42)
+        let curve = Float(contrast) * 0.5 + (push > 0 ? push * 0.09 : push * 0.06)
         var graded = [Float](repeating: 1, count: side * side * side * 4)
         table.values.withUnsafeBufferPointer { film in
             graded.withUnsafeMutableBufferPointer { out in
@@ -112,7 +126,13 @@ public struct YapFilmRecipe: Codable, Equatable, Identifiable, Sendable {
                         for red in 0..<side {
                             func channel(_ plain: Int, _ offset: Int) -> Float {
                                 let start = Float(plain) / last
-                                let mixed = start + (film[from + offset] - start) * strength
+                                var mixed = start + (film[from + offset] - start) * strength
+                                if push != 0 {
+                                    // Soft-shoulder filmic push/pull in pseudo-linear light.
+                                    let lin = powf(max(0, mixed), 2.2) * exposureGain
+                                    let shoulder = lin / (1.0 + max(0, lin - 0.85) * 0.55)
+                                    mixed = powf(min(1, max(0, shoulder)), 1.0 / 2.2)
+                                }
                                 // Darker below the middle and lighter above it, and neither at the ends.
                                 return mixed + curve * 2 * mixed * (1 - mixed) * (2 * mixed - 1)
                             }
@@ -129,7 +149,12 @@ public struct YapFilmRecipe: Codable, Equatable, Identifiable, Sendable {
                 }
             }
         }
-        return YapFilmGrade(side: side, table: graded.withUnsafeBufferPointer { Data(buffer: $0) }, grain: grain)
+        return YapFilmGrade(
+            side: side,
+            table: graded.withUnsafeBufferPointer { Data(buffer: $0) },
+            grain: grain,
+            halation: halation
+        )
     }
 }
 
@@ -140,6 +165,15 @@ public struct YapFilmGrade: Equatable, Sendable {
     public let table: Data
     /// `0...1` of `YapFilmGrain`'s most.
     public let grain: Double
+    /// `0...1` highlight halation glow strength.
+    public let halation: Double
+
+    public init(side: Int, table: Data, grain: Double, halation: Double = 0) {
+        self.side = side
+        self.table = table
+        self.grain = grain
+        self.halation = halation
+    }
 }
 
 /// The grain, in the pixels of the photo that is kept. Finer grain, or more of it, would push a photo

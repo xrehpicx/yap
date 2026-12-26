@@ -145,6 +145,8 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
     @Published private(set) var pressure = YapCameraPressure.nominal
     /// The lens can be put where the user wants it: this camera's own, or the main one of its lenses.
     @Published private(set) var canFocusByHand = false
+    /// Manual EV compensation in stops (−2.0 ... +2.0), adjusted via vertical viewfinder drag.
+    @Published private(set) var exposureBias: Double = 0
     /// The long exposure that is being taken.
     @Published private(set) var exposure: YapLongExposureShot?
     /// A word to the user about the shutter: why there was no long exposure.
@@ -356,6 +358,7 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
     func stop() {
         lifecycle.stop()
         heldZoom = nil
+        if exposureBias != 0 { exposureBias = 0 }
         codes.purge()
         cancelExposure()
         frames.removeAll()
@@ -694,6 +697,34 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
             guard let device = self?.input?.device, (try? device.lockForConfiguration()) != nil else { return }
             defer { device.unlockForConfiguration() }
             change(device)
+        }
+    }
+
+    /// Sets hardware exposure target bias (EV compensation), clamped cleanly to both policy and device bounds.
+    func setExposureBias(_ ev: Double) {
+        guard isOperable, !isRecording, YapSharedStore.shared.isPrivacyLockConfirmedOff() else { return }
+        #if DEBUG && targetEnvironment(simulator)
+        if isSimulated {
+            exposureBias = YapExposureCompensationPolicy.clamped(ev)
+            return
+        }
+        #endif
+        let clampedPreview = YapExposureCompensationPolicy.clamped(ev)
+        if exposureBias != clampedPreview { exposureBias = clampedPreview }
+        queue.async { [weak self] in
+            guard let self, self.isConfigured, !self.isRefusedByPrivacyLock(),
+                  let device = self.input?.device,
+                  (try? device.lockForConfiguration()) != nil else { return }
+            defer { device.unlockForConfiguration() }
+            let clamped = YapExposureCompensationPolicy.clamped(
+                ev,
+                deviceMin: Double(device.minExposureTargetBias),
+                deviceMax: Double(device.maxExposureTargetBias)
+            )
+            device.setExposureTargetBias(Float(clamped), completionHandler: nil)
+            DispatchQueue.main.async {
+                if self.exposureBias != clamped { self.exposureBias = clamped }
+            }
         }
     }
 
@@ -1418,6 +1449,7 @@ final class YapCameraController: NSObject, ObservableObject, AVCapturePhotoCaptu
         // Not in the middle of a clip: the camera would change under it.
         guard isOperable, !isRecording, !isSwitchingSound, YapSharedStore.shared.isPrivacyLockConfirmedOff() else { return }
         cancelExposure()
+        if exposureBias != 0 { exposureBias = 0 }
         #if DEBUG && targetEnvironment(simulator)
         if isSimulated {
             adoptSimulatedLenses(for: position == .back ? .front : .back)
@@ -2032,6 +2064,14 @@ struct YapCameraCaptureView: View {
     @State private var hintDismissal: Task<Void, Never>?
     /// "Wipe your lens", for a few seconds.
     @StateObject private var lens = YapLensSmudgeWatcher()
+    /// Live 16-bin luminance histogram active only while the expanded Studio drawer is open.
+    @StateObject private var histogram = YapCameraHistogramWatcher()
+    /// Zero-SDK share sheet presenter for snapping freshly captured photos/clips to Snapchat or any app.
+    @State private var quickSharer = YapMomentSharer()
+    @State private var evDragStart: Double?
+    @State private var lastEVHapticStep = 0
+    @State private var showEVHud = false
+    @State private var evHideTask: Task<Void, Never>?
     /// The user's photo library is up.
     @State private var isPickingPhotos = false
     /// The system's own scanner for several pages is up.
@@ -2120,6 +2160,11 @@ struct YapCameraCaptureView: View {
         isViewfinderClear && camera.isOperable && !camera.isRecording && camera.exposure == nil
     }
 
+    /// Live histogram samples frames only when the expanded Studio drawer is open.
+    private var isWatchingHistogram: Bool {
+        craft.isOpen && isWatchingLens
+    }
+
     /// A QR code in the picture is offered: not during a clip, and not under anything else.
     private var isReadingCodes: Bool {
         model.settings.cameraLiveQREnabled && isViewfinderClear && !camera.isRecording && !isChoosingLook
@@ -2145,6 +2190,14 @@ struct YapCameraCaptureView: View {
                             .yapCameraOnStage(stage, openness: stageOpenness, container: screen)
                     }
                     .ignoresSafeArea()
+                    .simultaneousGesture(evDragGesture)
+                    .overlay(alignment: .trailing) {
+                        if showEVHud, surface == .capture, !isPrivacyLocked, !isChoosingTheme {
+                            YapCameraEVOverlay(ev: camera.exposureBias, isDragging: evDragStart != nil)
+                                .padding(.trailing, 14)
+                                .transition(.opacity)
+                        }
+                    }
                     .accessibilityHidden(isChoosingTheme)
                     .onChange(of: screen, initial: true) { _, size in craft.viewport = Self.viewport(size) }
 
@@ -2244,6 +2297,10 @@ struct YapCameraCaptureView: View {
         .onDisappear {
             meter.unwatch()
             lens.purge()
+            histogram.purge()
+            quickSharer.dismiss()
+            evHideTask?.cancel()
+            showEVHud = false
             camera.codes.setActive(false)
             isHeldByPrivacyLock = false
             assist.close()
@@ -2278,6 +2335,9 @@ struct YapCameraCaptureView: View {
         .onChange(of: isWatchingLens, initial: true) { _, isWatching in
             // Asked again for every frame, and not on the main thread.
             lens.watch(isWatching && !isLockedNow() ? camera.frames : nil) { [store = visual.store] in !store.isPrivacyLockConfirmedOff() }
+        }
+        .onChange(of: isWatchingHistogram, initial: true) { _, isWatching in
+            histogram.attach(to: isWatching && !isLockedNow() ? camera.frames : nil) { [store = visual.store] in !store.isPrivacyLockConfirmedOff() }
         }
         .onChange(of: isViewfinderClear) { _, isClear in
             if !isClear { shutter(.cancelled) }
@@ -2327,6 +2387,9 @@ struct YapCameraCaptureView: View {
             if locked { craft.close() }
             if locked { assist.close() }
             if locked { lens.purge() }
+            if locked { histogram.purge() }
+            if locked { quickSharer.dismiss() }
+            if locked { showEVHud = false }
             if locked { closeForPrivacyLock() } else { reopenAfterPrivacyLock() }
         }
         // The camera found the lock on before anybody here had. Held until it goes off, which it may
@@ -2336,6 +2399,9 @@ struct YapCameraCaptureView: View {
             craft.close()
             assist.close()
             lens.purge()
+            histogram.purge()
+            quickSharer.dismiss()
+            showEVHud = false
             closeForPrivacyLock()
             reopenAfterPrivacyLock()
         }
@@ -2834,44 +2900,164 @@ struct YapCameraCaptureView: View {
         YapFramelineViewport(width: Double(size.width), height: Double(size.height), isLandscape: size.width > size.height)
     }
 
-    /// The way to Natural, the shapes and the recipes, and to the focus and the long exposure, with a mark
-    /// while one of them is on. On a housing that has the first three it is the way to the others alone.
-    /// Under Privacy Lock it does not say so.
+    /// Vertical drag on the viewfinder adjusts EV compensation (−2.0 to +2.0 stops) with subtle haptics.
+    private var evDragGesture: some Gesture {
+        DragGesture(minimumDistance: YapExposureCompensationPolicy.activationDeadzone)
+            .onChanged { value in
+                guard surface == .capture, camera.isOperable, !camera.isRecording, camera.exposure == nil,
+                      !isChoosingTheme, !isPrivacyLocked else { return }
+                let dx = abs(value.translation.width), dy = abs(value.translation.height)
+                if evDragStart == nil {
+                    guard dy > dx * 1.4 else { return }
+                    evDragStart = camera.exposureBias
+                    lastEVHapticStep = Int((camera.exposureBias / 0.3).rounded())
+                }
+                guard let start = evDragStart else { return }
+                let next = YapExposureCompensationPolicy.adjusted(from: start, verticalTranslation: Double(value.translation.height))
+                camera.setExposureBias(next)
+                let step = Int((next / 0.3).rounded())
+                if step != lastEVHapticStep {
+                    lastEVHapticStep = step
+                    YapHaptics.light()
+                }
+                evHideTask?.cancel()
+                if !showEVHud {
+                    withAnimation(.easeOut(duration: 0.14)) { showEVHud = true }
+                }
+            }
+            .onEnded { _ in
+                guard evDragStart != nil else { return }
+                evDragStart = nil
+                scheduleEVHudHide()
+            }
+    }
+
+    private func scheduleEVHudHide() {
+        evHideTask?.cancel()
+        evHideTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(1_100))
+            guard !Task.isCancelled, evDragStart == nil else { return }
+            withAnimation(.easeOut(duration: 0.24)) { showEVHud = false }
+        }
+    }
+
+    /// Compact summary text shown on the minimal top Studio pill when any creative setting is active.
+    private var studioPillSummary: String? {
+        guard !isPrivacyLocked else { return nil }
+        var parts: [String] = []
+        let state = craft.state(showsName: true)
+        if let name = state.recipeName {
+            parts.append(name)
+        } else if state.isNatural {
+            parts.append(YapNaturalOpticsPlan.label)
+        }
+        if state.ratio != .native { parts.append(state.ratio.label) }
+        if camera.exposureBias != 0 { parts.append(YapExposureCompensationPolicy.label(for: camera.exposureBias)) }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    /// Minimal-by-default Studio toggle pill: collapses secondary camera chrome into one calm control,
+    /// and expands smoothly into the full Film Stocks, Camera Kits, Optics, Histogram & Rig drawer.
     private var craftButton: some View {
-        let isOn = !isPrivacyLocked && craft.state(showsName: false).isAnythingOn && !isOpticsInHousing || !isPrivacyLocked && assist.isAnythingOn
+        let isOn = !isPrivacyLocked && craft.state(showsName: false).isAnythingOn && !isOpticsInHousing || !isPrivacyLocked && assist.isAnythingOn || !isPrivacyLocked && camera.exposureBias != 0
         return Button {
             guard !isLockedNow() else { return }
             YapHaptics.light()
             isChoosingLook = false
             craft.isOpen.toggle()
         } label: {
-            Image(systemName: "camera.aperture")
-                .font(.system(size: 16, weight: .semibold))
-                .frame(width: 44, height: 44)
-                .overlay(alignment: .topTrailing) {
-                    if isOn { Circle().fill(Color(hex: 0xFF5A1F)).frame(width: 7, height: 7).padding(8) }
+            HStack(spacing: 6) {
+                Image(systemName: "camera.aperture")
+                    .font(.system(size: 15, weight: .semibold))
+                if let summary = studioPillSummary, !craft.isOpen {
+                    Text(summary)
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .lineLimit(1)
+                        .frame(maxWidth: 160)
+                        .fixedSize()
                 }
-                .yapCameraGlass(in: Circle())
+                Image(systemName: craft.isOpen ? "chevron.up" : "chevron.down")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.76))
+            }
+            .padding(.horizontal, studioPillSummary != nil && !craft.isOpen ? 12 : 11)
+            .frame(minWidth: 44, minHeight: 44)
+            .overlay(alignment: .topTrailing) {
+                if isOn, !craft.isOpen {
+                    Circle().fill(Color(hex: 0xFF5A1F)).frame(width: 7, height: 7).padding(7)
+                }
+            }
+            .yapCameraGlass(in: Capsule())
         }
         .disabled(isPrivacyLocked)
-        .accessibilityLabel(isOpticsInHousing ? "Focus and Exposure" : "Optics")
+        .accessibilityLabel(isOpticsInHousing ? "Focus and Exposure" : "Camera Studio")
         .accessibilityValue(isOn ? "On" : "Off")
-        .accessibilityHint(isOpticsInHousing ? "Focus, peaking, zebras and long exposure" : "Natural, frame shape, film recipes, focus and long exposure")
+        .accessibilityHint("Expands film stocks, camera kits, aspect ratios, themes, focus and histogram")
         .accessibilityIdentifier("camera_craft_button")
         .transition(.opacity)
     }
 
     private var craftStrip: some View {
-        VStack(spacing: 6) {
-            if !isOpticsInHousing {
-                YapCameraCraftStrip(state: craft.state(showsName: !isPrivacyLocked), actions: craftActions)
-                    .yapCameraGlass(in: Capsule())
+        VStack(spacing: 8) {
+            // Top Studio utility strip: Live 16-bin Histogram + Themes, Spaces, Library, Day Look
+            HStack(spacing: 8) {
+                if histogram.isActive {
+                    YapCameraHistogramStrip(bins: histogram.bins)
+                }
+                Spacer(minLength: 0)
+                if surface == .capture, !isPrivacyLocked, !camera.isRecording {
+                    YapCameraSpacesMenu(spaces: model.spaces, onOpen: openSpace)
+                }
+                if !isLookInHousing { lookLamp }
+                if !isImportInHousing { libraryButton }
+                if surface == .capture { themeButton }
             }
-            YapCameraAssistStrip(assist: assist, canFocus: camera.canFocusByHand, isLockedNow: isLockedNow, toggleFocus: toggleFocus)
-                .yapCameraGlass(in: Capsule())
+            .padding(.horizontal, 10)
+            .padding(.top, 8)
+
+            // Personal Camera Kits, 9 Built-in Film Stocks, Imported .cube LUTs & Rebates
+            YapCameraFilmStrip(
+                craft: craft,
+                store: craft.store,
+                activeTheme: theme,
+                exposureBias: camera.exposureBias,
+                onApplyKit: { kit in
+                    guard canCraftNow() else { return }
+                    model.setCameraTheme(kit.theme)
+                    craft.applyKit(kit)
+                },
+                onSetRebate: { style in
+                    guard canCraftNow() else { return }
+                    craft.rebate = style
+                },
+                onResetEV: {
+                    camera.setExposureBias(0)
+                    showEVHud = false
+                },
+                onOpenRecipes: openRecipes,
+                isLockedNow: isLockedNow
+            )
+
+            // Natural + Aspect Ratios + Pro Focus/Peaking/Zebras/Long Exposure
+            VStack(spacing: 6) {
+                if !isOpticsInHousing {
+                    YapCameraCraftStrip(state: craft.state(showsName: !isPrivacyLocked), actions: craftActions)
+                        .background(Color.white.opacity(0.08), in: Capsule())
+                }
+                YapCameraAssistStrip(assist: assist, canFocus: camera.canFocusByHand, isLockedNow: isLockedNow, toggleFocus: toggleFocus)
+                    .background(Color.white.opacity(0.08), in: Capsule())
+            }
+            .padding(.horizontal, 10)
+            .padding(.bottom, 10)
         }
+        .background(Color.black.opacity(0.46), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .yapCameraGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75)
+        )
         .disabled(camera.exposure != nil)
-        .transition(.opacity)
+        .transition(.move(edge: .top).combined(with: .opacity))
     }
 
     /// Nothing changes about a photo that is being taken, or in the middle of a clip. A housing is not
@@ -2905,8 +3091,9 @@ struct YapCameraCaptureView: View {
 
     // MARK: Top Bar
 
-    /// Close, and the clip's clock while one is recording. Under them, what is being recorded
-    /// and so where a photo taken now is filed.
+    /// Minimal-by-default top row: Close on the left, calm Studio pill on the right.
+    /// All secondary tools (Film Stocks, Kits, Histogram, Themes, Spaces, Import, Day Look) unfold cleanly
+    /// when the user expands the Studio drawer.
     private var topBar: some View {
         VStack(spacing: 10) {
             HStack(spacing: 10) {
@@ -2918,17 +3105,12 @@ struct YapCameraCaptureView: View {
                 }
                 .accessibilityLabel("Close Camera")
                 .accessibilityIdentifier("camera_close_button")
-                // Where to go is on the left, and what the picture is taken with on the right.
-                if surface == .capture, !isPrivacyLocked, !camera.isRecording {
-                    YapCameraSpacesMenu(spaces: model.spaces, onOpen: openSpace)
-                }
                 Spacer(minLength: 0)
                 if !camera.isRecording {
-                    HStack(spacing: 10) {
-                        if !isLookInHousing { lookLamp }
-                        if !isImportInHousing { libraryButton }
+                    HStack(spacing: 8) {
                         if surface == .capture { craftButton }
-                        if surface == .capture { themeButton }
+                        if surface != .capture, !isLookInHousing { lookLamp }
+                        if surface != .capture, !isImportInHousing { libraryButton }
                     }
                 }
             }
@@ -2951,7 +3133,7 @@ struct YapCameraCaptureView: View {
         .animation(.easeOut(duration: 0.18), value: camera.isRecording)
         .animation(.easeOut(duration: 0.18), value: camera.pauseText)
         .animation(.easeOut(duration: 0.18), value: isChoosingLook)
-        .animation(.easeOut(duration: 0.18), value: craft.isOpen)
+        .animation(reduceMotion ? .easeOut(duration: 0.16) : .spring(response: 0.30, dampingFraction: 0.86), value: craft.isOpen)
     }
 
     /// The camera of a Space is another one, and iOS gives the camera to one at a time: it begins once this one has let go.
@@ -3267,7 +3449,8 @@ struct YapCameraCaptureView: View {
                 onOpen: { open(saved.moment) },
                 onUndo: { undo(saved.moment) },
                 onLock: { lock(saved.moment) },
-                onSend: canSendTo ? { sendTo(saved.moment) } : nil
+                onSend: canSendTo ? { sendTo(saved.moment) } : nil,
+                onQuickShare: !isPrivacyLocked ? { quickShare(saved.moment) } : nil
             )
             // Undone or locked, it does not fade out with the photo in it.
             .transition(.identity)
@@ -3301,6 +3484,28 @@ struct YapCameraCaptureView: View {
         guard canSendTo, !isLockedNow(), let now = visual.moment(moment.id), !now.isLocked else { return }
         dropNotice()
         sendingTo = now
+    }
+
+    /// Zero-SDK Quick-Snap: hands the freshly developed, EXIF-stripped photo/clip to iOS Share Sheet
+    /// (Snapchat, Messages, AirDrop, etc.). Strictly fail-closed under Privacy Lock.
+    private func quickShare(_ moment: YapVisualMoment) {
+        guard !isLockedNow(), let now = visual.moment(moment.id), !now.isLocked else { return }
+        YapHaptics.light()
+        dropNotice()
+        quickSharer.share([now]) {
+            Self.topViewController()
+        }
+    }
+
+    private static func topViewController() -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let root = scenes.first(where: { $0.activationState == .foregroundActive })?.keyWindow?.rootViewController
+            ?? scenes.first?.keyWindow?.rootViewController
+        var current = root
+        while let presented = current?.presentedViewController {
+            current = presented
+        }
+        return current
     }
 
     /// Shows `notice` and takes it away again after `seconds`, unless Undo or the next
@@ -3811,6 +4016,8 @@ private struct YapCaptureUndoPill: View {
     let onLock: () -> Void
     /// Nil without a Chats tab, and under Privacy Lock.
     let onSend: (() -> Void)?
+    /// Zero-SDK Quick-Snap (Snapchat / Share Sheet). Nil under Privacy Lock.
+    let onQuickShare: (() -> Void)?
 
     @MainActor static var lockFailure: String {
         YapMomentAuthenticator.isAvailable ? "Couldn't lock it" : "Set a passcode to lock it"
@@ -3897,6 +4104,17 @@ private struct YapCaptureUndoPill: View {
                 .accessibilityLabel("Send To")
                 .accessibilityHint("Send it to people and groups")
                 .accessibilityIdentifier("camera_send_to_button")
+            }
+
+            if let onQuickShare, !isLocked, !hasLockFailed {
+                Button(action: onQuickShare) {
+                    Image(systemName: "square.and.arrow.up").font(.system(size: 14, weight: .semibold))
+                        .frame(width: 32, height: 32).background(Color.white.opacity(0.18), in: Circle()).padding(6).contentShape(Rectangle()).padding(-6)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Snap or Share")
+                .accessibilityHint("Share directly to Snapchat, Messages, or other apps")
+                .accessibilityIdentifier("camera_quick_snap_button")
             }
         }
         .foregroundStyle(.white)
