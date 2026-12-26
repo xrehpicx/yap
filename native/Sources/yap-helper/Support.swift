@@ -488,9 +488,6 @@ struct Config: Codable, Equatable {
     var traceDeskLabel = ""
     /// Seconds since 1970. Outlives a relaunch, or quitting Yap would end a pause.
     var tracePausedUntil: Double = 0
-    /// Broadcast a lightweight Bonjour/AWDL presence flag (`amb=1`) while Ambient is actively
-    /// listening so nearby Yap users know and can self-mute without pairing.
-    var broadcastAmbientPresence = true
     /// Total disk budget (GB) for stored meeting & ambient audio. Oldest unpinned audio is evicted first;
     /// transcripts, notes, moments, and waveforms are always preserved.
     var meetingStorageBudgetGB: Double = 2.0
@@ -668,8 +665,6 @@ struct Config: Codable, Equatable {
         tracePhoneEvents = decode(Bool.self, forKey: .tracePhoneEvents, default: true)
         traceDeskLabel = String(decode(String.self, forKey: .traceDeskLabel, default: "").prefix(48))
         tracePausedUntil = decode(Double.self, forKey: .tracePausedUntil, default: 0)
-        broadcastAmbientPresence = decode(
-            Bool.self, forKey: .broadcastAmbientPresence, default: broadcastAmbientPresence)
         let decodedBudget = decode(Double.self, forKey: .meetingStorageBudgetGB, default: meetingStorageBudgetGB)
         meetingStorageBudgetGB = max(0.5, min(100.0, decodedBudget))
         let decodedRetention = decode(Int.self, forKey: .meetingAudioRetentionDays, default: meetingAudioRetentionDays)

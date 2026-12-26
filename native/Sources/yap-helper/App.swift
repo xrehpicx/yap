@@ -1899,7 +1899,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             || previous.collabAutoAcceptTrusted != normalized.collabAutoAcceptTrusted
             || previous.collabShareSystemAudio != normalized.collabShareSystemAudio
             || previous.collabRequireSameRoom != normalized.collabRequireSameRoom
-            || previous.broadcastAmbientPresence != normalized.broadcastAmbientPresence
         {
             applyCollabConfig()
         }

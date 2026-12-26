@@ -192,7 +192,6 @@ enum MacSettingsCatalog {
         Entry("ambient-trace-keep", .trace, "Keep or forget trace", "retention days session forget delete erase history activity places"),
         Entry("ambient-privacy", .ambientPrivacy, "Ambient privacy controls", "privacy lock mute snooze forget erase delete pause last 15 minutes hour episode"),
         Entry("ambient-vault", .ambientPrivacy, "Encrypt Ambient moments with Touch ID", "vault privacy lock encryption encrypted secure enclave touchid locked decrypt security"),
-        Entry("ambient-presence", .ambientPrivacy, "Let nearby Yappers know when Ambient is listening", "presence broadcast nearby privacy wifi"),
         Entry("ambient-alerts", .ambientNotices, "Headphones-on room alerts", "room alerts door knock doorbell phone ring alarm headphones airpods hud notify"),
         Entry("ambient-names", .ambientNotices, "Call names", "name call nickname someone calling my name alert"),
         Entry("ambient-loops", .ambientNotices, "Capture open loops & promises", "open loops promises commitments todo follow up remind tasks"),

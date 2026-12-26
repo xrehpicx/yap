@@ -102,7 +102,7 @@ final class MacSettingsCatalogTests: XCTestCase {
             (.ambient, .ambient, ["ambient-recording"]),
             (.subtitles, .ambient, ["ambient-subtitles"]),
             (.trace, .ambient, ["ambient-trace", "ambient-trace-places", "ambient-trace-keep"]),
-            (.ambientPrivacy, .ambient, ["ambient-privacy", "ambient-vault", "ambient-presence"]),
+            (.ambientPrivacy, .ambient, ["ambient-privacy", "ambient-vault"]),
             (.ambientNotices, .ambient, ["ambient-alerts", "ambient-names", "ambient-loops", "ambient-search"]),
             (.ambientPower, .ambient, ["ambient-defer"]),
             (.tts, .voice, ["models-tts", "models-music", "models-personal-voice"]),
@@ -128,7 +128,7 @@ final class MacSettingsCatalogTests: XCTestCase {
             (.privacyLock, .general, ["privacy-lock"]),
             (.app, .general, ["general-app"]),
         ]
-        XCTAssertEqual(MacSettingsCatalog.entries.count, 92)
+        XCTAssertEqual(MacSettingsCatalog.entries.count, 91)
         XCTAssertEqual(expected.flatMap(\.2), MacSettingsCatalog.entries.map(\.id))
         XCTAssertEqual(expected.map(\.0), MacSettingsSection.allCases)
         for (section, page, ids) in expected {

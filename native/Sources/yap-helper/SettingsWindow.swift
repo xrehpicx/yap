@@ -6957,11 +6957,6 @@ private struct SettingsView: View {
 
             AmbientVaultSettingsRow(store: store)
 
-            Toggle(isOn: binding(\.broadcastAmbientPresence)) {
-                Text("Let nearby Yappers know when Ambient is listening")
-                Text("Advertises your active Ambient listening over local Wi-Fi so people near you can mute their own voice in one click.")
-            }
-
             if store.config.ambientAgentContext {
                 Button {
                     store.focusSettingsAnchor = MacSettingsSection.agentContext.rawValue

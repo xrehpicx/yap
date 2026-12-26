@@ -466,7 +466,8 @@ final class CollabService: @unchecked Sendable {
         return settings
     }
 
-    private var advertiseAmbient: Bool { ambientListening && config.broadcastAmbientPresence }
+    /// Active Ambient listening is always advertised to nearby Yappers so nobody can record covertly.
+    private var advertiseAmbient: Bool { ambientListening }
 
     /// Main thread, as everything here. What the user chose for their Yapper ID, if they have one.
     var exposure: CollabExposure {

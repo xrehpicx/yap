@@ -102,9 +102,9 @@ final class AmbientNearbyMuteTests: XCTestCase {
     }
 
     func testDiscoverySettingsAndSnapshotActiveListeningGate() {
-        // Default Config broadcasts ambient presence for etiquette/transparency.
-        let defaultCfg = Config()
-        XCTAssertTrue(defaultCfg.broadcastAmbientPresence)
+        // Legacy configs containing `"broadcastAmbientPresence": false` decode cleanly and cannot suppress advertising.
+        let legacyData = Data(#"{"broadcastAmbientPresence":false}"#.utf8)
+        XCTAssertNoThrow(try JSONDecoder().decode(Config.self, from: legacyData))
 
         // Snapshot.isActivelyListening is true only when enabled, unmuted, and actively listening/capturing.
         var snap = AmbientRecordingController.Snapshot(isEnabled: true, phase: .idleListening, isPrivacyMuted: false)
